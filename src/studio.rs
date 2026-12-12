@@ -1238,14 +1238,9 @@ impl Studio {
         if patches.is_empty() {
             return Ok(());
         }
-        if let Some(guest) = self.guest.clone() {
-            self.job(move || {
-                Event::Operation(
-                    guest
-                        .edit(Edit::PatchLines(patches))
-                        .map(|()| "Room updated".into()),
-                )
-            });
+        if self.guest() {
+            // In order with every other edit, and retried while the connection is down.
+            self.edit_room(Edit::PatchLines(patches));
         } else if let Some(host) = &self.host {
             host.apply(Edit::PatchLines(patches))?;
             let snapshot = host.snapshot();
@@ -2520,6 +2515,10 @@ impl Studio {
                 }
                 Event::EditSent(id, result) => {
                     self.edit_in_flight = false;
+                    let undo = self
+                        .edit_queue
+                        .front()
+                        .is_some_and(|(front, edit)| *front == id && matches!(edit, Edit::UndoCaptionEdit));
                     match result {
                         Ok(()) => {
                             self.edit_retry = None;
@@ -2527,7 +2526,11 @@ impl Studio {
                                 self.edit_queue.pop_front();
                                 self.save_edit_queue();
                             }
-                            self.status("Room updated");
+                            if undo {
+                                self.undo_result(Ok(()));
+                            } else {
+                                self.status("Room updated");
+                            }
                         }
                         // The host refused it: dropping it keeps the queue moving.
                         Err(error) if error.downcast_ref::<crate::room::Refused>().is_some() => {
@@ -2535,7 +2538,11 @@ impl Studio {
                                 self.edit_queue.pop_front();
                                 self.save_edit_queue();
                             }
-                            self.failure(error);
+                            if undo {
+                                self.undo_result(Err(error));
+                            } else {
+                                self.failure(error);
+                            }
                         }
                         Err(_) => self.edit_retry = Some(Instant::now() + Duration::from_secs(2)),
                     }
@@ -3333,30 +3340,30 @@ impl Studio {
         self.seek((start - self.prefs.preroll).max(0.0));
     }
 
+    /// Reports how undoing one's last room edit went.
+    fn undo_result(&mut self, result: Result<()>) {
+        let lang = self.prefs.locale;
+        let message = match result {
+            Ok(()) => lang.tr("editor.undone").to_owned(),
+            Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => lang.tr("editor.undoNothing").to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        self.overlays.toast(message);
+    }
+
     fn undo_edit(&mut self, redo: bool) {
         if self.guest() || self.host.is_some() {
             if redo {
                 return;
             }
-            let lang = self.prefs.locale;
-            let (done, nothing) = (lang.tr("editor.undone").to_owned(), lang.tr("editor.undoNothing").to_owned());
-            let localize = move |result: Result<()>| -> Result<String> {
-                match result {
-                    Ok(()) => Ok(done.clone()),
-                    Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => Err(anyhow::anyhow!(nothing.clone())),
-                    Err(error) => Err(error),
-                }
-            };
-            if let Some(guest) = self.guest.clone() {
-                self.job(move || Event::Operation(localize(guest.edit(Edit::UndoCaptionEdit))));
+            if self.guest() {
+                // Queued behind the edits it may undo; the answer arrives as `EditSent`.
+                self.edit_room(Edit::UndoCaptionEdit);
             } else if let Some(host) = &self.host {
-                let result = localize(host.apply(Edit::UndoCaptionEdit));
+                let result = host.apply(Edit::UndoCaptionEdit);
                 let snapshot = host.snapshot();
                 self.take_snapshot(snapshot);
-                match result {
-                    Ok(message) => self.overlays.toast(message),
-                    Err(error) => self.overlays.toast(format!("{error:#}")),
-                }
+                self.undo_result(result);
                 self.refresh_draft();
             }
             return;
@@ -4781,6 +4788,33 @@ mod reliability_tests {
         wait(&mut app, |app| app.edit_queue.is_empty());
         assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
         assert!(!app.edit_queue_path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn line_drags_and_their_undo_reach_the_host_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.guest = Some(guest.clone());
+        app.invite_input = invite;
+        app.take_snapshot(guest.poll(0)?.context("snapshot")?);
+        // Both wait behind an edit still in flight, so the undo cannot overtake the drag.
+        app.edit_in_flight = true;
+        let line = app.scene.lines[0].clone();
+        let moved = Line { start: line.start + 0.2, end: line.end + 0.2, ..line.clone() };
+        app.submit_editor_lines(&[(&line, moved)])?;
+        app.undo_edit(false);
+        assert_eq!(app.edit_queue.len(), 2);
+        assert!(matches!(app.edit_queue[1].1, Edit::UndoCaptionEdit));
+        app.edit_in_flight = false;
+        app.flush_edits();
+        wait(&mut app, |app| app.edit_queue.is_empty() && !app.edit_in_flight);
+        assert_eq!(host.snapshot().scene.lines[0].start, line.start, "The drag was undone");
+        let again = guest.edit(Edit::UndoCaptionEdit);
+        assert!(again.is_err_and(|error| format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO)), "Both were applied");
         Ok(())
     }
 
