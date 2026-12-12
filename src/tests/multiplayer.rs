@@ -1,8 +1,15 @@
 //! Scenario tests: multiplayer. Hosts and guests run in this process over loopback.
 use crate::archive::Store;
-use crate::model::{Line, Scene, Take};
-use crate::room::{Edit, Error, Guest, Host};
-use anyhow::{Context, Result};
+use crate::editor::{Patch, SceneOp};
+use crate::model::{EditorMode, Line, Scene, Take, timestamp_ms};
+use crate::room::{Edit, Error, Guest, Host, Link, LinkEvent, Presence, Snapshot, Timing};
+use anyhow::{Context, Result, ensure};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// Heartbeats fast enough for tests to notice lost connections quickly.
+const FAST: Timing = Timing { heartbeat: Duration::from_millis(200), silence: Duration::from_secs(2) };
 
 /// A scene with two roles and three lines.
 fn scene() -> Scene {
@@ -154,5 +161,395 @@ fn a_refused_retake_request_notifies_nobody() -> Result<()> {
     carol.edit(flag("Louder".into()))?;
     let notices = host.snapshot().signals.notices;
     assert_eq!(notices.iter().map(|notice| (notice.to.as_str(), notice.by.as_str(), notice.comment.as_str())).collect::<Vec<_>>(), [("Bob", "Carol", "Louder")]);
+    Ok(())
+}
+
+/// A guest's live session with everything it reported and the room it shows now.
+struct Follower {
+    _link: Link,
+    events: mpsc::Receiver<LinkEvent>,
+    latest: Arc<Mutex<Option<Snapshot>>>,
+}
+
+fn follow(guest: &Guest) -> Follower {
+    let (sender, events) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    let latest: Arc<Mutex<Option<Snapshot>>> = Arc::default();
+    let shown = latest.clone();
+    let link = Link::start(guest, FAST, move |event| {
+        if let LinkEvent::Snapshot(snapshot) = &event {
+            *shown.lock().unwrap() = Some(snapshot.clone());
+        }
+        let _ = sender.lock().unwrap().send(event);
+    });
+    Follower { _link: link, events, latest }
+}
+
+impl Follower {
+    fn latest(&self) -> Option<Snapshot> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    /// Whether the guest shows the host's room, apart from ping that moves all the time.
+    fn caught_up(&self, host: &Host) -> bool {
+        self.latest().is_some_and(|snapshot| settled(snapshot) == settled(host.snapshot()))
+    }
+
+    /// Everything reported so far.
+    fn drain(&self) -> Vec<LinkEvent> {
+        self.events.try_iter().collect()
+    }
+}
+
+fn settled(mut snapshot: Snapshot) -> Snapshot {
+    snapshot.signals.peers.clear();
+    snapshot.scene.media.original_video = None;
+    snapshot.scene.media.original_video_name = None;
+    snapshot
+}
+
+/// Waits up to 15 seconds for `done`.
+fn eventually(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        ensure!(Instant::now() < deadline, "Timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// A tiny deterministic generator, so that random scenarios repeat.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound.max(1)
+    }
+}
+
+/// Forwards connections to a room and cuts them all on demand, like a network outage.
+struct Outage {
+    port: u16,
+    open: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Outage {
+    fn start(target: u16) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let open: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let tracked = open.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = TcpStream::connect(("127.0.0.1", target)) else { continue };
+                let (Ok(client_copy), Ok(server_copy)) = (client.try_clone(), server.try_clone()) else { continue };
+                if let (Ok(first), Ok(second)) = (client.try_clone(), server.try_clone()) {
+                    tracked.lock().unwrap().extend([first, second]);
+                }
+                for (mut from, mut to) in [(client, server_copy), (server, client_copy)] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Ok(Self { port, open })
+    }
+
+    /// Cuts every connection open now; new ones go through again.
+    fn cut(&self) {
+        for socket in self.open.lock().unwrap().drain(..) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+#[test]
+fn a_full_room_holds_24_guests_with_live_sessions_and_frees_places() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let guests = (0..24).map(|index| Guest::join(&invite, &host.code, &format!("Guest{index}"))).collect::<Result<Vec<_>>>()?;
+    assert!(refusal(Guest::join(&invite, &host.code, "Late")).contains("full"));
+    let followers: Vec<Follower> = guests.iter().map(follow).collect();
+    host.apply(Edit::Chat("everyone".into()))?;
+    for follower in &followers {
+        eventually("every guest hears the host", || follower.caught_up(&host))?;
+    }
+    assert_eq!(host.snapshot().participants.len(), 25);
+    guests[7].leave()?;
+    let late = Guest::join(&invite, &host.code, "Late")?;
+    let _late = follow(&late);
+    late.edit(Edit::Chat("made it".into()))?;
+    for (index, follower) in followers.iter().enumerate().filter(|(index, _)| *index != 7) {
+        eventually("the newcomer is seen", || follower.caught_up(&host))?;
+        assert!(follower.drain().iter().all(|event| !matches!(event, LinkEvent::Ended(_))), "Guest{index} stays");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_session_resumes_after_an_outage_and_replayed_edits_apply_once() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let network = Outage::start(host.port)?;
+    let invite = format!("127.0.0.1:{}#{}", network.port, host.public_key);
+    let guests = (0..12).map(|index| Guest::join(&invite, &host.code, &format!("Guest{index}"))).collect::<Result<Vec<_>>>()?;
+    let followers: Vec<Follower> = guests.iter().map(follow).collect();
+    for follower in &followers {
+        eventually("the first snapshot", || follower.caught_up(&host))?;
+    }
+    for (index, guest) in guests.iter().enumerate() {
+        guest.edit_once(Edit::Chat(format!("before {index}")), format!("op-{index}"))?;
+    }
+    // Every connection drops at once while the room keeps changing.
+    network.cut();
+    for round in 0..3 {
+        host.apply(Edit::Chat(format!("during {round}")))?;
+    }
+    for follower in &followers {
+        eventually("the outage is noticed", || follower.drain().iter().any(|event| matches!(event, LinkEvent::Lost(_))))?;
+    }
+    // Answers were lost, so every guest sends its edit again after reconnecting.
+    for (index, guest) in guests.iter().enumerate() {
+        guest.edit_once(Edit::Chat(format!("before {index}")), format!("op-{index}"))?;
+    }
+    host.apply(Edit::Chat("after".into()))?;
+    for follower in &followers {
+        eventually("every guest is back in step", || follower.caught_up(&host))?;
+        assert!(follower.drain().iter().all(|event| !matches!(event, LinkEvent::Ended(_))), "Nobody had to join again");
+    }
+    let chat = host.snapshot().chat;
+    for index in 0..12 {
+        assert_eq!(chat.iter().filter(|message| message.text == format!("before {index}")).count(), 1, "op-{index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_edits_of_several_guests_converge_everywhere() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut scene = scene();
+    scene.editor_mode = EditorMode::Edit;
+    let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let names = ["Bob", "Cid", "Dee", "Eve"];
+    let guests = names.iter().map(|name| Guest::join(&invite, &host.code, name)).collect::<Result<Vec<_>>>()?;
+    let followers: Vec<Follower> = guests.iter().map(follow).collect();
+    for follower in &followers {
+        eventually("the first snapshot", || follower.caught_up(&host))?;
+    }
+    let outcomes = std::thread::scope(|scope| {
+        let workers: Vec<_> = guests
+            .iter()
+            .zip(followers.iter().map(|follower| follower.latest.clone()))
+            .enumerate()
+            .map(|(seat, (guest, shown))| {
+                scope.spawn(move || -> Result<(Vec<String>, usize)> {
+                    let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (seat as u64 + 1) * 0x2545_F491);
+                    let (mut said, mut accepted) = (Vec::new(), 0);
+                    for step in 0..30 {
+                        let view = shown.lock().unwrap().clone().context("snapshot")?;
+                        let lines = &view.scene.lines;
+                        let pick = lines.get(dice.roll(lines.len() as u64) as usize).cloned();
+                        let edit = match (dice.roll(6), pick) {
+                            (0, _) => Edit::Chat(format!("{seat}-{step}")),
+                            (1, Some(line)) => Edit::ClaimLine { id: line.id, release: dice.roll(2) == 0 },
+                            (2, Some(line)) => {
+                                let mut patch = Patch::line(&line, &line);
+                                patch.value.caption = format!("{} by {seat}", line.caption.chars().take(20).collect::<String>());
+                                Edit::PatchLines(vec![patch])
+                            }
+                            (3, _) => Edit::Scene(SceneOp::CreateLine(Line {
+                                character: if dice.roll(2) == 0 { "Hero" } else { "Friend" }.into(),
+                                start: 10.0 + dice.roll(500) as f64,
+                                end: 11.0 + dice.roll(500) as f64 + 500.0,
+                                ..Line::default()
+                            })),
+                            (4, Some(line)) if lines.len() > 2 => Edit::Scene(SceneOp::DeleteLines(vec![line.id])),
+                            (_, Some(line)) => Edit::Scene(SceneOp::SetCharacter { ids: vec![line.id], character: if line.character == "Hero" { "Friend" } else { "Hero" }.into() }),
+                            (_, None) => Edit::Chat(format!("{seat}-{step}")),
+                        };
+                        let chat = matches!(&edit, Edit::Chat(_)).then(|| format!("{seat}-{step}"));
+                        // Edits based on a view another guest just changed are refused; that is fine.
+                        if guest.edit(edit).is_ok() {
+                            accepted += 1;
+                            said.extend(chat);
+                        }
+                    }
+                    Ok((said, accepted))
+                })
+            })
+            .collect();
+        workers.into_iter().map(|worker| worker.join().expect("guest thread")).collect::<Result<Vec<_>>>()
+    })?;
+    let accepted: usize = outcomes.iter().map(|(_, accepted)| accepted).sum();
+    assert!(accepted >= 40, "Only {accepted} of 120 edits went through");
+    host.apply(Edit::Chat("done".into()))?;
+    for follower in &followers {
+        eventually("every guest shows the host's room", || follower.caught_up(&host))?;
+    }
+    let final_room = host.snapshot();
+    final_room.scene.validate()?;
+    let chat: Vec<&str> = final_room.chat.iter().map(|message| message.text.as_str()).collect();
+    for (seat, (said, _)) in outcomes.iter().enumerate() {
+        assert!(said.iter().all(|text| chat.contains(&text.as_str())), "Guest {seat}'s messages arrived");
+        let authors = final_room.chat.iter().filter(|message| message.text.starts_with(&format!("{seat}-"))).map(|message| message.author.as_str());
+        assert!(authors.into_iter().all(|author| author == names[seat]), "Messages carry their real author");
+    }
+    // Every line holds the trimmed caption edits of whoever changed it last; nothing grew without bound.
+    assert!(final_room.scene.lines.iter().all(|line| line.caption.chars().count() <= 30));
+    Ok(())
+}
+
+#[test]
+fn a_saturated_connection_pool_spares_live_sessions_and_recovers() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let live = Guest::join(&invite, &host.code, "Live")?;
+    let polling = Guest::join(&invite, &host.code, "Poll")?;
+    let follower = follow(&live);
+    eventually("the session opens", || follower.caught_up(&host))?;
+    // Connections that never say anything take every place for one-shot requests.
+    let idle = (0..24).map(|_| TcpStream::connect(("127.0.0.1", host.port))).collect::<std::io::Result<Vec<_>>>()?;
+    eventually("one-shot requests are turned away", || polling.poll(0).is_err())?;
+    // The live session still carries edits both ways.
+    live.edit(Edit::Chat("through the session".into()))?;
+    host.apply(Edit::Chat("pushed".into()))?;
+    eventually("the push arrives", || follower.caught_up(&host))?;
+    // Once those connections go, the room answers again.
+    drop(idle);
+    eventually("one-shot requests work again", || polling.poll(0).is_ok())?;
+    polling.edit(Edit::Chat("back".into()))?;
+    Ok(())
+}
+
+#[test]
+fn an_edit_refused_for_a_lease_goes_through_when_retried_and_applies_once() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut scene = scene();
+    scene.editor_mode = EditorMode::Edit;
+    let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let (bob, cid) = (Guest::join(&invite, &host.code, "Bob")?, Guest::join(&invite, &host.code, "Cid")?);
+    let revision = host.snapshot().revision;
+    bob.poll_presence(revision, None, None, Some(Presence { editing: vec![2], ..Presence::default() }))?;
+    let line = host.snapshot().scene.lines[1].clone();
+    let mut patch = Patch::line(&line, &line);
+    patch.value.caption = "Cid's".into();
+    let edit = Edit::PatchLines(vec![patch]);
+    let refused = cid.edit_once(edit.clone(), "cid-1".into()).err().context("Bob holds the line")?;
+    assert_eq!(Error::find(&refused), Some(&Error::Locked { by: "Bob".into() }));
+    // A refused operation is not remembered: the same one applies once Bob lets go.
+    bob.poll_presence(revision, None, None, Some(Presence::default()))?;
+    cid.edit_once(edit.clone(), "cid-1".into())?;
+    assert_eq!(host.snapshot().scene.lines[1].caption, "Cid's");
+    // Replays of it, over a one-shot connection or the live session, change nothing more.
+    let after = host.snapshot().revision;
+    cid.edit_once(edit.clone(), "cid-1".into())?;
+    let follower = follow(&cid);
+    eventually("the session opens", || follower.caught_up(&host))?;
+    cid.edit_once(edit, "cid-1".into())?;
+    assert_eq!(host.snapshot().revision, after);
+    cid.edit(Edit::UndoCaptionEdit)?;
+    assert_eq!(host.snapshot().scene.lines[1].caption, "Line 2", "One undo step, not three");
+    Ok(())
+}
+
+#[test]
+fn guests_agree_with_the_host_clock_for_watch_together() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    let follower = follow(&guest);
+    let mut clocks = Vec::new();
+    eventually("three heartbeats", || {
+        clocks.extend(follower.drain().into_iter().filter_map(|event| if let LinkEvent::Clock { ping, offset } = event { Some((ping, offset)) } else { None }));
+        clocks.len() >= 3
+    })?;
+    // Host and guest share this computer's clock: the measured offset stays within the round trip.
+    for (ping, offset) in clocks {
+        assert!(ping < 1_000 && offset.unsigned_abs() <= u64::from(ping) / 2 + 50, "ping {ping} ms, offset {offset} ms");
+    }
+    // A screening starts after its countdown on the host clock, at the same moment for everyone.
+    let before = timestamp_ms();
+    host.apply(Edit::WatchStart { position: 5.0, rate: 1.5 })?;
+    eventually("the screening reaches the guest", || follower.latest().is_some_and(|snapshot| snapshot.signals.watch.is_some()))?;
+    let watch = follower.latest().and_then(|snapshot| snapshot.signals.watch).context("watch")?;
+    assert!((before + crate::room::WATCH_COUNTDOWN_MS..=timestamp_ms() + crate::room::WATCH_COUNTDOWN_MS).contains(&watch.at));
+    // A one-shot poll reads the host clock too.
+    let (_, time) = guest.poll_with(0, None, None)?;
+    assert!(time.abs_diff(timestamp_ms()) < 1_000);
+    Ok(())
+}
+
+#[test]
+fn guests_of_a_restarted_host_join_again_with_the_same_invitation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::new(directory.path().join("host"))?;
+    let first = Host::start(0, "Alice".into(), scene(), store.clone())?;
+    let (identity, port, invite) = (first.identity().clone(), first.port, first.invite("127.0.0.1"));
+    let guests = (0..6).map(|index| Guest::join_as(&invite, &first.code, &format!("Guest{index}"), &format!("device-{index}"))).collect::<Result<Vec<_>>>()?;
+    let followers: Vec<Follower> = guests.iter().map(follow).collect();
+    for follower in &followers {
+        eventually("the first snapshot", || follower.caught_up(&first))?;
+    }
+    let room = first.snapshot().scene;
+    drop(first);
+    // The host comes back on the same port with the same invitation.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let host = loop {
+        let host = Host::start_as(port, "Alice".into(), room.clone(), Vec::new(), store.clone(), Some(&identity))?;
+        if host.port == port {
+            break host;
+        }
+        drop(host);
+        ensure!(Instant::now() < deadline, "The port did not come free");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(host.invite("127.0.0.1"), invite);
+    // The host no longer knows the guests' sessions: each is told to join again, and does.
+    let mut returned = Vec::new();
+    for (index, follower) in followers.iter().enumerate() {
+        eventually("the guest learns it must join again", || follower.drain().iter().any(|event| matches!(event, LinkEvent::Ended(Error::Expired))))?;
+        assert_eq!(Error::find(&guests[index].edit(Edit::Chat("old".into())).unwrap_err()), Some(&Error::Expired));
+        let guest = Guest::join_as(&invite, &identity.code, &format!("Guest{index}"), &format!("device-{index}"))?;
+        returned.push((follow(&guest), guest));
+    }
+    host.apply(Edit::Chat("welcome back".into()))?;
+    for (follower, guest) in &returned {
+        eventually("the returned guest follows the room", || follower.caught_up(&host))?;
+        guest.edit(Edit::ClaimLine { id: 2, release: true })?;
+    }
+    assert_eq!(host.snapshot().participants.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn chat_keeps_the_newest_hundred_messages_on_every_guest() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    let follower = follow(&guest);
+    eventually("the first snapshot", || follower.caught_up(&host))?;
+    for index in 0..130 {
+        if index % 10 == 0 {
+            host.apply(Edit::ForcePause)?;
+        }
+        guest.edit(Edit::Chat(format!("message {index}")))?;
+    }
+    eventually("the guest shows the same chat", || follower.caught_up(&host))?;
+    let chat = follower.latest().context("snapshot")?.chat;
+    assert_eq!(chat.len(), 100);
+    assert_eq!(chat.last().map(|message| message.text.as_str()), Some("message 129"));
+    // Room events are system messages with their key; guests cannot write one.
+    let events: Vec<_> = chat.iter().filter(|message| message.system.is_some()).collect();
+    assert!(!events.is_empty() && events.iter().all(|message| message.author.is_empty() && message.system.as_deref() == Some("system.forcePause")));
+    assert!(chat.iter().filter(|message| message.system.is_none()).all(|message| message.author == "Bob"));
     Ok(())
 }
