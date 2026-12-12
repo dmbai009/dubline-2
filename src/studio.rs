@@ -494,10 +494,8 @@ impl Studio {
         // app: work from the default folder and say so.
         let mut storage_problem = None;
         let store = match &prefs.workspace {
-            Some(chosen) => match Store::new(chosen.clone()).and_then(|store| {
-                workspace::check_writable(store.root())?;
-                Ok(store)
-            }) {
+            // The check comes first: its error names the folder.
+            Some(chosen) => match workspace::check_writable(chosen).and_then(|()| Store::new(chosen.clone())) {
                 Ok(store) => store,
                 Err(error) => {
                     storage_problem = Some(format!("{error:#}"));
