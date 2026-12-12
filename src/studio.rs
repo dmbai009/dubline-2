@@ -431,7 +431,7 @@ impl Studio {
             prefs.active_scene = Some(Uuid::new_v4().to_string());
             (
                 workspace::read_legacy(&store)
-                    .unwrap_or_else(|_| Scene::new(prefs.locale.t("Untitled scene").into())),
+                    .unwrap_or_else(|_| Scene::new(prefs.locale.tr("studio.untitledScene").into())),
                 Vec::new(),
             )
         };
@@ -534,7 +534,7 @@ impl Studio {
             input_devices: Vec::new(),
             output_devices: Vec::new(),
             fullscreen: false,
-            status: "Ready".into(),
+            status: String::new(),
             error: false,
             task: None,
             overlays: overlays::Overlays::default(),
@@ -652,7 +652,7 @@ impl Studio {
     /// Downloads the release setup in the background (`Install update`).
     pub(super) fn download_update(&mut self) {
         let Some(asset) = self.release.as_ref().and_then(|release| release.setup.clone()) else { return };
-        let cancel = self.begin("Downloading update");
+        let cancel = self.begin("task.downloadingUpdate");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |value: f32| {
@@ -727,8 +727,8 @@ impl Studio {
     fn status(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.error = false;
-        self.status = self.prefs.locale.t(&message).to_owned();
-        if !matches!(message.as_str(), "Room updated" | "Ready" | "Recording")
+        self.status = self.prefs.locale.tr_or(&message).to_owned();
+        if !matches!(message.as_str(), "status.roomUpdated" | "status.recording")
             && self.task.is_none()
             && self.operation.is_none()
         {
@@ -1316,7 +1316,7 @@ impl Studio {
             self.import_subtitles(&path);
             return;
         }
-        let cancel = self.begin("Importing scene");
+        let cancel = self.begin("task.importingScene");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
         self.job(move || {
@@ -1477,11 +1477,11 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store) = (self.scene.clone(), self.store.clone());
-        self.begin("Saving project");
+        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        self.begin("task.savingProject");
         self.job(move || {
             Event::Operation(
-                archive::save(&path, &scene, &store).map(|()| format!("Saved {}", path.display())),
+                archive::save(&path, &scene, &store).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
             )
         });
     }
@@ -1498,7 +1498,7 @@ impl Studio {
         match subtitles::serialize(&self.scene.lines, format).and_then(|text| {
             archive::atomic_write(&path, |file| Ok(file.write_all(text.as_bytes())?))
         }) {
-            Ok(()) => self.status(format!("Saved {}", path.display())),
+            Ok(()) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
         }
     }
@@ -1511,12 +1511,12 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store) = (self.scene.clone(), self.store.clone());
-        self.begin("Exporting Voxalike pack");
+        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        self.begin("task.exportingPack");
         self.job(move || {
             Event::Operation(
                 voxalike::export(&path, &store, &scene)
-                    .map(|()| format!("Saved {}", path.display())),
+                    .map(|()| lang.tf("status.saved", &[("path", &path.display())])),
             )
         });
     }
@@ -1541,12 +1541,12 @@ impl Studio {
     }
 
     pub(in crate::studio) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
-        let (ext, label) = if video.is_some() {
-            ("mp4", "Video")
+        let (ext, label, task) = if video.is_some() {
+            ("mp4", "Video", "task.exportingVideo")
         } else if stems {
-            ("zip", "Character stems")
+            ("zip", "Character stems", "task.exportingStems")
         } else {
-            ("wav", "Audio mix")
+            ("wav", "Audio mix", "task.exportingMix")
         };
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{label}.{ext}"))
@@ -1569,7 +1569,8 @@ impl Studio {
         let store = self.store.clone();
         let cache = self.mix_cache.clone();
         let acceleration = self.prefs.acceleration;
-        let cancel = self.begin(&format!("Exporting {label}"));
+        let lang = self.prefs.locale;
+        let cancel = self.begin(task);
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |progress: f32| {
@@ -1609,7 +1610,7 @@ impl Studio {
                         })?;
                     }
                 }
-                Ok(format!("Saved {}", path.display()))
+                Ok(lang.tf("status.saved", &[("path", &path.display())]))
             })();
             match video {
                 Some(options) => Event::VideoExported(result, options.signal),
@@ -1722,7 +1723,7 @@ impl Studio {
                     .map(|asset| (asset, self.scene.mix.backing.offset))
             })
         else {
-            self.status("No original/reference audio");
+            self.status("status.noReference");
             return;
         };
         let asset = asset.to_owned();
@@ -1755,11 +1756,7 @@ impl Studio {
 
     fn audition(&mut self, line: Line, take: Take) {
         if !self.can_hear(&line, &take) {
-            self.status(self.prefs.locale.choose((
-                "This take is hidden",
-                "Этот дубль скрыт",
-                "Цей дубль приховано",
-            )));
+            self.status("status.takeHidden");
             return;
         }
         let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
@@ -1927,7 +1924,7 @@ impl Studio {
             return;
         }
         if self.scene.editor_mode == EditorMode::Edit {
-            self.status(self.prefs.locale.t("Switch to Dub mode to record"));
+            self.status("status.switchToDub");
             return;
         }
         let Some(line) = self
@@ -1936,11 +1933,11 @@ impl Studio {
             .and_then(|draft| self.scene.lines.iter().find(|line| line.id == draft.id))
             .cloned()
         else {
-            self.status("Select a line to record");
+            self.status("status.selectLine");
             return;
         };
         if self.guest() && !crate::permissions::owns(&self.scene, &line, &self.prefs.name) {
-            self.status("Claim the role or line first");
+            self.status("status.claimFirst");
             return;
         }
         self.stop();
@@ -1989,7 +1986,7 @@ impl Studio {
                     stop: (line.end + 0.25).min(self.duration()),
                     clock,
                 });
-                self.status("Recording");
+                self.status("status.recording");
             }
             Err(error) => self.failure(error),
         }
@@ -2024,11 +2021,7 @@ impl Studio {
                     self.send_pending(true);
                 } else {
                     match self.place_take(line, previous.clone(), take.clone()) {
-                        Ok(()) => self.status(if partial {
-                            "Saved captured audio with a device interruption"
-                        } else {
-                            "Take saved"
-                        }),
+                        Ok(()) => self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" }),
                         // Never drop a recording: it waits in the unsent takes.
                         Err(error) => self.keep_unplaced(line, previous, take, &error),
                     }
@@ -2259,7 +2252,7 @@ impl Studio {
                             self.selected_role = None;
                             self.draft = None;
                             self.draft_base = None;
-                            self.status("Scene loaded");
+                            self.status("status.sceneLoaded");
                             if std::mem::take(&mut self.launch_after_open) && self.host.is_none() {
                                 self.start_host();
                             }
@@ -2337,7 +2330,7 @@ impl Studio {
                         if hidden != self.prefs.hide_my_takes {
                             self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
                         }
-                        self.status("Connected to room");
+                        self.status("status.connectedToRoom");
                     }
                     Err(error) => {
                         self.task = None;
@@ -2449,7 +2442,7 @@ impl Studio {
                     }) {
                         Ok(leftovers) => {
                             if leftovers.is_empty() {
-                                self.status(lang.t("Workspace moved"));
+                                self.status("status.workspaceMoved");
                             } else {
                                 let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
                                 self.overlays.toast(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
@@ -2513,7 +2506,7 @@ impl Studio {
                             if undo {
                                 self.undo_result(Ok(()));
                             } else {
-                                self.status("Room updated");
+                                self.status("status.roomUpdated");
                             }
                         }
                         // The host refused it: dropping it keeps the queue moving.
@@ -2542,7 +2535,7 @@ impl Studio {
                             if self.upload_failures > 0 {
                                 self.overlays.toast(lang.tr("toast.takeSent"));
                             } else {
-                                self.status("Take uploaded");
+                                self.status("status.takeUploaded");
                             }
                             self.upload_failures = 0;
                             if let Some(item) = self.pending.remove(&id) {
@@ -2788,7 +2781,7 @@ impl eframe::App for Studio {
                     reasons.push(lang.tr("unload.saveFailed").to_owned());
                 }
                 let mut prompt = prompt::Prompt::confirm(
-                    format!("{}\n\n{}", reasons.join("\n"), lang.choose(("Close Dubline anyway?", "Всё равно закрыть Dubline?", "Усе одно закрити Dubline?"))),
+                    format!("{}\n\n{}", reasons.join("\n"), lang.tr("unload.closeAnyway")),
                     prompt::PromptAction::CloseAnyway,
                 );
                 prompt.danger = true;
@@ -3589,7 +3582,7 @@ impl Studio {
         let previous_scene = self.prefs.active_scene.clone();
         let (id, scene, trash) = match newest {
             Some((id, document)) => (id, document.scene, document.trash),
-            None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.t("Untitled scene").into()), Vec::new()),
+            None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.tr("studio.untitledScene").into()), Vec::new()),
         };
         self.prefs.active_scene = Some(id);
         if let Err(error) = self.save_prefs() {
@@ -3646,7 +3639,7 @@ impl Studio {
         match self.place_take(entry.line, previous, entry.take.clone()) {
             Ok(()) => {
                 self.pending.remove(id);
-                self.status("Take saved");
+                self.status("status.takeSaved");
             }
             Err(error) => self.failure(error),
         }
@@ -3669,7 +3662,7 @@ impl Studio {
             return;
         };
         match self.store.path(&asset).and_then(|source| Ok(fs::copy(source, &path)?)) {
-            Ok(_) => self.status(format!("Saved {}", path.display())),
+            Ok(_) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
         }
     }
@@ -3727,7 +3720,7 @@ impl Studio {
             return;
         }
         self.workspace_moving = true;
-        let cancel = self.begin("Moving project data");
+        let cancel = self.begin("task.movingData");
         self.stop();
         let source = self.store.clone();
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -3835,17 +3828,13 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let public_key = host.public_key.clone();
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(
-            RichText::new(lang.choose((
-                "Dubline creates a secure public link automatically. Cloudflare may be unavailable for some networks or regions.",
-                "Dubline сам создаёт безопасную публичную ссылку. Cloudflare может быть недоступен в некоторых сетях или регионах.",
-                "Dubline сам створює безпечне публічне посилання. Cloudflare може бути недоступний у деяких мережах або регіонах.",
-            )))
+            RichText::new(lang.tr("room.dublineCreatesSecurePublic"))
             .size(12.0)
             .color(palette.secondary),
         ));
         if crate::tunnel::cloudflared().is_none() {
             ui.label(RichText::new("cloudflared.exe").color(palette.danger));
-            if ui.add(CssButton::new(Kind::Outline, lang.choose(("Open / install", "Открыть / установить", "Відкрити / встановити")))).clicked() {
+            if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.openTool"))).clicked() {
                 crate::desktop::open_tool("cloudflared");
             }
             return;
@@ -3853,13 +3842,13 @@ impl Studio {
         let mut ready = None;
         ui.horizontal_wrapped(|ui| match self.tunnel.as_ref().map(|tunnel| (tunnel.status(), tunnel.invitation(&public_key))) {
             None => {
-                if ui.add(CssButton::new(Kind::Play, lang.choose(("Create public link", "Создать публичную ссылку", "Створити публічне посилання")))).clicked() {
+                if ui.add(CssButton::new(Kind::Play, lang.tr("room.createPublicLink"))).clicked() {
                     self.start_tunnel();
                 }
             }
             Some((Status::Connecting, _)) => {
                 ui.spinner();
-                ui.label(lang.choose(("Creating a public link…", "Создаём публичную ссылку…", "Створюємо публічне посилання…")));
+                ui.label(lang.tr("room.creatingPublicLink"));
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
             Some((Status::Ready(url), invitation)) => {
@@ -3867,7 +3856,7 @@ impl Studio {
             }
             Some((Status::Failed(error), _)) => {
                 ui.label(RichText::new(error).color(palette.danger));
-                if ui.add(CssButton::new(Kind::Outline, lang.choose(("Try again", "Повторить", "Повторити")))).clicked() {
+                if ui.add(CssButton::new(Kind::Outline, lang.tr("room.tryAgain"))).clicked() {
                     self.tunnel = None;
                     self.start_tunnel();
                 }
@@ -3893,11 +3882,7 @@ impl Studio {
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(lang.choose((
-                        "Guests connect through your Dubline relay server. Enter its address and connect.",
-                        "Гости подключаются через ваш сервер-ретранслятор Dubline. Укажите его адрес и подключитесь.",
-                        "Гості підключаються через ваш сервер-ретранслятор Dubline. Вкажіть його адресу й підключіться.",
-                    )))
+                    RichText::new(lang.tr("room.guestsConnectThroughYour"))
                     .color(secondary),
                 )
                 .wrap(),
@@ -3909,7 +3894,7 @@ impl Studio {
         ui.add_enabled(
             self.published.is_none(),
             egui::TextEdit::singleline(&mut self.prefs.relay_address)
-                .hint_text(lang.t("Relay host:port"))
+                .hint_text(lang.tr("room.relayHostPort"))
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
@@ -3919,16 +3904,16 @@ impl Studio {
                     relay_invitation = Some(published.invitation(&public_key));
                 }
                 if !ready {
-                    ui.label(lang.t("Waiting for relay"));
+                    ui.label(lang.tr("room.waitingForRelay"));
                     ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
-                if ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Stop relay"))).clicked() {
+                if ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("room.stopRelay"))).clicked() {
                     self.published = None;
                 }
             } else if ui
                 .add_enabled(
                     !self.prefs.relay_address.trim().is_empty(),
-                    widgets::CssButton::new(widgets::Kind::Play, lang.t("Enable relay")),
+                    widgets::CssButton::new(widgets::Kind::Play, lang.tr("room.enableRelay")),
                 )
                 .clicked()
             {
@@ -3952,14 +3937,14 @@ impl Studio {
             self.connection_card(ui);
         } else if !self.guest() {
             ui.horizontal(|ui| {
-                ui.label(lang.t("Nickname"));
+                ui.label(lang.tr("room.nickname"));
                 ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
             });
             ui.horizontal(|ui| {
-                ui.label(lang.t("Listen port"));
+                ui.label(lang.tr("room.listenPort"));
                 ui.add(egui::DragValue::new(&mut self.port));
                 if ui
-                    .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Host room")))
+                    .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.hostRoom")))
                     .clicked()
                 {
                     self.start_host();
@@ -3968,16 +3953,16 @@ impl Studio {
             ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_input)
-                    .hint_text(lang.t("Host invitation"))
+                    .hint_text(lang.tr("room.hostInvitation"))
                     .desired_width(f32::INFINITY),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_code)
-                    .hint_text(lang.t("Room code"))
+                    .hint_text(lang.tr("room.roomCode"))
                     .password(true),
             );
             if ui
-                .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Join room")))
+                .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.joinRoom")))
                 .clicked()
             {
                 self.join_room();
@@ -3998,11 +3983,11 @@ impl Studio {
         ui.horizontal(|ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.message)
-                    .hint_text(lang.t("Message… (Enter)"))
+                    .hint_text(lang.tr("chat.placeholder"))
                     .char_limit(1000),
             );
             if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Send"))).clicked()
+                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("room.send"))).clicked()
             {
                 let text = std::mem::take(&mut self.message);
                 if !text.trim().is_empty() {
@@ -4016,7 +4001,7 @@ impl Studio {
                 self.recording.is_none(),
                 widgets::CssButton::new(
                     widgets::Kind::Delete,
-                    if guest { lang.t("Leave room") } else { lang.t("Close room") },
+                    if guest { lang.tr("room.leaveRoom") } else { lang.tr("room.closeRoom") },
                 ),
             )
             .clicked()
@@ -4053,7 +4038,7 @@ impl Studio {
                 self.take_snapshot(snapshot);
                 self.refresh_library();
                 let _ = self.save_prefs();
-                self.status("Room open");
+                self.status("status.roomOpen");
                 true
             }
             Err(error) => {
@@ -4072,7 +4057,7 @@ impl Studio {
             self.store.clone(),
         );
         let device = self.prefs.device.clone();
-        self.begin("Joining room");
+        self.begin("task.joiningRoom");
         self.job(move || {
             Event::Joined((|| {
                 let guest = Guest::join_as(&invite, &code, &name, &device)?;
@@ -4147,7 +4132,7 @@ impl Studio {
                     .unwrap_or_else(|| {
                         (
                             workspace::read_legacy(&self.store).unwrap_or_else(|_| {
-                                Scene::new(self.prefs.locale.t("Untitled scene").into())
+                                Scene::new(self.prefs.locale.tr("studio.untitledScene").into())
                             }),
                             Vec::new(),
                         )
@@ -4158,7 +4143,7 @@ impl Studio {
                 self.draft_base = None;
                 self.monitor = None;
             }
-        self.status("Room closed");
+        self.status("status.roomClosed");
     }
 
     fn refresh_devices(&mut self) {
@@ -4375,12 +4360,12 @@ mod reliability_tests {
         let generation = app.guest_generation;
         app.job_or(|| panic!("poll exploded"), move |error| Event::GuestSnapshot(generation, Err(error)));
         wait(&mut app, |app| !app.guest_pending);
-        app.begin("Exporting");
+        app.begin("task.exportingMix");
         app.job(|| panic!("export exploded"));
         wait(&mut app, |app| app.task.is_none());
         assert!(app.error && app.status.contains("export exploded"));
         // A task whose job never answers is let go by a second Cancel.
-        let cancel = app.begin("Stuck");
+        let cancel = app.begin("task.exportingMix");
         assert!(!cancel.swap(true, Ordering::Relaxed));
         assert!(cancel.swap(true, Ordering::Relaxed), "The second press sees the first");
         Ok(())

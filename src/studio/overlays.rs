@@ -149,7 +149,7 @@ impl Studio {
                         lang.tf("storage.moving", &[("done", &done), ("total", &total)])
                     } else if task.progress <= 0.0 {
                         String::new()
-                    } else if task.description == "Importing scene" {
+                    } else if task.description == "task.importingScene" {
                         lang.tf("proxy.compressing", &[("percent", &percent)])
                     } else {
                         format!("{percent}%")
@@ -157,7 +157,7 @@ impl Studio {
                 }
             }
             (Some(task), None) => {
-                let title = lang.t(&task.description).to_owned();
+                let title = lang.tr_or(&task.description).to_owned();
                 self.operation = Some(self.overlays.begin(title, task.cancel.clone()));
             }
             (None, Some(id)) => {
@@ -166,7 +166,7 @@ impl Studio {
                 } else {
                     lang.tr("exportProgress.done").to_owned()
                 };
-                let text = if self.status.is_empty() || self.status == "Ready" {
+                let text = if self.status.is_empty() {
                     text
                 } else {
                     self.status.clone()
@@ -323,7 +323,7 @@ impl Studio {
                                     ui.horizontal(|ui| {
                                         if installable
                                             && ui
-                                                .add_enabled(self.task.is_none(), CssButton::new(Kind::Accent, lang.choose(("Install update", "Установить обновление", "Встановити оновлення"))).padding(9.0, 6.0).size(11.0))
+                                                .add_enabled(self.task.is_none(), CssButton::new(Kind::Accent, lang.tr("task.installUpdate")).padding(9.0, 6.0).size(11.0))
                                                 .clicked()
                                         {
                                             install = true;

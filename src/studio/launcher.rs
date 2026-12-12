@@ -29,157 +29,94 @@ pub(super) struct LauncherState {
     pub tools: Option<crate::desktop::NetworkTools>,
 }
 
-type Copy3 = (&'static str, &'static str, &'static str);
+/// A key of the interface string catalogs.
+type Key = &'static str;
 
-fn text(lang: Locale, copy: Copy3) -> &'static str {
-    lang.choose(copy)
+fn text(lang: Locale, copy: Key) -> &'static str {
+    lang.tr(copy)
 }
 
-const TAGLINE: Copy3 = ("Collaborative dubbing studio", "Совместная студия дубляжа", "Спільна студія дубляжу");
-const SINGLE: Copy3 = ("New Single Player Project", "Новый одиночный проект", "Новий одиночний проєкт");
-const CONTINUE: Copy3 = ("Continue: {title}", "Продолжить: {title}", "Продовжити: {title}");
-const OPEN: Copy3 = ("Open Dubline Project", "Открыть проект Dubline", "Відкрити проєкт Dubline");
-const OPEN_SINGLE: Copy3 = ("Open in Single Player", "Открыть в одиночку", "Відкрити самостійно");
-const OPEN_MULTI: Copy3 = ("Open as Multiplayer host", "Открыть для совместной работы", "Відкрити для спільної роботи");
-const CREATE: Copy3 = ("Create a room", "Создать комнату", "Створити кімнату");
-const JOIN: Copy3 = ("Join as a guest", "Войти гостем", "Увійти гостем");
-const HOST_LEAD: Copy3 = (
-    "Choose how friends will reach this computer. You can change the method later without closing the room.",
-    "Выберите, как друзья подключатся к этому компьютеру. Способ можно сменить позже, не закрывая комнату.",
-    "Оберіть, як друзі підключаться до цього комп’ютера. Спосіб можна змінити пізніше, не закриваючи кімнату.",
-);
-const START: Copy3 = ("Start room", "Открыть комнату", "Відкрити кімнату");
-const NICK: Copy3 = ("Your nickname", "Ваше имя", "Ваше ім’я");
-const GUEST_TITLE: Copy3 = ("Connect to a friend", "Подключиться к другу", "Підключитися до друга");
-const GUEST_LEAD: Copy3 = (
-    "Paste the invitation and the room code sent by the host.",
-    "Вставьте приглашение и код комнаты, которые прислал хост.",
-    "Вставте запрошення й код кімнати, які надіслав хост.",
-);
-const ADDRESS: Copy3 = ("Room invitation", "Приглашение в комнату", "Запрошення до кімнати");
-const CODE: Copy3 = ("Room code", "Код комнаты", "Код кімнати");
-const GUEST_SECURITY: Copy3 = (
-    "The invitation contains the host's public key. Everything you send and receive in the room is encrypted end to end.",
-    "Приглашение содержит открытый ключ хоста. Всё, что вы отправляете и получаете в комнате, шифруется сквозным шифрованием.",
-    "Запрошення містить відкритий ключ хоста. Усе, що ви надсилаєте й отримуєте в кімнаті, шифрується наскрізним шифруванням.",
-);
-const JOIN_BUTTON: Copy3 = ("Open room", "Открыть комнату", "Відкрити кімнату");
-const AUTHOR: Copy3 = ("by dmbai009", "автор: dmbai009", "автор: dmbai009");
-const BUILT_IN: Copy3 = ("Built in", "Встроено", "Вбудовано");
-const ADVANCED: Copy3 = ("For advanced users", "Для опытных пользователей", "Для досвідчених користувачів");
-const RUNNING: Copy3 = ("Running · {ip}", "Запущено · {ip}", "Запущено · {ip}");
-const AUTOMATIC: Copy3 = ("Built in", "Встроено", "Вбудовано");
-const TOOL_RUNNING: Copy3 = ("Running", "Запущено", "Запущено");
-const TOOL_STOPPED: Copy3 = ("Not running", "Не запущено", "Не запущено");
-const TOOL_MISSING: Copy3 = ("Not found", "Не найдено", "Не знайдено");
-const TOOL_CHECKING: Copy3 = ("Checking…", "Проверка…", "Перевірка…");
-const TOOL_OPEN: Copy3 = ("Open / install", "Открыть / установить", "Відкрити / встановити");
-const OPEN_RADMIN: Copy3 = ("Open Radmin", "Открыть Radmin", "Відкрити Radmin");
-const OPEN_HAMACHI: Copy3 = ("Open Hamachi", "Открыть Hamachi", "Відкрити Hamachi");
+const TAGLINE: Key = "app.subtitle";
+const SINGLE: Key = "launcher.newSinglePlayerProject";
+const CONTINUE: Key = "launcher.continueScene";
+const OPEN: Key = "launcher.openDublineProject";
+const OPEN_SINGLE: Key = "launcher.openInSinglePlayer";
+const OPEN_MULTI: Key = "launcher.openAsMultiplayerHost";
+const CREATE: Key = "launcher.createRoom";
+const JOIN: Key = "launcher.joinAsGuest";
+const HOST_LEAD: Key = "launcher.chooseHowFriendsWill";
+const START: Key = "launcher.startRoom";
+const NICK: Key = "launcher.yourNickname";
+const GUEST_TITLE: Key = "launcher.connectToFriend";
+const GUEST_LEAD: Key = "launcher.pasteInvitationAndRoom";
+const ADDRESS: Key = "dialog.roomInvitation";
+const CODE: Key = "room.roomCode";
+const GUEST_SECURITY: Key = "launcher.invitationContainsHostsPublic";
+const JOIN_BUTTON: Key = "launcher.openRoom";
+const AUTHOR: Key = "launcher.author";
+const BUILT_IN: Key = "launcher.builtIn";
+const ADVANCED: Key = "desktop.advanced";
+const RUNNING: Key = "launcher.runningAt";
+const AUTOMATIC: Key = "launcher.builtIn";
+const TOOL_RUNNING: Key = "launcher.toolRunning";
+const TOOL_STOPPED: Key = "launcher.notRunning";
+const TOOL_MISSING: Key = "launcher.notFound";
+const TOOL_CHECKING: Key = "launcher.checking";
+const TOOL_OPEN: Key = "desktop.openTool";
+const OPEN_RADMIN: Key = "desktop.openRadmin";
+const OPEN_HAMACHI: Key = "desktop.openHamachi";
 
 struct ModeCopy {
-    title: Copy3,
-    short: Copy3,
-    heading: Copy3,
-    body: Copy3,
-    steps: Copy3,
+    title: Key,
+    short: Key,
+    heading: Key,
+    body: Key,
+    steps: Key,
 }
 
 fn mode_copy(mode: HostMode) -> ModeCopy {
     match mode {
         HostMode::Cloudflare => ModeCopy {
-            title: ("Cloudflare", "Cloudflare", "Cloudflare"),
-            short: (
-                "Automatic public HTTPS link. Recommended.",
-                "Автоматическая публичная HTTPS-ссылка. Рекомендуется.",
-                "Автоматичне публічне HTTPS-посилання. Рекомендовано.",
-            ),
-            heading: ("Automatic Cloudflare tunnel", "Автоматический туннель Cloudflare", "Автоматичний тунель Cloudflare"),
-            body: (
-                "Dubline creates a secure public link automatically. This is the easiest option, but Cloudflare may be unavailable for some networks or regions.",
-                "Dubline сам создаёт безопасную публичную ссылку. Это самый простой способ, но Cloudflare может быть недоступен в некоторых сетях или регионах.",
-                "Dubline сам створює безпечне публічне посилання. Це найпростіший спосіб, але Cloudflare може бути недоступний у деяких мережах або регіонах.",
-            ),
-            steps: (
-                "No other app is required.|Wait for the invitation indicator inside the room.|If the check fails, switch to one of the alternatives.",
-                "Дополнительные программы не нужны.|Дождитесь индикатора готовности приглашения внутри комнаты.|Если проверка не пройдёт, переключитесь на один из запасных способов.",
-                "Додаткові програми не потрібні.|Дочекайтеся індикатора готовності запрошення у кімнаті.|Якщо перевірка не пройде, перемкніться на один із запасних способів.",
-            ),
+            title: "launcher.mode.cloudflare",
+            short: "launcher.automaticPublicHttpsLink",
+            heading: "launcher.automaticCloudflareTunnel",
+            body: "launcher.dublineCreatesSecurePublic",
+            steps: "launcher.noOtherAppIs",
         },
         HostMode::Direct => ModeCopy {
-            title: ("Local network", "Локальная сеть", "Локальна мережа"),
-            short: ("LAN, Wi-Fi or forwarded port.", "LAN, Wi-Fi или проброшенный порт.", "LAN, Wi-Fi або прокинутий порт."),
-            heading: ("Direct connection", "Прямое подключение", "Пряме підключення"),
-            body: (
-                "Guests connect straight to this computer. It works on the same network, or from the internet when the room port is forwarded on your router.",
-                "Гости подключаются напрямую к этому компьютеру. Работает в одной сети или из интернета, если порт комнаты проброшен на роутере.",
-                "Гості підключаються безпосередньо до цього комп’ютера. Працює в одній мережі або з інтернету, якщо порт кімнати прокинуто на роутері.",
-            ),
-            steps: (
-                "Start the room.|Copy the invitation from the Invitation menu.|Send it together with the room code; guests open it in Dubline 2.",
-                "Откройте комнату.|Скопируйте приглашение из меню «Приглашение».|Отправьте его вместе с кодом комнаты; гости открывают его в Dubline 2.",
-                "Відкрийте кімнату.|Скопіюйте запрошення з меню «Запрошення».|Надішліть його разом із кодом кімнати; гості відкривають його в Dubline 2.",
-            ),
+            title: "launcher.localNetwork",
+            short: "launcher.lanWiFiOr",
+            heading: "launcher.directConnection",
+            body: "launcher.guestsConnectStraightTo",
+            steps: "launcher.startRoomCopyInvitation",
         },
         HostMode::Relay => ModeCopy {
-            title: ("Internet relay", "Интернет-ретранслятор", "Інтернет-ретранслятор"),
-            short: ("Through a dubline-relay server.", "Через сервер dubline-relay.", "Через сервер dubline-relay."),
-            heading: ("Connection through a relay", "Подключение через ретранслятор", "Підключення через ретранслятор"),
-            body: (
-                "Host and guests make outbound connections to a relay, so no port forwarding is needed. The relay only forwards encrypted room traffic.",
-                "Хост и гости сами подключаются к ретранслятору, проброс портов не нужен. Ретранслятор только пересылает зашифрованный трафик комнаты.",
-                "Хост і гості самі підключаються до ретранслятора, прокидати порти не потрібно. Ретранслятор лише пересилає зашифрований трафік кімнати.",
-            ),
-            steps: (
-                "Run dubline-relay on a reachable machine, or ask for a relay address.|After starting the room, enter host:port in Invitation → Relay.|Send the relay invitation together with the room code.",
-                "Запустите dubline-relay на доступной машине или возьмите адрес ретранслятора.|После запуска комнаты укажите хост:порт в «Приглашение» → «Ретранслятор».|Отправьте приглашение ретранслятора вместе с кодом комнаты.",
-                "Запустіть dubline-relay на доступній машині або візьміть адресу ретранслятора.|Після запуску кімнати вкажіть хост:порт у «Запрошення» → «Ретранслятор».|Надішліть запрошення ретранслятора разом із кодом кімнати.",
-            ),
+            title: "launcher.internetRelay",
+            short: "launcher.throughDublineRelayServer",
+            heading: "launcher.connectionThroughRelay",
+            body: "launcher.hostAndGuestsMake",
+            steps: "launcher.runDublineRelayOn",
         },
         HostMode::Vpn => ModeCopy {
-            title: ("VPN", "VPN", "VPN"),
-            short: ("Radmin VPN or Hamachi.", "Radmin VPN или Hamachi.", "Radmin VPN або Hamachi."),
-            heading: ("VPN through Radmin or Hamachi", "VPN через Radmin или Hamachi", "VPN через Radmin або Hamachi"),
-            body: (
-                "Choose either VPN client and have everyone join the same private network. The invitation uses this computer's VPN address.",
-                "Выберите любой VPN-клиент и войдите с друзьями в одну приватную сеть. Приглашение использует VPN-адрес этого компьютера.",
-                "Оберіть будь-який VPN-клієнт і увійдіть із друзями в одну приватну мережу. Запрошення використовує VPN-адресу цього комп’ютера.",
-            ),
-            steps: (
-                "Open Radmin VPN or Hamachi and create a shared network.|When Dubline detects an active VPN address, copy the invitation from the room.|Friends open Dubline 2 → Join as a guest and paste the invitation and code.",
-                "Откройте Radmin VPN или Hamachi и создайте общую сеть.|Когда Dubline определит активный VPN-адрес, скопируйте приглашение из комнаты.|Друзья открывают Dubline 2 → «Войти гостем» и вставляют приглашение и код.",
-                "Відкрийте Radmin VPN або Hamachi та створіть спільну мережу.|Коли Dubline визначить активну VPN-адресу, скопіюйте запрошення з кімнати.|Друзі відкривають Dubline 2 → «Увійти гостем» і вставляють запрошення та код.",
-            ),
+            title: "launcher.mode.vpn",
+            short: "launcher.radminVpnOrHamachi",
+            heading: "launcher.vpnThroughRadminOr",
+            body: "launcher.chooseEitherVpnClient",
+            steps: "launcher.openRadminVpnOr",
         },
         HostMode::Porthole => ModeCopy {
-            title: ("Porthole", "Porthole", "Porthole"),
-            short: ("Simple Steam port sharing.", "Простой проброс порта через Steam.", "Просте перенаправлення порту через Steam."),
-            heading: ("Porthole through Steam", "Porthole через Steam", "Porthole через Steam"),
-            body: (
-                "A convenient fallback: host and guests install the free Porthole app in Steam, which forwards the room port between lobby members.",
-                "Удобный запасной вариант: хост и гости устанавливают бесплатный Porthole в Steam, который пробрасывает порт комнаты между участниками лобби.",
-                "Зручний запасний варіант: хост і гості встановлюють безкоштовний Porthole у Steam, який прокидає порт кімнати між учасниками лобі.",
-            ),
-            steps: (
-                "Open Porthole and create a lobby.|After starting the room, enter the TCP port shown in Invitation → Custom tunnel.|Friends join the lobby and use an invitation with 127.0.0.1 and that port.",
-                "Откройте Porthole и создайте лобби.|После запуска комнаты введите TCP-порт из «Приглашение» → «Свой туннель».|Друзья входят в лобби и используют приглашение с 127.0.0.1 и этим портом.",
-                "Відкрийте Porthole і створіть лобі.|Після запуску кімнати введіть TCP-порт із «Запрошення» → «Власний тунель».|Друзі входять у лобі й використовують запрошення з 127.0.0.1 та цим портом.",
-            ),
+            title: "launcher.mode.porthole",
+            short: "launcher.simpleSteamPortSharing",
+            heading: "launcher.portholeThroughSteam",
+            body: "launcher.convenientFallbackHostAnd",
+            steps: "launcher.openPortholeAndCreate",
         },
         HostMode::Custom => ModeCopy {
-            title: ("Custom tunnel", "Свой туннель", "Власний тунель"),
-            short: ("A TCP tunnel you run yourself.", "TCP-туннель, который вы запускаете сами.", "TCP-тунель, який ви запускаєте самостійно."),
-            heading: ("Use your own TCP tunnel", "Подключение через свой TCP-туннель", "Підключення через власний TCP-тунель"),
-            body: (
-                "For advanced users who need an alternative to the built-in methods. Dubline does not launch or download tunnel software.",
-                "Для опытных пользователей, которым не подходят остальные способы. Dubline не запускает и не скачивает программы для туннеля.",
-                "Для досвідчених користувачів, яким не підходять інші способи. Dubline не запускає й не завантажує програми для тунелю.",
-            ),
-            steps: (
-                "Install and start your chosen TCP tunnel.|Forward it to 127.0.0.1 and the room port shown in Invitation → Custom tunnel.|Send the public endpoint invitation together with the room code.",
-                "Установите и запустите выбранный TCP-туннель.|Направьте его на 127.0.0.1 и порт комнаты из «Приглашение» → «Свой туннель».|Отправьте приглашение с публичным адресом вместе с кодом комнаты.",
-                "Установіть і запустіть обраний TCP-тунель.|Спрямуйте його на 127.0.0.1 та порт кімнати з «Запрошення» → «Власний тунель».|Надішліть запрошення з публічною адресою разом із кодом кімнати.",
-            ),
+            title: "desktop.mode.custom",
+            short: "launcher.tcpTunnelYouRun",
+            heading: "launcher.useYourOwnTcp",
+            body: "launcher.forAdvancedUsersWho",
+            steps: "launcher.installAndStartYour",
         },
     }
 }
@@ -247,7 +184,7 @@ impl Studio {
                 let has_scene = self.info.is_some() || !self.scene.lines.is_empty();
                 if has_scene
                     && ui
-                        .add(primary(lang.choose(CONTINUE).replace("{title}", &header::truncate_chars(&self.scene.title, 28))))
+                        .add(primary(lang.tr(CONTINUE).replace("{title}", &header::truncate_chars(&self.scene.title, 28))))
                         .clicked()
                 {
                     self.launch_single(false);
@@ -405,7 +342,7 @@ impl Studio {
             for (index, step) in text(lang, copy.steps).split('|').enumerate() {
                 ui.add(egui::Label::new(RichText::new(format!("{}. {step}", index + 1)).size(13.0).color(palette.text)).wrap());
             }
-            let tools: &[(&str, Copy3)] = match self.launch.mode {
+            let tools: &[(&str, Key)] = match self.launch.mode {
                 HostMode::Cloudflare if crate::tunnel::cloudflared().is_none() => &[("cloudflared", TOOL_OPEN)],
                 HostMode::Vpn => &[("radmin", OPEN_RADMIN), ("hamachi", OPEN_HAMACHI)],
                 HostMode::Porthole => &[("porthole", TOOL_OPEN)],
@@ -418,7 +355,7 @@ impl Studio {
                             crate::desktop::open_tool(tool);
                         }
                     }
-                    if ui.add(CssButton::new(Kind::Outline, lang.choose(("Check again", "Проверить снова", "Перевірити знову")))).clicked() {
+                    if ui.add(CssButton::new(Kind::Outline, lang.tr("launcher.checkAgain"))).clicked() {
                         self.launch.vpn = detect_vpn();
                         self.detect_tools();
                     }
@@ -476,7 +413,7 @@ impl Studio {
 
     fn launch_single(&mut self, fresh: bool) {
         if fresh {
-            let scene = Scene::new(self.prefs.locale.t("Untitled scene").into());
+            let scene = Scene::new(self.prefs.locale.tr("studio.untitledScene").into());
             if let Err(error) = self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new()) {
                 self.launch.error = format!("{error:#}");
                 return;

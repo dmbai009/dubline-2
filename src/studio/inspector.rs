@@ -430,7 +430,7 @@ impl Studio {
             let width_of = |text: &str, ui: &Ui| button(Kind::Outline, text).natural_width(ui);
             if mine {
                 let label = if recording {
-                    lang.t("Stop recording").to_owned()
+                    lang.tr("inspector.stopRecording").to_owned()
                 } else if recorded {
                     lang.tr("rerecord").to_owned()
                 } else {

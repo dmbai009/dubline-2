@@ -2378,7 +2378,7 @@ impl Studio {
         let recording = self.recording.as_ref().is_some_and(|recording| recording.line == id);
         if mine {
             let label = if recording {
-                lang.t("Stop recording")
+                lang.tr("inspector.stopRecording")
             } else if recorded {
                 lang.tr("rerecord")
             } else {

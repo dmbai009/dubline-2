@@ -252,10 +252,10 @@ impl Studio {
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                self.prefs.locale.t(if self.scene.media.video.is_some() {
-                    "Preparing video"
+                self.prefs.locale.tr(if self.scene.media.video.is_some() {
+                    "task.preparingVideo"
                 } else {
-                    "Open a video, .dubline project or Voxalike pack"
+                    "viewer.openVideoProjectOrPack"
                 }),
                 FontId::proportional(15.0),
                 palette.secondary,

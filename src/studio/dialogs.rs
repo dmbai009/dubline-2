@@ -6,13 +6,10 @@ mod settings;
 mod workshop;
 
 
-type Label = (&'static str, &'static str, &'static str);
-const CLOSE: Label = ("Close", "Закрыть", "Закрити");
-const GENERIC_ERROR: Label = (
-    "Could not complete the operation",
-    "Не удалось выполнить операцию",
-    "Не вдалося виконати операцію",
-);
+/// A key of the interface string catalogs.
+type Key = &'static str;
+const CLOSE: Key = "close";
+const GENERIC_ERROR: Key = "dialog.couldNotCompleteOperation";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FilesTab {
@@ -202,24 +199,20 @@ impl Studio {
         }
         let (title, max_width): (&str, f32) = match view {
             Window::None => return,
-            Window::Files => (lang.t("Files"), 810.0),
+            Window::Files => (lang.tr("files.title"), 810.0),
             Window::Settings => (
-                lang.choose(("Studio settings", "Настройки студии", "Налаштування студії")),
+                lang.tr("dialog.studioSettings"),
                 890.0,
             ),
             Window::Connection => (
-                lang.choose((
-                    "Connection method",
-                    "Способ подключения",
-                    "Спосіб підключення",
-                )),
+                lang.tr("desktop.hosting.title"),
                 570.0,
             ),
-            Window::Room => (lang.t("Multiplayer room"), 600.0),
+            Window::Room => (lang.tr("dialog.multiplayerRoom"), 600.0),
             Window::Review => (lang.tr("review.title"), 620.0),
             Window::Effects => return,
-            Window::Trash => (lang.t("Trash"), 650.0),
-            Window::Scenes => (lang.t("Scene library"), 640.0),
+            Window::Trash => (lang.tr("dialog.trash"), 650.0),
+            Window::Scenes => (lang.tr("dialog.sceneLibrary"), 640.0),
             Window::Help => (lang.tr("help.title"), 680.0),
         };
         let palette = self.prefs.theme.palette();
@@ -253,7 +246,7 @@ impl Studio {
                                 Button::new(RichText::new("×").size(23.0).color(palette.secondary))
                                     .frame(false),
                             )
-                            .on_hover_text(lang.choose(CLOSE))
+                            .on_hover_text(lang.tr(CLOSE))
                             .clicked()
                         {
                             ui.close();
@@ -299,7 +292,7 @@ impl Studio {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
                         if self.status.is_empty() {
-                            lang.choose(GENERIC_ERROR)
+                            lang.tr(GENERIC_ERROR)
                         } else {
                             &self.status
                         },
@@ -308,19 +301,19 @@ impl Studio {
                 if let Some(task) = &self.task {
                     ui.horizontal(|ui| {
                         if ui
-                            .button(lang.choose(("Cancel", "Отмена", "Скасувати")))
+                            .button(lang.tr("dialog.cancel"))
                             .clicked()
                         {
                             task.cancel.store(true, Ordering::Relaxed);
                         }
                         ui.add(
-                            egui::ProgressBar::new(task.progress).text(lang.t(&task.description)),
+                            egui::ProgressBar::new(task.progress).text(lang.tr_or(&task.description)),
                         );
                     });
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.choose(CLOSE))).clicked() {
+                    if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr(CLOSE))).clicked() {
                         ui.close();
                     }
                 });
@@ -625,17 +618,13 @@ impl Studio {
         let palette = Palette::of(ui.ctx());
         ui.set_width(420.0);
         ui.label(
-            RichText::new(lang.choose(("Invite participants", "Пригласить участников", "Запросити учасників")))
+            RichText::new(lang.tr("dialog.inviteParticipants"))
                 .strong()
                 .size(15.0),
         );
         muted(
             ui,
-            lang.choose((
-                "Choose how guests reach this room, then send them the invitation and the PIN.",
-                "Выберите, как гости подключатся к комнате, и отправьте им приглашение и PIN.",
-                "Оберіть, як гості підключаться до кімнати, і надішліть їм запрошення та PIN.",
-            )),
+            lang.tr("dialog.chooseHowGuestsReach"),
         );
         ui.add_space(8.0);
         self.connection_tabs(ui);
@@ -671,26 +660,22 @@ impl Studio {
             (ConnectionTab::Cloudflare, "Cloudflare", &cloudflare_help),
             (
                 ConnectionTab::Direct,
-                lang.choose(("Direct", "Напрямую", "Напряму")),
-                lang.choose((
-                    "Local network or an open port",
-                    "Локальная сеть или открытый порт",
-                    "Локальна мережа або відкритий порт",
-                )),
+                lang.tr("dialog.direct"),
+                lang.tr("dialog.localNetworkOrOpen"),
             ),
             (
                 ConnectionTab::Relay,
-                lang.choose(("Relay", "Ретранслятор", "Ретранслятор")),
-                lang.choose(("Through your relay server", "Через ваш сервер-ретранслятор", "Через ваш сервер-ретранслятор")),
+                lang.tr("dialog.relay"),
+                lang.tr("dialog.throughYourRelayServer"),
             ),
             (ConnectionTab::Vpn, "VPN", &vpn_help),
             (
                 ConnectionTab::Tunnel,
-                lang.choose(("Custom tunnel", "Свой туннель", "Власний тунель")),
-                lang.choose(("Porthole or your own TCP tunnel", "Porthole или свой TCP-туннель", "Porthole або власний TCP-тунель")),
+                lang.tr("desktop.mode.custom"),
+                lang.tr("dialog.portholeOrYourOwn"),
             ),
         ];
-        let recommended = lang.choose(("Recommended", "Рекомендуется", "Рекомендовано"));
+        let recommended = lang.tr("dialog.recommended");
         ui.push_id("connection-methods", |ui| {
             // Room for the selected row's outline at the top of a scrolled dialog.
             ui.add_space(2.0);
@@ -761,7 +746,7 @@ impl Studio {
     fn connection_dialog(&mut self, ui: &mut Ui) {
         self.connection_card(ui);
         let lang = self.prefs.locale;
-        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
+        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr("dialog.multiplayerRoom"))).clicked() {
             self.window = Window::Room;
         }
     }
@@ -772,11 +757,7 @@ impl Studio {
         let lang = self.prefs.locale;
         section(
             ui,
-            lang.choose((
-                "Room invitation",
-                "Приглашение в комнату",
-                "Запрошення до кімнати",
-            )),
+            lang.tr("dialog.roomInvitation"),
             |ui| {
                 self.connection_details(ui);
             },
@@ -788,11 +769,7 @@ impl Studio {
         let Some(host) = &self.host else {
             muted(
                 ui,
-                lang.choose((
-                    "Start a room to share an invitation.",
-                    "Создайте комнату, чтобы отправить приглашение.",
-                    "Створіть кімнату, щоб надіслати запрошення.",
-                )),
+                lang.tr("dialog.startRoomToShare"),
             );
             return;
         };
@@ -803,7 +780,7 @@ impl Studio {
             ConnectionTab::Cloudflare => self.tunnel_controls(ui),
             method => {
                 if method == ConnectionTab::Tunnel {
-                    muted(ui, lang.choose(("Forward the local port through your TCP tunnel. Enter its public endpoint below.", "Пробросьте локальный порт через свой TCP-туннель. Ниже укажите его внешний адрес.", "Прокиньте локальний порт через власний TCP-тунель. Нижче вкажіть його зовнішню адресу.")));
+                    muted(ui, lang.tr("dialog.forwardLocalPortThrough"));
                     if ui
                         .add(super::widgets::CssButton::new(
                             super::widgets::Kind::Outline,
@@ -815,9 +792,9 @@ impl Studio {
                         self.overlays.toast(lang.tr("desktop.portCopied"));
                     }
                 } else if method == ConnectionTab::Vpn {
-                    muted(ui, lang.choose(("Enter the host address on the shared VPN (Radmin, Hamachi, or another VPN).", "Укажите адрес хоста в общей VPN-сети (Radmin, Hamachi или другой VPN).", "Вкажіть адресу хоста в спільній VPN-мережі (Radmin, Hamachi або інша VPN).")));
+                    muted(ui, lang.tr("dialog.enterHostAddressOn"));
                 } else {
-                    muted(ui, lang.choose(("Use the host address on your local network. Participants open the invitation in Dubline 2.", "Используйте адрес хоста в локальной сети. Участники открывают приглашение в Dubline 2.", "Використайте адресу хоста в локальній мережі. Учасники відкривають запрошення в Dubline 2.")));
+                    muted(ui, lang.tr("dialog.useHostAddressOn"));
                 }
                 let address = match method {
                     ConnectionTab::Vpn => &mut self.dialogs.vpn_address,
@@ -827,7 +804,7 @@ impl Studio {
                 let hint = if method == ConnectionTab::Tunnel {
                     "host:port"
                 } else {
-                    lang.t("Host address")
+                    lang.tr("dialog.hostAddress")
                 };
                 ui.add(
                     egui::TextEdit::singleline(address)

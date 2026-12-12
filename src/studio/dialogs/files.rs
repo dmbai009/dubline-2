@@ -1,25 +1,21 @@
 use super::*;
 use std::{io, mem};
 
-const PACK: Label = ("Packs", "Паки", "Паки");
-const VIDEO: Label = (
-    "Video and subtitles",
-    "Видео и субтитры",
-    "Відео й субтитри",
-);
-const PROJECTS: Label = ("Projects", "Проекты", "Проєкти");
-const EXPORT: Label = ("Export", "Экспорт", "Експорт");
-const PICK: Label = ("Choose a file", "Выбрать файл", "Вибрати файл");
-const NO_FILE: Label = ("No file selected", "Файл не выбран", "Файл не вибрано");
+const PACK: Key = "files.packs";
+const VIDEO: Key = "files.videoAndSubtitles";
+const PROJECTS: Key = "files.projects";
+const EXPORT: Key = "files.export";
+const PICK: Key = "files.chooseFile";
+const NO_FILE: Key = "files.noFileSelected";
 
 impl Studio {
     pub(super) fn files_tabs(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let options = [
-            (FilesTab::Packs, lang.choose(PACK)),
-            (FilesTab::Video, lang.choose(VIDEO)),
-            (FilesTab::Projects, lang.choose(PROJECTS)),
-            (FilesTab::Export, lang.choose(EXPORT)),
+            (FilesTab::Packs, lang.tr(PACK)),
+            (FilesTab::Video, lang.tr(VIDEO)),
+            (FilesTab::Projects, lang.tr(PROJECTS)),
+            (FilesTab::Export, lang.tr(EXPORT)),
         ];
         let previous = self.dialogs.files;
         tabs(ui, "files-tabs", &mut self.dialogs.files, &options);
@@ -39,15 +35,11 @@ impl Studio {
             FilesTab::Projects => {
                 section(
                     ui,
-                    lang.choose((
-                        "Open a Dubline project (.dubline)",
-                        "Открыть проект Dubline (.dubline)",
-                        "Відкрити проєкт Dubline (.dubline)",
-                    )),
+                    lang.tr("files.openDublineProjectDubline"),
                     |ui| {
-                        muted(ui, lang.choose(("Open a saved project as a new scene with its media and takes.", "Откройте сохранённый проект в новой сцене вместе с медиа и дублями.", "Відкрийте збережений проєкт у новій сцені разом із медіа й дублями.")));
+                        muted(ui, lang.tr("files.openSavedProjectAs"));
                         if ui
-                            .add_enabled(can_import, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(PICK)))
+                            .add_enabled(can_import, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(PICK)))
                             .clicked()
                             && let Some(path) = pick("Dubline", &["dubline"])
                         {
@@ -57,21 +49,13 @@ impl Studio {
                 );
                 section(
                     ui,
-                    lang.choose((
-                        "Save a Dubline project (.dubline)",
-                        "Сохранить проект Dubline (.dubline)",
-                        "Зберегти проєкт Dubline (.dubline)",
-                    )),
+                    lang.tr("files.saveDublineProjectDubline"),
                     |ui| {
-                        muted(ui, lang.choose(("Save the scene with its media, recordings, edits, and project mix.", "Сохраните сцену с медиа, записями, правками и миксом проекта.", "Збережіть сцену з медіа, записами, правками й міксом проєкту.")));
+                        muted(ui, lang.tr("files.saveSceneWithIts"));
                         if ui
                             .add_enabled(
                                 can_import && self.scene.media.video.is_some(),
-                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
-                                    "Save project",
-                                    "Сохранить проект",
-                                    "Зберегти проєкт",
-                                ))),
+                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("project.saveButton")),
                             )
                             .clicked()
                         {
@@ -88,28 +72,16 @@ impl Studio {
         let lang = self.prefs.locale;
         section(
             ui,
-            lang.choose((
-                "Import a Voxalike pack (.zip)",
-                "Импорт пака Voxalike (.zip)",
-                "Імпорт пака Voxalike (.zip)",
-            )),
+            lang.tr("zipImport"),
             |ui| {
                 muted(
                     ui,
-                    lang.choose((
-                        "Voxalike and The Choicer Voicer scene archives.",
-                        "Поддерживаются архивы сцен Voxalike и The Choicer Voicer.",
-                        "Підтримуються архіви сцен Voxalike і The Choicer Voicer.",
-                    )),
+                    lang.tr("files.voxalikeAndChoicerVoicer"),
                 );
                 if ui
                     .add_enabled(
                         can_import,
-                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
-                            "Choose a ZIP archive",
-                            "Выбрать ZIP-архив",
-                            "Вибрати ZIP-архів",
-                        ))),
+                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.chooseZipArchive")),
                     )
                     .clicked()
                     && let Some(path) = pick("Voxalike ZIP", &["zip"])
@@ -120,25 +92,17 @@ impl Studio {
         );
         section(
             ui,
-            lang.choose((
-                "Voxalike Workshop link",
-                "Ссылка на Voxalike Workshop",
-                "Посилання на Voxalike Workshop",
-            )),
+            lang.tr("workshopImport"),
             |ui| {
                 muted(
                     ui,
-                    lang.choose((
-                        "Paste the pack page address to download and open it in the studio.",
-                        "Вставьте адрес страницы пака, чтобы скачать его и открыть сцену.",
-                        "Вставте адресу сторінки пака, щоб завантажити його й відкрити сцену.",
-                    )),
+                    lang.tr("files.pastePackPageAddress"),
                 );
                 ui.horizontal(|ui| {
                     // Field and button share one height and center line.
                     let open = super::super::widgets::CssButton::new(
                         super::super::widgets::Kind::Success,
-                        lang.choose(("Open pack", "Открыть пак", "Відкрити пак")),
+                        lang.tr("workshopImport.button"),
                     )
                     .min_size(Vec2::new(0.0, 30.0));
                     let edit_width = (ui.available_width() - open.natural_width(ui) - ui.spacing().item_spacing.x).max(80.0);
@@ -160,18 +124,14 @@ impl Studio {
                     }
                 });
                 ui.hyperlink_to(
-                    lang.choose(("Open Workshop", "Открыть Workshop", "Відкрити Workshop")),
+                    lang.tr("files.openWorkshop"),
                     "https://voxalike.com/workshop",
                 );
             },
         );
         section(
             ui,
-            lang.choose((
-                "Saved packs",
-                "Ранее загруженные паки",
-                "Раніше завантажені паки",
-            )),
+            lang.tr("files.savedPacks"),
             |ui| {
                 let packs = self
                     .dialogs
@@ -180,11 +140,7 @@ impl Studio {
                 if packs.is_empty() {
                     muted(
                         ui,
-                        lang.choose((
-                            "Imported packs appear here.",
-                            "Здесь появятся импортированные паки.",
-                            "Тут з’являться імпортовані паки.",
-                        )),
+                        lang.tr("files.importedPacksAppearHere"),
                     );
                 }
                 let mut open = None;
@@ -200,14 +156,14 @@ impl Studio {
                             if ui
                                 .add_enabled(
                                     can_import,
-                                    primary(lang.choose(("Start", "Запустить", "Запустити"))),
+                                    primary(lang.tr("files.start")),
                                 )
                                 .clicked()
                             {
                                 open = Some(path.clone());
                             }
                             if ui
-                                .button(lang.choose(("Save a copy", "Скачать", "Завантажити")))
+                                .button(lang.tr("files.saveCopy"))
                                 .clicked()
                                 && let Some(target) = rfd::FileDialog::new()
                                     .set_file_name(name.as_ref())
@@ -220,11 +176,11 @@ impl Studio {
                     });
                 }
                 if let Some((source, target)) = copy {
-                    self.begin("Saving project");
+                    self.begin("task.savingProject");
                     self.job(move || {
                         Event::Operation(
                             copy_pack(&source, &target)
-                                .map(|()| format!("Saved {}", target.display())),
+                                .map(|()| lang.tf("status.saved", &[("path", &target.display())])),
                         )
                     });
                 }
@@ -236,7 +192,7 @@ impl Studio {
     }
 
     fn import_pack(&mut self, path: PathBuf) {
-        self.begin("Importing scene");
+        self.begin("task.importingScene");
         let store = self.store.clone();
         self.job(move || {
             Event::NewScene((|| {
@@ -269,7 +225,7 @@ impl Studio {
         let input = self.dialogs.workshop.clone();
         let store = self.store.clone();
         let unwritable = lang.tr("storage.error.unwritable");
-        let cancel = self.begin("Downloading Voxalike pack");
+        let cancel = self.begin("task.downloadingPack");
         self.job(move || {
             Event::NewScene((|| {
                 let pack = workshop::Pack::parse(&input)?;
@@ -292,64 +248,44 @@ impl Studio {
         let lang = self.prefs.locale;
         section(
             ui,
-            lang.choose((
-                "Create a scene from video",
-                "Создать сцену из видео",
-                "Створити сцену з відео",
-            )),
+            lang.tr("customImport"),
             |ui| {
-                muted(ui, lang.choose(("Choose a video and optionally add subtitles and separate audio tracks.", "Выберите видео и при необходимости добавьте субтитры и отдельные аудиодорожки.", "Виберіть відео й за потреби додайте субтитри та окремі аудіодоріжки.")));
+                muted(ui, lang.tr("files.chooseVideoAndOptionally"));
                 ui.add_enabled_ui(can_import, |ui| {
                     let form = &mut self.dialogs.form;
                     path_field(
                         ui,
                         lang,
-                        (
-                            "Video (required)",
-                            "Видео (обязательно)",
-                            "Відео (обов’язково)",
-                        ),
+                        "files.videoRequired",
                         &mut form.video,
                         archive::VIDEO_EXTENSIONS,
                     );
                     path_field(
                         ui,
                         lang,
-                        (
-                            "Subtitles (optional)",
-                            "Субтитры (необязательно)",
-                            "Субтитри (необов’язково)",
-                        ),
+                        "files.subtitlesOptional",
                         &mut form.subtitles,
                         &["ass", "ssa", "srt", "vtt"],
                     );
-                    egui::CollapsingHeader::new(lang.choose((
-                        "Additional audio (optional)",
-                        "Дополнительный звук (необязательно)",
-                        "Додатковий звук (необов’язково)",
-                    )))
+                    egui::CollapsingHeader::new(lang.tr("files.extraAudio"))
                     .show(ui, |ui| {
                         path_field(
                             ui,
                             lang,
-                            ("Original audio", "Оригинальный звук", "Оригінальний звук"),
+                            "files.originalAudio",
                             &mut form.original,
                             archive::AUDIO_EXTENSIONS,
                         );
                         path_field(
                             ui,
                             lang,
-                            ("Backing audio", "Фоновый звук", "Фоновий звук"),
+                            "files.backingAudio",
                             &mut form.backing,
                             archive::AUDIO_EXTENSIONS,
                         );
                     });
                     ui.label(
-                        RichText::new(lang.choose((
-                            "Scene title (optional)",
-                            "Название сцены (необязательно)",
-                            "Назва сцени (необов’язково)",
-                        )))
+                        RichText::new(lang.tr("files.sceneTitleOptional"))
                         .strong(),
                     );
                     ui.add(
@@ -360,11 +296,7 @@ impl Studio {
                     if ui
                         .add_enabled(
                             form.video.is_some(),
-                            primary(lang.choose((
-                                "Create scene",
-                                "Создать сцену",
-                                "Створити сцену",
-                            )))
+                            primary(lang.tr("files.createScene"))
                             .min_size(Vec2::new(ui.available_width(), 33.0)),
                         )
                         .clicked()
@@ -372,7 +304,7 @@ impl Studio {
                         self.create_scene();
                     }
                     if self.scene.media.video.is_some()
-                        && ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Import subtitles…"))).clicked()
+                        && ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.importSubtitles"))).clicked()
                     {
                         self.subtitles();
                     }
@@ -381,23 +313,15 @@ impl Studio {
         );
         section(
             ui,
-            lang.choose((
-                "Local video on this device",
-                "Локальное видео на этом устройстве",
-                "Локальне відео на цьому пристрої",
-            )),
+            lang.tr("localMedia"),
             |ui| {
-                muted(ui, lang.choose(("Open a local copy of the video or pack for preview. The shared scene keeps its media.", "Выберите свою копию видео или пака для просмотра. Медиа общей сцены не изменятся.", "Виберіть власну копію відео або пака для перегляду. Медіа спільної сцени не зміняться.")));
+                muted(ui, lang.tr("files.openLocalCopyOf"));
                 ui.horizontal_wrapped(|ui| {
                     let active = self.scene.media.video.is_some();
                     if ui
                         .add_enabled(
                             idle && active,
-                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
-                                "Choose ZIP or video",
-                                "Выбрать ZIP или видео",
-                                "Вибрати ZIP або відео",
-                            ))),
+                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.chooseZipOrVideo")),
                         )
                         .clicked()
                     {
@@ -405,7 +329,7 @@ impl Studio {
                         filters.push("zip");
                         if let Some(path) = pick("Video or ZIP", &filters) {
                             let store = self.store.clone();
-                            self.begin("Preparing video");
+                            self.begin("task.preparingVideo");
                             self.job(move || {
                                 Event::LocalVideo((|| {
                                     let path =
@@ -431,11 +355,7 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 idle,
-                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
-                                    "Use scene video",
-                                    "Снова брать из сцены",
-                                    "Знову брати зі сцени",
-                                ))),
+                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.useSceneVideo")),
                             )
                             .clicked()
                         {
@@ -450,7 +370,7 @@ impl Studio {
     fn create_scene(&mut self) {
         let form = mem::take(&mut self.dialogs.form);
         let store = self.store.clone();
-        self.begin("Importing scene");
+        self.begin("task.importingScene");
         self.job(move || Event::NewScene(build_scene(form, &store)));
     }
 
@@ -475,23 +395,19 @@ impl Studio {
         let exportable = idle && source && self.duration() > 0.0;
         section(
             ui,
-            lang.choose(("Export video", "Экспорт видео", "Експорт відео")),
+            lang.tr("exportVideo.title"),
             |ui| {
                 muted(
                     ui,
-                    lang.choose((
-                        "Render the project mix with the selected video quality.",
-                        "Итоговый микс проекта с подходящим качеством видео.",
-                        "Підсумковий мікс проєкту з вибраною якістю відео.",
-                    )),
+                    lang.tr("files.renderProjectMixWith"),
                 );
                 self.export_metadata(ui);
                 let range = self.range;
                 ui.horizontal(|ui| {
-                    ui.label(lang.choose(("Export", "Экспортировать", "Експортувати")));
-                    let whole = lang.choose(("Entire video", "Весь ролик", "Усе відео"));
+                    ui.label(lang.tr("files.export2"));
+                    let whole = lang.tr("range.all");
                     let selection =
-                        lang.choose(("Selected range", "Выбранный фрагмент", "Вибраний фрагмент"));
+                        lang.tr("files.selectedRange");
                     self.dialogs.export_range &= range.is_some();
                     egui::ComboBox::from_id_salt("export-range")
                         .selected_text(if self.dialogs.export_range {
@@ -514,30 +430,18 @@ impl Studio {
                     for (ui, (quality, title, description)) in columns.iter_mut().zip([
                         (
                             VideoQuality::Working,
-                            ("Working copy", "Рабочая версия", "Робоча версія"),
-                            (
-                                "Copy the working video stream when possible.",
-                                "Копирование рабочего видеопотока, когда доступно.",
-                                "Копіювання робочого відеопотоку, коли доступно.",
-                            ),
+                            "files.workingCopy",
+                            "files.copyWorkingVideoStream",
                         ),
                         (
                             VideoQuality::Original,
-                            ("Original quality", "Исходное качество", "Початкова якість"),
-                            (
-                                "Use the saved source video when available.",
-                                "Используется сохранённый исходник, когда он доступен.",
-                                "Використовується збережене джерело, якщо воно доступне.",
-                            ),
+                            "exportVideo.original",
+                            "files.useSavedSourceVideo",
                         ),
                         (
                             VideoQuality::Custom,
-                            ("Custom", "Настраиваемый", "Налаштовуваний"),
-                            (
-                                "Set frame size, frame rate and bitrate.",
-                                "Задайте разрешение, частоту кадров и битрейт.",
-                                "Задайте роздільність, частоту кадрів і бітрейт.",
-                            ),
+                            "exportVideo.custom",
+                            "files.setFrameSizeFrame",
                         ),
                     ]) {
                         let palette = Palette::of(ui.ctx());
@@ -566,9 +470,9 @@ impl Studio {
                                 ui.radio_value(
                                     &mut export.quality,
                                     quality,
-                                    RichText::new(lang.choose(title)).strong(),
+                                    RichText::new(lang.tr(title)).strong(),
                                 );
-                                muted(ui, lang.choose(description));
+                                muted(ui, lang.tr(description));
                             });
                     }
                 });
@@ -577,7 +481,7 @@ impl Studio {
                         choose_number(
                             ui,
                             "export-height",
-                            lang.choose(("Height", "Разрешение", "Роздільність")),
+                            lang.tr("files.height"),
                             &mut export.height,
                             &[0, 240, 360, 480, 720, 1080, 1440, 2160],
                             "p",
@@ -594,7 +498,7 @@ impl Studio {
                         );
                         ui.checkbox(
                             &mut export.manual_bitrate,
-                            lang.choose(("Manual bitrate", "Ручной битрейт", "Ручний бітрейт")),
+                            lang.tr("files.manualBitrate"),
                         );
                         if export.manual_bitrate {
                             ui.add(
@@ -610,11 +514,7 @@ impl Studio {
                     switch(
                         ui,
                         &mut export.signal,
-                        lang.choose((
-                            "Signal after saving",
-                            "Сигнал после сохранения",
-                            "Сигнал після збереження",
-                        )),
+                        lang.tr("files.signalAfterSaving"),
                     );
                 });
                 let mix = &self.scene.mix;
@@ -622,20 +522,16 @@ impl Studio {
                     ui,
                     format!(
                         "{}: {:.0}%  ·  {}: {:.0}%",
-                        lang.choose(("Backing", "Фон", "Фон")),
+                        lang.tr("files.backing"),
                         mix.backing.volume * 100.0,
-                        lang.choose(("Dub", "Дубляж", "Дубляж")),
+                        lang.tr("studio.dub"),
                         mix.dub.volume * 100.0
                     ),
                 );
                 if ui
                     .add_enabled(
                         exportable,
-                        primary(lang.choose((
-                            "Export video",
-                            "Экспортировать видео",
-                            "Експортувати відео",
-                        ))),
+                        primary(lang.tr("exportVideo.title")),
                     )
                     .clicked()
                 {
@@ -646,7 +542,7 @@ impl Studio {
         );
         section(
             ui,
-            lang.choose(("Audio (WAV)", "Аудиодорожки (WAV)", "Аудіодоріжки (WAV)")),
+            lang.tr("files.audioWav"),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -656,18 +552,14 @@ impl Studio {
                                 .lines
                                 .iter()
                                 .any(|line| line.take.asset.is_some()),
-                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
-                                "Character stems (.zip)",
-                                "Дорожки персонажей (.zip)",
-                                "Доріжки персонажів (.zip)",
-                            ))),
+                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.characterStemsZip")),
                         )
                         .clicked()
                     {
                         self.export_media(None, true, false);
                     }
                     if ui
-                        .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Export audio mix…")))
+                        .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportAudioMix")))
                         .clicked()
                     {
                         self.export_media(None, false, self.dialogs.export_range);
@@ -677,7 +569,7 @@ impl Studio {
         );
         section(
             ui,
-            lang.choose(("Subtitles", "Субтитры", "Субтитри")),
+            lang.tr("subtitles.export"),
             |ui| {
                 ui.horizontal(|ui| {
                     for (format, label) in [
@@ -697,7 +589,7 @@ impl Studio {
         );
         section(ui, "Voxalike ZIP", |ui| {
             if ui
-                .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Export Voxalike pack…")))
+                .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportVoxalikePack")))
                 .clicked()
             {
                 self.export_pack();
@@ -717,23 +609,19 @@ impl Studio {
             .map(|meta| meta.len());
         let labels = [
             (
-                ("Resolution", "Разрешение", "Роздільність"),
+                "exportVideo.resolution",
                 format!("{} × {}", info.width, info.height),
             ),
             (
-                ("Duration", "Длительность", "Тривалість"),
+                "exportVideo.duration",
                 clock(info.duration),
             ),
             (
-                ("Frame rate", "Частота кадров", "Частота кадрів"),
+                "exportVideo.fps",
                 format!("{:.3}", info.fps),
             ),
             (
-                (
-                    "Video bitrate (est.)",
-                    "Средний битрейт файла",
-                    "Середній бітрейт файла",
-                ),
+                "files.videoBitrateEst",
                 bytes
                     .map(|bytes| {
                         format!(
@@ -744,11 +632,7 @@ impl Studio {
                     .unwrap_or_default(),
             ),
             (
-                (
-                    "Source container and size",
-                    "Контейнер и размер",
-                    "Контейнер і розмір",
-                ),
+                "files.sourceContainerAndSize",
                 bytes
                     .map(|bytes| {
                         format!(
@@ -762,13 +646,13 @@ impl Studio {
                     .unwrap_or_default(),
             ),
             (
-                ("Output", "Формат экспорта", "Формат експорту"),
+                "files.output",
                 "MP4 · H.264 / AAC".into(),
             ),
         ];
         ui.columns(3, |columns| {
             for (index, (label, value)) in labels.into_iter().enumerate() {
-                muted(&mut columns[index % 3], lang.choose(label));
+                muted(&mut columns[index % 3], lang.tr(label));
                 columns[index % 3].label(RichText::new(value).strong());
                 columns[index % 3].add_space(5.0);
             }
@@ -788,7 +672,7 @@ fn choose_number(
     ui.label(label);
     let label = |n| {
         if n == 0 {
-            lang.choose(("Source", "Исходное", "Початкове")).into()
+            lang.tr("files.source").into()
         } else {
             format!("{n}{suffix}")
         }
@@ -814,14 +698,14 @@ pub(super) fn file_size(bytes: u64) -> String {
 fn path_field(
     ui: &mut Ui,
     lang: Locale,
-    title: Label,
+    title: Key,
     path: &mut Option<PathBuf>,
     extensions: &[&str],
 ) {
-    ui.label(RichText::new(lang.choose(title)).strong());
+    ui.label(RichText::new(lang.tr(title)).strong());
     ui.horizontal_wrapped(|ui| {
-        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(PICK))).clicked()
-            && let Some(selected) = pick(lang.choose(title), extensions)
+        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(PICK))).clicked()
+            && let Some(selected) = pick(lang.tr(title), extensions)
         {
             *path = Some(selected);
         }
@@ -831,12 +715,12 @@ fn path_field(
             .map(|p| p.to_string_lossy());
         muted(
             ui,
-            display.as_deref().unwrap_or_else(|| lang.choose(NO_FILE)),
+            display.as_deref().unwrap_or_else(|| lang.tr(NO_FILE)),
         );
         if path.is_some()
             && ui
                 .small_button("×")
-                .on_hover_text(lang.choose(("Clear selection", "Снять выбор", "Зняти вибір")))
+                .on_hover_text(lang.tr("multi.clear"))
                 .clicked()
         {
             *path = None;
