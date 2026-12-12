@@ -85,12 +85,9 @@ impl Library {
                 continue;
             }
             let path = file.path();
-            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+            let Some(id) = scene_id(&path) else {
                 continue;
             };
-            if path.extension().is_none_or(|ext| ext != "json") || Uuid::parse_str(id).is_err() {
-                continue;
-            }
             let file = BufReader::new(
                 File::open(&path).with_context(|| format!("Opening {}", path.display()))?,
             );
@@ -123,12 +120,9 @@ impl Library {
         let mut referenced = std::collections::BTreeSet::new();
         for file in fs::read_dir(&self.root)? {
             let path = file?.path();
-            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+            let Some(id) = scene_id(&path).filter(|_| path.is_file()) else {
                 continue;
             };
-            if path.extension().is_none_or(|ext| ext != "json") || Uuid::parse_str(id).is_err() || !path.is_file() {
-                continue;
-            }
             let document = self.read(id).with_context(|| format!("Reading {}", path.display()))?;
             referenced.extend(references(&document.scene, &document.trash));
         }
@@ -164,6 +158,14 @@ impl Library {
         })?;
         archive::atomic_write(&self.path(id)?, |file| Ok(file.write_all(&bytes)?))
     }
+}
+
+/// The id a scene file is named after, in the spelling [`Library::save`] writes. Other
+/// spellings of a UUID are passed over: [`Library::read`] could not find them by that id.
+fn scene_id(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let canonical = Uuid::parse_str(stem).is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(stem));
+    (canonical && path.extension().is_some_and(|ext| ext == "json")).then_some(stem)
 }
 
 /// Assets referenced by a scene and its trash.
@@ -456,13 +458,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
 /// used as it is instead of receiving a copy.
 pub fn is_workspace(dir: &Path) -> bool {
     fs::read_dir(dir.join(LIBRARY)).is_ok_and(|mut files| {
-        files.any(|file| {
-            file.is_ok_and(|file| {
-                let path = file.path();
-                path.extension().is_some_and(|ext| ext == "json")
-                    && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| Uuid::parse_str(stem).is_ok())
-            })
-        })
+        files.any(|file| file.is_ok_and(|file| scene_id(&file.path()).is_some()))
     })
 }
 
