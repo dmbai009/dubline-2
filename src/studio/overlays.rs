@@ -165,6 +165,7 @@ impl Studio {
             let width = 320.0_f32.min(screen.width() - 24.0);
             let mut close = None;
             let mut expand = None;
+            let mut abandon = false;
             egui::Area::new(egui::Id::unique("background-operations"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(screen.right() - width - 12.0, screen.top() + panels::HEADER + 8.0))
@@ -249,7 +250,8 @@ impl Studio {
                                     if let Some(cancel) = &operation.cancel
                                         && ui.add(button(lang.tr("background.cancel"))).clicked()
                                     {
-                                        cancel.store(true, Ordering::Relaxed);
+                                        // Canceling again lets go of a task whose job no longer answers.
+                                        abandon = cancel.swap(true, Ordering::Relaxed);
                                     }
                                     if let Some(path) = &operation.reveal
                                         && ui.add(button(lang.tr("background.reveal"))).clicked()
@@ -262,6 +264,10 @@ impl Studio {
                 });
             if let Some(id) = close {
                 self.overlays.operations.retain(|operation| operation.id != id);
+            }
+            if abandon {
+                self.task = None;
+                self.workspace_moving = false;
             }
             if let Some(id) = expand
                 && let Some(operation) = self.overlays.operations.iter_mut().find(|operation| operation.id == id)
@@ -326,6 +332,7 @@ impl Studio {
                 let _ = self.save_prefs();
             }
         }
+        self.unsent_takes(ctx);
         if let Some(toast) = &self.overlays.toast {
             if Instant::now() >= toast.until {
                 self.overlays.toast = None;
@@ -362,6 +369,97 @@ impl Studio {
                 }
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
+        }
+    }
+
+    /// Takes that are not on their line: held by the room, recovered after a crash, or
+    /// waiting for a room that is not open. Each can be sent again, exported or discarded.
+    fn unsent_takes(&mut self, ctx: &Context) {
+        let room = self.room_sessions.1.clone();
+        let shown: Vec<crate::recovery::PendingTake> = self
+            .pending
+            .items()
+            .iter()
+            .filter(|item| item.held.is_some() || !self.guest() || !item.belongs_to(room.as_deref(), &self.invite_input))
+            .cloned()
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let mut retry = None;
+        let mut export = None;
+        let mut discard = None;
+        let mut toggle = false;
+        egui::Area::new(egui::Id::unique("unsent-takes"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(18.0, -18.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.raised)
+                    .stroke(Stroke::new(1.0, palette.warning_text.gamma_multiply(0.6)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        let title = format!("{} · {}", lang.tr("unsent.title"), shown.len());
+                        let arrow = if self.unsent_open { "▾" } else { "▸" };
+                        if ui
+                            .add(egui::Label::new(RichText::new(format!("{arrow} {title}")).font(bold(12.0)).color(palette.warning_text)).sense(Sense::click()))
+                            .clicked()
+                        {
+                            toggle = true;
+                        }
+                        if !self.unsent_open {
+                            return;
+                        }
+                        ui.set_max_width(360.0);
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for item in &shown {
+                                ui.separator();
+                                let caption: String = item.caption.chars().take(60).collect();
+                                let name = if item.character.is_empty() { format!("#{}", item.line) } else { item.character.clone() };
+                                ui.label(RichText::new(format!("{name} · {}", local_date(item.recorded_at))).font(semibold(11.0)).color(palette.text));
+                                if !caption.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(caption).size(11.0).color(palette.secondary)).wrap());
+                                }
+                                let reason = item.held.clone().unwrap_or_else(|| lang.tr("unsent.waiting").to_owned());
+                                ui.add(egui::Label::new(RichText::new(reason).size(10.0).color(palette.warning_text)).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    let button = |text: &str| CssButton::new(Kind::Outline, text).padding(8.0, 4.0).size(11.0);
+                                    let label = if self.guest() { lang.tr("unsent.retry") } else { lang.tr("unsent.place") };
+                                    let actionable = self.unsent_actionable(item) && self.upload_in_flight.is_none() && self.recording.is_none();
+                                    let response = ui.add_enabled(actionable, button(label));
+                                    if response.clicked() {
+                                        retry = Some(item.upload_id.clone());
+                                    }
+                                    if !actionable {
+                                        response.on_disabled_hover_text(lang.tr("unsent.otherScene"));
+                                    }
+                                    if ui.add(button(lang.tr("unsent.export"))).clicked() {
+                                        export = Some(item.upload_id.clone());
+                                    }
+                                    if ui.add(button(lang.tr("unsent.discard"))).clicked() {
+                                        discard = Some(item.upload_id.clone());
+                                    }
+                                });
+                            }
+                        });
+                    });
+            });
+        if toggle {
+            self.unsent_open = !self.unsent_open;
+        }
+        if let Some(id) = retry {
+            self.retry_unsent(&id);
+        }
+        if let Some(id) = export {
+            self.export_unsent(&id);
+        }
+        if let Some(id) = discard {
+            let mut prompt = prompt::Prompt::confirm(lang.tr("unsent.discardConfirm").into(), prompt::PromptAction::DiscardTake(id));
+            prompt.danger = true;
+            self.ask(prompt);
         }
     }
 }

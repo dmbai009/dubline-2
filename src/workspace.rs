@@ -117,6 +117,24 @@ impl Library {
         Ok(entries)
     }
 
+    /// References of every saved scene. Fails when any scene file cannot be read, so that
+    /// nothing is collected on the strength of a partial picture.
+    pub fn all_references(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut referenced = std::collections::BTreeSet::new();
+        for file in fs::read_dir(&self.root)? {
+            let path = file?.path();
+            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "json") || Uuid::parse_str(id).is_err() || !path.is_file() {
+                continue;
+            }
+            let document = self.read(id).with_context(|| format!("Reading {}", path.display()))?;
+            referenced.extend(references(&document.scene, &document.trash));
+        }
+        Ok(referenced)
+    }
+
     pub fn read(&self, id: &str) -> Result<Document> {
         let record: Document =
             serde_json::from_reader(BufReader::new(File::open(self.path(id)?)?))?;
@@ -165,16 +183,12 @@ pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<S
     refs
 }
 
-/// Deletes media and recordings that no scene of the library, nor `keep`, references.
-/// Files younger than ten minutes are kept so imports and uploads in progress survive.
 /// Files no saved scene (nor `keep`) refers to: the media cache of rooms and leftovers,
-/// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped.
+/// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped,
+/// so imports and uploads in progress survive, and so are recordings still being captured.
 fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
     let mut referenced = keep.clone();
-    for entry in library.list()? {
-        let document = library.read(&entry.id)?;
-        referenced.extend(references(&document.scene, &document.trash));
-    }
+    referenced.extend(library.all_references()?);
     let mut found = Vec::new();
     for folder in ["media", "recordings"] {
         let Ok(files) = fs::read_dir(store.root().join(folder)) else {
@@ -185,7 +199,8 @@ fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTree
             let Ok(meta) = file.metadata() else { continue };
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             let young = modified.elapsed().map_or(true, |age| age.as_secs() < 600);
-            if !meta.is_file() || young || referenced.contains(&name) || !archive::safe_asset(&name) {
+            let partial = name.ends_with(crate::audio::PARTIAL);
+            if !meta.is_file() || young || partial || referenced.contains(&name) || !archive::safe_asset(&name) {
                 continue;
             }
             found.push((file.path(), meta.len(), modified));
@@ -200,7 +215,14 @@ pub fn cache_usage(store: &Store, library: &Library, keep: &std::collections::BT
     unreferenced(store, library, keep).map(|files| files.iter().map(|(_, size, _)| size).sum()).unwrap_or(0)
 }
 
-/// Trims the media cache to `limit` bytes, removing the oldest files first; returns how many went.
+/// Deleted recordings wait here before they are gone for good.
+pub const RECYCLE: &str = "recycle";
+/// How long deleted recordings stay recoverable.
+const RECYCLE_DAYS: u64 = 14;
+
+/// Trims the media cache to `limit` bytes, removing the oldest files first; returns how many
+/// went. Recordings are moved to the recycle folder rather than deleted, and recycled ones
+/// older than two weeks are purged.
 pub fn collect_garbage(
     store: &Store,
     library: &Library,
@@ -209,16 +231,38 @@ pub fn collect_garbage(
 ) -> Result<usize> {
     let mut kept = 0u64;
     let mut removed = 0;
+    let recycle = store.root().join(RECYCLE);
     for (path, size, _) in unreferenced(store, library, keep)? {
         if kept + size <= limit {
             kept += size;
             continue;
         }
-        if fs::remove_file(path).is_ok() {
+        let recording = path.parent().and_then(|dir| dir.file_name()).is_some_and(|dir| dir == "recordings");
+        let gone = if recording {
+            let name = format!("{}-{}", timestamp_ms(), path.file_name().unwrap_or_default().to_string_lossy());
+            fs::create_dir_all(&recycle).is_ok() && fs::rename(&path, recycle.join(name)).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if gone {
             removed += 1;
         }
     }
+    purge_recycled(store, RECYCLE_DAYS * 86_400_000);
     Ok(removed)
+}
+
+/// Deletes recycled recordings older than `age` milliseconds.
+fn purge_recycled(store: &Store, age: u64) {
+    let Ok(files) = fs::read_dir(store.root().join(RECYCLE)) else { return };
+    let now = timestamp_ms();
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let recycled = name.split('-').next().and_then(|stamp| stamp.parse::<u64>().ok()).unwrap_or(0);
+        if now.saturating_sub(recycled) > age {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 fn validate(scene: &Scene, trash: &[Line]) -> Result<()> {
@@ -284,7 +328,7 @@ pub fn free_space(path: &Path) -> Option<u64> {
 fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
     let mut files = Vec::new();
     // Saved Voxalike packs travel with the projects too.
-    for subdir in ["media", "recordings", LIBRARY, "packs"] {
+    for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
         let from = root.join(subdir);
         if !from.is_dir() {
             continue;
@@ -301,6 +345,7 @@ fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
 
 /// Copies a workspace into `<parent>/Dubline` (`storage.*`): the destination must be
 /// empty, outside the current folder and large enough. Reports copied and total bytes.
+/// A copy that fails or is canceled removes what it wrote, so the folder can be chosen again.
 pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64) -> Result<()>) -> Result<PathBuf> {
     let source_root = fs::canonicalize(source.root()).map_err(|_| anyhow::anyhow!("storage.error.missing"))?;
     fs::create_dir_all(parent)?;
@@ -310,7 +355,8 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
         !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
         "storage.error.overlap"
     );
-    if destination.exists() {
+    let existed = destination.exists();
+    if existed {
         ensure!(fs::read_dir(&destination)?.next().is_none(), "storage.error.occupied");
     }
     let files = workspace_files(&source_root)?;
@@ -318,23 +364,55 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
     if let Some(free) = free_space(&parent) {
         ensure!(free > total + 64 * 1024 * 1024, "storage.error.space");
     }
-    fs::create_dir_all(&destination)?;
-    let mut done = 0u64;
-    progress(0, total)?;
-    for (path, subdir, size) in files {
-        let to = destination.join(&subdir);
-        fs::create_dir_all(&to)?;
-        let mut file = tempfile::NamedTempFile::new_in(&to)?;
-        std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(to.join(path.file_name().context("Unnamed file")?))?;
-        done += size;
-        progress(done, total)?;
-    }
-    for subdir in ["media", "recordings", LIBRARY] {
-        fs::create_dir_all(destination.join(subdir))?;
+    let mut written = Vec::new();
+    let result = (|| -> Result<()> {
+        fs::create_dir_all(&destination)?;
+        let mut done = 0u64;
+        progress(0, total)?;
+        for (path, subdir, size) in files {
+            let to = destination.join(&subdir);
+            fs::create_dir_all(&to)?;
+            let mut file = tempfile::NamedTempFile::new_in(&to)?;
+            std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
+            file.as_file().sync_all()?;
+            let target = to.join(path.file_name().context("Unnamed file")?);
+            file.persist_noclobber(&target)?;
+            written.push(target);
+            done += size;
+            progress(done, total)?;
+        }
+        for subdir in ["media", "recordings", LIBRARY] {
+            fs::create_dir_all(destination.join(subdir))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for path in written {
+            let _ = fs::remove_file(path);
+        }
+        for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
+            let _ = fs::remove_dir(destination.join(subdir));
+        }
+        if !existed {
+            let _ = fs::remove_dir(&destination);
+        }
+        return Err(error);
     }
     Ok(destination)
+}
+
+/// Whether `dir` already holds Dubline project data (a scene library), so that it can be
+/// used as it is instead of receiving a copy.
+pub fn is_workspace(dir: &Path) -> bool {
+    fs::read_dir(dir.join(LIBRARY)).is_ok_and(|mut files| {
+        files.any(|file| {
+            file.is_ok_and(|file| {
+                let path = file.path();
+                path.extension().is_some_and(|ext| ext == "json")
+                    && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+            })
+        })
+    })
 }
 
 /// Checks that a folder can hold project data: it exists or can be created, and accepts a
@@ -391,7 +469,7 @@ pub fn remove_workspace_files(root: &Path) -> Vec<PathBuf> {
             leftovers.push(path);
         }
     }
-    for subdir in ["media", "recordings", LIBRARY] {
+    for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
         let _ = fs::remove_dir(root.join(subdir));
     }
     let _ = fs::remove_dir(root);
@@ -455,6 +533,28 @@ mod tests {
         check_writable(new.path()).unwrap();
         // A file that is not a directory cannot become the storage folder.
         assert!(check_writable(&new.path().join("packs").join("pack.zip")).is_err());
+    }
+
+    #[test]
+    fn a_canceled_move_leaves_the_destination_usable() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = Store::new(temp.path().join("source"))?;
+        let library = Library::open(&source)?;
+        library.save(&Uuid::new_v4().to_string(), &Scene::new("First".into()), &[])?;
+        fs::write(source.root().join("recordings").join("a.wav"), b"RIFF")?;
+        let target = temp.path().join("destination");
+        let calls = std::cell::Cell::new(0);
+        let cancel = |_: u64, _: u64| {
+            calls.set(calls.get() + 1);
+            ensure!(calls.get() < 2, "Import canceled");
+            Ok(())
+        };
+        assert!(copy_workspace(&source, &target, &cancel).is_err());
+        assert!(!target.join("Dubline").exists(), "The partial copy is gone");
+        let moved = copy_workspace(&source, &target, &|_, _| Ok(()))?;
+        assert!(moved.join("recordings").join("a.wav").is_file());
+        assert!(is_workspace(&moved) && !is_workspace(source.root().join("media").as_path()));
+        Ok(())
     }
 
     #[test]

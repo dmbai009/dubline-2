@@ -527,6 +527,25 @@ struct State {
     peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
     /// Sizes and hashes of room files, computed once.
     asset_info: BTreeMap<String, Asset>,
+    /// Keeps the scene on disk before a guest's take is acknowledged.
+    saver: Option<Saver>,
+}
+
+/// Locks room state even after a connection thread panicked while holding it: one failed
+/// request must not take the whole room (and the host's window) down with it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Writes the room's scene and trash to disk; a guest's take is acknowledged only after it.
+pub type Saver = Arc<dyn Fn(&Scene, &[Line]) -> Result<()> + Send + Sync>;
+
+/// The secret parts of an invitation, kept so that a restarted room keeps its invitation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Identity {
+    pub private_key: String,
+    pub public_key: String,
+    pub code: String,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -1180,6 +1199,7 @@ pub struct Host {
     pub port: u16,
     pub public_key: String,
     pub code: String,
+    identity: Identity,
 }
 
 impl Host {
@@ -1189,6 +1209,18 @@ impl Host {
 
     /// Opens a room that also carries the scene's trash.
     pub fn start_with(port: u16, author: String, scene: Scene, trash: Vec<Line>, store: Store) -> Result<Self> {
+        Self::start_as(port, author, scene, trash, store, None)
+    }
+
+    /// Opens a room with a known invitation (`identity`), or a new one.
+    pub fn start_as(
+        port: u16,
+        author: String,
+        scene: Scene,
+        trash: Vec<Line>,
+        store: Store,
+        identity: Option<&Identity>,
+    ) -> Result<Self> {
         ensure!(
             nickname(&author),
             "Enter a nickname from 1 to 16 characters"
@@ -1203,9 +1235,20 @@ impl Host {
         .context("Could not listen on the requested port")?;
         server.set_nonblocking(true)?;
         let port = server.local_addr()?.port();
-        let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
-        let public_key = hex::encode(keys.public);
-        let code = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let known = identity.and_then(|identity| {
+            let private = hex::decode(&identity.private_key).ok().filter(|key| key.len() == 32)?;
+            let public = hex::decode(&identity.public_key).ok().filter(|key| key.len() == 32)?;
+            let code = identity.code.clone();
+            (code.len() == 12 && code.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some((private, public, code))
+        });
+        let (private_key, public_key, code) = match known {
+            Some((private, public, code)) => (private, hex::encode(public), code),
+            None => {
+                let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+                (keys.private, hex::encode(keys.public), Uuid::new_v4().simple().to_string()[..12].to_owned())
+            }
+        };
+        let identity = Identity { private_key: hex::encode(&private_key), public_key: public_key.clone(), code: code.clone() };
         let state = Arc::new(Mutex::new(State {
             scene,
             revision: 1,
@@ -1226,6 +1269,7 @@ impl Host {
             operations: VecDeque::new(),
             peers_info: BTreeMap::new(),
             asset_info: BTreeMap::new(),
+            saver: None,
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1241,8 +1285,8 @@ impl Host {
                         active.fetch_add(1, Ordering::Relaxed);
                         let (shared, store, key, secret, active, shutdown) = (
                             shared.clone(),
-                            current_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-                            keys.private.clone(),
+                            lock(&current_store).clone(),
+                            private_key.clone(),
                             secret.clone(),
                             active.clone(),
                             shutdown.clone(),
@@ -1279,14 +1323,68 @@ impl Host {
             store: stores,
             closed,
             port,
+            identity,
             public_key,
             code,
         })
     }
 
+    /// The invitation secrets, to open the same invitation after a restart.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// Keeps the room scene on disk before guests' takes are acknowledged.
+    pub fn set_saver(&self, saver: Option<Saver>) {
+        lock(&self.state).saver = saver;
+    }
+
+    /// Installs a take recorded by the host on `line`, whatever the room revision is now:
+    /// guests' presence and pings move it all the time. Fails only when the line is gone or
+    /// its active take changed since `previous`.
+    pub fn install_take(&self, line: u64, previous: Option<&str>, take: Take) -> Result<()> {
+        let mut state = lock(&self.state);
+        let mut candidate = state.scene.clone();
+        let row = candidate
+            .lines
+            .iter_mut()
+            .find(|row| row.id == line)
+            .context("Line is unavailable")?;
+        ensure!(row.take.id.as_deref() == previous, "The active take changed while you were recording");
+        let mut take = take;
+        crate::model::preserve_take_mix(&row.take, &mut take);
+        row.install_take(take)?;
+        candidate.validate()?;
+        if let Some(saver) = state.saver.clone() {
+            saver(&candidate, &state.trash)?;
+        }
+        state.scene = candidate;
+        state.revision += 1;
+        Ok(())
+    }
+
+    /// Recordings that room undo can bring back (lines a structural undo recreates).
+    pub fn undo_assets(&self) -> BTreeSet<String> {
+        let state = lock(&self.state);
+        let mut assets = BTreeSet::new();
+        for step in state.caption_history.values().flatten() {
+            if let Undo::Ops(ops) = step {
+                for op in ops {
+                    if let SceneOp::CreateLine(line) = op {
+                        assets.extend(line.reference.iter().cloned());
+                        for take in std::iter::once(&line.take).chain(&line.take_history) {
+                            assets.extend(take.asset.iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+        assets
+    }
+
     /// Serves room media from a new storage folder from the next request on.
     pub fn set_store(&self, store: Store) {
-        *self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+        *lock(&self.store) = store;
     }
 
     pub fn invite(&self, address: &str) -> String {
@@ -1294,12 +1392,12 @@ impl Host {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.state.lock().unwrap().snapshot()
+        lock(&self.state).snapshot()
     }
 
     /// Publishes the host's presence and returns everyone else's.
     pub fn presence(&self, own: Option<Presence>) -> Vec<(String, Presence)> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let host = state.host.clone();
         match own.filter(|presence| presence.valid(&state.scene)) {
             Some(presence) => {
@@ -1313,13 +1411,13 @@ impl Host {
     }
 
     pub fn since(&self, revision: u64) -> Option<Snapshot> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         state.refresh_presence();
         (state.revision != revision).then(|| state.snapshot())
     }
 
     pub fn apply(&self, edit: Edit) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let author = state.host.clone();
         state.edit(&author, edit, true)
     }
@@ -1327,7 +1425,7 @@ impl Host {
     /// Replaces the room trash, used when the host switches scenes.
     /// Publishes the room's session list (read-only for guests).
     pub fn set_sessions(&self, sessions: Vec<crate::workspace::Entry>, active: Option<String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if state.sessions != sessions || state.active_session != active {
             state.sessions = sessions;
             state.active_session = active;
@@ -1336,14 +1434,14 @@ impl Host {
     }
 
     pub fn set_trash(&self, trash: Vec<Line>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         state.trash = trash;
         state.revision += 1;
     }
 
     pub fn replace(&self, expected: u64, scene: Scene) -> Result<u64> {
         scene.validate()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         ensure!(
             expected == state.revision,
             "A participant changed the scene. Retry after reviewing the update"
@@ -1383,7 +1481,7 @@ fn respond(
             ensure!(version == PROTOCOL, "Incompatible Dubline room protocol (host {})", env!("CARGO_PKG_VERSION"));
             let token = Uuid::new_v4().simple().to_string();
             {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
                     state.failures.pop_front();
                 }
@@ -1425,7 +1523,7 @@ fn respond(
         }
         Request::Poll { token, revision, ping, activity, presence, peer } => {
             let response = {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 if let Some(peer) = peer.filter(|peer| peer.have.len() <= 20_000 && peer.key.len() == 64) {
                     state.peers_info.insert(author.clone(), (peer, Some(remote), Instant::now()));
@@ -1456,7 +1554,7 @@ fn respond(
         }
         Request::Leave { token } => {
             {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 if let Some(peer) = state.clients.remove(&token) {
                     state.moderators.remove(&peer.author);
                     state.caption_history.remove(&peer.author);
@@ -1467,7 +1565,7 @@ fn respond(
         }
         Request::Edit { token, edit, operation } => {
             {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 let seen = operation.as_ref().is_some_and(|id| state.operations.contains(id));
                 if !seen {
@@ -1484,7 +1582,7 @@ fn respond(
         }
         Request::Locate { token, asset } => {
             let (peers, known) = {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 ensure!(
                     state.scene.media.original_video.as_deref() != Some(&asset)
@@ -1515,7 +1613,7 @@ fn respond(
                 Some(info) => info,
                 None => {
                     let info = store.describe(&asset)?;
-                    state.lock().unwrap().asset_info.insert(asset.clone(), info.clone());
+                    lock(state).asset_info.insert(asset.clone(), info.clone());
                     info
                 }
             };
@@ -1523,7 +1621,7 @@ fn respond(
         }
         Request::Download { token, asset } => {
             {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 state.authorize(&token)?;
                 ensure!(
                     state.scene.media.original_video.as_deref() != Some(&asset)
@@ -1550,7 +1648,7 @@ fn respond(
                 "Invalid take upload"
             );
             let author = {
-                let mut state = state.lock().unwrap();
+                let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 // A retried upload that already arrived is accepted once, never installed twice.
                 let duplicate = take.upload_id.as_ref().is_some_and(|id| {
@@ -1585,7 +1683,7 @@ fn respond(
             take.pinned = false;
             take.created_at = Some(timestamp_ms());
             take.archived_at = None;
-            let mut state = state.lock().unwrap();
+            let mut state = lock(state);
             ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
             state.authorize(&token)?;
             state.can_record(line, &author, previous.as_deref())?;
@@ -1598,6 +1696,10 @@ fn respond(
                 .install_take(*take)?;
             candidate.validate()?;
             store.commit(&name, temp)?;
+            // The take is acknowledged only once the scene that holds it is on disk.
+            if let Some(saver) = state.saver.clone() {
+                saver(&candidate, &state.trash).context("Saving the scene")?;
+            }
             state.scene = candidate;
             state.revision += 1;
             drop(state);
@@ -1962,7 +2064,7 @@ impl PeerServer {
                             let serve = || -> Result<()> {
                                 let mut wire = Wire::connect(socket, &key, true)?;
                                 let PeerRequest::Fetch { asset } = wire.receive(64 * 1024)?;
-                                ensure!(allowed.lock().unwrap().contains(&asset), "Asset is unavailable");
+                                ensure!(lock(&allowed).contains(&asset), "Asset is unavailable");
                                 let info = store.describe(&asset)?;
                                 wire.send(&Response::Asset(info.clone()))?;
                                 wire.send_file(File::open(store.path(&info.path)?)?, info.size)
@@ -1982,11 +2084,11 @@ impl PeerServer {
 
     /// The room files this participant may share: those it holds of the current scene.
     pub fn set_shared(&self, assets: BTreeSet<String>) {
-        *self.allowed.lock().unwrap() = assets;
+        *lock(&self.allowed) = assets;
     }
 
     pub fn info(&self) -> PeerInfo {
-        PeerInfo { port: self.port, key: self.public_key.clone(), have: self.allowed.lock().unwrap().iter().cloned().collect() }
+        PeerInfo { port: self.port, key: self.public_key.clone(), have: lock(&self.allowed).iter().cloned().collect() }
     }
 }
 
@@ -2364,6 +2466,104 @@ mod tests {
         host.apply(Edit::SetEditMode(true))?;
         let next = Take { asset: line.take.asset.clone(), upload_id: Some("upload-2".into()), ..Take::default() };
         assert!(guest.upload(&local, 1, line.take.id.clone(), next).is_err(), "Edit mode holds new takes");
+        Ok(())
+    }
+
+    fn claimed_room(workspace: &std::path::Path) -> Result<(Host, Guest, Store)> {
+        let store = Store::new(workspace.join("host"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles.push("Narrator".into());
+        scene.lines.push(Line { id: 1, character: "Narrator".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        let local = Store::new(workspace.join("guest"))?;
+        Ok((host, guest, local))
+    }
+
+    fn wav(store: &Store) -> Result<String> {
+        let (name, mut temp) = store.allocate("wav", true)?;
+        {
+            let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+            for index in 0..4_800 {
+                writer.write_sample(((index % 100) as i16 - 50) * 100)?;
+            }
+            writer.finalize()?;
+        }
+        store.commit(&name, temp)?;
+        Ok(name)
+    }
+
+    #[test]
+    fn the_host_saves_a_guest_take_before_acknowledging_it() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let saved: Arc<Mutex<Vec<Scene>>> = Arc::default();
+        let refuse = Arc::new(AtomicBool::new(true));
+        let (record, refusing) = (saved.clone(), refuse.clone());
+        host.set_saver(Some(Arc::new(move |scene: &Scene, _: &[Line]| {
+            ensure!(!refusing.load(Ordering::Relaxed), "Disk is full");
+            lock(&record).push(scene.clone());
+            Ok(())
+        })));
+        let take = Take { asset: Some(wav(&local)?), upload_id: Some("upload-1".into()), ..Take::default() };
+        // A scene the disk refuses is not acknowledged, and the room does not change.
+        assert!(guest.upload(&local, 1, None, take.clone()).is_err());
+        assert!(host.snapshot().scene.lines[0].take.asset.is_none());
+        refuse.store(false, Ordering::Relaxed);
+        guest.upload(&local, 1, None, take)?;
+        let on_disk = lock(&saved).last().cloned().context("saved scene")?;
+        assert_eq!(on_disk.lines[0].take.upload_id.as_deref(), Some("upload-1"));
+        assert_eq!(on_disk, host.snapshot().scene);
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_room_keeps_serving() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, _) = claimed_room(workspace.path())?;
+        let state = host.state.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = state.lock();
+            panic!("a connection failed while holding the room");
+        })
+        .join();
+        assert!(host.state.is_poisoned());
+        host.apply(Edit::Chat("still here".into()))?;
+        guest.edit(Edit::Chat("me too".into()))?;
+        let snapshot = guest.poll(0)?.context("snapshot")?;
+        assert_eq!(snapshot.chat.len(), host.snapshot().chat.len());
+        assert!(!host.presence(None).is_empty() || host.since(0).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn the_host_take_installs_whatever_the_revision() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let seen = host.snapshot().revision;
+        guest.poll_with(0, Some(30), Some(10))?;
+        assert!(host.snapshot().revision > seen, "The guest moved the revision");
+        assert!(host.replace(seen, host.snapshot().scene).is_err(), "A whole-scene replace would fail");
+        host.install_take(1, None, Take { asset: Some(wav(&local)?), id: Some("mine".into()), ..Take::default() })?;
+        assert_eq!(host.snapshot().scene.lines[0].take.id.as_deref(), Some("mine"));
+        assert!(host.install_take(1, None, Take::default()).is_err(), "The line has a newer take now");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restarted_room_keeps_its_invitation() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("host"))?;
+        let first = Host::start(0, "Alice".into(), Scene::new("Studio".into()), store.clone())?;
+        let (identity, port) = (first.identity().clone(), first.port);
+        let invite = first.invite("127.0.0.1");
+        drop(first);
+        let again = Host::start_as(0, "Alice".into(), Scene::new("Studio".into()), Vec::new(), store, Some(&identity))?;
+        assert_eq!((again.public_key.as_str(), again.code.as_str()), (identity.public_key.as_str(), identity.code.as_str()));
+        let invite = invite.replace(&format!(":{port}#"), &format!(":{}#", again.port));
+        Guest::join(&invite, &identity.code, "Bob")?;
         Ok(())
     }
 

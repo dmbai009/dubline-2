@@ -17,7 +17,6 @@ use symphonia::core::{
     audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
     io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub const RATE: u32 = 48_000;
@@ -118,9 +117,144 @@ fn device(input: bool, name: &str) -> Result<cpal::Device> {
         .context("Audio device is unavailable")
 }
 
+/// The name a recording has while it is captured: startup finds these after a crash.
+pub const PARTIAL: &str = ".partial.wav";
+/// Context the studio keeps next to a partial recording (which line it was for).
+pub const PARTIAL_NOTE: &str = ".partial.json";
+
+/// The in-progress file of the recording `key` (`recordings/<id>.wav`).
+pub fn partial_path(store: &Store, key: &str) -> Result<std::path::PathBuf> {
+    let stem = key.strip_suffix(".wav").context("Recordings are WAV files")?;
+    store.path(&format!("{stem}{PARTIAL}"))
+}
+
+/// Where the studio notes what a partial recording was for.
+pub fn partial_note(store: &Store, key: &str) -> Result<std::path::PathBuf> {
+    Ok(partial_path(store, key)?.with_extension("json"))
+}
+
+/// Streams a recording to disk so that a crash loses at most the last second or two: the
+/// header is brought up to date about every 1.5 s.
+pub struct PartialWriter {
+    writer: hound::WavWriter<std::io::BufWriter<File>>,
+    since_flush: u64,
+    flush_every: u64,
+    pub frames: u64,
+}
+
+impl PartialWriter {
+    pub fn create(path: &Path, rate: u32) -> Result<Self> {
+        let file = File::options().write(true).create_new(true).open(path)?;
+        let writer = hound::WavWriter::new(
+            std::io::BufWriter::with_capacity(1 << 20, file),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        Ok(Self { writer, since_flush: 0, flush_every: u64::from(rate) * 3 / 2, frames: 0 })
+    }
+
+    pub fn write(&mut self, samples: &[f32]) -> Result<()> {
+        for &sample in samples {
+            self.writer.write_sample(pcm16(sample))?;
+            self.frames += 1;
+        }
+        self.since_flush += samples.len() as u64;
+        if self.since_flush >= self.flush_every {
+            self.since_flush = 0;
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn finalize(self) -> Result<()> {
+        Ok(self.writer.finalize()?)
+    }
+}
+
+/// Makes the header of a WAV file that was cut off match the audio it holds; returns the
+/// frames it holds (0 when nothing reached the disk).
+pub fn repair_wav(path: &Path) -> Result<u64> {
+    let mut file = File::options().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(0);
+    }
+    let mut head = vec![0u8; length.min(4096) as usize];
+    file.read_exact(&mut head)?;
+    ensure!(head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE", "Not a WAV file");
+    let mut offset = 12usize;
+    let mut align = 0u64;
+    while offset + 8 <= head.len() {
+        let id = &head[offset..offset + 4];
+        let size = u32::from_le_bytes(head[offset + 4..offset + 8].try_into()?) as usize;
+        if id == b"fmt " && offset + 8 + 14 <= head.len() {
+            align = u64::from(u16::from_le_bytes(head[offset + 20..offset + 22].try_into()?));
+        }
+        if id == b"data" {
+            ensure!(align > 0, "The WAV format is missing");
+            let start = (offset + 8) as u64;
+            let data = (length.saturating_sub(start) / align) * align;
+            file.set_len(start + data)?;
+            file.seek(SeekFrom::Start(4))?;
+            file.write_all(&((start + data - 8) as u32).to_le_bytes())?;
+            file.seek(SeekFrom::Start(offset as u64 + 4))?;
+            file.write_all(&(data as u32).to_le_bytes())?;
+            file.sync_all()?;
+            return Ok(data / align);
+        }
+        offset += 8 + size + size % 2;
+    }
+    bail!("The WAV audio is missing")
+}
+
+/// A recording found half-written at startup, repaired and given its final name.
+pub struct Recovered {
+    pub key: String,
+    pub duration: f64,
+    /// What the studio noted about it when recording started.
+    pub note: Option<Vec<u8>>,
+}
+
+/// Repairs the recordings a crash left unfinished and names them like finished ones; empty
+/// ones are deleted.
+pub fn recover_partials(store: &Store) -> Vec<Recovered> {
+    let mut found = Vec::new();
+    let Ok(files) = std::fs::read_dir(store.root().join("recordings")) else {
+        return found;
+    };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(PARTIAL) else { continue };
+        let key = format!("recordings/{id}.wav");
+        let (Ok(target), Ok(path), Ok(note_path)) = (store.path(&key), partial_path(store, &key), partial_note(store, &key)) else {
+            continue;
+        };
+        // Files that cannot be read now are left for a later start.
+        let Ok(frames) = repair_wav(&path) else { continue };
+        let rate = hound::WavReader::open(&path).map(|reader| reader.spec().sample_rate).unwrap_or(RATE).max(1);
+        let note = std::fs::read(&note_path).ok();
+        if frames == 0 {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&note_path);
+            continue;
+        }
+        if target.exists() || std::fs::rename(&path, &target).is_err() {
+            continue;
+        }
+        let _ = std::fs::remove_file(&note_path);
+        found.push(Recovered { key, duration: frames as f64 / f64::from(rate), note });
+    }
+    found
+}
+
 pub struct Capture {
     stream: cpal::Stream,
-    worker: std::thread::JoinHandle<Result<(NamedTempFile, Quality, Option<(f64, f64)>, Instant)>>,
+    path: std::path::PathBuf,
+    worker: std::thread::JoinHandle<Result<(Quality, Option<(f64, f64)>, Instant)>>,
     pub started: Instant,
     first: Arc<std::sync::OnceLock<Instant>>,
     error: Arc<AtomicBool>,
@@ -139,7 +273,10 @@ impl Capture {
         let config = supported.config();
         let channels = usize::from(config.channels);
         let rate = config.sample_rate.0;
-        let (name, temp) = store.allocate("wav", true)?;
+        let name = format!("recordings/{}.wav", Uuid::new_v4());
+        let path = partial_path(store, &name)?;
+        std::fs::create_dir_all(archive::parent(&path))?;
+        let mut output = PartialWriter::create(&path, rate)?;
         let (tx, rx) = bounded::<Vec<f32>>(64);
         let error = Arc::new(AtomicBool::new(false));
         let first = Arc::new(std::sync::OnceLock::new());
@@ -198,32 +335,33 @@ impl Capture {
         let started = Instant::now();
         stream.play()?;
         let worker_first = first.clone();
+        let worker_error = error.clone();
+        let worker_path = path.clone();
         let worker = std::thread::spawn(move || {
-            let mut temp = temp;
-            let mut writer = hound::WavWriter::new(
-                temp.as_file_mut(),
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: rate,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )?;
             let mut stats = Stats::default();
+            let mut failed = false;
             while let Ok(data) = rx.recv() {
-                for sample in data {
+                // A full disk keeps what was captured so far.
+                if output.write(&data).is_err() {
+                    failed = true;
+                    break;
+                }
+                for &sample in &data {
                     stats.add(sample);
-                    writer.write_sample((sample.clamp(-1.0, 1.0) * 32767.0) as i16)?;
                 }
                 if stats.count >= u64::from(rate) * 215 {
                     break;
                 }
             }
-            writer.finalize()?;
+            if output.finalize().is_err() || failed {
+                worker_error.store(true, Ordering::Relaxed);
+                let frames = repair_wav(&worker_path).unwrap_or(0);
+                stats.count = stats.count.min(frames);
+            }
             ensure!(stats.count > 0, "Microphone returned no samples");
+            File::options().write(true).open(&worker_path)?.sync_all()?;
             let trim = stats.trim(rate);
             Ok((
-                temp,
                 stats.quality(rate),
                 trim,
                 *worker_first.get().unwrap_or(&started),
@@ -233,6 +371,7 @@ impl Capture {
             name,
             Self {
                 stream,
+                path,
                 worker,
                 started,
                 first,
@@ -255,11 +394,14 @@ impl Capture {
         playback_started: Instant,
     ) -> Result<(Take, bool)> {
         drop(self.stream);
-        let (temp, quality, trim, first) = self
+        // A failed capture keeps its partial file: the next start offers what it holds.
+        let (quality, trim, first) = self
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("Capture worker failed"))??;
-        store.commit(&key, temp)?;
+        let target = store.path(&key)?;
+        ensure!(!target.exists(), "Recording already exists");
+        std::fs::rename(&self.path, &target)?;
         let shift = if first >= playback_started {
             first.duration_since(playback_started).as_secs_f64()
         } else {
@@ -1039,5 +1181,49 @@ impl Output {
     }
     pub fn error(&self) -> Option<String> {
         self.rx_error.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_cut_off_by_a_crash_is_recovered_nearly_whole() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let key = format!("recordings/{}.wav", Uuid::new_v4());
+        let path = partial_path(&store, &key)?;
+        std::fs::write(partial_note(&store, &key)?, b"{\"line\":3}")?;
+        let mut writer = PartialWriter::create(&path, RATE)?;
+        // 3.2 seconds arrive in device-sized blocks, then the process dies: no finalize, no drop.
+        let block: Vec<f32> = (0..480).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
+        for _ in 0..320 {
+            writer.write(&block)?;
+        }
+        std::mem::forget(writer);
+        let recovered = recover_partials(&store);
+        assert_eq!(recovered.len(), 1);
+        let take = &recovered[0];
+        assert_eq!(take.key, key);
+        assert!(take.duration >= 3.0 && take.duration <= 3.2, "{}", take.duration);
+        assert_eq!(take.note.as_deref(), Some(&b"{\"line\":3}"[..]));
+        let reader = hound::WavReader::open(store.path(&key)?)?;
+        assert_eq!(u64::from(reader.duration()), (take.duration * f64::from(RATE)).round() as u64);
+        assert_eq!(reader.into_samples::<i16>().count() as u32, (take.duration * f64::from(RATE)).round() as u32);
+        assert!(!path.exists() && !partial_note(&store, &key)?.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_partial_recordings_are_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let key = format!("recordings/{}.wav", Uuid::new_v4());
+        let path = partial_path(&store, &key)?;
+        std::mem::forget(PartialWriter::create(&path, RATE)?);
+        assert!(recover_partials(&store).is_empty());
+        assert!(!path.exists() && !store.path(&key)?.exists());
+        Ok(())
     }
 }

@@ -411,7 +411,7 @@ impl Studio {
         if self.scene.media.video.is_none() || self.info.is_none() {
             issues.push((lang.tr("review.noVideo").into(), None, true));
         }
-        let pending = usize::from(self.recording.is_some()) + usize::from(self.pending_take.is_some());
+        let pending = usize::from(self.recording.is_some()) + self.pending.items().iter().filter(|item| item.held.is_none()).count();
         if pending > 0 {
             issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
         }

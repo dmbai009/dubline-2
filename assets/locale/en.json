@@ -1394,5 +1394,22 @@
  "preset.roleName": "This name belongs to a role. Choose another preset name. Role effects can be changed in the role editor.",
  "preset.roleOnly": "Role presets can only be edited in the role editor.",
  "guestVersion.title": "Dubline versions differ",
- "guestVersion.message": "Your version: {guest}. Host version: {host}. Some features may not work correctly. Use the same app version as the host."
+ "guestVersion.message": "Your version: {guest}. Host version: {host}. Some features may not work correctly. Use the same app version as the host.",
+ "unsent.title": "Unsent takes",
+ "unsent.kept": "The take was not placed and is kept in Unsent takes: {reason}",
+ "unsent.recovered": "Recovered after an interruption",
+ "unsent.recoveredToast": "Interrupted recordings recovered: {n}. See Unsent takes.",
+ "unsent.waiting": "Waits for its room",
+ "unsent.retry": "Send again",
+ "unsent.place": "Place on line",
+ "unsent.export": "Export WAV",
+ "unsent.discard": "Discard",
+ "unsent.discardConfirm": "Discard this take? Its recording stays in the recycle folder of the project storage for two weeks.",
+ "unsent.otherScene": "Open its scene or join its room to place it",
+ "unload.pendingEdits": "Room edits not confirmed by the host: {n}",
+ "unload.saveFailed": "The scene could not be saved to disk",
+ "crash.previous": "Dubline closed unexpectedly last time. Details: {path}",
+ "storage.useExisting": "{path} already holds Dubline projects. Work from it as it is? Nothing is copied, and the current folder stays as it is.",
+ "storage.useExistingConfirm": "Use this folder",
+ "storage.switched": "Now working from {path}"
 }

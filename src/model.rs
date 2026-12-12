@@ -804,6 +804,22 @@ fn validate_effects(effects: &[Effect]) -> Result<()> {
     Ok(())
 }
 
+/// Keeps the mix and voice settings of the take a new recording replaces.
+pub fn preserve_take_mix(previous: &Take, take: &mut Take) {
+    take.volume = previous.volume;
+    take.pan = previous.pan;
+    take.pitch = previous.pitch;
+    take.pitch_mode = previous.pitch_mode;
+    take.effect = previous.effect.clone();
+    take.effect_amount = previous.effect_amount;
+    take.effects = previous.effects.clone();
+    take.inherit_role_effects = previous.inherit_role_effects;
+    take.excluded_role_effect_ids = previous.excluded_role_effect_ids.clone();
+    take.voice_preset_id = previous.voice_preset_id.clone();
+    take.use_preset_pitch = previous.use_preset_pitch;
+    take.preset_modified = previous.preset_modified;
+}
+
 pub fn timestamp_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

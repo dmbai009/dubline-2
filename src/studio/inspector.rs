@@ -293,7 +293,13 @@ impl Studio {
                 });
             });
         }
-        if self.pending_take.as_ref().is_some_and(|(id, ..)| *id == line.id) && mine {
+        let room = self.room_sessions.1.clone();
+        let waiting = self
+            .pending
+            .items()
+            .iter()
+            .any(|item| item.line == line.id && item.held.is_none() && item.belongs_to(room.as_deref(), &self.invite_input));
+        if waiting && self.guest() && mine {
             egui::Frame::new()
                 .fill(rgba(0xeab308, 0.12))
                 .stroke(Stroke::new(1.0, rgba(0xeab308, 0.4)))
@@ -302,7 +308,7 @@ impl Studio {
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(lang.tr("take.pendingNotice")).size(11.0).color(palette.warning_text)).wrap());
                     if ui
-                        .add_enabled(!self.upload_in_flight, CssButton::new(Kind::Outline, lang.tr("take.sendNow")).padding(9.0, 4.0).size(11.0))
+                        .add_enabled(self.upload_in_flight.is_none(), CssButton::new(Kind::Outline, lang.tr("take.sendNow")).padding(9.0, 4.0).size(11.0))
                         .clicked()
                     {
                         self.last_upload = std::time::Instant::now() - std::time::Duration::from_secs(10);

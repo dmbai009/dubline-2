@@ -1,0 +1,342 @@
+//! Keeping work safe across failures: the crash log and the queue of takes that have not
+//! reached the room yet.
+use crate::{
+    archive,
+    model::{Take, timestamp_ms},
+};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+pub const CRASH_LOG: &str = "crash.log";
+const CRASH_MARKER: &str = "crash.new";
+const CRASH_LOG_LIMIT: u64 = 1 << 20;
+const PENDING_DIR: &str = "pending-takes";
+const LEGACY_PENDING: &str = "pending-take.json";
+
+static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Writes every panic, with a backtrace, to `crash.log` in `data_dir`, and leaves a marker so
+/// that the next start can say so. Release builds have no console, so this is the only trace.
+pub fn install_panic_hook(data_dir: &Path) {
+    if CRASH_DIR.set(data_dir.to_path_buf()).is_err() {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = CRASH_DIR.get() {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            let location = info.location().map(|at| at.to_string()).unwrap_or_default();
+            let _ = append_crash(dir, &message, &location);
+        }
+        previous(info);
+    }));
+}
+
+/// Appends one crash record to the log of `dir`.
+pub fn append_crash(dir: &Path, message: &str, location: &str) -> std::io::Result<()> {
+    let path = dir.join(CRASH_LOG);
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > CRASH_LOG_LIMIT) {
+        let _ = fs::rename(&path, dir.join("crash.old.log"));
+    }
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    let thread = std::thread::current();
+    let stamp = timestamp_ms();
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(
+        file,
+        "=== {} ({stamp}) · Dubline {} · thread {} ===\n{message}\nat {location}\n{backtrace}\n",
+        crate::studio::local_date(stamp),
+        env!("CARGO_PKG_VERSION"),
+        thread.name().unwrap_or("unnamed"),
+    )?;
+    file.flush()?;
+    fs::write(dir.join(CRASH_MARKER), stamp.to_string())
+}
+
+/// The crash log, once, when the previous run crashed.
+pub fn take_crash_notice(dir: &Path) -> Option<PathBuf> {
+    fs::remove_file(dir.join(CRASH_MARKER)).ok()?;
+    Some(dir.join(CRASH_LOG))
+}
+
+/// The text of a caught panic payload.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+/// A recorded take that the room has not accepted yet (`pendingTakes` of the original).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTake {
+    pub upload_id: String,
+    /// The room session (the host's scene id) the take belongs to, when the host names it.
+    #[serde(default)]
+    pub scene: Option<String>,
+    /// The invitation of the room it was recorded in.
+    #[serde(default)]
+    pub invite: String,
+    pub line: u64,
+    /// The take the line had when recording started.
+    pub previous: Option<String>,
+    pub take: Take,
+    #[serde(default)]
+    pub recorded_at: u64,
+    /// Shown in the list of unsent takes.
+    #[serde(default)]
+    pub caption: String,
+    #[serde(default)]
+    pub character: String,
+    /// Kept but not sent automatically: the room refused it, or it was recovered after a
+    /// crash. The reason is shown with it.
+    #[serde(default)]
+    pub held: Option<String>,
+}
+
+impl PendingTake {
+    /// Whether this take belongs to the room open now.
+    pub fn belongs_to(&self, scene: Option<&str>, invite: &str) -> bool {
+        match (self.scene.as_deref(), scene) {
+            (Some(own), Some(current)) => own == current,
+            _ => !self.invite.is_empty() && self.invite == invite.trim(),
+        }
+    }
+}
+
+/// Takes waiting for the room, oldest first, each kept in its own file so that a crash while
+/// one is written never loses the others.
+pub struct PendingTakes {
+    dir: PathBuf,
+    items: Vec<PendingTake>,
+}
+
+impl PendingTakes {
+    /// Loads the queue of `data_dir`, taking over the single take older versions kept.
+    pub fn open(data_dir: &Path) -> Self {
+        let dir = data_dir.join(PENDING_DIR);
+        let mut queue = Self { dir, items: Vec::new() };
+        if let Ok(files) = fs::read_dir(&queue.dir) {
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                if let Some(entry) = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<PendingTake>(&bytes).ok())
+                    && Uuid::parse_str(&entry.upload_id).is_ok()
+                {
+                    queue.items.push(entry);
+                }
+            }
+        }
+        queue.items.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.upload_id.cmp(&b.upload_id)));
+        let legacy = data_dir.join(LEGACY_PENDING);
+        if let Ok(bytes) = fs::read(&legacy) {
+            if let Some(entry) = legacy_entry(&bytes) {
+                if queue.items.iter().all(|item| item.upload_id != entry.upload_id) && queue.save(&entry).is_ok() {
+                    queue.items.push(entry);
+                    let _ = fs::remove_file(&legacy);
+                }
+            } else {
+                let _ = fs::remove_file(&legacy);
+            }
+        }
+        queue
+    }
+
+    pub fn items(&self) -> &[PendingTake] {
+        &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, upload_id: &str) -> Option<&PendingTake> {
+        self.items.iter().find(|item| item.upload_id == upload_id)
+    }
+
+    /// Recordings the queue still needs.
+    pub fn assets(&self) -> impl Iterator<Item = &String> {
+        self.items.iter().filter_map(|item| item.take.asset.as_ref())
+    }
+
+    /// Adds a take. A newer take of the same line replaces an older one that has not been sent
+    /// (`in_flight` is being sent and stays); the replaced entries are returned.
+    pub fn push(&mut self, entry: PendingTake, in_flight: Option<&str>) -> Result<Vec<PendingTake>> {
+        let mut replaced = Vec::new();
+        let mut index = 0;
+        while index < self.items.len() {
+            let item = &self.items[index];
+            if item.line == entry.line
+                && item.scene == entry.scene
+                && item.invite == entry.invite
+                && item.held.is_none()
+                && in_flight != Some(item.upload_id.as_str())
+                && entry.held.is_none()
+            {
+                let old = self.items.remove(index);
+                let _ = fs::remove_file(self.file(&old.upload_id));
+                replaced.push(old);
+            } else {
+                index += 1;
+            }
+        }
+        // Kept in memory even when the disk refuses the record; the error says so.
+        let saved = self.save(&entry);
+        self.items.push(entry);
+        saved.map(|()| replaced)
+    }
+
+    /// Changes an entry and writes it again.
+    pub fn update(&mut self, upload_id: &str, change: impl FnOnce(&mut PendingTake)) -> Result<()> {
+        let Some(index) = self.items.iter().position(|item| item.upload_id == upload_id) else {
+            return Ok(());
+        };
+        let mut entry = self.items[index].clone();
+        change(&mut entry);
+        self.save(&entry)?;
+        self.items[index] = entry;
+        Ok(())
+    }
+
+    /// Forgets an entry once the room has it (or the person discards it).
+    pub fn remove(&mut self, upload_id: &str) -> Option<PendingTake> {
+        let index = self.items.iter().position(|item| item.upload_id == upload_id)?;
+        let _ = fs::remove_file(self.file(upload_id));
+        Some(self.items.remove(index))
+    }
+
+    /// The oldest take to send into the room open now.
+    pub fn next(&self, scene: Option<&str>, invite: &str) -> Option<&PendingTake> {
+        self.items.iter().find(|item| item.held.is_none() && item.belongs_to(scene, invite))
+    }
+
+    fn file(&self, upload_id: &str) -> PathBuf {
+        self.dir.join(format!("{upload_id}.json"))
+    }
+
+    fn save(&self, entry: &PendingTake) -> Result<()> {
+        Uuid::parse_str(&entry.upload_id).context("Invalid upload identifier")?;
+        fs::create_dir_all(&self.dir)?;
+        archive::atomic_write(&self.file(&entry.upload_id), |file| Ok(serde_json::to_writer(file, entry)?))
+    }
+}
+
+/// Reads the single-take record of earlier versions (`pending-take.json`).
+fn legacy_entry(bytes: &[u8]) -> Option<PendingTake> {
+    let record: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let line = record["line"].as_u64()?;
+    let take: Take = serde_json::from_value(record["take"].clone()).ok()?;
+    take.asset.as_ref()?;
+    let upload_id = take
+        .upload_id
+        .clone()
+        .filter(|id| Uuid::parse_str(id).is_ok())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    Some(PendingTake {
+        upload_id: upload_id.clone(),
+        scene: None,
+        invite: record["invite"].as_str().unwrap_or_default().to_owned(),
+        line,
+        previous: record["previous"].as_str().map(str::to_owned),
+        take: Take { upload_id: Some(upload_id), ..take },
+        recorded_at: take_time(&record),
+        caption: String::new(),
+        character: String::new(),
+        held: None,
+    })
+}
+
+fn take_time(record: &serde_json::Value) -> u64 {
+    record["take"]["createdAt"].as_u64().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(line: u64, scene: &str) -> PendingTake {
+        let upload_id = Uuid::new_v4().to_string();
+        PendingTake {
+            upload_id: upload_id.clone(),
+            scene: Some(scene.into()),
+            invite: "host:1#key".into(),
+            line,
+            previous: None,
+            take: Take { asset: Some(format!("recordings/{upload_id}.wav")), upload_id: Some(upload_id), ..Take::default() },
+            recorded_at: timestamp_ms(),
+            caption: String::new(),
+            character: String::new(),
+            held: None,
+        }
+    }
+
+    #[test]
+    fn queue_keeps_takes_per_line_and_survives_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = PendingTakes::open(dir.path());
+        let first = entry(1, "scene-a");
+        let second = entry(2, "scene-a");
+        queue.push(first.clone(), None)?;
+        queue.push(second.clone(), None)?;
+        // A newer take of line 1 replaces the unsent one, but never the one being sent.
+        let newer = entry(1, "scene-a");
+        let replaced = queue.push(newer.clone(), None)?;
+        assert_eq!(replaced, vec![first.clone()]);
+        let newest = entry(1, "scene-a");
+        assert!(queue.push(newest.clone(), Some(&newer.upload_id))?.is_empty());
+        let reopened = PendingTakes::open(dir.path());
+        let ids: Vec<&str> = reopened.items().iter().map(|item| item.upload_id.as_str()).collect();
+        assert_eq!(ids, [second.upload_id.as_str(), newer.upload_id.as_str(), newest.upload_id.as_str()]);
+        // Takes follow their scene, not the invitation, which changes when the host restarts.
+        assert_eq!(reopened.next(Some("scene-a"), "other:2#new").map(|item| item.line), Some(2));
+        assert!(reopened.next(Some("scene-b"), "host:1#key").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_single_pending_take_of_earlier_versions_joins_the_queue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let record = serde_json::json!({
+            "invite": "host:1#key",
+            "line": 4,
+            "previous": "old",
+            "take": Take { asset: Some("recordings/a.wav".into()), ..Take::default() },
+        });
+        fs::write(dir.path().join(LEGACY_PENDING), serde_json::to_vec(&record)?)?;
+        let queue = PendingTakes::open(dir.path());
+        assert_eq!(queue.items().len(), 1);
+        let item = &queue.items()[0];
+        assert_eq!((item.line, item.previous.as_deref(), item.scene.as_deref()), (4, Some("old"), None));
+        assert_eq!(item.take.upload_id.as_deref(), Some(item.upload_id.as_str()));
+        assert!(!dir.path().join(LEGACY_PENDING).exists());
+        assert!(queue.next(None, "host:1#key").is_some() && queue.next(None, "other").is_none());
+        assert_eq!(PendingTakes::open(dir.path()).items().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn crash_records_append_and_notice_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        append_crash(dir.path(), "boom", "src/x.rs:1")?;
+        append_crash(dir.path(), "again", "src/y.rs:2")?;
+        let log = fs::read_to_string(dir.path().join(CRASH_LOG))?;
+        assert!(log.contains("boom") && log.contains("again") && log.contains(env!("CARGO_PKG_VERSION")));
+        assert!(take_crash_notice(dir.path()).is_some());
+        assert!(take_crash_notice(dir.path()).is_none());
+        Ok(())
+    }
+}

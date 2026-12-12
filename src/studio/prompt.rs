@@ -29,6 +29,10 @@ pub(super) enum PromptAction {
     SaveAnyway,
     /// Export with (confirm) or without (cancel) the takes hidden by Blind Mode.
     ExportBlind(Option<super::dialogs::VideoExport>, bool, bool),
+    /// Forget an unsent take (by upload id); its recording goes to the recycle folder.
+    DiscardTake(String),
+    /// Work from a folder that already holds Dubline projects, without copying.
+    UseWorkspace(std::path::PathBuf),
 }
 
 pub(super) struct Prompt {
@@ -249,6 +253,15 @@ impl Studio {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PromptAction::ClearData => self.clear_all_data(),
+            PromptAction::DiscardTake(id) => {
+                self.pending.remove(&id);
+            }
+            PromptAction::UseWorkspace(dir) => {
+                if let Err(error) = self.use_workspace(dir) {
+                    let lang = self.prefs.locale;
+                    self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &format!("{error:#}"))])));
+                }
+            }
             PromptAction::Fx(_) | PromptAction::ExportBlind(..) | PromptAction::SaveAnyway => {}
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();

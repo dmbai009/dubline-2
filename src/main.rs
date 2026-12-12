@@ -9,6 +9,11 @@ fn main() -> eframe::Result {
     if dubline::desktop::forward_to_running(open.as_deref()) {
         return Ok(());
     }
+    if let Ok(data) = studio::data_dir()
+        && std::fs::create_dir_all(&data).is_ok()
+    {
+        dubline::recovery::install_panic_hook(&data);
+    }
     let mut viewport = ViewportBuilder::default()
         .with_inner_size(Vec2::new(1440.0, 900.0))
         .with_min_inner_size(Vec2::new(1000.0, 680.0));

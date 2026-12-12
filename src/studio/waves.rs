@@ -81,7 +81,8 @@ impl Studio {
         };
         self.waves.states.insert(asset.to_owned(), WaveState::Loading);
         let key = asset.to_owned();
-        self.job(move || Event::Wave(key, compute(&path)));
+        let failed = key.clone();
+        self.job_or(move || Event::Wave(key, compute(&path)), move |error| Event::Wave(failed, Err(error)));
         None
     }
 
