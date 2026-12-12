@@ -677,6 +677,15 @@ fn prepare_take(
             Ok(())
         })?;
     }
+    // The original denoises the whole decoded take, before trimming.
+    if let Some(noise) = take
+        .recorded_by
+        .as_ref()
+        .and_then(|name| scene.noise_reduction.actors.get(name))
+        .filter(|setting| setting.enabled && setting.strength > 0.0)
+    {
+        denoise(&mut audio, noise.strength);
+    }
     let mut start = take.audio_start.unwrap_or(line.start);
     start -= take
         .recorded_by
@@ -694,14 +703,6 @@ fn prepare_take(
         start += from;
     }
     ensure!(!audio.is_empty(), "Take audio is empty");
-    if let Some(noise) = take
-        .recorded_by
-        .as_ref()
-        .and_then(|name| scene.noise_reduction.actors.get(name))
-        .filter(|setting| setting.enabled && setting.strength > 0.0)
-    {
-        denoise(&mut audio, noise.strength);
-    }
     // The original's effect graphs, rendered on the mono take (`renderChain`).
     let (pitch, chain) = crate::voice::resolve(scene, line, take);
     let active = crate::voice::active(&chain);
@@ -737,29 +738,187 @@ fn prepare_take(
     }))
 }
 
-fn denoise(audio: &mut [Stereo], strength: f32) {
-    let mut state = nnnoiseless::DenoiseState::new();
-    let mut input = [0.0; nnnoiseless::DenoiseState::FRAME_SIZE];
-    let mut output = input;
-    let size = input.len();
-    let mut last = vec![0.0; audio.len()];
-    let len = audio.len();
-    for (block_index, index) in (0..len + size).step_by(size).enumerate() {
-        input.fill(0.0);
-        for (dst, frame) in input.iter_mut().zip(audio.iter().skip(index)) {
-            *dst = (frame[0] + frame[1]) * 16384.0;
-        }
-        state.process_frame(&mut output, &input);
-        if block_index > 0 {
-            for (dst, sample) in last.iter_mut().skip(index - size).zip(output) {
-                *dst = sample / 32768.0;
-            }
+/// RNNoise noise reduction as the original applies it (`rnnoise-dsp.mjs` `processPCM`
+/// at 48 kHz, then `noise-audio.js` `mix`): every channel through its own state, the
+/// network's 960-sample delay removed, and a per-channel dry/wet blend.
+/// Non-finite input or output leaves the take dry, like the original's fallback.
+pub fn denoise(audio: &mut [Stereo], strength: f32) {
+    if audio.is_empty() || audio.iter().flatten().any(|sample| !sample.is_finite()) {
+        return;
+    }
+    let channel = |index: usize| -> Vec<f32> { audio.iter().map(|frame| frame[index]).collect() };
+    let left = channel(0);
+    let wet = if audio.iter().all(|[l, r]| l.to_bits() == r.to_bits()) {
+        // A mono take: the original would hold one channel.
+        let wet = rnnoise_channel(&left);
+        [wet.clone(), wet]
+    } else {
+        let right = channel(1);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| rnnoise_channel(&right));
+            let left = rnnoise_channel(&left);
+            [left, worker.join().expect("denoise worker panicked")]
+        })
+    };
+    if wet.iter().flatten().any(|sample| !sample.is_finite()) {
+        return;
+    }
+    let strength = f64::from(strength.clamp(0.0, 1.0));
+    for (index, frame) in audio.iter_mut().enumerate() {
+        for (sample, wet) in frame.iter_mut().zip(&wet) {
+            *sample = if strength >= 1.0 {
+                wet[index]
+            } else {
+                ((1.0 - strength) * f64::from(*sample) + strength * f64::from(wet[index])) as f32
+            };
         }
     }
-    for (frame, wet) in audio.iter_mut().zip(last) {
-        let delta = (wet - (frame[0] + frame[1]) * 0.5) * strength;
-        frame[0] += delta;
-        frame[1] += delta;
+}
+
+/// Fully wet RNNoise output for one channel, aligned with its input.
+fn rnnoise_channel(input: &[f32]) -> Vec<f32> {
+    use crate::rnnoise::{Denoiser, FRAME};
+    const DELAY: usize = 960;
+    let mut state = Denoiser::new();
+    let mut output = Vec::with_capacity(input.len());
+    let mut frame = [0.0; FRAME];
+    let mut processed = [0.0; FRAME];
+    // `ceil((n + DELAY + 64) / FRAME)` frames, zero-padded past the end.
+    let frames = (input.len() + DELAY + 64).div_ceil(FRAME);
+    for index in 0..frames {
+        let at = index * FRAME;
+        for (offset, sample) in frame.iter_mut().enumerate() {
+            *sample = input.get(at + offset).map_or(0.0, |value| value * 32768.0);
+        }
+        state.process(&mut processed, &frame);
+        let skip = DELAY.saturating_sub(at).min(FRAME);
+        output.extend(processed[skip..].iter().map(|sample| sample / 32768.0));
+        if output.len() >= input.len() {
+            break;
+        }
+    }
+    output.truncate(input.len());
+    output
+}
+
+#[cfg(test)]
+mod denoise_tests {
+    use super::*;
+
+    /// A harmonic voice gliding from `f0` by `glide` Hz/s with a 4 Hz syllable envelope,
+    /// starting at `from`.
+    fn voice(len: usize, f0: f32, glide: f32, from: usize) -> Vec<f32> {
+        (0..len)
+            .map(|index| {
+                let Some(at) = index.checked_sub(from) else { return 0.0 };
+                let t = at as f32 / RATE as f32;
+                let phase = std::f32::consts::TAU * (f0 * t + 0.5 * glide * t * t);
+                let tone: f32 = (1..=30).map(|n| 0.25 / n as f32 * (phase * n as f32).sin()).sum();
+                tone * (0.55 + 0.45 * (std::f32::consts::TAU * 4.0 * t).sin())
+            })
+            .collect()
+    }
+
+    fn noise(len: usize, mut seed: u32, amplitude: f32) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amplitude
+            })
+            .collect()
+    }
+
+    fn stereo(left: &[f32], right: &[f32]) -> Vec<Stereo> {
+        left.iter().zip(right).map(|(&l, &r)| [l, r]).collect()
+    }
+
+    fn energy(samples: impl Iterator<Item = f32>) -> f32 {
+        samples.map(|sample| sample * sample).sum()
+    }
+
+    #[test]
+    fn output_stays_aligned_with_the_input() {
+        let len = RATE as usize * 2;
+        let onset = RATE as usize / 2 + 123;
+        let mono = voice(len, 110.0, 60.0, onset);
+        let mut audio = stereo(&mono, &mono);
+        denoise(&mut audio, 1.0);
+        let wet: Vec<f32> = audio.iter().map(|frame| frame[0]).collect();
+        // The voice appears within the overlap window of the frame holding the onset
+        // (one 480-sample frame of spread at most), and is there right after it.
+        let window = onset / 480 * 480 - 480;
+        assert!(energy(wet[..window].iter().copied()) < 1e-6);
+        let first = wet.iter().position(|sample| sample.abs() > 1e-3).unwrap();
+        assert!((window..=onset).contains(&first), "voice starts at {first}, onset {onset}");
+        assert!(energy(wet[onset..onset + 960].iter().copied()) > 0.01 * energy(mono[onset..onset + 960].iter().copied()));
+        // The cross-correlation with the input peaks at lag zero, give or take the couple
+        // of samples RNNoise's pitch filter moves it (the original's output is identical);
+        // a missing or doubled delay compensation would put it at ±960.
+        let range = RATE as usize..RATE as usize + 24_000;
+        let correlation = |lag: isize| -> f32 {
+            let shifted = |index: usize| wet[(index as isize + lag) as usize];
+            let dot: f32 = range.clone().map(|index| mono[index] * shifted(index)).sum();
+            dot / energy(range.clone().map(shifted)).sqrt()
+        };
+        let best = (-1200..=1200).max_by(|&a, &b| correlation(a).total_cmp(&correlation(b))).unwrap();
+        assert!(best.abs() <= 4, "best lag {best}");
+    }
+
+    #[test]
+    fn channels_are_processed_independently() {
+        let len = RATE as usize;
+        let left: Vec<f32> =
+            voice(len, 150.0, 0.0, 0).iter().zip(noise(len, 7, 0.05)).map(|(v, n)| v + n).collect();
+        let mut mono = stereo(&left, &left);
+        denoise(&mut mono, 1.0);
+        let mut split = stereo(&left, &vec![0.0; len]);
+        denoise(&mut split, 1.0);
+        for (a, b) in mono.iter().zip(&split) {
+            assert_eq!(a[0], a[1]);
+            assert_eq!(a[0], b[0]);
+            assert!(b[1].abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn strength_blends_dry_and_wet_per_channel() {
+        let len = RATE as usize;
+        let left: Vec<f32> =
+            voice(len, 150.0, 0.0, 0).iter().zip(noise(len, 3, 0.05)).map(|(v, n)| v + n).collect();
+        let right = noise(len, 9, 0.2);
+        let dry = stereo(&left, &right);
+        let mut wet = dry.clone();
+        denoise(&mut wet, 1.0);
+        let mut half = dry.clone();
+        denoise(&mut half, 0.6);
+        for ((dry, wet), half) in dry.iter().zip(&wet).zip(&half) {
+            for channel in 0..2 {
+                let expected = 0.4 * dry[channel] + 0.6 * wet[channel];
+                assert!((half[channel] - expected).abs() < 1e-6);
+            }
+        }
+        assert!(energy(wet.iter().map(|frame| frame[1])) < 0.5 * energy(right.iter().copied()));
+    }
+
+    #[test]
+    fn silence_stays_silent() {
+        let mut audio = vec![[0.0; 2]; 12_345];
+        denoise(&mut audio, 1.0);
+        assert!(audio.iter().flatten().all(|sample| sample.abs() < 1e-6));
+    }
+
+    #[test]
+    fn output_is_finite_and_bad_input_stays_dry() {
+        let loud: Vec<f32> = noise(RATE as usize, 11, 1.0).iter().map(|x| x.signum()).collect();
+        let mut audio = stereo(&loud, &noise(RATE as usize, 12, 4.0));
+        denoise(&mut audio, 0.8);
+        assert!(audio.iter().flatten().all(|sample| sample.is_finite()));
+        let mut broken = vec![[0.1, 0.2], [f32::NAN, 0.0], [0.3, 0.4]];
+        denoise(&mut broken, 1.0);
+        assert_eq!(broken[0], [0.1, 0.2]);
+        assert_eq!(broken[2], [0.3, 0.4]);
     }
 }
 

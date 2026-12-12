@@ -96,6 +96,14 @@ fn third_party(root: &Path) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>> 
         format!("cloudflared-{CLOUDFLARED_VERSION}"),
         vec![("LICENSE".into(), fs::read(root.join("assets/licenses/cloudflared/LICENSE"))?)],
     );
+    // Compiled in from vendor/rnnoise.
+    licenses.insert(
+        "rnnoise-70f1d256".into(),
+        vec![
+            ("LICENSE".into(), fs::read(root.join("assets/licenses/rnnoise/LICENSE"))?),
+            ("PROVENANCE.md".into(), fs::read(root.join("assets/licenses/rnnoise/PROVENANCE.md"))?),
+        ],
+    );
     Ok(licenses)
 }
 
