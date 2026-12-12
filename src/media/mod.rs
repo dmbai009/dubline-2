@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub mod codecs;
 pub mod decode;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod nv12;
 
 pub use codecs::Unsupported;
@@ -305,7 +306,8 @@ fn mp4_sound_languages(path: &Path) -> Option<Vec<String>> {
 }
 
 /// Frames per second from presentation timestamps (100 ns ticks) in decode
-/// order: the median step between sorted stamps.
+/// order: the mean of the steps near the median, snapped to common rates.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn frame_rate(stamps: &mut [i64]) -> Option<f32> {
     if stamps.len() < 4 {
         return None;
