@@ -187,13 +187,17 @@ fn newest_release(list: &serde_json::Value, current: &str) -> Result<Option<Rele
 /// A GitHub release, when it is newer than `current`.
 fn parse_release(release: &serde_json::Value, current: &str) -> Result<Option<Release>> {
     let tag = release["tag_name"].as_str().context("Release has no tag")?;
-    if !newer(tag, current) {
+    // Stable builds stay on stable releases, even when a beta is published as the latest one.
+    let prerelease = release["prerelease"].as_bool() == Some(true) || tag.contains('-');
+    if release["draft"].as_bool() == Some(true) || (prerelease && !current.contains('-')) || !newer(tag, current) {
         return Ok(None);
     }
-    // The setup of the release, with the SHA-256 digest GitHub publishes for assets.
+    // The setup of the release, with the SHA-256 digest GitHub publishes for assets. Its name
+    // becomes a file name in the temporary folder, so it may not hold a path.
     let setup = release["assets"].as_array().into_iter().flatten().find_map(|asset| {
         let name = asset["name"].as_str()?;
-        (name.starts_with("Dubline-2-") && name.ends_with("-Setup.exe")).then(|| ReleaseAsset {
+        let plain = !name.contains("..") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        (plain && name.starts_with("Dubline-2-") && name.ends_with("-Setup.exe")).then(|| ReleaseAsset {
             name: name.to_owned(),
             url: asset["browser_download_url"].as_str().unwrap_or_default().to_owned(),
             size: asset["size"].as_u64().unwrap_or(0),
@@ -239,7 +243,8 @@ pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32)) -> Result<Pa
 /// Compares `major.minor.patch[-pre.n]` versions.
 pub fn newer(candidate: &str, current: &str) -> bool {
     fn parts(version: &str) -> (Vec<u64>, Option<Vec<u64>>) {
-        let version = version.trim().trim_start_matches('v');
+        // Build metadata (`+build.2`) does not order versions.
+        let version = version.trim().trim_start_matches('v').split('+').next().unwrap_or_default();
         let (core, pre) = version.split_once('-').map_or((version, None), |(core, pre)| (core, Some(pre)));
         let numbers = |text: &str| text.split('.').filter_map(|part| part.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<u64>>();
         (numbers(core), pre.map(numbers))
