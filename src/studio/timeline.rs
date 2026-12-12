@@ -1090,7 +1090,8 @@ impl Studio {
         // Empty-space gestures on the tracks.
         let body = ui.interact(tracks_area, ui.scope_id().with("tl-body"), Sense::click_and_drag());
 
-        // Clips.
+        // Clips (and the peaks their waveforms need).
+        let mut wanted: Vec<String> = Vec::new();
         let mut clip_hit = false;
         let mut begin_drag = None;
         for row in &rows {
@@ -1106,6 +1107,11 @@ impl Studio {
                 let clip = Rect::from_min_size(Pos2::new(left, top + 6.0 + lane * (row.cue + 6.0)), Vec2::new(width, row.cue));
                 if !clip.intersects(tracks_area) {
                     continue;
+                }
+                if let Some(asset) = line.take.asset.as_ref().or(line.reference.as_ref())
+                    && self.wave_state(asset).is_none()
+                {
+                    wanted.push(asset.clone());
                 }
                 let response = ui.interact(
                     clip.intersect(tracks_area),
@@ -1146,6 +1152,9 @@ impl Studio {
         }
         if let Some((line, edge, origin)) = begin_drag {
             actions.push(Action::BeginDrag(line, edge, origin));
+        }
+        for asset in wanted {
+            self.wave(&asset);
         }
 
         // Live editor drag preview.

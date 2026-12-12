@@ -13,6 +13,8 @@ pub(super) enum PromptAction {
     DeleteRole(String),
     AddRole,
     RemoveBacking,
+    DeleteTake(u64),
+    Reassign(u64, String),
 }
 
 pub(super) struct Prompt {
@@ -155,6 +157,27 @@ impl Studio {
                 scene.audio_metadata.remove("backing");
                 Ok(())
             }),
+            PromptAction::DeleteTake(id) => {
+                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                    let mut next = line.clone();
+                    next.take = Take::default();
+                    next.needs_retake = false;
+                    next.retake_comment = None;
+                    self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
+                    self.draft = Some(next);
+                }
+            }
+            PromptAction::Reassign(id, character) => {
+                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                    let mut next = line.clone();
+                    next.character = character;
+                    next.claimed_by = None;
+                    self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
+                    self.draft = Some(next.clone());
+                    self.draft_base = Some(next);
+                    self.tl.follow = true;
+                }
+            }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ResetRoles => self.edit_room(Edit::ResetClaims),
             PromptAction::WatchStart => {

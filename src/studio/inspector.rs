@@ -1,0 +1,976 @@
+//! Line inspector after the original `#inspector` (ui.js `showInspector`,
+//! editor.js `showEditorInspector`, inspector-layout.js and inspector.css).
+use super::layout::{bold, semibold};
+use super::widgets::{CssButton, Fill, Kind, label_in, range, rgba, select};
+use super::*;
+use egui::{Align, Layout};
+
+/// Grouped controls of the inspector grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Editing,
+    Recording,
+    Voice,
+    Mix,
+    History,
+}
+
+enum Command {
+    Update(Line),
+    Claim { role: Option<String>, line: u64, release: bool },
+    Record,
+    PlayTake(Take),
+    Reference,
+    DeleteTake,
+    Effects,
+    Seek(f64),
+    DeleteLine,
+    Reassign(String),
+    Clear,
+    DeleteSelected,
+    AssignSelected(String),
+}
+
+fn signed(value: f64, digits: usize) -> String {
+    format!("{}{value:.digits$}", if value > 0.0 { "+" } else { "" })
+}
+
+/// `Pitch +3 → Robot 50%`, the chain label of `voice-chain-ui.js`.
+pub(super) fn chain_label(lang: Locale, effects: &[Effect]) -> String {
+    let active: Vec<&Effect> = effects.iter().collect();
+    if active.is_empty() {
+        return lang.tr("effect.none").to_owned();
+    }
+    let parts: Vec<String> = active
+        .iter()
+        .take(3)
+        .map(|effect| {
+            let name = lang.tr(&format!("effect.{}", effect_key(effect.kind)));
+            let value = if effect.kind == EffectKind::Pitch {
+                signed(f64::from(effect.parameters.semitones.unwrap_or(0.0)), 0)
+            } else {
+                format!("{}%", (effect.amount * 100.0).round())
+            };
+            let disabled = if effect.enabled { String::new() } else { format!(" ({})", lang.tr("fx.disabled")) };
+            format!("{name} {value}{disabled}")
+        })
+        .collect();
+    let more = if active.len() > 3 { format!(" (+{})", active.len() - 3) } else { String::new() };
+    parts.join(" → ") + &more
+}
+
+pub(super) fn effect_key(kind: EffectKind) -> &'static str {
+    match kind {
+        EffectKind::Pitch => "pitch",
+        EffectKind::Robot => "robot",
+        EffectKind::Radio => "radio",
+        EffectKind::Telephone => "telephone",
+        EffectKind::Monster => "monster",
+        EffectKind::Thoughts => "thoughts",
+        EffectKind::Cave => "cave",
+        EffectKind::BehindDoor => "behindDoor",
+        EffectKind::Megaphone => "megaphone",
+        EffectKind::Echo => "echo",
+        EffectKind::Equalizer => "equalizer",
+    }
+}
+
+impl Studio {
+    fn line_owner(&self, line: &Line) -> Option<String> {
+        if self.local() {
+            return Some(self.prefs.name.clone());
+        }
+        self.scene
+            .role_claims
+            .get(&line.character)
+            .cloned()
+            .or_else(|| line.claimed_by.clone())
+    }
+
+    fn can_edit_take(&self, line: &Line) -> bool {
+        line.take.asset.is_some()
+            && (self.host.is_some()
+                || self.local()
+                || self.can_moderate()
+                || self.line_owner(line).as_deref() == Some(self.prefs.name.as_str())
+                || line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str()))
+    }
+
+    pub(super) fn inspector(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        if self.selected.len() >= 2 {
+            self.multi_inspector(ui);
+            return;
+        }
+        let current = self
+            .draft
+            .as_ref()
+            .and_then(|draft| self.scene.lines.iter().find(|line| line.id == draft.id))
+            .cloned();
+        let Some(line) = current else {
+            self.draft = None;
+            ui.label(RichText::new(lang.tr("inspector.title")).font(bold(14.0)).color(palette.text));
+            ui.add(egui::Label::new(RichText::new(lang.tr("inspector.empty")).size(13.0).color(palette.secondary)).wrap());
+            return;
+        };
+        let numbers = timeline::numbers(&self.scene.lines);
+        let number = numbers.get(&line.id).copied().unwrap_or(0);
+        let edit = self.scene.editor_mode == "edit";
+        let mut commands = Vec::new();
+        let outer = ui.available_width();
+        egui::ScrollArea::vertical()
+            .id_salt(("inspector", line.id))
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.set_max_width(outer - 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                if edit {
+                    self.inspector_head(ui, lang.tr("editor.line"), number, Some((lang.tr("mode.edit").to_owned(), palette.success_soft, rgb_hex(0x6ee7b7))));
+                } else {
+                    let owner = self.line_owner(&line);
+                    let role_owner = self.scene.role_claims.get(&line.character).is_some();
+                    let chip = match &owner {
+                        Some(owner) if *owner == self.prefs.name => (
+                            lang.tr(if role_owner { "chip.role" } else { "chip.you" }).to_owned(),
+                            palette.success_soft,
+                            rgb_hex(0x6ee7b7),
+                        ),
+                        Some(owner) => (lang.tf("chip.other", &[("owner", owner)]), palette.warning_soft, palette.warning_text),
+                        None => (lang.tr("chip.free").to_owned(), palette.control, palette.secondary),
+                    };
+                    self.inspector_head(ui, &line.character, number, Some(chip));
+                    let author = line.take.recorded_by.clone().or(owner);
+                    let mut meta = format!(
+                        "{}–{} s · {} s",
+                        trim_float(line.start),
+                        trim_float(line.end),
+                        trim_float(((line.end - line.start) * 100.0).round() / 100.0)
+                    );
+                    if line.take.asset.is_some()
+                        && let Some(author) = author
+                    {
+                        meta += &format!(" · {}", lang.tf("recordedBy", &[("owner", &author)]));
+                    }
+                    ui.add_space(-4.0);
+                    ui.label(RichText::new(meta).size(10.0).color(palette.muted));
+                    caption_box(ui, if line.caption.is_empty() { "…" } else { &line.caption }, &palette);
+                }
+                let width = ui.available_width();
+                let columns = if width >= 760.0 { 3 } else if width >= 460.0 { 2 } else { 1 };
+                let order: &[Group] = if edit {
+                    &[Group::Editing, Group::Voice, Group::Mix, Group::History]
+                } else {
+                    &[Group::Recording, Group::Voice, Group::Mix, Group::History]
+                };
+                let groups: Vec<Group> = order
+                    .iter()
+                    .copied()
+                    .filter(|group| self.group_visible(*group, &line))
+                    .collect();
+                if columns == 1 {
+                    for group in groups {
+                        self.inspector_group(ui, group, &line, &mut commands);
+                    }
+                } else {
+                    ui.columns(columns, |cols| {
+                        for (index, group) in groups.into_iter().enumerate() {
+                            self.inspector_group(&mut cols[index % columns], group, &line, &mut commands);
+                        }
+                    });
+                }
+                if edit {
+                    ui.add(egui::Label::new(RichText::new(lang.tr("editor.dragHint")).size(10.0).color(palette.muted)).wrap());
+                }
+            });
+        for command in commands {
+            self.inspector_command(command, &line);
+        }
+    }
+
+    fn inspector_head(&self, ui: &mut Ui, title: &str, number: usize, chip: Option<(String, Color32, Color32)>) {
+        let palette = self.prefs.theme.palette();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let chip_width = chip.as_ref().map_or(0.0, |(text, ..)| text.chars().count() as f32 * 7.0 + 26.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new((ui.available_width() - chip_width).max(40.0), 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(egui::Label::new(RichText::new(title).font(bold(14.0)).color(palette.text)).truncate());
+                    ui.label(RichText::new(format!("#{number}")).font(semibold(12.0)).color(palette.muted));
+                },
+            );
+            if let Some((text, fill, color)) = chip {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(99)
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| ui.label(RichText::new(text).font(bold(11.0)).color(color)));
+                });
+            }
+        });
+        let rect = ui.cursor();
+        ui.painter().hline(rect.x_range(), rect.top() - 1.0, Stroke::new(1.0, palette.border));
+        ui.add_space(1.0);
+    }
+
+    fn group_visible(&self, group: Group, line: &Line) -> bool {
+        match group {
+            Group::Mix => line.take.asset.is_some(),
+            Group::History => line.take.asset.is_some() && self.can_moderate() || line.take.quality.as_ref().is_some_and(|q| !q.warnings.is_empty()),
+            Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != "edit",
+            _ => true,
+        }
+    }
+
+    fn section(palette: &Palette, ui: &mut Ui, title: Option<&str>, body: impl FnOnce(&mut Ui)) {
+        let top = ui.cursor().top();
+        ui.painter().hline(ui.available_rect_before_wrap().x_range(), top, Stroke::new(1.0, palette.border));
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if let Some(title) = title {
+                ui.label(RichText::new(title).font(bold(11.0)).color(palette.secondary));
+            }
+            body(ui);
+        });
+    }
+
+    fn inspector_group(&mut self, ui: &mut Ui, group: Group, line: &Line, commands: &mut Vec<Command>) {
+        let palette = self.prefs.theme.palette();
+        match group {
+            Group::Editing => self.editing_group(ui, line, commands),
+            Group::Recording => {
+                let title = self.prefs.locale.tr("inspector.recording");
+                Self::section(&palette, ui, Some(title), |ui| self.recording_group(ui, line, commands));
+            }
+            Group::Voice => Self::section(&palette, ui, None, |ui| self.voice_group(ui, line, commands)),
+            Group::Mix => Self::section(&palette, ui, None, |ui| self.mix_group(ui, line, commands)),
+            Group::History => Self::section(&palette, ui, None, |ui| self.history_group(ui, line, commands)),
+        }
+    }
+
+    fn recording_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let owner = self.line_owner(line);
+        let mine = owner.as_deref() == Some(self.prefs.name.as_str());
+        let free = owner.is_none();
+        let role_owner = self.scene.role_claims.get(&line.character).cloned();
+        let roles = timeline::characters(&self.scene);
+        let claims = roles.len() > 1;
+        // 🎭 character form for the owner or a moderator.
+        if self.can_moderate() || mine {
+            let mut names = roles.clone();
+            names.sort_by_key(|name| name.to_lowercase());
+            let current = names.iter().position(|name| *name == line.character).unwrap_or(0);
+            let key = egui::Id::unique(("insp-char", line.id));
+            let mut chosen = ui.data(|data| data.get_temp::<usize>(key)).unwrap_or(current).min(names.len().saturating_sub(1));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("🎭").size(13.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(chosen != current, CssButton::new(Kind::Outline, lang.tr("char.apply")).min_size(Vec2::new(0.0, 32.0)))
+                        .clicked()
+                        && let Some(name) = names.get(chosen)
+                    {
+                        commands.push(Command::Reassign(name.clone()));
+                        ui.data_mut(|data| data.remove::<usize>(key));
+                    }
+                    let width = ui.available_width().max(60.0);
+                    if let Some(index) = select(ui, ("insp-character", line.id), lang.tr("char.rename"), chosen, &names, Some(width)) {
+                        chosen = index;
+                        ui.data_mut(|data| data.insert_temp(key, index));
+                    }
+                });
+            });
+        }
+        if self.pending_take.as_ref().is_some_and(|(id, ..)| *id == line.id) && mine {
+            egui::Frame::new()
+                .fill(rgba(0xeab308, 0.12))
+                .stroke(Stroke::new(1.0, rgba(0xeab308, 0.4)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(lang.tr("take.pendingNotice")).size(11.0).color(palette.warning_text)).wrap());
+                });
+        }
+        let recording = self.recording.as_ref().is_some_and(|recording| recording.line == line.id);
+        let recorded = line.take.asset.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            let small = |kind, text: &str| CssButton::new(kind, text).padding(8.0, 6.0).size(11.0).min_size(Vec2::new(0.0, 28.0));
+            let reference = self.has_reference(line);
+            if mine {
+                if recorded && ui.add(small(Kind::Play, lang.tr("playTake"))).clicked() {
+                    commands.push(Command::PlayTake(line.take.clone()));
+                }
+                if recorded {
+                    let pinned = line.take.pinned;
+                    if ui
+                        .add(small(Kind::Outline, "📌").selected(pinned).hint(lang.tr(if pinned { "takeHistory.unpin" } else { "takeHistory.pin" })))
+                        .clicked()
+                    {
+                        let mut next = line.clone();
+                        next.take.pinned = !pinned;
+                        commands.push(Command::Update(next));
+                    }
+                }
+                let label = if recording {
+                    lang.t("Stop recording").to_owned()
+                } else if recorded {
+                    lang.tr("rerecord").to_owned()
+                } else {
+                    lang.tr("record").to_owned()
+                };
+                let original = small(Kind::Outline, lang.tr("insp.original")).hint(lang.tr("reference.help"));
+                let delete = small(Kind::Delete, "🗑").hint(lang.tr("confirm.delete"));
+                let reserved = if reference { original.natural_width(ui) + 5.0 } else { 0.0 }
+                    + if recorded { delete.natural_width(ui) + 5.0 } else { 0.0 };
+                let record = small(Kind::Record, &label);
+                let natural = record.natural_width(ui);
+                let width = if natural <= ui.available_width() - reserved {
+                    ui.available_width() - reserved
+                } else {
+                    natural.max(ui.available_width())
+                };
+                let mut button = record.min_size(Vec2::new(width, 28.0));
+                if recording {
+                    button = button.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
+                }
+                if ui
+                    .add_enabled(self.task.is_none() && self.scene.editor_mode == "dub", button)
+                    .clicked()
+                {
+                    commands.push(Command::Record);
+                }
+                if reference && ui.add(original).clicked() {
+                    commands.push(Command::Reference);
+                }
+                if recorded && ui.add(delete).clicked() {
+                    commands.push(Command::DeleteTake);
+                }
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if reference && ui.add(small(Kind::Outline, lang.tr("insp.original")).hint(lang.tr("reference.help"))).clicked() {
+                        commands.push(Command::Reference);
+                    }
+                    let grow = |ui: &Ui, count: usize| Vec2::new(((ui.available_width() - 5.0 * (count as f32 - 1.0)) / count as f32).max(40.0), 28.0);
+                    let count = usize::from(free) + usize::from(recorded);
+                    if recorded
+                        && ui
+                            .add(small(Kind::Play, lang.tr("playTake")).min_size(grow(ui, count)))
+                            .clicked()
+                    {
+                        commands.push(Command::PlayTake(line.take.clone()));
+                    }
+                    if free
+                        && ui
+                            .add(small(Kind::Claim, lang.tr("claim.line")).min_size(grow(ui, 1)))
+                            .clicked()
+                    {
+                        commands.push(Command::Claim { role: None, line: line.id, release: false });
+                    }
+                });
+            }
+        });
+        if !self.local() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                let small = |kind, text: String| CssButton::new(kind, text).padding(6.0, 4.0).size(10.0);
+                let role = || lang.tf("claim.role", &[("character", &line.character)]);
+                if free && claims {
+                    if ui.add(small(Kind::Outline, role())).clicked() {
+                        commands.push(Command::Claim { role: Some(line.character.clone()), line: line.id, release: false });
+                    }
+                } else if mine && role_owner.is_none() {
+                    if ui.add(small(Kind::Outline, lang.tr("release.line").to_owned())).clicked() {
+                        commands.push(Command::Claim { role: None, line: line.id, release: true });
+                    }
+                    if claims && ui.add(small(Kind::Outline, role())).clicked() {
+                        commands.push(Command::Claim { role: Some(line.character.clone()), line: line.id, release: false });
+                    }
+                } else if mine {
+                    if ui
+                        .add(small(Kind::Outline, lang.tf("release.role", &[("character", &line.character)])))
+                        .clicked()
+                    {
+                        commands.push(Command::Claim { role: Some(line.character.clone()), line: line.id, release: true });
+                    }
+                } else if let Some(owner) = &owner
+                    && self.can_moderate()
+                {
+                    let (text, role) = if role_owner.is_some() {
+                        (lang.tf("host.releaseRole", &[("owner", owner)]), Some(line.character.clone()))
+                    } else {
+                        (lang.tf("host.releaseLine", &[("owner", owner)]), None)
+                    };
+                    if ui.add(small(Kind::Host, text)).clicked() {
+                        commands.push(Command::Claim { role, line: line.id, release: true });
+                    }
+                }
+            });
+        }
+        if mine && !recorded && self.recording.is_none() {
+            ui.add(egui::Label::new(RichText::new(lang.tr("record.hint")).size(10.0).color(palette.muted)).wrap());
+        }
+        if mine {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(RichText::new(lang.tr("inspector.mic")).size(10.0).color(palette.secondary))
+                    .on_hover_text(lang.tr("micLevel"));
+                let mut gain = f64::from(self.prefs.mic_gain);
+                let response = range(ui, &mut gain, 0.3..=3.0, (ui.available_width() - 44.0).max(35.0), lang.tr("micLevel"));
+                ui.allocate_space(Vec2::ZERO);
+                if response.double_clicked() {
+                    gain = 1.0;
+                }
+                if response.changed() || response.double_clicked() {
+                    self.prefs.mic_gain = ((gain * 10.0).round() / 10.0) as f32;
+                }
+                if response.drag_stopped() || response.double_clicked() || response.clicked() {
+                    let _ = self.save_prefs();
+                }
+                ui.label(RichText::new(format!("{}%", (self.prefs.mic_gain * 100.0).round())).size(11.0).color(palette.muted));
+            });
+        }
+        self.take_history(ui, line, commands);
+    }
+
+    fn has_reference(&self, line: &Line) -> bool {
+        line.reference.is_some() || self.scene.media.original.is_some() || self.scene.media.video_has_audio == Some(true)
+    }
+
+    fn take_history(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        if line.take_history.is_empty() {
+            return;
+        }
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let editable = self.can_edit_take(line) || line.take.asset.is_none() && self.can_moderate();
+        egui::Frame::new()
+            .fill(palette.raised)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(5)
+            .show(ui, |ui| {
+                let pinned = line.take_history.iter().any(|take| take.pinned);
+                let header = egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}    {}/3{}",
+                        lang.tr("takeHistory.title"),
+                        line.take_history.len(),
+                        if pinned { " · 📌" } else { "" }
+                    ))
+                    .size(11.0),
+                )
+                .id_salt(("take-history", line.id));
+                header.show(ui, |ui| {
+                    let total = line.take_history.len();
+                    for (index, take) in line.take_history.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let icon = |text: &str, color: Color32| CssButton::new(Kind::Outline, text).padding(4.0, 4.0).min_size(Vec2::new(26.0, 28.0)).color(color);
+                            if ui.add(icon("▶", palette.success).stroke(palette.success).hint(lang.tr("takeHistory.listen"))).clicked() {
+                                commands.push(Command::PlayTake(take.clone()));
+                            }
+                            let duration = take.duration.map(|d| format!(" · {d:.1} {}", lang.tr("takeHistory.seconds"))).unwrap_or_default();
+                            let label = lang.tf("takeHistory.variant", &[("n", &(total - index))]) + &duration;
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                label_in(ui, [(ui.available_width() - 90.0).max(30.0), 14.0], egui::Label::new(RichText::new(label).size(11.0)).truncate());
+                                if let Some(author) = &take.recorded_by {
+                                    ui.label(RichText::new(author).size(9.0).color(palette.secondary));
+                                }
+                            });
+                            ui.add_enabled_ui(editable, |ui| {
+                                if ui.add(icon("📌", palette.text).selected(take.pinned).hint(lang.tr(if take.pinned { "takeHistory.unpin" } else { "takeHistory.pin" }))).clicked() {
+                                    let mut next = line.clone();
+                                    next.take_history[index].pinned = !take.pinned;
+                                    commands.push(Command::Update(next));
+                                }
+                                if ui.add(icon("☑", palette.accent_text).hint(lang.tr("takeHistory.restore"))).clicked() {
+                                    let mut next = line.clone();
+                                    match next.restore_take(index) {
+                                        Ok(()) => commands.push(Command::Update(next)),
+                                        Err(error) => self.failure(error),
+                                    }
+                                }
+                                if ui.add(icon("🗑", palette.danger).hint(lang.tr("takeHistory.delete"))).clicked() {
+                                    let mut next = line.clone();
+                                    next.take_history.remove(index);
+                                    commands.push(Command::Update(next));
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+    }
+
+    fn voice_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let editable = self.can_edit_take(line);
+        ui.horizontal(|ui| {
+            let title = ui.label(RichText::new(lang.tr("voice")).font(bold(11.0)).color(palette.secondary));
+            let button = CssButton::new(Kind::Outline, lang.tr("preset.quick.editor")).padding(7.0, 5.0).size(10.0);
+            let gap = (ui.available_width() - button.natural_width(ui)).max(0.0);
+            ui.add_space(gap - ui.spacing().item_spacing.x);
+            let _ = title;
+            if ui.add_enabled(editable || line.take.asset.is_none(), button).clicked() {
+                commands.push(Command::Effects);
+            }
+        });
+        // Line preset: detach (own chain) or link one of the scene presets.
+        ui.label(RichText::new(lang.tr("preset.quick.title")).size(11.0).color(palette.secondary));
+        let mut presets: Vec<&Preset> = self.scene.voice_presets.values().filter(|preset| preset.role.is_none()).collect();
+        presets.sort_by_key(|preset| preset.name.to_lowercase());
+        let mut options = vec![lang.tr("preset.quick.detach").to_owned()];
+        options.extend(presets.iter().map(|preset| {
+            let modified = line.take.voice_preset_id.as_deref() == Some(preset.id.as_str()) && line.take.preset_modified == Some(true);
+            format!("{}{}", preset.name, if modified { format!(" {}", lang.tr("chain.modified")) } else { String::new() })
+        }));
+        let current = line
+            .take
+            .voice_preset_id
+            .as_ref()
+            .and_then(|id| presets.iter().position(|preset| &preset.id == id))
+            .map_or(0, |index| index + 1);
+        let key = egui::Id::unique(("insp-preset", line.id));
+        let mut chosen = ui.data(|data| data.get_temp::<usize>(key)).unwrap_or(current).min(options.len() - 1);
+        let preset_ids: Vec<String> = presets.iter().map(|preset| preset.id.clone()).collect();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.add_enabled_ui(editable && self.recording.is_none(), |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let modified = line.take.preset_modified == Some(true) && line.take.voice_preset_id.is_some();
+                if ui
+                    .add_enabled(chosen != current || modified, CssButton::new(Kind::Outline, lang.tr("char.apply")).min_size(Vec2::new(0.0, 32.0)))
+                    .clicked()
+                {
+                    let mut next = line.clone();
+                    if chosen == 0 {
+                        next.take.effects = Some(self.scene.effects_for(line, &line.take));
+                        next.take.voice_preset_id = None;
+                        next.take.preset_modified = None;
+                        next.take.use_preset_pitch = false;
+                    } else {
+                        next.take.effects = Some(Vec::new());
+                        next.take.effect = "none".into();
+                        next.take.pitch = 0.0;
+                        next.take.pitch_mode = model::PitchMode::Inherit;
+                        next.take.voice_preset_id = preset_ids.get(chosen - 1).cloned();
+                        next.take.preset_modified = Some(false);
+                        next.take.use_preset_pitch = true;
+                    }
+                    commands.push(Command::Update(next));
+                    ui.data_mut(|data| data.remove::<usize>(key));
+                }
+                let width = ui.available_width().max(60.0);
+                if let Some(index) = select(ui, ("insp-preset", line.id), lang.tr("preset.quick.title"), chosen, &options, Some(width)) {
+                    chosen = index;
+                    ui.data_mut(|data| data.insert_temp(key, index));
+                }
+            }));
+        });
+        let modified = line.take.preset_modified == Some(true) && line.take.voice_preset_id.is_some();
+        let help = if modified {
+            format!("{} · {}", lang.tr("chain.modified"), lang.tr("chain.localHelp"))
+        } else {
+            lang.tr("chain.quickHelp").to_owned()
+        };
+        ui.add(egui::Label::new(RichText::new(help).size(10.0).color(palette.secondary)).wrap());
+        let effects = self.scene.effects_for(line, &line.take);
+        ui.add(egui::Label::new(RichText::new(chain_label(lang, &effects)).size(11.0).color(palette.text)).wrap())
+            .on_hover_text(chain_label(lang, &effects));
+    }
+
+    fn mix_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let editable = self.can_edit_take(line);
+        ui.label(RichText::new(lang.tr("clip.title")).size(11.0).font(bold(11.0)).color(palette.secondary));
+        let key = egui::Id::unique(("insp-mix", line.id));
+        let mut take = ui.data(|data| data.get_temp::<Option<Take>>(key)).flatten().unwrap_or_else(|| line.take.clone());
+        let mut commit = false;
+        ui.add_enabled_ui(editable, |ui| {
+            for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
+                ui.label(RichText::new(lang.tr(label)).size(12.0).color(palette.text));
+                ui.horizontal(|ui| {
+                    let (value, span, reset) = if field == 0 {
+                        (f64::from(take.volume), 0.0..=3.0, 1.0)
+                    } else {
+                        (f64::from(take.pan), -1.0..=1.0, 0.0)
+                    };
+                    let mut next = value;
+                    let width = (ui.available_width() - 63.0).max(40.0);
+                    let response = range(ui, &mut next, span, width, lang.tr(label));
+                    let response = response;
+                    if response.double_clicked() {
+                        next = reset;
+                    }
+                    if response.changed() || response.double_clicked() {
+                        let rounded = (next * 100.0).round() / 100.0;
+                        if field == 0 {
+                            take.volume = rounded as f32;
+                        } else {
+                            take.pan = rounded as f32;
+                        }
+                    }
+                    commit |= response.drag_stopped() || response.clicked() || response.double_clicked();
+                    let text = if field == 0 {
+                        format!("{}%", (take.volume * 100.0).round())
+                    } else {
+                        let pan = (take.pan * 100.0).round() as i32;
+                        if pan == 0 {
+                            lang.tr("clip.center").to_owned()
+                        } else {
+                            lang.tf(if pan < 0 { "clip.left" } else { "clip.right" }, &[("n", &pan.abs())])
+                        }
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(text).size(11.0).color(palette.text));
+                    });
+                });
+            }
+            // Trim silence and the take shift (`.take-panel`).
+            ui.horizontal_wrapped(|ui| {
+                let speech = take.trim_start.zip(take.trim_end);
+                ui.add_enabled_ui(speech.is_some(), |ui| {
+                    let mut enabled = take.trim_enabled;
+                    let response = widgets::toggle(ui, &mut enabled, lang.tr("trim"), true);
+                    let hint = match speech {
+                        Some((from, to)) => lang.tf("speech", &[("from", &format!("{from:.2}")), ("to", &format!("{to:.2}"))]),
+                        None => lang.tr("speechMissing").to_owned(),
+                    };
+                    if response.on_hover_text(hint).changed() {
+                        take.trim_enabled = enabled;
+                        commit = true;
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let base = take.recorded_start.unwrap_or(line.start);
+                    let shift = take.audio_start.unwrap_or(base) - base;
+                    if ui
+                        .add_enabled(shift.abs() >= 0.005, CssButton::new(Kind::Icon, "⟲").padding(7.0, 2.0).size(11.0).hint(lang.tr("reset")))
+                        .clicked()
+                    {
+                        take.audio_start = Some(base);
+                        commit = true;
+                    }
+                    if ui.add(CssButton::new(Kind::Icon, "▶").padding(7.0, 2.0).size(11.0).hint(lang.tr("later"))).clicked() {
+                        take.audio_start = Some(take.audio_start.unwrap_or(base) + 0.05);
+                        commit = true;
+                    }
+                    ui.label(RichText::new(format!("{}s", signed(shift, 2))).font(bold(11.0)).color(palette.text))
+                        .on_hover_text(lang.tr("shift"));
+                    if ui.add(CssButton::new(Kind::Icon, "◀").padding(7.0, 2.0).size(11.0).hint(lang.tr("earlier"))).clicked() {
+                        take.audio_start = Some(take.audio_start.unwrap_or(base) - 0.05);
+                        commit = true;
+                    }
+                });
+            });
+        });
+        if !editable {
+            ui.label(RichText::new(lang.tr("clip.readOnly")).size(10.0).color(palette.muted));
+        }
+        if commit {
+            ui.data_mut(|data| data.remove::<Option<Take>>(key));
+            if take != line.take {
+                let mut next = line.clone();
+                next.take = take;
+                commands.push(Command::Update(next));
+            }
+        } else if take != line.take {
+            ui.data_mut(|data| data.insert_temp(key, Some(take)));
+        }
+    }
+
+    fn history_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        if let Some(quality) = &line.take.quality
+            && !quality.warnings.is_empty()
+        {
+            egui::Frame::new()
+                .fill(palette.raised)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(12, 11))
+                .show(ui, |ui| {
+                    for warning in &quality.warnings {
+                        ui.label(RichText::new(lang.tr(&format!("quality.{warning}"))).size(11.0).color(palette.secondary));
+                    }
+                    if ui.add(CssButton::new(Kind::Outline, lang.tr("noise.play"))).clicked() {
+                        commands.push(Command::PlayTake(line.take.clone()));
+                    }
+                });
+        }
+        if line.take.asset.is_none() || !self.can_moderate() {
+            return;
+        }
+        let key = egui::Id::unique(("retake-comment", line.id));
+        let mut comment = ui
+            .data(|data| data.get_temp::<String>(key))
+            .unwrap_or_else(|| line.retake_comment.clone().unwrap_or_default());
+        let mut needs = line.needs_retake;
+        if widgets::toggle(ui, &mut needs, lang.tr("retake.label"), false).changed() {
+            let mut next = line.clone();
+            next.needs_retake = needs;
+            next.retake_comment = needs.then(|| comment.clone()).filter(|c| !c.is_empty());
+            commands.push(Command::Update(next));
+        }
+        ui.label(RichText::new(lang.tr("retake.comment")).size(11.0).color(palette.text));
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut comment)
+                .desired_rows(2)
+                .char_limit(1000)
+                .desired_width(f32::INFINITY),
+        );
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(key, comment.clone()));
+        }
+        if ui.add(CssButton::new(Kind::Outline, lang.tr("retake.save"))).clicked() {
+            let mut next = line.clone();
+            next.retake_comment = (!comment.trim().is_empty()).then(|| comment.clone());
+            commands.push(Command::Update(next));
+            ui.data_mut(|data| data.remove::<String>(key));
+        }
+    }
+
+    fn editing_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let mut draft = self.draft.clone().filter(|draft| draft.id == line.id).unwrap_or_else(|| line.clone());
+        let base = self.draft_base.clone().filter(|base| base.id == line.id).unwrap_or_else(|| line.clone());
+        let timing = self.scene.protect_timings;
+        egui::Frame::new()
+            .fill(palette.raised)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.label(RichText::new(lang.tr("editor.caption")).size(11.0).color(palette.secondary));
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.caption)
+                        .desired_rows(4)
+                        .char_limit(2000)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(RichText::new(lang.tr("editor.track")).size(11.0).color(palette.secondary));
+                let mut roles = timeline::characters(&self.scene);
+                if !roles.contains(&draft.character) {
+                    roles.push(draft.character.clone());
+                }
+                let current = roles.iter().position(|role| *role == draft.character).unwrap_or(0);
+                if let Some(index) = select(ui, ("editor-character", line.id), lang.tr("editor.track"), current, &roles, Some(ui.available_width())) {
+                    draft.character = roles[index].clone();
+                }
+                ui.columns(2, |columns| {
+                    for (column, (key, value)) in [("editor.start", &mut draft.start), ("editor.end", &mut draft.end)].into_iter().enumerate() {
+                        let ui = &mut columns[column];
+                        ui.label(RichText::new(lang.tr(key)).size(11.0).color(palette.secondary));
+                        ui.add_enabled(
+                            !timing,
+                            egui::DragValue::new(value).speed(0.01).range(0.0..=self.duration().max(0.0)).max_decimals(3),
+                        );
+                    }
+                });
+                if draft.end <= draft.start {
+                    ui.label(RichText::new(lang.tr("editor.timingOrder")).size(11.0).color(palette.danger));
+                }
+                if base != *line && draft != *line {
+                    ui.label(RichText::new(lang.tr("editor.draftConflict")).size(11.0).color(palette.warning_text));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let width = (ui.available_width() - 190.0).max(60.0);
+                    if ui
+                        .add_enabled(draft != *line && draft.end > draft.start, CssButton::new(Kind::Play, lang.tr("save")).min_size(Vec2::new(width, 0.0)))
+                        .clicked()
+                    {
+                        commands.push(Command::Update(draft.clone()));
+                    }
+                    if ui.add(CssButton::new(Kind::Outline, lang.tr("editor.seek"))).clicked() {
+                        commands.push(Command::Seek(line.start));
+                    }
+                    if ui
+                        .add_enabled(!timing && !self.guest(), CssButton::new(Kind::Delete, lang.tr("editor.delete")))
+                        .clicked()
+                    {
+                        commands.push(Command::DeleteLine);
+                    }
+                });
+            });
+        self.draft = Some(draft);
+        if self.draft_base.as_ref().is_none_or(|base| base.id != line.id) {
+            self.draft_base = Some(line.clone());
+        }
+    }
+
+    fn multi_inspector(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let numbers = timeline::numbers(&self.scene.lines);
+        let mut lines: Vec<Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).cloned().collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let edit = self.scene.editor_mode == "edit";
+        let mut commands = Vec::new();
+        let outer = ui.available_width();
+        egui::ScrollArea::vertical().id_salt("multi-inspector").auto_shrink([false; 2]).show(ui, |ui| {
+            ui.set_max_width(outer - 6.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(lang.tf("multi.title", &[("n", &lines.len())])).font(bold(14.0)).color(palette.text));
+            let rect = ui.cursor();
+            ui.painter().hline(rect.x_range(), rect.top() - 1.0, Stroke::new(1.0, palette.border));
+            egui::Frame::new()
+                .fill(palette.raised)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for line in lines.iter().take(6) {
+                        let mut job = egui::text::LayoutJob::default();
+                        let format = |font: FontId, color: Color32| egui::TextFormat { font_id: font, color, ..Default::default() };
+                        job.append(&format!("#{} ", numbers.get(&line.id).copied().unwrap_or(0)), 0.0, format(bold(11.0), palette.text));
+                        job.append(&format!("{} ", line.character), 0.0, format(semibold(11.0), palette.accent_text));
+                        job.append(&line.caption, 0.0, format(FontId::proportional(11.0), palette.secondary));
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = true;
+                        ui.label(job);
+                    }
+                    if lines.len() > 6 {
+                        ui.label(RichText::new(lang.tf("multi.more", &[("n", &(lines.len() - 6))])).size(11.0).color(palette.muted));
+                    }
+                });
+            if edit {
+                let key = egui::Id::unique("multi-character");
+                let mut name = ui.data(|data| data.get_temp::<String>(key)).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let width = (ui.available_width() - 130.0).max(60.0);
+                    let response = ui.add_sized([width, 32.0], egui::TextEdit::singleline(&mut name).hint_text(lang.tr("char.placeholder")).char_limit(40).margin(Vec2::new(10.0, 7.0)));
+                    if response.changed() {
+                        ui.data_mut(|data| data.insert_temp(key, name.clone()));
+                    }
+                    if ui.add(CssButton::new(Kind::Play, lang.tr("multi.assign"))).clicked() && !name.trim().is_empty() {
+                        commands.push(Command::AssignSelected(name.trim().to_owned()));
+                        ui.data_mut(|data| data.remove::<String>(key));
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                if edit
+                    && ui
+                        .add_enabled(!self.scene.protect_timings && !self.guest(), CssButton::new(Kind::Delete, lang.tr("multi.delete")).padding(6.0, 4.0).size(10.0))
+                        .clicked()
+                {
+                    commands.push(Command::DeleteSelected);
+                }
+                if ui.add(CssButton::new(Kind::Outline, lang.tr("multi.clear")).padding(6.0, 4.0).size(10.0)).clicked() {
+                    commands.push(Command::Clear);
+                }
+            });
+            ui.add(egui::Label::new(RichText::new(lang.tr("multi.hint")).size(10.0).color(palette.muted)).wrap());
+        });
+        let first = lines.first().cloned().unwrap_or_default();
+        for command in commands {
+            self.inspector_command(command, &first);
+        }
+    }
+
+    fn inspector_command(&mut self, command: Command, line: &Line) {
+        match command {
+            Command::Update(next) => {
+                self.edit_room(Edit::UpdateLine { expected: line.clone(), line: next.clone() });
+                self.draft = Some(next.clone());
+                self.draft_base = Some(next);
+            }
+            Command::Claim { role: Some(role), release, .. } => self.edit_room(Edit::ClaimRole { role, release }),
+            Command::Claim { role: None, line, release } => self.edit_room(Edit::ClaimLine { id: line, release }),
+            Command::Record => self.start_recording(),
+            Command::PlayTake(take) => self.audition(line.clone(), take),
+            Command::Reference => self.reference(line),
+            Command::DeleteTake => {
+                let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("confirm.delete").into(), prompt::PromptAction::DeleteTake(line.id));
+                prompt.danger = true;
+                self.ask(prompt);
+            }
+            Command::Effects => self.open_effects(FxTarget::Line(line.id)),
+            Command::Seek(time) => {
+                self.seek(time);
+                self.tl.follow = true;
+            }
+            Command::DeleteLine => self.delete_lines(BTreeSet::from([line.id])),
+            Command::Reassign(name) => {
+                let numbers = timeline::numbers(&self.scene.lines);
+                let prompt = prompt::Prompt::confirm(
+                    self.prefs.locale.tf(
+                        "assignment.confirm",
+                        &[("id", &numbers.get(&line.id).copied().unwrap_or(0)), ("from", &line.character), ("to", &name)],
+                    ),
+                    prompt::PromptAction::Reassign(line.id, name),
+                );
+                self.ask(prompt);
+            }
+            Command::Clear => {
+                self.selected.clear();
+                self.draft = None;
+            }
+            Command::DeleteSelected => {
+                let ids = self.selected.clone();
+                self.delete_lines(ids);
+            }
+            Command::AssignSelected(name) => {
+                let ids = self.selected.clone();
+                self.edit_scene(|scene| {
+                    if !scene.roles.contains(&name) {
+                        scene.roles.push(name.clone());
+                    }
+                    for line in scene.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
+                        line.character = name.clone();
+                        line.claimed_by = None;
+                    }
+                    Ok(())
+                });
+                self.overlays.toast(self.prefs.locale.tf("multi.done", &[("moved", &ids.len()), ("name", &name)]));
+            }
+        }
+    }
+}
+
+fn rgb_hex(hex: u32) -> Color32 {
+    widgets::rgb(hex)
+}
+
+fn trim_float(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// `.insp-caption`: quoted line text with the accent bar on the left.
+fn caption_box(ui: &mut Ui, text: &str, palette: &Palette) {
+    let frame = egui::Frame::new()
+        .fill(palette.control)
+        .stroke(Stroke::new(1.0, palette.border_strong))
+        .corner_radius(5)
+        .inner_margin(egui::Margin { left: 11, right: 9, top: 8, bottom: 8 });
+    let response = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(palette.text)).wrap());
+    });
+    let rect = response.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+        egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 },
+        palette.accent,
+    );
+}

@@ -217,6 +217,13 @@ impl CssButton {
         self
     }
 
+    /// Width the button takes without a minimum size.
+    pub(super) fn natural_width(&self, ui: &Ui) -> f32 {
+        let palette = Palette::of(ui.ctx());
+        let (_, _, color, padding, _, font) = self.style(&palette);
+        ui.painter().layout_no_wrap(self.text.clone(), font, color).size().x + padding.x * 2.0
+    }
+
     fn style(&self, palette: &Palette) -> (Fill, Option<Color32>, Color32, Vec2, f32, FontId) {
         let white = Color32::WHITE;
         let pill = 999.0;
@@ -695,4 +702,34 @@ pub(super) fn label_in(ui: &mut Ui, size: impl Into<Vec2>, label: egui::Label) -
         |ui| ui.add(label),
     )
     .inner
+}
+
+/// `.switch-ui` toggle with its label on one row (knob first, like the original).
+pub(super) fn toggle(ui: &mut Ui, value: &mut bool, label: &str, small: bool) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let size = if small { Vec2::new(32.0, 18.0) } else { Vec2::new(40.0, 22.0) };
+    let font = FontId::proportional(if small { 11.0 } else { 12.0 });
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, palette.text);
+    let gap = 8.0;
+    let total = Vec2::new(size.x + gap + galley.size().x, size.y.max(galley.size().y));
+    let (rect, mut response) = ui.allocate_exact_size(total, Sense::click());
+    let enabled = ui.is_enabled();
+    if response.clicked() && enabled {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, label));
+    let opacity = if enabled { 1.0 } else { 0.5 };
+    let knob = Rect::from_min_size(Pos2::new(rect.left(), rect.center().y - size.y / 2.0), size);
+    let (fill, stroke) = if *value { (palette.accent, palette.accent) } else { (palette.control, palette.border_strong) };
+    ui.painter().rect(knob, CornerRadius::same(99), fill.gamma_multiply(opacity), Stroke::new(1.0, stroke.gamma_multiply(opacity)), StrokeKind::Inside);
+    let radius = (size.y - 6.0) / 2.0;
+    let x = if *value { knob.right() - 3.0 - radius } else { knob.left() + 3.0 + radius };
+    ui.painter().circle_filled(Pos2::new(x, knob.center().y), radius, Color32::WHITE.gamma_multiply(opacity));
+    ui.painter().galley(
+        Pos2::new(knob.right() + gap, rect.center().y - galley.size().y / 2.0),
+        galley,
+        palette.text.gamma_multiply(opacity),
+    );
+    response
 }
