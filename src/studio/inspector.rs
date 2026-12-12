@@ -87,7 +87,7 @@ impl Studio {
             .or_else(|| line.claimed_by.clone())
     }
 
-    fn can_edit_take(&self, line: &Line) -> bool {
+    pub(super) fn can_edit_take(&self, line: &Line) -> bool {
         line.take.asset.is_some()
             && (self.host.is_some()
                 || self.local()
@@ -800,7 +800,7 @@ impl Studio {
                         commands.push(Command::Seek(line.start));
                     }
                     if ui
-                        .add_enabled(!timing && !self.guest(), CssButton::new(Kind::Delete, lang.tr("editor.delete")))
+                        .add_enabled(!timing, CssButton::new(Kind::Delete, lang.tr("editor.delete")))
                         .clicked()
                     {
                         commands.push(Command::DeleteLine);
@@ -870,7 +870,7 @@ impl Studio {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 if edit
                     && ui
-                        .add_enabled(!self.scene.protect_timings && !self.guest(), CssButton::new(Kind::Delete, lang.tr("multi.delete")).padding(6.0, 4.0).size(10.0))
+                        .add_enabled(!self.scene.protect_timings, CssButton::new(Kind::Delete, lang.tr("multi.delete")).padding(6.0, 4.0).size(10.0))
                         .clicked()
                 {
                     commands.push(Command::DeleteSelected);
@@ -931,16 +931,7 @@ impl Studio {
             }
             Command::AssignSelected(name) => {
                 let ids = self.selected.clone();
-                self.edit_scene(|scene| {
-                    if !scene.roles.contains(&name) {
-                        scene.roles.push(name.clone());
-                    }
-                    for line in scene.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
-                        line.character = name.clone();
-                        line.claimed_by = None;
-                    }
-                    Ok(())
-                });
+                self.scene_op(editor::SceneOp::SetCharacter { ids: ids.iter().copied().collect(), character: name.clone() });
                 self.overlays.toast(self.prefs.locale.tf("multi.done", &[("moved", &ids.len()), ("name", &name)]));
             }
         }

@@ -52,8 +52,18 @@ pub(super) struct TimelineView {
     height_drag: Option<(String, f32, f32)>,
     map_drag: Option<MapDrag>,
     selecting: Option<f64>,
-    scrub: bool,
+    take_drag: Option<TakeDrag>,
     pub follow: bool,
+}
+
+/// Dragging a recorded take in Dub mode; Shift moves all of your takes (microphone delay).
+#[derive(Clone, Copy)]
+struct TakeDrag {
+    line: u64,
+    origin: f32,
+    start: f64,
+    latency: Option<f64>,
+    delta: f64,
 }
 
 struct RoleDrag {
@@ -158,6 +168,7 @@ enum Action {
     ResetMonitor,
     ImportBacking,
     RemoveBacking,
+    TakeShift(u64, f64, Option<f64>, f64),
 }
 
 impl Studio {
@@ -296,7 +307,7 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let timing = self.scene.protect_timings;
-                let structural = !self.guest() && !timing && self.recording.is_none();
+                let structural = !timing && self.recording.is_none();
                 if ui
                     .add_enabled(structural, CssButton::new(Kind::Icon, lang.tr("editor.addLine")))
                     .clicked()
@@ -915,7 +926,7 @@ impl Studio {
     }
 
     fn can_add_track(&self) -> bool {
-        self.info.is_some() && (self.scene.editor_mode == "edit" || self.host.is_some() || self.local()) && !self.guest()
+        self.info.is_some() && (self.scene.editor_mode == "edit" || self.host.is_some() || self.local())
     }
 
     fn timeline_body(&mut self, ui: &mut Ui, container: Rect) {
@@ -1113,11 +1124,33 @@ impl Studio {
                 {
                     wanted.push(asset.clone());
                 }
+                let take_draggable = !edit && line.take.asset.is_some() && self.recording.is_none() && self.can_edit_take(line);
                 let response = ui.interact(
                     clip.intersect(tracks_area),
                     ui.scope_id().with(("clip", line.id)),
-                    if can_edit { Sense::click_and_drag() } else { Sense::click() },
+                    if can_edit || take_draggable { Sense::click_and_drag() } else { Sense::click() },
                 );
+                if take_draggable {
+                    if response.hovered() && self.tl.take_drag.is_none() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    }
+                    if response.drag_started()
+                        && let Some(pointer) = response.interact_pointer_pos()
+                    {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        let mine = line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str());
+                        if !shift || mine {
+                            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                            self.tl.take_drag = Some(TakeDrag {
+                                line: line.id,
+                                origin: origin.x,
+                                start: line.take.audio_start.unwrap_or(line.start),
+                                latency: shift.then(|| self.scene.take_latency.get(&self.prefs.name).copied().unwrap_or(0.0)),
+                                delta: 0.0,
+                            });
+                        }
+                    }
+                }
                 clip_hit |= response.hovered() || response.dragged();
                 let dragging = self.clip_drag.as_ref().is_some_and(|drag| drag.original.iter().any(|row| row.id == line.id));
                 if !dragging {
@@ -1155,6 +1188,24 @@ impl Studio {
         }
         for asset in wanted {
             self.wave(&asset);
+        }
+        // Take shift / microphone delay gesture.
+        if let Some(mut drag) = self.tl.take_drag {
+            let (pointer, down, cancel) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
+            if let Some(pointer) = pointer {
+                drag.delta = f64::from((pointer.x - drag.origin) / zoom);
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+            if cancel || edit {
+                self.tl.take_drag = None;
+            } else if down {
+                self.tl.take_drag = Some(drag);
+            } else {
+                self.tl.take_drag = None;
+                if drag.delta.abs() * f64::from(zoom) >= 4.0 {
+                    actions.push(Action::TakeShift(drag.line, drag.start, drag.latency, drag.delta));
+                }
+            }
         }
 
         // Live editor drag preview.
@@ -1561,7 +1612,17 @@ impl Studio {
                     prompt.danger = true;
                     self.ask(prompt);
                 } else {
-                    self.overlays.toast(lang.tf("track.deleteCounts", &[("n", &lines), ("m", &self.scene.lines.iter().filter(|line| line.character == role && line.take.asset.is_some()).count())]));
+                    let takes = self.scene.lines.iter().filter(|line| line.character == role && line.take.asset.is_some()).count();
+                    let mut choices: Vec<String> = characters(&self.scene).into_iter().filter(|name| *name != role).collect();
+                    choices.push(lang.tr("track.new").to_owned());
+                    let mut prompt = prompt::Prompt::confirm(
+                        format!("{}\n\n{}", lang.tf("track.deleteTitle", &[("name", &role)]), lang.tf("track.deleteCounts", &[("n", &lines), ("m", &takes)])),
+                        prompt::PromptAction::DeleteTrack(role),
+                    );
+                    prompt.choices = Some((choices, 0));
+                    prompt.text = Some(String::new());
+                    prompt.confirm_key = "track.transfer";
+                    self.ask(prompt);
                 }
             }
             Action::AddRole => {
@@ -1569,13 +1630,9 @@ impl Studio {
                 prompt.text = Some(String::new());
                 self.ask(prompt);
             }
-            Action::MoveRole(role, index) => self.edit_scene(|scene| {
-                let mut order = characters(scene);
-                order.retain(|name| *name != role);
-                order.insert(index.min(order.len()), role.clone());
-                scene.roles = order;
-                Ok(())
-            }),
+            Action::MoveRole(role, index) => {
+                self.scene_op(editor::SceneOp::MoveTrack { role, index });
+            }
             Action::ToggleAudio => self.tl.audio_open = !self.tl.audio_open,
             Action::Mix(mix, personal) => {
                 if personal {
@@ -1584,10 +1641,7 @@ impl Studio {
                     let _ = self.save_prefs();
                     self.invalidate_mix();
                 } else {
-                    self.edit_scene(|scene| {
-                        scene.mix = *mix;
-                        Ok(())
-                    });
+                    self.scene_op(editor::SceneOp::ProjectMix(*mix));
                 }
             }
             Action::MixMode(personal) => {
@@ -1630,6 +1684,21 @@ impl Studio {
                     }
                 }
             }
+            Action::TakeShift(id, start, latency, delta) => {
+                if let Some(latency) = latency {
+                    // Dragging right makes takes sound later, so the correction decreases.
+                    let ms = (latency - delta * 1000.0).round().clamp(-1000.0, 1000.0);
+                    let noise = self.scene.noise_reduction.actors.get(&self.prefs.name).cloned().unwrap_or_default();
+                    self.edit_room(Edit::ActorAudio { noise, delay: ms });
+                } else if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                    let mut next = line.clone();
+                    next.take.audio_start = Some(((start + delta).max(0.0) * 1000.0).round() / 1000.0);
+                    self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
+                    if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
+                        self.draft = Some(next);
+                    }
+                }
+            }
             Action::RemoveBacking => {
                 let mut prompt = prompt::Prompt::confirm(lang.tr("backing.removeConfirm").into(), prompt::PromptAction::RemoveBacking);
                 prompt.danger = true;
@@ -1644,14 +1713,14 @@ impl Studio {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if edit && !self.guest() {
+            if edit {
                 let handle = ui.add(CssButton::new(Kind::Icon, "⠿").padding(4.0, 2.0).hint(lang.tr("track.reorder")));
                 if handle.drag_started() || handle.is_pointer_button_down_on() && self.tl.role_drag.is_none() {
                     let y = ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y));
                     self.tl.role_drag = Some(RoleDrag { role: row.role.clone(), origin: y, pointer: y });
                 }
             }
-            if !self.guest() || self.can_moderate() {
+            if self.can_moderate() || edit {
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
                 sliders_icon(ui, rect, &response, &palette);
                 let response = response.on_hover_text(lang.tr("fx.configureRole"));
@@ -1660,7 +1729,7 @@ impl Studio {
                     actions.push(Action::RoleEffects(row.role.clone()));
                 }
             }
-            let trailing = if edit { if self.guest() { 22.0 } else { 52.0 } } else { 0.0 };
+            let trailing = if edit { 52.0 } else { 0.0 };
             let name = widgets::label_in(
                 ui,
                 [(ui.available_width() - trailing).max(20.0), 20.0],
@@ -1683,8 +1752,7 @@ impl Studio {
                 {
                     actions.push(Action::RenameRole(row.role.clone()));
                 }
-                if !self.guest()
-                    && ui
+                if ui
                         .add(CssButton::new(Kind::Icon, "×").padding(4.0, 2.0).color(palette.secondary).hint(lang.tr("track.delete")))
                         .clicked()
                 {
@@ -1829,7 +1897,7 @@ impl Studio {
         {
             let zoom = self.prefs.zoom;
             let (offset, bounds) = if recorded {
-                let latency = line
+                let mut latency = line
                     .take
                     .recorded_by
                     .as_ref()
@@ -1837,7 +1905,17 @@ impl Studio {
                     .copied()
                     .unwrap_or(0.0)
                     / 1000.0;
-                let start = line.take.audio_start.unwrap_or(line.start) - latency;
+                let mut raw = line.take.audio_start.unwrap_or(line.start);
+                if let Some(drag) = self.tl.take_drag {
+                    match drag.latency {
+                        Some(ms) if line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str()) => {
+                            latency = (ms - drag.delta * 1000.0).clamp(-1000.0, 1000.0) / 1000.0;
+                        }
+                        None if drag.line == line.id => raw = (drag.start + drag.delta).max(0.0),
+                        _ => {}
+                    }
+                }
+                let start = raw - latency;
                 let bounds = if line.take.trim_enabled {
                     (line.take.trim_start.unwrap_or(0.0), line.take.trim_end.unwrap_or(f64::INFINITY))
                 } else {
@@ -1913,6 +1991,33 @@ impl Studio {
                 FontId::proportional(11.0),
                 palette.warning_text,
             );
+        }
+        if let Some(drag) = self.tl.take_drag {
+            let label = match drag.latency {
+                Some(ms) if drag.line == line.id => Some((
+                    lang.tf("latency.value", &[("ms", &format!("{:+}", (ms - drag.delta * 1000.0).round().clamp(-1000.0, 1000.0) as i64))]),
+                    (rgb(0x155e75), rgb(0xcffafe)),
+                )),
+                None if drag.line == line.id => {
+                    let base = line.take.recorded_start.unwrap_or(drag.start);
+                    Some((format!("{:+.2}s", drag.start + drag.delta - base), (rgb(0x065f46), rgb(0xd1fae5))))
+                }
+                _ => None,
+            };
+            if let Some((label, (fill, color))) = label {
+                let galley = text_painter.layout_no_wrap(label, bold(10.0), color);
+                let pill = Rect::from_min_size(clip.right_bottom() - galley.size() - Vec2::new(14.0, 7.0), galley.size() + Vec2::new(10.0, 2.0));
+                text_painter.rect_filled(pill, CornerRadius::same(4), fill);
+                text_painter.galley(pill.min + Vec2::new(5.0, 1.0), galley, color);
+            }
+            let outline = match drag.latency {
+                Some(_) if line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str()) => Some(rgb(0x22d3ee)),
+                None if drag.line == line.id => Some(rgb(0x34d399)),
+                _ => None,
+            };
+            if let Some(color) = outline {
+                painter.rect_stroke(clip.expand(1.0), CornerRadius::same(9), Stroke::new(2.0, color.gamma_multiply(0.6)), StrokeKind::Outside);
+            }
         }
         let caption = if line.caption.is_empty() { lang.tr("lineFallback") } else { line.caption.lines().next().unwrap_or_default() };
         let galley = text_painter.layout_no_wrap(caption.to_owned(), FontId::proportional(11.0), text.gamma_multiply(0.9));

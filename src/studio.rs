@@ -609,6 +609,7 @@ impl Studio {
         self.participants = snapshot.participants;
         self.moderators = snapshot.moderators;
         self.messages = snapshot.chat;
+        self.trash = snapshot.trash;
         self.apply_signals(snapshot.signals);
         if untouched {
             self.draft = current_line
@@ -703,6 +704,40 @@ impl Studio {
             | Edit::WatchStart { .. }
             | Edit::WatchSync { .. }
             | Edit::WatchStop => {}
+            Edit::Scene(op) => {
+                self.scene_op(op);
+            }
+        }
+    }
+
+    /// Applies a structural change: through the room when connected, locally otherwise.
+    /// Returns the id of a line created locally.
+    fn scene_op(&mut self, op: editor::SceneOp) -> Option<u64> {
+        if self.guest.is_some() || self.host.is_some() {
+            self.edit_room(Edit::Scene(op));
+            return None;
+        }
+        let mut scene = self.scene.clone();
+        let mut trash = self.trash.clone();
+        match editor::apply_op(&mut scene, &mut trash, op) {
+            Ok(created) => {
+                let previous = std::mem::replace(&mut self.trash, trash);
+                match self.set_scene(scene, true) {
+                    Ok(()) => {
+                        self.refresh_draft();
+                        created
+                    }
+                    Err(error) => {
+                        self.trash = previous;
+                        self.failure(error);
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                self.failure(error);
+                None
+            }
         }
     }
 
@@ -2023,10 +2058,10 @@ impl Studio {
         let role = self
             .selected_role
             .clone()
-            .or_else(|| self.scene.roles.first().cloned())
+            .or_else(|| editor::track_order(&self.scene).first().cloned())
             .unwrap_or_else(|| "Character".into());
         let duration = self.duration();
-        let start = self.position.min((duration - 0.05).max(0.0));
+        let start = self.position.min((duration - 0.1).max(0.0));
         let id = self.scene.next_id().max(
             self.trash
                 .iter()
@@ -2034,21 +2069,21 @@ impl Studio {
                 .max()
                 .unwrap_or(1),
         );
-        self.edit_scene(|scene| {
-            if !scene.roles.contains(&role) {
-                scene.roles.push(role.clone());
+        let line = Line {
+            id,
+            character: role,
+            caption: String::new(),
+            start,
+            end: (start + 2.0).min(duration).max(start + 0.1),
+            ..Line::default()
+        };
+        if let Some(created) = self.scene_op(editor::SceneOp::CreateLine(line)) {
+            self.select(created, false);
+        } else if self.host.is_some() {
+            if let Some(newest) = self.scene.lines.iter().map(|line| line.id).max() {
+                self.select(newest, false);
             }
-            scene.lines.push(Line {
-                id,
-                character: role,
-                caption: String::new(),
-                start,
-                end: (start + 2.0).min(duration),
-                ..Line::default()
-            });
-            Ok(())
-        });
-        self.select(id, false);
+        }
     }
 
     fn hotkeys(&mut self, ctx: &Context) {
@@ -2161,93 +2196,132 @@ impl Studio {
     }
 
     fn delete_lines(&mut self, ids: BTreeSet<u64>) {
-        if self.scene.protect_timings
-            || self.scene.editor_mode != "edit"
-            || self.guest()
-            || self.recording.is_some()
-        {
+        if self.scene.protect_timings || self.scene.editor_mode != "edit" || self.recording.is_some() {
             return;
         }
-        let mut scene = self.scene.clone();
-        let removed: Vec<_> = scene
-            .lines
-            .iter()
-            .filter(|line| ids.contains(&line.id))
-            .cloned()
-            .collect();
-        if removed.is_empty() {
-            return;
-        }
-        scene.lines.retain(|line| !ids.contains(&line.id));
-        let previous = self.trash.clone();
-        self.trash.retain(|line| !ids.contains(&line.id));
-        self.trash.extend(removed);
-        if self.trash.len() > model::MAX_LINES {
-            self.trash.drain(..self.trash.len() - model::MAX_LINES);
-        }
-        match self.set_scene(scene, true) {
-            Ok(()) => self.refresh_draft(),
-            Err(error) => {
-                if self.scene.lines.iter().any(|line| ids.contains(&line.id)) {
-                    self.trash = previous;
-                }
-                self.failure(error);
-            }
-        }
+        self.scene_op(editor::SceneOp::DeleteLines(ids.into_iter().collect()));
+        self.refresh_draft();
     }
 
     fn trash_dialog(&mut self, ui: &mut Ui) {
+        use widgets::{CssButton, Kind};
         let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
         let active: BTreeSet<_> = self.scene.lines.iter().map(|line| line.id).collect();
-        let mut restore = None;
-        egui::ScrollArea::vertical()
-            .max_height(420.)
-            .show(ui, |ui| {
-                if self.trash.iter().all(|line| active.contains(&line.id)) {
-                    ui.label(lang.t("No deleted lines"));
+        let deleted: Vec<Line> = self.trash.iter().rev().filter(|line| !active.contains(&line.id)).cloned().collect();
+        ui.label(RichText::new(lang.tr("trash.help")).size(12.0).color(palette.secondary));
+        let query_id = egui::Id::unique("trash-query");
+        let selected_id = egui::Id::unique("trash-selected");
+        let mut query = ui.data(|data| data.get_temp::<String>(query_id)).unwrap_or_default();
+        let mut selected = ui.data(|data| data.get_temp::<BTreeSet<u64>>(selected_id)).unwrap_or_default();
+        selected.retain(|id| deleted.iter().any(|line| line.id == *id));
+        if ui
+            .add(egui::TextEdit::singleline(&mut query).hint_text(lang.tr("trash.filter")).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 7.0)))
+            .changed()
+        {
+            ui.data_mut(|data| data.insert_temp(query_id, query.clone()));
+        }
+        let needle = query.trim().to_lowercase();
+        let found: Vec<&Line> = deleted
+            .iter()
+            .filter(|line| needle.is_empty() || format!("{}\n{}", line.caption, line.character).to_lowercase().contains(&needle))
+            .collect();
+        if deleted.is_empty() {
+            ui.vertical_centered(|ui| ui.label(RichText::new(lang.tr("trash.empty")).size(12.0).color(palette.muted)));
+        } else {
+            let mut all = !found.is_empty() && found.iter().all(|line| selected.contains(&line.id));
+            if widgets::toggle(ui, &mut all, lang.tr("trash.selectAll"), true).changed() {
+                for line in &found {
+                    if all {
+                        selected.insert(line.id);
+                    } else {
+                        selected.remove(&line.id);
+                    }
                 }
-                for (index, line) in self
-                    .trash
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, line)| !active.contains(&line.id))
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(format!("#{} · {}", line.id, clock(line.start)));
-                        ui.label(RichText::new(&line.character).color(ACCENT_TEXT));
-                        ui.label(&line.caption);
-                        if ui
-                            .add_enabled(
-                                !self.guest() && !self.scene.protect_timings,
-                                egui::Button::new(lang.t("Restore")),
-                            )
-                            .clicked()
-                        {
-                            restore = Some(index);
+            }
+            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                if found.is_empty() {
+                    ui.label(RichText::new(lang.tr("trash.nothingFound")).color(palette.muted));
+                }
+                for line in &found {
+                    let on = selected.contains(&line.id);
+                    let response = egui::Frame::new()
+                        .fill(palette.raised)
+                        .stroke(Stroke::new(1.0, if on { palette.accent } else { palette.border }))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let mut check = on;
+                                ui.checkbox(&mut check, "");
+                                ui.label(RichText::new(format!("#{}", line.id)).font(layout::bold(12.0)).color(palette.text));
+                                ui.label(RichText::new(&line.character).font(layout::semibold(12.0)).color(palette.accent_text));
+                                let meta = format!("{}{}", clock(line.start), if line.take.asset.is_some() { " · 🎙" } else { "" });
+                                let width = (ui.available_width() - 80.0).max(20.0);
+                                widgets::label_in(ui, [width, 18.0], egui::Label::new(RichText::new(&line.caption).size(12.0).color(palette.secondary)).truncate());
+                                ui.label(RichText::new(meta).size(11.0).color(palette.muted));
+                                check
+                            })
+                            .inner
+                        });
+                    let clicked = response.response.interact(Sense::click()).clicked();
+                    if response.inner != on || clicked {
+                        if on {
+                            selected.remove(&line.id);
+                        } else {
+                            selected.insert(line.id);
                         }
-                    });
-                    ui.separator();
+                    }
                 }
             });
-        if let Some(index) = restore {
-            let line = self.trash[index].clone();
-            let mut scene = self.scene.clone();
-            if !scene.roles.contains(&line.character) {
-                scene.roles.push(line.character.clone());
-            }
-            scene.lines.push(line.clone());
-            let removed = self.trash.remove(index);
-            match self.set_scene(scene, true) {
-                Ok(()) => self.select(line.id, false),
-                Err(error) => {
-                    if !self.scene.lines.iter().any(|current| current.id == line.id) {
-                        self.trash.insert(index, removed);
-                    }
-                    self.failure(error);
-                }
-            }
         }
+        let can_restore = self.scene.editor_mode == "edit" && self.can_moderate() && !self.scene.protect_timings;
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(can_restore, |ui| {
+                if ui
+                    .add_enabled(!selected.is_empty(), CssButton::new(Kind::Play, lang.tf("trash.restore", &[("n", &selected.len())])))
+                    .clicked()
+                {
+                    action = Some((false, selected.iter().copied().collect::<Vec<_>>()));
+                }
+                if ui
+                    .add_enabled(!deleted.is_empty(), CssButton::new(Kind::Outline, lang.tf("trash.restoreAll", &[("n", &deleted.len())])))
+                    .clicked()
+                {
+                    action = Some((false, deleted.iter().map(|line| line.id).collect()));
+                }
+            });
+            if !self.guest()
+                && ui
+                    .add_enabled(!selected.is_empty(), CssButton::new(Kind::Delete, lang.tf("trash.purge", &[("n", &selected.len())])))
+                    .clicked()
+            {
+                action = Some((true, selected.iter().copied().collect()));
+            }
+        });
+        if !can_restore {
+            ui.label(RichText::new(lang.tr(if self.scene.editor_mode != "edit" { "help.mode" } else { "help.moderator" })).size(11.0).color(palette.muted));
+        }
+        match action {
+            Some((false, ids)) => {
+                self.scene_op(editor::SceneOp::RestoreLines(ids));
+                selected.clear();
+            }
+            Some((true, ids)) => {
+                let takes = deleted.iter().filter(|line| ids.contains(&line.id) && line.take.asset.is_some()).count();
+                let mut prompt = prompt::Prompt::confirm(
+                    lang.tf("trash.purgeConfirm", &[("n", &ids.len()), ("takes", &takes)]),
+                    prompt::PromptAction::PurgeTrash(ids),
+                );
+                prompt.danger = true;
+                self.ask(prompt);
+                selected.clear();
+            }
+            None => {}
+        }
+        ui.data_mut(|data| data.insert_temp(selected_id, selected));
     }
 
     fn scene_library(&mut self, ui: &mut Ui) {
@@ -2504,10 +2578,11 @@ impl Studio {
 
     /// Opens a room for the current scene on `self.port`.
     pub(super) fn start_host(&mut self) -> bool {
-        match Host::start(
+        match Host::start_with(
             self.port,
             self.prefs.name.clone(),
             self.scene.clone(),
+            self.trash.clone(),
             self.store.clone(),
         ) {
             Ok(host) => {
@@ -2716,8 +2791,8 @@ impl Studio {
     fn open_effects(&mut self, target: FxTarget) {
         let (effects, preset) = match &target {
             FxTarget::Role(role) => {
-                if self.guest() {
-                    self.status("Only the host can edit role effects in this build");
+                if !(self.can_moderate() || self.scene.editor_mode == "edit") {
+                    self.overlays.toast(self.prefs.locale.tr("studio.mixLocked"));
                     return;
                 }
                 let (pitch, mut effects) = self.scene.role_fx(role);
@@ -2975,23 +3050,18 @@ impl Studio {
 
     fn apply_effects(&mut self, draft: &EffectDraft, linked: bool) {
         match &draft.target {
-            FxTarget::Role(role) => self.edit_scene(|scene| {
-                scene.role_effects.insert(
-                    role.clone(),
-                    Chain {
-                        effects: if linked {
-                            Vec::new()
-                        } else {
-                            draft.effects.clone()
-                        },
+            FxTarget::Role(role) => {
+                self.scene_op(editor::SceneOp::RoleEffects {
+                    role: role.clone(),
+                    chain: Chain {
+                        effects: if linked { Vec::new() } else { draft.effects.clone() },
                         voice_preset_id: draft.preset.clone(),
                         use_preset_pitch: linked,
                         preset_modified: Some(!linked),
                         pitch: 0.0,
                     },
-                );
-                Ok(())
-            }),
+                });
+            }
             FxTarget::Line(id) => {
                 let Some(expected) = self.scene.lines.iter().find(|line| line.id == *id).cloned()
                 else {

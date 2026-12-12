@@ -15,6 +15,10 @@ pub(super) enum PromptAction {
     RemoveBacking,
     DeleteTake(u64),
     Reassign(u64, String),
+    /// Delete a non-empty track: move its lines (`choices`) or trash them.
+    DeleteTrack(String),
+    TrashTrack(String),
+    PurgeTrash(Vec<u64>),
 }
 
 pub(super) struct Prompt {
@@ -25,6 +29,8 @@ pub(super) struct Prompt {
     pub danger: bool,
     pub confirm_key: &'static str,
     pub action: PromptAction,
+    /// Destination choices for track deletion; the last entry creates a new track.
+    pub choices: Option<(Vec<String>, usize)>,
 }
 
 impl Prompt {
@@ -36,6 +42,7 @@ impl Prompt {
             danger: false,
             confirm_key: "dialog.confirm",
             action,
+            choices: None,
         }
     }
 }
@@ -53,6 +60,7 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let width = 420.0_f32.min(ctx.content_rect().width() * 0.9);
         let mut result = None;
+        let mut trash_track: Option<String> = None;
         let modal = egui::Modal::new(egui::Id::unique("text-prompt"))
             .backdrop_color(Color32::from_black_alpha(153))
             .frame(
@@ -74,7 +82,15 @@ impl Studio {
                     .wrap(),
                 );
                 let mut submit = false;
-                if let Some(text) = &mut prompt.text {
+                let mut new_track = true;
+                if let Some((choices, chosen)) = &mut prompt.choices {
+                    ui.label(RichText::new(lang.tr("track.destination")).size(12.0).color(palette.secondary));
+                    if let Some(index) = widgets::select(ui, "track-destination", lang.tr("track.destination"), *chosen, choices, Some(ui.available_width())) {
+                        *chosen = index;
+                    }
+                    new_track = *chosen + 1 == choices.len();
+                }
+                if let Some(text) = prompt.text.as_mut().filter(|_| new_track) {
                     let response = ui.add_sized(
                         [ui.available_width(), 34.0],
                         egui::TextEdit::singleline(text)
@@ -99,12 +115,31 @@ impl Studio {
                     } else {
                         prompt.confirm_key
                     };
-                    let valid = prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
+                    let valid = !new_track || prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
                     if ui.add_enabled(valid, CssButton::new(kind, lang.tr(key))).clicked() || submit && valid {
                         result = Some(true);
                     }
+                    if let PromptAction::DeleteTrack(role) = &prompt.action
+                        && ui
+                            .add_enabled(!self.scene.protect_timings, CssButton::new(Kind::Delete, lang.tr("track.trash")))
+                            .clicked()
+                    {
+                        trash_track = Some(role.clone());
+                    }
                 });
             });
+        if let Some(role) = trash_track {
+            self.prompt = None;
+            let lines: Vec<&Line> = self.scene.lines.iter().filter(|line| line.character == role).collect();
+            let takes = lines.iter().filter(|line| line.take.asset.is_some()).count();
+            let mut confirm = Prompt::confirm(
+                lang.tf("track.trashConfirm", &[("n", &lines.len()), ("m", &takes)]),
+                PromptAction::TrashTrack(role),
+            );
+            confirm.danger = true;
+            self.ask(confirm);
+            return;
+        }
         if modal.should_close() && result.is_none() {
             result = Some(false);
         }
@@ -117,39 +152,36 @@ impl Studio {
         }
         let text = prompt.text.clone().unwrap_or_default();
         let name = text.trim().chars().take(40).collect::<String>();
+        let destination = prompt
+            .choices
+            .as_ref()
+            .filter(|(choices, chosen)| chosen + 1 < choices.len())
+            .map(|(choices, chosen)| choices[*chosen].clone())
+            .unwrap_or_else(|| name.clone());
         match prompt.action {
+            PromptAction::DeleteTrack(role) => {
+                self.scene_op(editor::SceneOp::DeleteTrack { role, transfer: Some(destination) });
+            }
+            PromptAction::TrashTrack(role) => {
+                self.scene_op(editor::SceneOp::DeleteTrack { role, transfer: None });
+            }
+            PromptAction::PurgeTrash(ids) => {
+                self.scene_op(editor::SceneOp::PurgeLines(ids));
+            }
             PromptAction::RenameRole(role) => {
-                let mut scene = self.scene.clone();
-                match editor::rename_role(&mut scene, &role, &name).and_then(|()| self.set_scene(scene, true)) {
-                    Ok(()) => {
-                        for line in self.trash.iter_mut().filter(|line| line.character == role) {
-                            line.character = name.clone();
-                        }
-                        let _ = self.persist();
-                        if self.selected_role.as_deref() == Some(role.as_str()) {
-                            self.selected_role = Some(name);
-                        }
-                        self.refresh_draft();
+                if !name.is_empty() {
+                    self.scene_op(editor::SceneOp::RenameTrack { from: role.clone(), to: name.clone() });
+                    if self.selected_role.as_deref() == Some(role.as_str()) {
+                        self.selected_role = Some(name);
                     }
-                    Err(error) => self.failure(error),
                 }
             }
-            PromptAction::DeleteRole(role) => self.edit_scene(|scene| {
-                scene.roles.retain(|name| *name != role);
-                scene.role_claims.remove(&role);
-                scene.role_effects.remove(&role);
-                Ok(())
-            }),
+            PromptAction::DeleteRole(role) => {
+                self.scene_op(editor::SceneOp::DeleteTrack { role, transfer: None });
+            }
             PromptAction::AddRole => {
                 if !name.is_empty() {
-                    self.edit_scene(|scene| {
-                        let mut order = timeline::characters(scene);
-                        if !order.contains(&name) {
-                            order.push(name.clone());
-                        }
-                        scene.roles = order;
-                        Ok(())
-                    });
+                    self.scene_op(editor::SceneOp::AddTrack(name));
                 }
             }
             PromptAction::RemoveBacking => self.edit_scene(|scene| {
@@ -168,15 +200,9 @@ impl Studio {
                 }
             }
             PromptAction::Reassign(id, character) => {
-                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
-                    let mut next = line.clone();
-                    next.character = character;
-                    next.claimed_by = None;
-                    self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
-                    self.draft = Some(next.clone());
-                    self.draft_base = Some(next);
-                    self.tl.follow = true;
-                }
+                self.scene_op(editor::SceneOp::SetCharacter { ids: vec![id], character });
+                self.refresh_draft();
+                self.tl.follow = true;
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ResetRoles => self.edit_room(Edit::ResetClaims),

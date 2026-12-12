@@ -1,6 +1,6 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
-    editor::{self, Patch},
+    editor::{self, Patch, SceneOp},
     model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
     relay,
 };
@@ -35,6 +35,9 @@ pub struct Snapshot {
     pub chat: Vec<Message>,
     #[serde(default)]
     pub signals: Signals,
+    /// Deleted lines of the room, restorable by moderators.
+    #[serde(default)]
+    pub trash: Vec<Line>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +94,7 @@ pub enum Edit {
     WatchStart { position: f64, rate: f64 },
     WatchSync { playing: bool, position: f64, rate: f64 },
     WatchStop,
+    Scene(SceneOp),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -299,6 +303,7 @@ struct State {
     caption_history: BTreeMap<String, Vec<Vec<Patch>>>,
     moderators: BTreeSet<String>,
     signals: Signals,
+    trash: Vec<Line>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -368,12 +373,44 @@ impl State {
             moderators: self.moderators.clone(),
             chat: self.chat.iter().cloned().collect(),
             signals: self.signals.clone(),
+            trash: self.trash.clone(),
         }
     }
 
     fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
         let moderator = host || self.moderators.contains(author);
         match edit {
+            Edit::Scene(op) => {
+                let editing = self.scene.editor_mode == "edit";
+                let allowed = match &op {
+                    SceneOp::CreateLine(_)
+                    | SceneOp::DeleteLines(_)
+                    | SceneOp::MoveTrack { .. }
+                    | SceneOp::DeleteTrack { .. }
+                    | SceneOp::RenameTrack { .. } => editing,
+                    SceneOp::AddTrack(_) => editing || host,
+                    SceneOp::RestoreLines(_) => editing && moderator,
+                    SceneOp::PurgeLines(_) => host,
+                    SceneOp::SetCharacter { ids, .. } => {
+                        editing
+                            || moderator
+                            || ids.iter().all(|id| {
+                                self.scene.lines.iter().find(|line| line.id == *id).is_some_and(|line| {
+                                    line.claimed_by
+                                        .as_deref()
+                                        .or_else(|| self.scene.role_claims.get(&line.character).map(String::as_str))
+                                        == Some(author)
+                                })
+                            })
+                    }
+                    SceneOp::ProjectMix(_) | SceneOp::RoleEffects { .. } => editing || moderator,
+                };
+                ensure!(
+                    allowed,
+                    if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
+                );
+                editor::apply_op(&mut self.scene, &mut self.trash, op)?;
+            }
             Edit::RandomCast => {
                 ensure!(moderator, "Only a moderator can cast roles");
                 ensure!(self.scene.editor_mode == "dub", "Switch to Dub mode first");
@@ -609,26 +646,47 @@ impl State {
                         .as_ref()
                         .or_else(|| self.scene.role_claims.get(&previous.character));
                     let took = previous.take.recorded_by.as_deref() == Some(author);
-                    ensure!(
-                        owner.is_some_and(|owner| owner == author) || took,
-                        "This line belongs to another participant"
-                    );
+                    let owns = owner.is_some_and(|owner| owner == author);
+                    let moderates = self.moderators.contains(author);
+                    ensure!(owns || took || moderates, "This line belongs to another participant");
                     ensure!(
                         !self.scene.protect_timings
                             || (line.start == previous.start && line.end == previous.end),
                         "Timings are locked"
                     );
+                    // Takes may be kept, removed or swapped with one of the line's own
+                    // previous takes; recordings themselves arrive only through uploads.
+                    let known: BTreeSet<Option<&str>> = std::iter::once(&previous.take)
+                        .chain(previous.take_history.iter())
+                        .map(|take| take.id.as_deref())
+                        .collect();
+                    let take_ok = line.take.asset.is_none()
+                        || line.take.id == previous.take.id && line.take.asset == previous.take.asset
+                        || known.contains(&line.take.id.as_deref())
+                            && std::iter::once(&previous.take)
+                                .chain(previous.take_history.iter())
+                                .any(|take| take.id == line.take.id && take.asset == line.take.asset);
+                    let history_ok = line.take_history.iter().all(|take| {
+                        std::iter::once(&previous.take)
+                            .chain(previous.take_history.iter())
+                            .any(|old| old.id == take.id && old.asset == take.asset)
+                    });
                     ensure!(
                         line.character == previous.character
-                            && line.claimed_by == previous.claimed_by
                             && line.reference == previous.reference
-                            && line.take.asset == previous.take.asset
-                            && line.take.id == previous.take.id
-                            && line.take.recorded_by == previous.take.recorded_by
-                            && line.take_history == previous.take_history,
+                            && take_ok
+                            && history_ok
+                            && (line.claimed_by == previous.claimed_by || moderates && line.claimed_by.is_none()),
                         "This change requires the host"
                     );
-                    if owner.is_none_or(|owner| owner != author) {
+                    if !(owns || took) {
+                        // Moderators review lines: retake notes and releases only.
+                        let mut kept = previous.clone();
+                        kept.needs_retake = line.needs_retake;
+                        kept.retake_comment = line.retake_comment.clone();
+                        kept.claimed_by = line.claimed_by.clone();
+                        line = kept;
+                    } else if !owns {
                         line.start = previous.start;
                         line.end = previous.end;
                         line.caption = previous.caption.clone();
@@ -689,6 +747,11 @@ pub struct Host {
 
 impl Host {
     pub fn start(port: u16, author: String, scene: Scene, store: Store) -> Result<Self> {
+        Self::start_with(port, author, scene, Vec::new(), store)
+    }
+
+    /// Opens a room that also carries the scene's trash.
+    pub fn start_with(port: u16, author: String, scene: Scene, trash: Vec<Line>, store: Store) -> Result<Self> {
         ensure!(
             nickname(&author),
             "Enter a nickname from 1 to 16 characters"
@@ -710,6 +773,7 @@ impl Host {
             caption_history: BTreeMap::new(),
             moderators: BTreeSet::new(),
             signals: Signals::default(),
+            trash,
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1140,6 +1204,48 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guests_edit_structure_in_edit_mode_and_manage_own_takes() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Friend")] {
+            scene.lines.push(Line { id, character: role.into(), caption: "Line".into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        scene.lines[0].take = Take { asset: Some("recordings/a.wav".into()), id: Some("t1".into()), recorded_by: Some("Bob".into()), ..Take::default() };
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let create = Edit::Scene(SceneOp::CreateLine(Line { id: 1, character: "Narrator".into(), start: 5.0, end: 6.0, ..Line::default() }));
+        assert!(guest.edit(create.clone()).is_err(), "Dub mode refuses guest structure edits");
+        host.apply(Edit::SetEditMode(true))?;
+        guest.edit(create)?;
+        let snapshot = host.snapshot();
+        assert_eq!(snapshot.scene.lines.len(), 3);
+        assert!(snapshot.scene.lines.iter().any(|line| line.id == 3 && line.character == "Narrator"));
+        guest.edit(Edit::Scene(SceneOp::DeleteLines(vec![2])))?;
+        assert_eq!(guest.poll(0)?.context("snapshot")?.trash.len(), 1);
+        assert!(guest.edit(Edit::Scene(SceneOp::RestoreLines(vec![2]))).is_err(), "Only moderators restore");
+        host.apply(Edit::Scene(SceneOp::RestoreLines(vec![2])))?;
+        assert!(host.snapshot().scene.lines.iter().any(|line| line.id == 2));
+        guest.edit(Edit::Scene(SceneOp::RenameTrack { from: "Narrator".into(), to: "Hero".into() }))?;
+        assert!(host.snapshot().scene.lines.iter().all(|line| line.character != "Narrator"));
+        assert!(guest.edit(Edit::Scene(SceneOp::PurgeLines(vec![2]))).is_err(), "Only the host purges");
+
+        // The recording author may remove their take; another line stays protected.
+        host.apply(Edit::SetEditMode(false))?;
+        let line = host.snapshot().scene.lines.into_iter().find(|line| line.id == 1).context("line")?;
+        let mut cleared = line.clone();
+        cleared.take = Take::default();
+        guest.edit(Edit::UpdateLine { expected: line, line: cleared })?;
+        assert!(host.snapshot().scene.lines.iter().find(|line| line.id == 1).is_some_and(|line| line.take.asset.is_none()));
+        let other = host.snapshot().scene.lines.into_iter().find(|line| line.id == 2).context("line")?;
+        let mut changed = other.clone();
+        changed.caption = "Hijack".into();
+        assert!(guest.edit(Edit::UpdateLine { expected: other, line: changed }).is_err());
+        Ok(())
+    }
 
     #[test]
     fn host_controls_cast_pause_and_watch_for_the_room() -> Result<()> {
