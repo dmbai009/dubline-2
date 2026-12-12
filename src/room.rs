@@ -2413,6 +2413,8 @@ mod tests {
         // Take uploads that are not room recordings, too large, or not what they claim.
         let take = wav(&local)?;
         let asset = local.describe(&take)?;
+        let stranger = Request::Record { token: "0".repeat(32), line: 1, previous: None, take: Box::new(Take::default()), asset: asset.clone() };
+        assert!(refused(&host, &stranger)?.contains("expired"), "Takes come only from participants");
         let record = |asset: Asset| Request::Record { token: guest.token.clone(), line: 1, previous: None, take: Box::new(Take::default()), asset };
         for bad in [
             Asset { path: "media/take.wav".into(), ..asset.clone() },
@@ -2527,16 +2529,22 @@ mod tests {
         }
         let liar = Guest::join(&invite, &host.code, "Liar")?;
         liar.poll_peer(0, None, None, None, Some(PeerInfo { port, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
+        // Another one offers the file from a port where nothing answers.
+        let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+        ghost.poll_peer(0, None, None, None, Some(PeerInfo { port: closed, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
         for (index, guest) in ["Bob", "Cid"].into_iter().enumerate() {
             let guest = Guest::join(&invite, &host.code, guest)?;
             let store = Store::new(workspace.path().join(format!("guest{index}")))?;
             let snapshot = guest.poll(0)?.context("snapshot")?;
-            assert_eq!(guest.locate(&name)?.1.len(), 1, "The liar is offered");
+            assert_eq!(guest.locate(&name)?.1.len(), 2, "Both are offered");
+            let started = Instant::now();
             guest.sync(&store, &snapshot.scene)?;
+            assert!(started.elapsed() < Duration::from_secs(5), "Unreachable peers do not hold the download up");
             assert_eq!(guest.peer_downloads(), 0, "Nothing from the liar is kept");
             assert_eq!(std::fs::read(store.path(&name)?)?, vec![7u8; 150_000]);
         }
-        assert_eq!(served.load(Ordering::Relaxed), 2, "Both guests tried the peer first");
+        assert_eq!(served.load(Ordering::Relaxed), 2, "Both guests tried the liar before the host");
         Ok(())
     }
 }

@@ -573,3 +573,16 @@ fn guests_report_only_plausible_ping_and_progress() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_room_opens_on_another_port_when_its_usual_one_is_taken() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let busy = TcpListener::bind("0.0.0.0:0")?;
+    let port = busy.local_addr()?.port();
+    let host = Host::start(port, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    assert_ne!(host.port, port);
+    // The invitation carries the port the room really listens on.
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    assert!(guest.poll(0)?.is_some());
+    Ok(())
+}
