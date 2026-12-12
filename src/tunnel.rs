@@ -589,4 +589,157 @@ mod tests {
         closed.store(true, Ordering::Release);
         result
     }
+
+    /// A room stand-in that echoes what it receives and reports when a connection ends.
+    fn echo_room() -> Result<(u16, std::sync::mpsc::Receiver<Vec<u8>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (ended, endings) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let ended = ended.clone();
+                std::thread::spawn(move || {
+                    let (mut received, mut buffer) = (Vec::new(), [0u8; 8192]);
+                    while let Ok(count) = socket.read(&mut buffer) {
+                        if count == 0 || socket.write_all(&buffer[..count]).is_err() {
+                            break;
+                        }
+                        received.extend_from_slice(&buffer[..count]);
+                    }
+                    let _ = ended.send(received);
+                });
+            }
+        });
+        Ok((port, endings))
+    }
+
+    fn bridge(room: u16) -> Result<(u16, Arc<AtomicBool>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        std::thread::spawn(move || serve_bridge(listener, room, stop));
+        Ok((port, closed))
+    }
+
+    /// Opens a WebSocket to the bridge and returns the socket after the upgrade.
+    fn upgrade(port: u16, path: &str) -> Result<(TcpStream, String)> {
+        let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(socket, "GET {path} HTTP/1.1\r\nHost: bridge\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte)? == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        Ok((socket, String::from_utf8_lossy(&head).into_owned()))
+    }
+
+    /// A client frame, masked as browsers and WinHTTP send them.
+    fn send(socket: &mut TcpStream, opcode: u8, fin: bool, payload: &[u8]) -> Result<()> {
+        let mask = [0x37, 0xFA, 0x21, 0x3D];
+        let mut frame = vec![if fin { 0x80 } else { 0 } | opcode];
+        match payload.len() {
+            length @ 0..=125 => frame.push(0x80 | length as u8),
+            length @ 126..=65535 => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            length => {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(length as u64).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
+        socket.write_all(&frame)?;
+        Ok(())
+    }
+
+    /// Reads data frames until `length` bytes arrived; pongs and other control frames are kept apart.
+    fn receive(socket: &mut TcpStream, length: usize) -> Result<(Vec<u8>, Vec<(u8, Vec<u8>)>)> {
+        let (mut data, mut control) = (Vec::new(), Vec::new());
+        while data.len() < length {
+            let (opcode, payload) = read_frame(socket)?;
+            match opcode {
+                2 => data.extend(payload),
+                _ => control.push((opcode, payload)),
+            }
+        }
+        Ok((data, control))
+    }
+
+    #[test]
+    fn the_bridge_carries_fragments_and_long_frames_and_answers_pings() -> Result<()> {
+        let (room, _) = echo_room()?;
+        let (port, closed) = bridge(room)?;
+        let result = (|| -> Result<()> {
+            let (mut socket, head) = upgrade(port, PATH)?;
+            assert!(head.starts_with("HTTP/1.1 101") && head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
+            // A message in fragments reaches the room as one stream of bytes.
+            send(&mut socket, 2, false, b"Hel")?;
+            send(&mut socket, 0, false, b"lo, ")?;
+            send(&mut socket, 0, true, b"room")?;
+            assert_eq!(receive(&mut socket, 10)?.0, b"Hello, room");
+            // Both extended length forms, with every byte intact.
+            for length in [126, 300, 65_535, 65_536, 200_000] {
+                let payload: Vec<u8> = (0..length).map(|index| (index * 7 % 251) as u8).collect();
+                send(&mut socket, 2, true, &payload)?;
+                assert_eq!(receive(&mut socket, length)?.0, payload, "{length} bytes");
+            }
+            // A ping is answered with its own payload and never reaches the room.
+            send(&mut socket, 9, true, b"beat")?;
+            send(&mut socket, 2, true, b"after")?;
+            let (data, control) = receive(&mut socket, 5)?;
+            assert_eq!((data.as_slice(), control.as_slice()), (b"after".as_slice(), [(10, b"beat".to_vec())].as_slice()));
+            Ok(())
+        })();
+        closed.store(true, Ordering::Release);
+        result
+    }
+
+    #[test]
+    fn the_bridge_closes_cleanly_and_refuses_what_is_not_a_room_socket() -> Result<()> {
+        let (room, endings) = echo_room()?;
+        let (port, closed) = bridge(room)?;
+        let result = (|| -> Result<()> {
+            // A close frame ends the room connection, and the guest hears a normal close.
+            let (mut socket, _) = upgrade(port, PATH)?;
+            send(&mut socket, 2, true, b"bye")?;
+            receive(&mut socket, 3)?;
+            send(&mut socket, 8, true, &1000u16.to_be_bytes())?;
+            assert_eq!(endings.recv_timeout(Duration::from_secs(5))?, b"bye");
+            assert_eq!(read_frame(&mut socket)?, (8, 1000u16.to_be_bytes().to_vec()));
+            // A frame over the limit is not buffered: the connection ends before its body.
+            let (mut socket, _) = upgrade(port, PATH)?;
+            let mut header = vec![0x82, 0xFF];
+            header.extend_from_slice(&(64u64 << 20).to_be_bytes());
+            socket.write_all(&header)?;
+            assert_eq!(endings.recv_timeout(Duration::from_secs(5))?, b"");
+            // Other paths and plain requests get a 404 and never reach the room.
+            for request in [
+                "GET /other HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: a2V5\r\n\r\n",
+                "GET /dubline HTTP/1.1\r\nHost: bridge\r\n\r\n",
+            ] {
+                let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+                socket.write_all(request.as_bytes())?;
+                let mut answer = String::new();
+                socket.read_to_string(&mut answer)?;
+                assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+            }
+            // Endless headers are cut off.
+            let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+            let _ = socket.write_all(&vec![b'a'; 20 * 1024]);
+            let mut answer = Vec::new();
+            let _ = socket.read_to_end(&mut answer);
+            assert!(answer.is_empty());
+            assert!(endings.try_recv().is_err(), "No other connection reached the room");
+            Ok(())
+        })();
+        closed.store(true, Ordering::Release);
+        result
+    }
 }
