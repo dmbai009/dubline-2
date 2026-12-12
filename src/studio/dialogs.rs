@@ -316,7 +316,7 @@ impl Studio {
                             task.cancel.store(true, Ordering::Relaxed);
                         }
                         ui.add(
-                            egui::ProgressBar::new(task.progress).text(lang.tr_or(&task.description)),
+                            egui::ProgressBar::new(task.progress).text(task.description.text(lang)),
                         );
                     });
                 }
@@ -775,7 +775,7 @@ impl Studio {
 
     pub(super) fn connection_details(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        let Some(host) = &self.host else {
+        let Some(host) = self.session.host() else {
             muted(
                 ui,
                 lang.tr("dialog.startRoomToShare"),
@@ -838,7 +838,7 @@ impl Studio {
                 self.share_buttons(ui, invitation);
             }
         }
-        let code = self.host.as_ref().expect("room is hosting").code.clone();
+        let code = self.session.host().expect("room is hosting").code.clone();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(lang.tr("desktop.pin")).strong());
@@ -866,7 +866,7 @@ impl Studio {
             if ui
                 .add_enabled(ready, super::widgets::CssButton::new(super::widgets::Kind::Play, lang.tr("desktop.copyAll")))
                 .clicked()
-                && let (Some(invitation), Some(host)) = (&invitation, &self.host)
+                && let (Some(invitation), Some(host)) = (&invitation, self.session.host())
             {
                 ui.ctx().copy_text(lang.tf("desktop.shareText", &[("url", invitation), ("pin", &host.code)]));
                 self.overlays.toast(lang.tr("desktop.copiedAll"));

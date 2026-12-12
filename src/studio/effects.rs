@@ -116,6 +116,152 @@ impl FxDraft {
     }
 }
 
+impl FxDraft {
+    /// Links the draft to a library preset (`DublineVoiceEditor.usePreset`). Fails with the
+    /// key of the reason when a target would exceed the effect limits.
+    fn use_preset(&mut self, scene: &Scene, id: &str) -> Result<(), &'static str> {
+        let Some(preset) = scene.voice_presets.get(id).cloned().filter(|preset| preset.role.is_none()) else {
+            return Ok(());
+        };
+        if !self.takes() {
+            return Ok(());
+        }
+        for line in scene.lines.iter().filter(|line| self.targets().contains(&line.id)) {
+            let mut take = line.take.clone();
+            if !self.bulk() || self.edit_inheritance {
+                take.inherit_role_effects = self.settings.inherit;
+            }
+            if !self.bulk() || self.edit_exceptions {
+                take.excluded_role_effect_ids = self.settings.excluded.clone();
+            }
+            voice::link(&mut take, id, true);
+            let (pitch, effects) = voice::resolve(scene, line, &take);
+            if !voice::safe(pitch, &effects) {
+                self.status = "fx.limit";
+                return Err("fx.limit");
+            }
+        }
+        self.settings.effects.clear();
+        self.settings.preset = Some(id.into());
+        self.settings.use_preset_pitch = true;
+        self.settings.modified = Some(false);
+        self.pitch = 0.0;
+        self.settings.pitch_mode = PitchMode::Override;
+        self.edit_pitch = true;
+        self.icon = preset.icon.unwrap_or_else(|| "voice".into());
+        self.edit_preset = true;
+        self.action = BulkAction::Replace;
+        self.library = Some(id.into());
+        self.status = "preset.draftApplied";
+        Ok(())
+    }
+
+    /// Makes the voice its own copy instead of a link to a preset.
+    fn detach(&mut self, scene: &Scene) {
+        if self.bulk() {
+            self.action = BulkAction::Detach;
+        } else if self.takes() {
+            let mut take = Take::default();
+            self.entry().write_take(&mut take);
+            voice::detach(scene, &mut take);
+            self.settings = Voice::of_take(&take);
+            self.pitch = take.pitch;
+        } else {
+            let (pitch, effects) = voice::role_voice(scene, &self.character);
+            self.settings.effects = effects;
+            self.pitch = pitch;
+            self.settings.preset = None;
+            self.settings.use_preset_pitch = false;
+            self.settings.modified = Some(true);
+        }
+        self.edit_preset = true;
+    }
+
+    /// The test line and scene the preview renders for a sample.
+    fn preview_scene(&self, scene: &Scene, sample: &Line) -> (Line, Scene) {
+        let mut scene = scene.clone();
+        let mut test = sample.clone();
+        match &self.scope {
+            FxScope::Preset(id) => {
+                if let Some(preset) = scene.voice_presets.get_mut(id) {
+                    preset.effects = self.settings.effects.clone();
+                    preset.pitch = self.preset_has_pitch.then_some(self.pitch);
+                }
+                if !voice::usage(&scene, id).lines.contains(&test.id) {
+                    voice::link(&mut test.take, id, true);
+                }
+            }
+            FxScope::Role(role) => {
+                let entry = self.entry();
+                scene.role_effects.insert(
+                    role.clone(),
+                    Chain {
+                        pitch: self.pitch,
+                        effects: entry.effects,
+                        voice_preset_id: entry.preset,
+                        use_preset_pitch: entry.use_preset_pitch,
+                        preset_modified: entry.modified,
+                    },
+                );
+            }
+            FxScope::Takes(_) => {
+                test.take = self.planned_take(&scene, sample, false);
+            }
+        }
+        if !self.wet {
+            test.take.effects = Some(Vec::new());
+            test.take.voice_preset_id = None;
+            test.take.preset_modified = Some(true);
+            test.take.inherit_role_effects = false;
+            test.take.pitch = 0.0;
+            test.take.pitch_mode = PitchMode::Override;
+        }
+        (test, scene)
+    }
+
+    /// The take a line receives when the draft is saved (`voiceChains.plan`).
+    fn planned_take(&self, scene: &Scene, line: &Line, fresh_ids: bool) -> Take {
+        let mut take = line.take.clone();
+        let previous = Voice::of_take(&take);
+        let mut settings = previous.clone();
+        let mut incoming = self.settings.clone();
+        if fresh_ids && self.bulk() {
+            for item in &mut incoming.effects {
+                item.id = voice::new_id();
+            }
+        }
+        match self.action {
+            BulkAction::Replace => {
+                settings = incoming;
+                if self.bulk() {
+                    if !self.edit_pitch {
+                        settings.pitch_mode = previous.pitch_mode;
+                    }
+                    if !self.edit_inheritance {
+                        settings.inherit = previous.inherit;
+                    }
+                    if !self.edit_exceptions {
+                        settings.excluded = previous.excluded.clone();
+                    }
+                    if !self.edit_preset {
+                        settings.preset = previous.preset.clone();
+                        settings.use_preset_pitch = previous.use_preset_pitch;
+                        settings.modified = previous.modified;
+                    }
+                }
+                settings.pitch = if !self.bulk() || self.edit_pitch { self.pitch } else { previous.pitch };
+            }
+            BulkAction::Inherit => settings.inherit = self.settings.inherit,
+            BulkAction::Detach => {
+                voice::detach(scene, &mut take);
+                return take;
+            }
+        }
+        settings.write_take(&mut take);
+        take
+    }
+}
+
 fn signed(value: f32) -> String {
     if value > 0.0 { format!("+{value}") } else { format!("{value}") }
 }
@@ -458,7 +604,7 @@ impl Studio {
                 (role.clone(), entry.clone(), entry.pitch, false, icon, samples)
             }
             FxScope::Takes(ids) => {
-                let first = scene.lines.iter().find(|line| line.id == ids[0]).expect("target line");
+                let Some(first) = ids.first().and_then(|id| scene.lines.iter().find(|line| line.id == *id)) else { return };
                 let mut own = voice::editable(scene, &Voice::of_take(&first.take));
                 let (_, inherited) = voice::role_voice(scene, &first.character);
                 own.excluded.retain(|id| inherited.iter().any(|item| &item.id == id));
@@ -638,148 +784,16 @@ impl Studio {
 
     /// Links the draft to a library preset (`DublineVoiceEditor.usePreset`).
     fn fx_use_preset(&mut self, id: &str) {
-        let lang = self.prefs.locale;
-        let Some(preset) = self.scene.voice_presets.get(id).cloned().filter(|preset| preset.role.is_none()) else {
-            return;
-        };
         let Some(draft) = self.effect_draft.as_mut() else { return };
-        if !draft.takes() {
-            return;
+        if let Err(key) = draft.use_preset(&self.scene, id) {
+            self.overlays.toast(self.prefs.locale.tr(key));
         }
-        for line in self.scene.lines.iter().filter(|line| draft.targets().contains(&line.id)) {
-            let mut take = line.take.clone();
-            if !draft.bulk() || draft.edit_inheritance {
-                take.inherit_role_effects = draft.settings.inherit;
-            }
-            if !draft.bulk() || draft.edit_exceptions {
-                take.excluded_role_effect_ids = draft.settings.excluded.clone();
-            }
-            voice::link(&mut take, id, true);
-            let (pitch, effects) = voice::resolve(&self.scene, line, &take);
-            if !voice::safe(pitch, &effects) {
-                draft.status = "fx.limit";
-                self.overlays.toast(lang.tr("fx.limit"));
-                return;
-            }
-        }
-        draft.settings.effects.clear();
-        draft.settings.preset = Some(id.into());
-        draft.settings.use_preset_pitch = true;
-        draft.settings.modified = Some(false);
-        draft.pitch = 0.0;
-        draft.settings.pitch_mode = PitchMode::Override;
-        draft.edit_pitch = true;
-        draft.icon = preset.icon.unwrap_or_else(|| "voice".into());
-        draft.edit_preset = true;
-        draft.action = BulkAction::Replace;
-        draft.library = Some(id.into());
-        draft.status = "preset.draftApplied";
     }
 
     fn fx_detach(&mut self) {
-        let scene = &self.scene;
-        let Some(draft) = self.effect_draft.as_mut() else { return };
-        if draft.bulk() {
-            draft.action = BulkAction::Detach;
-        } else if draft.takes() {
-            let mut take = Take::default();
-            draft.entry().write_take(&mut take);
-            voice::detach(scene, &mut take);
-            draft.settings = Voice::of_take(&take);
-            draft.pitch = take.pitch;
-        } else {
-            let (pitch, effects) = voice::role_voice(scene, &draft.character);
-            draft.settings.effects = effects;
-            draft.pitch = pitch;
-            draft.settings.preset = None;
-            draft.settings.use_preset_pitch = false;
-            draft.settings.modified = Some(true);
+        if let Some(draft) = self.effect_draft.as_mut() {
+            draft.detach(&self.scene);
         }
-        draft.edit_preset = true;
-    }
-
-    /// The test line and scene the preview renders for a sample.
-    fn fx_preview_scene(&self, draft: &FxDraft, sample: &Line) -> (Line, Scene) {
-        let mut scene = self.scene.clone();
-        let mut test = sample.clone();
-        match &draft.scope {
-            FxScope::Preset(id) => {
-                if let Some(preset) = scene.voice_presets.get_mut(id) {
-                    preset.effects = draft.settings.effects.clone();
-                    preset.pitch = draft.preset_has_pitch.then_some(draft.pitch);
-                }
-                if !voice::usage(&scene, id).lines.contains(&test.id) {
-                    voice::link(&mut test.take, id, true);
-                }
-            }
-            FxScope::Role(role) => {
-                let entry = draft.entry();
-                scene.role_effects.insert(
-                    role.clone(),
-                    Chain {
-                        pitch: draft.pitch,
-                        effects: entry.effects,
-                        voice_preset_id: entry.preset,
-                        use_preset_pitch: entry.use_preset_pitch,
-                        preset_modified: entry.modified,
-                    },
-                );
-            }
-            FxScope::Takes(_) => {
-                test.take = self.fx_planned_take(draft, sample, false);
-            }
-        }
-        if !draft.wet {
-            test.take.effects = Some(Vec::new());
-            test.take.voice_preset_id = None;
-            test.take.preset_modified = Some(true);
-            test.take.inherit_role_effects = false;
-            test.take.pitch = 0.0;
-            test.take.pitch_mode = PitchMode::Override;
-        }
-        (test, scene)
-    }
-
-    /// The take a line receives when the draft is saved (`voiceChains.plan`).
-    fn fx_planned_take(&self, draft: &FxDraft, line: &Line, fresh_ids: bool) -> Take {
-        let mut take = line.take.clone();
-        let previous = Voice::of_take(&take);
-        let mut settings = previous.clone();
-        let mut incoming = draft.settings.clone();
-        if fresh_ids && draft.bulk() {
-            for item in &mut incoming.effects {
-                item.id = voice::new_id();
-            }
-        }
-        match draft.action {
-            BulkAction::Replace => {
-                settings = incoming;
-                if draft.bulk() {
-                    if !draft.edit_pitch {
-                        settings.pitch_mode = previous.pitch_mode;
-                    }
-                    if !draft.edit_inheritance {
-                        settings.inherit = previous.inherit;
-                    }
-                    if !draft.edit_exceptions {
-                        settings.excluded = previous.excluded.clone();
-                    }
-                    if !draft.edit_preset {
-                        settings.preset = previous.preset.clone();
-                        settings.use_preset_pitch = previous.use_preset_pitch;
-                        settings.modified = previous.modified;
-                    }
-                }
-                settings.pitch = if !draft.bulk() || draft.edit_pitch { draft.pitch } else { previous.pitch };
-            }
-            BulkAction::Inherit => settings.inherit = draft.settings.inherit,
-            BulkAction::Detach => {
-                voice::detach(&self.scene, &mut take);
-                return take;
-            }
-        }
-        settings.write_take(&mut take);
-        take
     }
 
     /// Saves the draft. Returns whether it was saved; `confirmed` skips the confirmation.
@@ -831,7 +845,7 @@ impl Studio {
                         return false;
                     }
                     let mut next = line.clone();
-                    next.take = self.fx_planned_take(draft, line, true);
+                    next.take = draft.planned_take(&self.scene, line, true);
                     if next != *line {
                         if let Some(row) = scene.lines.iter_mut().find(|row| row.id == line.id) {
                             *row = next.clone();
@@ -839,9 +853,13 @@ impl Studio {
                         changes.push((line.clone(), next));
                     }
                 }
-                if let Err(error) = scene.validate() {
-                    let text = error.to_string();
-                    self.fx_status(if text.contains("limit") || text.contains("effects") { "fx.limit" } else { "fx.invalid" });
+                // Too many effects or too much pitch is what usually refuses a voice.
+                let over = changes.iter().any(|(_, line)| {
+                    let (pitch, chain) = voice::resolve(&scene, line, &line.take);
+                    !voice::safe(pitch, &chain) || line.take.effects.as_ref().is_some_and(|effects| effects.len() > model::MAX_STORED_EFFECTS)
+                });
+                if over || scene.validate().is_err() {
+                    self.fx_status(if over { "fx.limit" } else { "fx.invalid" });
                     return false;
                 }
                 for (_, line) in &changes {
@@ -850,32 +868,34 @@ impl Studio {
                         self.draft_base = Some(line.clone());
                     }
                 }
-                if self.local() {
-                    // One undo step and one save for the whole selection.
-                    if let Err(error) = self.set_scene(scene, true) {
-                        self.failure(error);
-                        return false;
-                    }
-                } else if !changes.is_empty() {
-                    // One room edit for the whole selection, applied all or nothing.
+                if !changes.is_empty() {
+                    // One edit (and one undo step) for the whole selection, all or nothing.
                     let edit = match <[_; 1]>::try_from(changes) {
                         Ok([(expected, line)]) => Edit::UpdateLine { expected, line },
                         Err(changes) => Edit::UpdateLines(changes),
                     };
-                    self.edit_room(edit);
+                    if let Err(error) = self.apply_edit(edit) {
+                        self.failure(error);
+                        return false;
+                    }
                 }
                 true
             }
         }
     }
 
+    /// Applies a voice change; false when it was refused.
     fn fx_commit(&mut self, op: SceneOp) -> bool {
-        let was_error = self.error;
-        self.error = false;
-        self.scene_op(op);
-        let failed = self.local() && self.error;
-        self.error |= was_error;
-        !failed
+        match self.apply_edit(Edit::Scene(op)) {
+            Ok(()) => {
+                self.refresh_draft();
+                true
+            }
+            Err(error) => {
+                self.failure(error);
+                false
+            }
+        }
     }
 
     fn fx_status(&mut self, key: &'static str) {
@@ -925,7 +945,7 @@ impl Studio {
         let Some(sample) = draft.sample.and_then(|id| self.scene.lines.iter().find(|line| line.id == id)).cloned() else {
             return;
         };
-        let (test, scene) = self.fx_preview_scene(draft, &sample);
+        let (test, scene) = draft.preview_scene(&self.scene, &sample);
         let resolved = voice::resolve(&scene, &test, &test.take);
         let key = format!("{}|{:?}|{:?}|{:?}", test.id, test.take.asset, resolved, draft.wet);
         let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
@@ -1004,9 +1024,9 @@ impl Studio {
             && self.scene.voice_presets.get(&id).is_some_and(|preset| preset.revision > revision)
         {
             draft.pending_link = None;
-            self.effect_draft = Some(draft);
-            self.fx_use_preset(&id);
-            draft = self.effect_draft.take().expect("draft");
+            if let Err(key) = draft.use_preset(&self.scene, &id) {
+                self.overlays.toast(self.prefs.locale.tr(key));
+            }
         }
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
@@ -1170,9 +1190,7 @@ impl Studio {
             }
         }
         if detach {
-            self.effect_draft = Some(draft);
-            self.fx_detach();
-            draft = self.effect_draft.take().expect("draft");
+            draft.detach(&self.scene);
         }
         self.effect_draft = Some(draft);
         if play {
@@ -1434,7 +1452,7 @@ impl Studio {
             .cloned()
             .unwrap_or_else(|| Line { character: draft.character.clone(), ..Line::default() });
         let probe = FxDraft { wet: true, ..clone_for_flow(draft) };
-        let (test, preview_scene) = self.fx_preview_scene(&probe, &sample);
+        let (test, preview_scene) = probe.preview_scene(&self.scene, &sample);
         let own = Voice::of_take(&test.take);
         let role_entry = voice::role(&preview_scene, &test.character);
         let (role_pitch, inherited) = voice::role_voice(&preview_scene, &test.character);

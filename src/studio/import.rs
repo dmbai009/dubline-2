@@ -50,10 +50,9 @@ pub(super) fn import_video(
         |title| title.trim().to_owned(),
     );
     let mut scene = Scene::new(title);
-    let ext = archive::extension(path).unwrap_or_default();
     let lines = match form.lines {
         Some(lines) => lines,
-        None if matches!(ext.as_str(), "mkv" | "webm") => {
+        None if archive::is_matroska(path) => {
             // An MKV may carry its subtitles (`error.noEmbeddedSubtitles`).
             let embedded = match form.embedded {
                 Embedded::Default => crate::mkv::embedded_subtitles(path).unwrap_or(None),

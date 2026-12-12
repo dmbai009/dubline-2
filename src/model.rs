@@ -6,6 +6,8 @@ use uuid::Uuid;
 pub const MAX_LINES: usize = 2_000;
 pub const MAX_HISTORY: usize = 3;
 pub const MAX_DURATION: f64 = 86_400.0;
+/// Effects a take or role keeps, enabled or not.
+pub const MAX_STORED_EFFECTS: usize = 16;
 pub const NOISE_MODEL: &str = "0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37";
 
 fn yes() -> bool {
@@ -778,7 +780,7 @@ fn legacy_effect(name: &str) -> Option<EffectKind> {
 }
 
 fn validate_effects(effects: &[Effect]) -> Result<()> {
-    ensure!(effects.len() <= 16, "Too many stored effects");
+    ensure!(effects.len() <= MAX_STORED_EFFECTS, "Too many stored effects");
     let mut ids = BTreeSet::new();
     for effect in effects {
         ensure!(

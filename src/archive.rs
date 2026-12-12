@@ -13,7 +13,25 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 pub const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 10_000;
 pub const AUDIO_EXTENSIONS: &[&str] = &["m4a", "aac", "mp3", "wav", "ogg", "oga", "opus", "flac"];
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm"];
+/// Videos a scene can be made from.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm"];
+/// Videos as a project stores them: QuickTime and M4V files are kept as
+/// `.mp4`, which Media Foundation opens with the same MPEG-4 source and
+/// every Dubline version accepts.
+const STORED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm"];
+
+/// The extension a file of this extension is stored under.
+fn stored_extension(ext: &str) -> &str {
+    match ext {
+        "mov" | "m4v" => "mp4",
+        other => other,
+    }
+}
+
+/// Whether a video is a Matroska or WebM file (which may carry subtitles).
+pub fn is_matroska(path: &Path) -> bool {
+    matches!(extension(path).as_deref(), Some("mkv" | "webm"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,7 +84,7 @@ impl Store {
 
     pub fn add(&self, source: &Path, recording: bool) -> Result<String> {
         let ext = extension(source).context("File has no supported extension")?;
-        let (key, mut temp) = self.allocate(&ext, recording)?;
+        let (key, mut temp) = self.allocate(stored_extension(&ext), recording)?;
         let bytes = io::copy(&mut File::open(source)?, &mut temp)?;
         ensure!(bytes > 0, "Empty media");
         self.commit(&key, temp)?;
@@ -109,7 +127,7 @@ pub fn safe_asset(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         && extension(Path::new(file)).is_some_and(|ext| {
             AUDIO_EXTENSIONS.contains(&ext.as_str())
-                || (kind == "media" && VIDEO_EXTENSIONS.contains(&ext.as_str()))
+                || (kind == "media" && STORED_VIDEO_EXTENSIONS.contains(&ext.as_str()))
         })
 }
 
@@ -257,7 +275,7 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
             .video
             .as_deref()
             .and_then(|path| extension(Path::new(path)))
-            .is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str())),
+            .is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str())),
         "Missing or invalid scene video"
     );
     migrate(&mut manifest.project, manifest.format_version);
@@ -357,6 +375,24 @@ fn migrate(scene: &mut Scene, version: u8) {
 mod tests {
     use super::*;
     use crate::model::{Line, Take};
+
+    #[test]
+    fn stores_quicktime_and_m4v_videos_as_mp4() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let store = Store::new(sandbox.path().join("store"))?;
+        for name in ["clip.MOV", "clip.m4v", "clip.mkv"] {
+            let path = sandbox.path().join(name);
+            fs::write(&path, b"video fixture")?;
+            assert!(VIDEO_EXTENSIONS.contains(&extension(&path).unwrap().as_str()));
+            let key = store.add(&path, false)?;
+            let stored = if name.ends_with("mkv") { ".mkv" } else { ".mp4" };
+            assert!(key.starts_with("media/") && key.ends_with(stored), "{key}");
+            assert!(safe_asset(&key));
+        }
+        assert!(!safe_asset("media/clip.mov") && !safe_asset("media/clip.m4v"));
+        assert!(is_matroska(Path::new("a.WEBM")) && !is_matroska(Path::new("a.mov")));
+        Ok(())
+    }
 
     #[test]
     fn roundtrips_unicode_and_assets() -> Result<()> {

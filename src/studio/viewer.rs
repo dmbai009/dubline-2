@@ -51,7 +51,7 @@ impl Studio {
     }
 
     pub(super) fn can_transport(&self) -> bool {
-        self.info.is_some() && self.recording.is_none() && (!self.watching() || self.host.is_some())
+        self.info.is_some() && self.recording.is_none() && (!self.watching() || self.session.host().is_some())
     }
 
     fn transport(&mut self, ui: &mut Ui) {
@@ -60,7 +60,7 @@ impl Studio {
         let duration = self.duration();
         let can = self.can_transport();
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-        let mut position = self.position;
+        let mut position = self.transport.position;
         let seek = ui.add_enabled_ui(can, |ui| {
             range(ui, &mut position, 0.0..=duration.max(0.001), ui.available_width(), lang.tr("playback.seek"))
         });
@@ -70,11 +70,11 @@ impl Studio {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let active = self.playback.is_some() || self.playback_pending;
+            let active = self.transport.playing();
             let small = |text: &str| CssButton::new(Kind::Icon, text).min_size(Vec2::new(0.0, 26.0));
             ui.add_enabled_ui(can, |ui| {
                 if ui.add(small("−3").hint(lang.tr("studio.back"))).clicked() {
-                    self.seek(self.position - 3.0);
+                    self.seek(self.transport.position - 3.0);
                     self.watch_sync();
                 }
                 if ui
@@ -89,12 +89,12 @@ impl Studio {
                     self.watch_sync();
                 }
                 if ui.add(small("+3").hint(lang.tr("studio.forward"))).clicked() {
-                    self.seek(self.position + 3.0);
+                    self.seek(self.transport.position + 3.0);
                     self.watch_sync();
                 }
             });
             ui.label(
-                RichText::new(format!("{} / {}", short_clock(self.position), short_clock(duration)))
+                RichText::new(format!("{} / {}", short_clock(self.transport.position), short_clock(duration)))
                     .size(11.0)
                     .color(palette.text),
             );
@@ -109,7 +109,7 @@ impl Studio {
                     .size(11.0)
                     .color(palette.accent),
                 );
-                if self.host.is_none()
+                if self.session.host().is_none()
                     && ui
                         .add(CssButton::new(Kind::Outline, lang.tr("watch.leave")).padding(6.0, 3.0).size(11.0))
                         .clicked()
@@ -147,8 +147,8 @@ impl Studio {
                     self.expanded = !self.expanded;
                 }
                 let rates: Vec<String> = RATES.iter().map(|rate| format!("{rate}×")).collect();
-                let current = RATES.iter().position(|rate| *rate == self.rate).unwrap_or(0);
-                let locked = self.recording.is_some() || self.watching() && self.host.is_none();
+                let current = RATES.iter().position(|rate| *rate == self.transport.rate).unwrap_or(0);
+                let locked = self.recording.is_some() || self.watching() && self.session.host().is_none();
                 ui.add_enabled_ui(!locked, |ui| {
                     if let Some(index) = select(ui, "preview-rate", lang.tr("playback.speed"), current, &rates, Some(56.0)) {
                         self.set_rate(RATES[index]);
@@ -199,7 +199,7 @@ impl Studio {
     }
 
     pub(super) fn apply_listening_volume(&self) {
-        if let Some(playback) = &self.playback {
+        if let Some(playback) = &self.transport.playback {
             playback
                 .output
                 .set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
@@ -207,12 +207,12 @@ impl Studio {
     }
 
     fn set_rate(&mut self, rate: f64) {
-        if self.rate == rate {
+        if self.transport.rate == rate {
             return;
         }
-        let resume = self.playback.is_some();
+        let resume = self.transport.playback.is_some();
         self.stop();
-        self.rate = rate;
+        self.transport.rate = rate;
         if resume {
             self.play();
         }
@@ -220,15 +220,15 @@ impl Studio {
 
     /// Sends the host's playback state to everyone while watching together.
     pub(super) fn watch_sync(&mut self) {
-        if self.host.is_none() || !self.watching() {
+        if self.session.host().is_none() || !self.watching() {
             return;
         }
-        let playing = self.playback.is_some() || self.playback_pending;
-        if let Some(host) = &self.host {
+        let playing = self.transport.playing();
+        if let Some(host) = self.session.host() {
             let _ = host.apply(Edit::WatchSync {
                 playing,
-                position: self.position,
-                rate: self.rate,
+                position: self.transport.position,
+                rate: self.transport.rate,
             });
         }
     }
@@ -275,7 +275,7 @@ impl Studio {
         if !self.prefs.captions || self.scene.lines.is_empty() {
             return;
         }
-        let now = self.position;
+        let now = self.transport.position;
         let recording = self
             .recording
             .as_ref()
@@ -405,7 +405,7 @@ impl Studio {
             return;
         };
         let lang = self.prefs.locale;
-        let now = self.position;
+        let now = self.transport.position;
         let preroll = (line.start - recording.start).max(0.0);
         let until = (line.start - now).max(0.0);
         let mode = if until > 0.02 {

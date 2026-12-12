@@ -502,7 +502,7 @@ impl Studio {
         let lang = self.prefs.locale;
         self.stop();
         self.preview.load(None);
-        self.host = None;
+        self.session = super::super::Session::default();
         let roots = [self.store.root().to_path_buf(), self.data_dir.clone()];
         let mut failed = None;
         for root in roots {
@@ -525,7 +525,7 @@ impl Studio {
 
     fn project_room_settings(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        if self.host.is_some() {
+        if self.session.host().is_some() {
             section(ui, lang.tr("kick.button"), |ui| {
                 if ui
                     .add_enabled(self.banned > 0, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tf("pw.unban", &[("n", &self.banned)])))
@@ -616,10 +616,7 @@ impl Studio {
             });
         });
         if mix != self.scene.mix && !self.guest() {
-            self.edit_scene(|scene| {
-                scene.mix = mix;
-                Ok(())
-            });
+            self.edit_room(Edit::Scene(crate::editor::SceneOp::ProjectMix(mix)));
         }
         self.build_card(ui);
     }
@@ -752,7 +749,7 @@ impl Studio {
             || "none".to_owned(),
             |info| format!("{}x{} · {:.2} fps · {:.1} s · audio {}", info.width, info.height, info.fps, info.duration, info.has_audio),
         );
-        let role = if self.host.is_some() { "host" } else if self.guest.is_some() { "guest" } else { "single" };
+        let role = if self.session.host().is_some() { "host" } else if self.guest() { "guest" } else { "single" };
         let locks: usize = self.remote_presence.iter().map(|(_, presence)| presence.editing.len()).sum();
         let cursors = self.remote_presence.iter().filter(|(_, presence)| presence.cursor.is_some()).count();
         [
@@ -776,15 +773,15 @@ impl Studio {
                 "collaboration: {role} · ping {} · offline polls {} · pending edits {} · peers {} · cursors {} · locks {}",
                 self.ping.map_or("-".to_owned(), |ping| format!("{ping} ms")),
                 self.offline,
-                self.edit_queue.len(),
+                self.session.queued_edits(),
                 self.remote_presence.len(),
                 cursors,
                 locks,
             ),
             format!(
                 "peers: serving {} · files from peers {}",
-                self.peer_server.as_ref().map_or("-".to_owned(), |server| format!("port {} · {} files", server.port, server.info().have.len())),
-                self.guest.as_ref().map_or(0, |guest| guest.peer_downloads()),
+                self.session.joined().and_then(|session| session.peer_server.as_ref()).map_or("-".to_owned(), |server| format!("port {} · {} files", server.port, server.info().have.len())),
+                self.session.guest().map_or(0, |guest| guest.peer_downloads()),
             ),
             format!("cache: {}", self.cache_size.map_or("-".to_owned(), |(_, size)| super::files::file_size(size))),
         ]

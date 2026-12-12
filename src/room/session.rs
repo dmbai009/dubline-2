@@ -3,8 +3,8 @@
 //! answers the guest's edits and heartbeats on the same connection. Media and takes keep
 //! their own one-shot connections.
 use super::{
-    Control, Edit, Guest, MANIFEST_LIMIT, MAX_SESSIONS, MESSAGE_LIMIT, PeerInfo, PeerStatus, Presence, REMOVED, Refused,
-    Request, Response, Snapshot, State, Wire, WireReader, WireWriter,
+    Control, Edit, Guest, MANIFEST_LIMIT, MAX_SESSIONS, MESSAGE_LIMIT, Error, PeerInfo, PeerStatus, Presence,
+    Request, Response, Snapshot, State, Wire, WireReader, WireWriter, refusal,
     delta::{self, Delta},
     lock, verify,
 };
@@ -39,8 +39,6 @@ const QUEUE: usize = 64;
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_LAST: Duration = Duration::from_secs(5);
-/// Text of the host's answer when a guest's token is unknown; the guest joins again.
-const EXPIRED: &str = "Room session expired. Join again";
 
 /// What a guest sends on its session.
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,9 +67,17 @@ enum Down {
     Peers(BTreeMap<String, PeerStatus>),
     /// The heartbeat answer with the host clock (epoch milliseconds).
     Pong { t: u64, host_ms: u64 },
-    Reply { id: u64, error: Option<String> },
+    Reply {
+        id: u64,
+        error: Option<String>,
+        /// Why the edit was refused (protocol 5); `error` keeps its text for earlier guests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<Error>,
+    },
     /// The session ends: the guest was removed, its token expired or the room closed.
     Error(String),
+    /// The same with its reason, for guests of protocol 5.
+    Ended(Error),
 }
 
 fn encode(message: &Down) -> Arc<[u8]> {
@@ -250,16 +256,16 @@ impl Hub {
 
 /// What one guest should see besides the room.
 enum View {
-    Gone(String),
+    Gone(Error),
     Live { presence: Vec<(String, Presence)>, peers: BTreeMap<String, PeerStatus> },
 }
 
 fn view(state: &mut State, token: &str) -> View {
     if state.removed.contains(token) {
-        return View::Gone(REMOVED.into());
+        return View::Gone(Error::Removed);
     }
     let Some(author) = state.clients.get(token).map(|peer| peer.author.clone()) else {
-        return View::Gone(EXPIRED.into());
+        return View::Gone(Error::Expired);
     };
     View::Live { presence: state.presence_for(&author), peers: state.peers() }
 }
@@ -322,6 +328,8 @@ struct Outbox {
 /// One guest's live session on the host.
 struct Session {
     token: String,
+    /// The room protocol of the guest.
+    protocol: u16,
     control: Control,
     outbox: Mutex<Outbox>,
     ready: Condvar,
@@ -353,10 +361,11 @@ impl Session {
     }
 
     /// Tells the guest why the session ends, then ends it.
-    fn fail(&self, reason: String) {
+    fn fail(&self, reason: Error) {
+        let message = if self.protocol >= 5 { Down::Ended(reason) } else { Down::Error(reason.to_string()) };
         let mut outbox = lock(&self.outbox);
         if !outbox.closing {
-            outbox.urgent.push_back(encode(&Down::Error(reason)));
+            outbox.urgent.push_back(encode(&message));
             outbox.closing = true;
         }
         self.ready.notify_all();
@@ -435,9 +444,14 @@ impl Session {
 
 /// Serves a connection that asked for a live session ([`Request::Open`]) until it ends.
 pub(super) fn serve(mut wire: Wire, state: &Mutex<State>, hub: &Arc<Hub>, token: &str, epoch: u64, revision: u64, remote: IpAddr) {
+    // A host before live sessions refuses them with the text of its request decoder.
+    #[cfg(test)]
+    if hub.legacy.load(Ordering::Relaxed) {
+        let _ = wire.send(&Response::Error("unknown variant `Open`, expected one of `Join`, `Poll`".into()));
+        return;
+    }
+    let protocol = lock(state).clients.get(token).map_or(0, |peer| peer.protocol);
     let admitted = (|| -> Result<()> {
-        #[cfg(test)]
-        anyhow::ensure!(!hub.legacy.load(Ordering::Relaxed), "unknown variant `Open`, expected one of `Join`, `Poll`");
         anyhow::ensure!(!hub.closed.load(Ordering::Acquire), "The room has closed");
         lock(state).authorize(token)?;
         let others = lock(&hub.inner).sessions.iter().filter(|session| session.token != token).count();
@@ -445,7 +459,7 @@ pub(super) fn serve(mut wire: Wire, state: &Mutex<State>, hub: &Arc<Hub>, token:
         Ok(())
     })();
     if let Err(error) = admitted {
-        let _ = wire.send(&Response::Error(format!("{error:#}")));
+        let _ = wire.send(&refusal(&error, protocol));
         return;
     }
     if wire.send(&Response::Opened { epoch: hub.epoch }).is_err() {
@@ -455,6 +469,7 @@ pub(super) fn serve(mut wire: Wire, state: &Mutex<State>, hub: &Arc<Hub>, token:
     let (mut reader, writer, control) = wire.split();
     let session = Arc::new(Session {
         token: token.to_owned(),
+        protocol,
         control,
         outbox: Mutex::new(Outbox::default()),
         ready: Condvar::new(),
@@ -492,7 +507,7 @@ fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remo
         Ok(author) => author,
         Err(error) => {
             drop(room);
-            session.fail(format!("{error:#}"));
+            session.fail(Error::find(&error).cloned().unwrap_or_else(|| Error::Other(format!("{error:#}"))));
             return true;
         }
     };
@@ -500,7 +515,12 @@ fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remo
     match message {
         Up::Call { id, call: Call::Edit { edit, operation } } => {
             let result = room.guest_edit(&session.token, *edit, operation);
-            session.send_now(&Down::Reply { id, error: result.err().map(|error| format!("{error:#}")) });
+            let error = result.err();
+            session.send_now(&Down::Reply {
+                id,
+                error: error.as_ref().map(|error| format!("{error:#}")),
+                reason: error.map(|error| Error::find(&error).cloned().unwrap_or_else(|| Error::Other(format!("{error:#}")))),
+            });
         }
         Up::Presence(presence) => notify |= room.report_presence(&author, presence),
         Up::Status { ping, activity } => notify |= room.report_status(&session.token, ping, activity),
@@ -540,8 +560,8 @@ pub enum LinkEvent {
     Clock { ping: u32, offset: i64 },
     /// The connection dropped; the link reconnects by itself.
     Lost(String),
-    /// The host ended this guest's place in the room (removed or expired): join again.
-    Ended(String),
+    /// The host ended this guest's place in the room (removed, or expired: join again).
+    Ended(Error),
     /// The host predates live sessions: keep polling it.
     Unsupported,
 }
@@ -565,11 +585,11 @@ pub(super) type Slot = Arc<Mutex<Weak<Shared>>>;
 /// Why a connection ended.
 enum End {
     Lost(String),
-    Ended(String),
+    Ended(Error),
 }
 
-fn ending(message: String) -> End {
-    if message.contains(REMOVED) || message.contains("session expired") { End::Ended(message) } else { End::Lost(message) }
+fn ending(reason: Error) -> End {
+    if reason.ends_visit() { End::Ended(reason) } else { End::Lost(reason.to_string()) }
 }
 
 #[derive(Default)]
@@ -882,15 +902,17 @@ impl Shared {
                 self.wake.notify_all();
                 (self.sink)(LinkEvent::Clock { ping, offset });
             }
-            Down::Reply { id, error } => {
+            Down::Reply { id, error, reason } => {
                 if let Some(waiting) = lock(&self.state).waiting.remove(&id) {
-                    let _ = waiting.send(match error {
-                        None => Ok(()),
-                        Some(message) => Err(Refused(message).into()),
+                    let _ = waiting.send(match (reason, error) {
+                        (Some(reason), _) => Err(reason.into()),
+                        (None, Some(message)) => Err(Error::from_text(&message).into()),
+                        (None, None) => Ok(()),
                     });
                 }
             }
-            Down::Error(message) => return Err(ending(message)),
+            Down::Error(message) => return Err(ending(Error::from_text(&message))),
+            Down::Ended(reason) => return Err(ending(reason)),
         }
         Ok(())
     }
@@ -956,18 +978,17 @@ fn run(shared: &Arc<Shared>) {
                 if lock(&shared.state).stop {
                     return;
                 }
-                let message = format!("{error:#}");
-                if error.downcast_ref::<Refused>().is_some() {
-                    if message.contains("unknown variant") {
+                match Error::find(&error) {
+                    Some(Error::Unsupported) => {
                         (shared.sink)(LinkEvent::Unsupported);
                         return;
                     }
-                    if let End::Ended(message) = ending(message.clone()) {
-                        (shared.sink)(LinkEvent::Ended(message));
+                    Some(reason) if reason.ends_visit() => {
+                        (shared.sink)(LinkEvent::Ended(reason.clone()));
                         return;
                     }
+                    _ => (shared.sink)(LinkEvent::Lost(format!("{error:#}"))),
                 }
-                (shared.sink)(LinkEvent::Lost(message));
             }
         }
         // Jittered backoff, so that guests of a restarted host do not return all at once.
@@ -1127,12 +1148,12 @@ mod tests {
         until(&events, |event| matches!(event, LinkEvent::Clock { .. }).then_some(()))?;
         assert_eq!(host.snapshot().revision, revision, "Presence and status do not move the revision");
         // Bob's lease on line 2 holds while his heartbeats renew it, longer than its lifetime.
-        std::thread::sleep(super::super::PRESENCE_TTL + Duration::from_millis(500));
+        std::thread::sleep(super::super::state::PRESENCE_TTL + Duration::from_millis(500));
         let line = host.snapshot().scene.lines[1].clone();
         let mut changed = line.clone();
         changed.caption = "Hello".into();
         let refused = host.apply(Edit::UpdateLine { expected: line, line: changed });
-        assert!(refused.err().is_some_and(|error| error.to_string().contains("editor.locked|Bob")));
+        assert!(refused.err().is_some_and(|error| Error::find(&error) == Some(&Error::Locked { by: "Bob".into() })));
         Ok(())
     }
 
@@ -1197,13 +1218,23 @@ mod tests {
             LinkEvent::Ended(reason) => Some(reason),
             _ => None,
         })?;
-        assert!(reason.contains(REMOVED));
+        assert_eq!(reason, Error::Removed);
+        // A guest of protocol 4 hears the same from the text alone.
+        let earlier = Guest::join_at(&host.invite("127.0.0.1"), &host.code, "Carol", "device-c", 4)?;
+        let (_link, events) = listen(&earlier);
+        until(&events, |event| matches!(event, LinkEvent::Snapshot(_)).then_some(()))?;
+        host.apply(Edit::DisconnectParticipant("Carol".into()))?;
+        let reason = until(&events, |event| match event {
+            LinkEvent::Ended(reason) => Some(reason),
+            _ => None,
+        })?;
+        assert_eq!(reason, Error::Removed);
         Ok(())
     }
 
     /// A session object without a connection, to drive the outbox directly.
     fn detached(token: &str) -> Arc<Session> {
-        Arc::new(Session { token: token.into(), control: Control::Detached, outbox: Mutex::new(Outbox::default()), ready: Condvar::new() })
+        Arc::new(Session { token: token.into(), protocol: super::super::PROTOCOL, control: Control::Detached, outbox: Mutex::new(Outbox::default()), ready: Condvar::new() })
     }
 
     fn decode(bytes: &[u8]) -> Result<Down> {

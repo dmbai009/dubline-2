@@ -431,13 +431,12 @@ impl Studio {
                 }
             });
         }
-        // Undo and redo in both modes; rooms undo your own edits only and cannot redo.
+        // Undo and redo in both modes; rooms undo and redo your own edits only.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let local = self.local();
             let idle = self.recording.is_none();
-            let can_undo = idle && (!local || !self.undo.is_empty());
-            let can_redo = idle && local && !self.redo.is_empty();
+            let can_undo = idle && self.can_undo(false);
+            let can_redo = idle && self.can_undo(true);
             if ui
                 .add_enabled(can_undo, CssButton::new(Kind::Icon, "↶").padding(8.0, 3.0).hint(lang.tr("editor.undoTitle")))
                 .clicked()
@@ -572,7 +571,7 @@ impl Studio {
         }
         if self.info.is_some() {
             let next = self.next_line_candidate();
-            let busy = self.recording.is_some() || self.watching() && self.host.is_none();
+            let busy = self.recording.is_some() || self.watching() && self.session.host().is_none();
             if ui
                 .add_enabled(
                     next.is_some() && !busy,
@@ -863,13 +862,13 @@ impl Studio {
                 self.tl.heights.clear();
                 let _ = self.save_prefs();
             }
-            if let Some((start, end)) = self.range {
+            if let Some((start, end)) = self.transport.range {
                 ui.add_space(8.0);
                 if ui
                     .add(CssButton::new(Kind::Outline, lang.tr("range.clear")).padding(8.0, 4.0).size(11.0))
                     .clicked()
                 {
-                    self.range = None;
+                    self.transport.range = None;
                 }
                 if ui
                     .add_enabled(
@@ -940,7 +939,7 @@ impl Studio {
         );
         painter.rect(view, 0, palette.accent_soft, Stroke::new(1.0, palette.text), StrokeKind::Inside);
         painter.rect_filled(
-            Rect::from_min_size(Pos2::new(x_of(self.position), rect.top()), Vec2::new(2.0, rect.height())),
+            Rect::from_min_size(Pos2::new(x_of(self.transport.position), rect.top()), Vec2::new(2.0, rect.height())),
             0,
             palette.danger,
         );
@@ -1177,9 +1176,9 @@ impl Studio {
                 self.tl.scroll.y = row.top - (view.height() - RULER - row.height).max(0.0) / 2.0;
             }
         }
-        let playing = self.playback.as_ref().is_some_and(|playback| playback.update_position);
+        let playing = self.transport.playback.as_ref().is_some_and(|playback| playback.update_position);
         if playing {
-            let at = label_w + self.position as f32 * zoom;
+            let at = label_w + self.transport.position as f32 * zoom;
             if at > self.tl.scroll.x + view.width() - 200.0 {
                 self.tl.scroll.x = at - 300.0;
             }
@@ -1266,7 +1265,7 @@ impl Studio {
         }
 
         // Range selection overlay.
-        if let Some((from, to)) = self.range
+        if let Some((from, to)) = self.transport.range
             && !edit
         {
             let overlay = Rect::from_min_max(Pos2::new(x(from), body_top), Pos2::new(x(to), view.bottom()));
@@ -1526,7 +1525,7 @@ impl Studio {
             if body.drag_stopped()
                 && let Some(anchor) = self.tl.selecting.take()
             {
-                let start = self.range.map_or(anchor, |(start, _)| start);
+                let start = self.transport.range.map_or(anchor, |(start, _)| start);
                 actions.push(Action::Seek(start));
             }
         }
@@ -1695,7 +1694,7 @@ impl Studio {
                 palette.secondary,
             );
         }
-        if let Some((from, to)) = self.range
+        if let Some((from, to)) = self.transport.range
             && !edit
         {
             let band = Rect::from_min_max(Pos2::new(x(from), ticks.top()), Pos2::new(x(to), ticks.bottom()));
@@ -1739,11 +1738,11 @@ impl Studio {
         if ruler_input.drag_stopped()
             && let Some(anchor) = self.tl.selecting.take()
         {
-            actions.push(Action::Seek(self.range.map_or(anchor, |(start, _)| start)));
+            actions.push(Action::Seek(self.transport.range.map_or(anchor, |(start, _)| start)));
         }
 
         // Playhead.
-        let head = x(self.position);
+        let head = x(self.transport.position);
         if head >= view.left() + label_w - 1.0 && head <= view.right() {
             painter.with_clip_rect(Rect::from_min_max(Pos2::new(view.left() + label_w, view.top()), view.max)).rect_filled(
                 Rect::from_min_size(Pos2::new(head - 1.0, view.top()), Vec2::new(2.0, view.height())),
@@ -1871,7 +1870,7 @@ impl Studio {
                 self.tl.reveal = self.tl.reveal.filter(|reveal| *reveal == id);
             }
             Action::Seek(time) => self.seek(time),
-            Action::Range(range) => self.range = range,
+            Action::Range(range) => self.transport.range = range,
             Action::BeginDrag(line, edge, origin) => {
                 if !self.selected.contains(&line.id) || edge != Edge::Move {
                     self.select(line.id, false);
@@ -1894,7 +1893,7 @@ impl Studio {
             }
             Action::CreateLine(role, time) => {
                 self.selected_role = Some(role);
-                self.position = time;
+                self.transport.position = time;
                 self.add_line();
             }
             Action::RoleEffects(role) => self.open_effects(FxScope::Role(role)),
@@ -1983,14 +1982,7 @@ impl Studio {
                         Ok(asset) => {
                             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                             let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                            self.edit_scene(|scene| {
-                                scene.media.backing = Some(asset);
-                                scene.audio_metadata.insert(
-                                    "backing".into(),
-                                    model::SourceMetadata { name, duration: 0.0, size },
-                                );
-                                Ok(())
-                            })
+                            self.edit_room(Edit::SetBacking(Some((asset, model::SourceMetadata { name, duration: 0.0, size }))))
                         }
                         Err(error) => self.failure(error),
                     }
@@ -2266,7 +2258,7 @@ impl Studio {
                 ui.close();
             }
             if !edit && ui.button(lang.tr("menu.rangeHere")).clicked() {
-                let (from, to) = (self.position.min(time), self.position.max(time));
+                let (from, to) = (self.transport.position.min(time), self.transport.position.max(time));
                 actions.push(Action::Range((to - from > 0.01).then_some((from, to))));
                 ui.close();
             }
@@ -2772,7 +2764,7 @@ impl Studio {
             // Video audio tracks heard as the original and the background (host only).
             let tracks = &self.scene.media.audio_tracks;
             if tracks.len() >= 2 {
-                let host = self.local() || self.host.is_some();
+                let host = self.local() || self.session.host().is_some();
                 let mut options = vec![lang.tr("tracks.none").to_owned()];
                 options.extend(tracks.iter().map(|track| {
                     let name = if track.label.is_empty() { lang.language_name(&track.language) } else { track.label.clone() };

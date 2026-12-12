@@ -133,7 +133,7 @@ pub fn apply(snapshot: &mut Snapshot, delta: &Delta) -> Result<()> {
     Ok(())
 }
 
-fn object<T: Serialize>(value: &T) -> Result<Map<String, Value>> {
+pub(super) fn object<T: Serialize>(value: &T) -> Result<Map<String, Value>> {
     match serde_json::to_value(value)? {
         Value::Object(map) => Ok(map),
         _ => anyhow::bail!("Expected a JSON object"),
@@ -160,7 +160,7 @@ fn room_head(snapshot: &Snapshot) -> Snapshot {
 }
 
 /// The scene without its lines (see [`room_head`]).
-fn scene_head(scene: &Scene) -> Scene {
+pub(super) fn scene_head(scene: &Scene) -> Scene {
     let Scene {
         title,
         kind,

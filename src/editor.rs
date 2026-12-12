@@ -1,4 +1,4 @@
-use crate::model::{Chain, EditorMode, Effect, Line, Mix, PitchMode, Preset, Scene, Take};
+use crate::model::{Chain, EditorMode, Effect, Line, Mix, Preset, Scene};
 use crate::voice;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -36,14 +36,6 @@ impl Patch {
             id: previous.id,
             expected: previous.into(),
             value: next.into(),
-        }
-    }
-
-    pub fn inverse(&self) -> Self {
-        Self {
-            id: self.id,
-            expected: self.value.clone(),
-            value: self.expected.clone(),
         }
     }
 }
@@ -168,8 +160,6 @@ pub enum SceneOp {
     RoleVoice { role: String, effects: Vec<Effect>, pitch: f32, icon: Option<String> },
     /// Changes the scene preset library.
     Preset(PresetOp),
-    /// Restores earlier voice settings; produced only by undo.
-    Voice(VoiceRestore),
     /// Chooses the video audio tracks heard as the original and the background (-1: none).
     AudioTracks { original: i32, backing: i32 },
 }
@@ -182,105 +172,6 @@ pub enum PresetOp {
     Update { id: String, icon: Option<String>, effects: Vec<Effect>, pitch: Option<f32> },
     /// Deletes a preset; every link to it becomes a private copy of its sound.
     Delete { id: String },
-}
-
-/// The voice settings of one take, addressed by line and take id.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TakeVoice {
-    pub line: u64,
-    pub take: Option<String>,
-    pub effects: Option<Vec<Effect>>,
-    pub effect: String,
-    pub pitch: f32,
-    pub pitch_mode: PitchMode,
-    pub inherit_role_effects: bool,
-    pub excluded_role_effect_ids: Vec<String>,
-    pub voice_preset_id: Option<String>,
-    pub use_preset_pitch: bool,
-    pub preset_modified: Option<bool>,
-}
-
-impl TakeVoice {
-    fn of(line: u64, take: &Take) -> Self {
-        Self {
-            line,
-            take: take.id.clone(),
-            effects: take.effects.clone(),
-            effect: take.effect.clone(),
-            pitch: take.pitch,
-            pitch_mode: take.pitch_mode,
-            inherit_role_effects: take.inherit_role_effects,
-            excluded_role_effect_ids: take.excluded_role_effect_ids.clone(),
-            voice_preset_id: take.voice_preset_id.clone(),
-            use_preset_pitch: take.use_preset_pitch,
-            preset_modified: take.preset_modified,
-        }
-    }
-
-    fn write(&self, take: &mut Take) {
-        take.effects = self.effects.clone();
-        take.effect = self.effect.clone();
-        take.pitch = self.pitch;
-        take.pitch_mode = self.pitch_mode;
-        take.inherit_role_effects = self.inherit_role_effects;
-        take.excluded_role_effect_ids = self.excluded_role_effect_ids.clone();
-        take.voice_preset_id = self.voice_preset_id.clone();
-        take.use_preset_pitch = self.use_preset_pitch;
-        take.preset_modified = self.preset_modified;
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct VoiceRestore {
-    pub roles: Vec<(String, Option<Chain>)>,
-    pub presets: Vec<(String, Option<Preset>)>,
-    pub takes: Vec<TakeVoice>,
-}
-
-fn voice_takes(lines: &[Line]) -> Vec<TakeVoice> {
-    lines
-        .iter()
-        .flat_map(|line| std::iter::once(&line.take).chain(&line.take_history).map(|take| TakeVoice::of(line.id, take)))
-        .collect()
-}
-
-/// The voice settings that differ between two scenes, as they were in `before`.
-pub fn voice_difference(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line]) -> VoiceRestore {
-    let mut restore = VoiceRestore::default();
-    let names: BTreeSet<&String> = before.role_effects.keys().chain(after.role_effects.keys()).collect();
-    for name in names {
-        if before.role_effects.get(name) != after.role_effects.get(name) {
-            restore.roles.push((name.clone(), before.role_effects.get(name).cloned()));
-        }
-    }
-    let ids: BTreeSet<&String> = before.voice_presets.keys().chain(after.voice_presets.keys()).collect();
-    for id in ids {
-        if before.voice_presets.get(id) != after.voice_presets.get(id) {
-            restore.presets.push((id.clone(), before.voice_presets.get(id).cloned()));
-        }
-    }
-    let mut old = voice_takes(&before.lines);
-    old.extend(voice_takes(before_trash));
-    let mut new = voice_takes(&after.lines);
-    new.extend(voice_takes(after_trash));
-    for take in old {
-        let current = new.iter().find(|item| item.line == take.line && item.take == take.take);
-        if current.is_some_and(|current| *current != take) {
-            restore.takes.push(take);
-        }
-    }
-    restore
-}
-
-/// Undo steps for `op`, given the scene before and after it.
-pub fn undo_steps(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line], op: &SceneOp, created: Option<u64>) -> Vec<SceneOp> {
-    match op {
-        SceneOp::RoleVoice { .. } | SceneOp::Preset(_) | SceneOp::Voice(_) => {
-            let restore = voice_difference(before, before_trash, after, after_trash);
-            if restore == VoiceRestore::default() { Vec::new() } else { vec![SceneOp::Voice(restore)] }
-        }
-        _ => inverse(before, op, created),
-    }
 }
 
 fn preset_name(scene: &Scene, id: &str, name: &str) -> Result<String> {
@@ -387,38 +278,6 @@ fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitc
     Ok(())
 }
 
-fn apply_restore(staged: &mut Scene, bin: &mut [Line], restore: VoiceRestore) {
-    for (name, chain) in restore.roles {
-        match chain {
-            Some(chain) => {
-                staged.role_effects.insert(name, chain);
-            }
-            None => {
-                staged.role_effects.remove(&name);
-            }
-        }
-    }
-    for (id, preset) in restore.presets {
-        match preset {
-            Some(preset) => {
-                staged.voice_presets.insert(id, preset);
-            }
-            None => {
-                staged.voice_presets.remove(&id);
-            }
-        }
-    }
-    for voice in restore.takes {
-        for line in staged.lines.iter_mut().chain(bin.iter_mut()).filter(|line| line.id == voice.line) {
-            for take in std::iter::once(&mut line.take).chain(line.take_history.iter_mut()) {
-                if take.id == voice.take {
-                    voice.write(take);
-                }
-            }
-        }
-    }
-}
-
 /// Track order: declared roles first, then characters that only appear on lines.
 pub fn track_order(scene: &Scene) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -436,78 +295,6 @@ fn valid_name(name: &str) -> Result<()> {
         "Invalid role name"
     );
     Ok(())
-}
-
-/// Operations that undo `op`, computed against the scene before it was applied.
-pub fn inverse(before: &Scene, op: &SceneOp, created: Option<u64>) -> Vec<SceneOp> {
-    let order = track_order(before);
-    let index = |role: &str| order.iter().position(|name| name == role).unwrap_or(order.len());
-    let lines_of = |role: &str| -> Vec<u64> {
-        before.lines.iter().filter(|line| line.character == role).map(|line| line.id).collect()
-    };
-    match op {
-        SceneOp::CreateLine(_) => created
-            .map(|id| vec![SceneOp::DeleteLines(vec![id]), SceneOp::PurgeLines(vec![id])])
-            .unwrap_or_default(),
-        SceneOp::DeleteLines(ids) => {
-            let existing: Vec<u64> = ids.iter().copied().filter(|id| before.lines.iter().any(|line| line.id == *id)).collect();
-            vec![SceneOp::RestoreLines(existing)]
-        }
-        SceneOp::RestoreLines(ids) => vec![SceneOp::DeleteLines(ids.clone())],
-        SceneOp::PurgeLines(_) => Vec::new(),
-        SceneOp::AddTrack(name) => vec![SceneOp::DeleteTrack { role: name.trim().to_owned(), transfer: None }],
-        SceneOp::MoveTrack { role, .. } => vec![SceneOp::MoveTrack { role: role.clone(), index: index(role) }],
-        SceneOp::DeleteTrack { role, transfer } => {
-            let ids = lines_of(role);
-            let mut steps = Vec::new();
-            if ids.is_empty() {
-                steps.push(SceneOp::AddTrack(role.clone()));
-            } else if transfer.is_some() {
-                steps.push(SceneOp::SetCharacter { ids, character: role.clone() });
-            } else {
-                steps.push(SceneOp::RestoreLines(ids));
-            }
-            steps.push(SceneOp::MoveTrack { role: role.clone(), index: index(role) });
-            if let Some(chain) = before.role_effects.get(role) {
-                steps.push(SceneOp::RoleEffects { role: role.clone(), chain: chain.clone() });
-            }
-            steps
-        }
-        SceneOp::RenameTrack { from, to } => {
-            let to = to.trim().to_owned();
-            if order.contains(&to) {
-                vec![
-                    SceneOp::SetCharacter { ids: lines_of(from), character: from.clone() },
-                    SceneOp::MoveTrack { role: from.clone(), index: index(from) },
-                ]
-            } else {
-                vec![SceneOp::RenameTrack { from: to, to: from.clone() }]
-            }
-        }
-        SceneOp::SetCharacter { ids, .. } => {
-            let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
-            for line in before.lines.iter().filter(|line| ids.contains(&line.id)) {
-                match groups.iter_mut().find(|(role, _)| *role == line.character) {
-                    Some((_, group)) => group.push(line.id),
-                    None => groups.push((line.character.clone(), vec![line.id])),
-                }
-            }
-            groups
-                .into_iter()
-                .map(|(character, ids)| SceneOp::SetCharacter { ids, character })
-                .collect()
-        }
-        SceneOp::ProjectMix(_) => vec![SceneOp::ProjectMix(before.mix.clone())],
-        SceneOp::RoleEffects { role, .. } => vec![SceneOp::RoleEffects {
-            role: role.clone(),
-            chain: before.role_effects.get(role).cloned().unwrap_or_default(),
-        }],
-        SceneOp::RoleVoice { .. } | SceneOp::Preset(_) | SceneOp::Voice(_) => Vec::new(),
-        SceneOp::AudioTracks { .. } => vec![SceneOp::AudioTracks {
-            original: before.media.original_track,
-            backing: before.media.backing_track,
-        }],
-    }
 }
 
 /// Applies `op` to the scene and the scene trash, all or nothing. Returns the ids it created.
@@ -652,7 +439,6 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         }
         SceneOp::RoleVoice { role, effects, pitch, icon } => apply_role_voice(&mut staged, role, effects, pitch, icon)?,
         SceneOp::Preset(op) => apply_preset(&mut staged, &mut bin, op)?,
-        SceneOp::Voice(restore) => apply_restore(&mut staged, &mut bin, restore),
         SceneOp::AudioTracks { original, backing } => {
             let count = staged.media.audio_tracks.len() as i32;
             ensure!(count > 0 && (-1..count).contains(&original) && (-1..count).contains(&backing), "Invalid audio track");
@@ -673,6 +459,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Take;
 
     fn sample() -> Scene {
         let mut scene = Scene::new("Scene".into());
@@ -732,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_library_role_voices_and_voice_undo() -> Result<()> {
+    fn preset_library_and_role_voices() -> Result<()> {
         let mut scene = sample();
         scene.lines[0].take = Take { asset: Some("a".into()), id: Some("t1".into()), ..Take::default() };
         let mut trash = Vec::new();
@@ -757,12 +544,7 @@ mod tests {
         let detached = voice::resolve(&scene, &scene.lines[0], &scene.lines[0].take);
         assert_eq!(detached.0, sound.0);
         assert_eq!(detached.1.len(), sound.1.len());
-        let undo = undo_steps(&before, &[], &scene, &trash, &SceneOp::Preset(PresetOp::Delete { id: "p1".into() }), None);
-        for step in undo {
-            apply_op(&mut scene, &mut trash, step)?;
-        }
-        assert_eq!(scene.voice_presets, before.voice_presets);
-        assert_eq!(scene.lines[0].take, before.lines[0].take);
+        assert_ne!(scene.lines[0].take, before.lines[0].take);
 
         let echo = Effect::new(crate::model::EffectKind::Echo);
         apply_op(&mut scene, &mut trash, SceneOp::RoleVoice { role: "A".into(), effects: vec![echo.clone()], pitch: -3.0, icon: None })?;
@@ -771,7 +553,7 @@ mod tests {
         assert_eq!(voice::role_voice(&scene, "A"), (-3.0, vec![echo]));
         apply_op(&mut scene, &mut trash, SceneOp::RoleVoice { role: "A".into(), effects: Vec::new(), pitch: 0.0, icon: Some("music".into()) })?;
         assert_eq!(voice::role_preset(&scene, "A").map(|preset| preset.id.clone()), Some(preset.id));
-        assert_eq!(scene.voice_presets.len(), 2);
+        assert_eq!(scene.voice_presets.len(), 1);
         Ok(())
     }
 }

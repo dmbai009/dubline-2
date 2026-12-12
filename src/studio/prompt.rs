@@ -228,11 +228,7 @@ impl Studio {
                     self.scene_op(editor::SceneOp::AddTrack(name));
                 }
             }
-            PromptAction::RemoveBacking => self.edit_scene(|scene| {
-                scene.media.backing = scene.media.base_backing.clone();
-                scene.audio_metadata.remove("backing");
-                Ok(())
-            }),
+            PromptAction::RemoveBacking => self.edit_room(Edit::SetBacking(None)),
             PromptAction::DeleteTake(id) => {
                 if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
                     let mut next = line.clone();
@@ -278,10 +274,7 @@ impl Studio {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {
                     if self.prefs.active_scene.as_deref() == Some(id.as_str()) {
-                        self.edit_scene(|scene| {
-                            scene.title = title;
-                            Ok(())
-                        });
+                        self.edit_room(Edit::SetTitle(title));
                     } else if let Err(error) = self.library.read(&id).and_then(|mut document| {
                         document.scene.title = title;
                         self.library.save(&id, &document.scene, &document.trash)
