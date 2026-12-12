@@ -898,6 +898,11 @@ pub(super) struct Drag {
 }
 
 impl Drag {
+    /// The lines this drag moves.
+    pub(super) fn lines(&self) -> impl Iterator<Item = u64> + '_ {
+        self.original.iter().map(|line| line.id)
+    }
+
     fn replacement(&self, original: &Line, duration: f64, locked: bool) -> Line {
         let mut edited = original.clone();
         let offset = if locked { 0. } else { self.offset };
@@ -1618,21 +1623,22 @@ impl Studio {
 
     /// Chips naming the collaborators who have this line selected (`selection-presence`).
     fn remote_selection(&self, painter: &egui::Painter, clip: Rect, id: u64) {
-        let names: Vec<&str> = self
+        let names: Vec<String> = self
             .remote_presence
             .iter()
-            .filter(|(_, presence)| presence.selection.contains(&id))
-            .map(|(name, _)| name.as_str())
+            .filter(|(_, presence)| presence.selection.contains(&id) || presence.editing.contains(&id))
+            .map(|(name, presence)| if presence.editing.contains(&id) { format!("✎ {name}") } else { name.clone() })
             .collect();
         if names.is_empty() {
             return;
         }
-        let first = panels::player_color(names[0]);
+        let plain = |name: &str| name.trim_start_matches("✎ ").to_owned();
+        let first = panels::player_color(&plain(&names[0]));
         painter.rect_stroke(clip, 6, Stroke::new(2.0, first), egui::StrokeKind::Outside);
         let mut right = clip.right() - 2.0;
         for name in names {
-            let color = panels::player_color(name);
-            let galley = painter.layout_no_wrap(name.to_owned(), FontId::proportional(9.5), Color32::WHITE);
+            let color = panels::player_color(&plain(&name));
+            let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(9.5), Color32::WHITE);
             let chip = Rect::from_min_size(Pos2::new(right - galley.size().x - 8.0, clip.bottom() - galley.size().y - 6.0), galley.size() + Vec2::new(8.0, 3.0));
             if chip.left() < clip.left() + 2.0 {
                 break;

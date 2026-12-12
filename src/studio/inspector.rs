@@ -788,6 +788,12 @@ impl Studio {
         let mut draft = self.draft.clone().filter(|draft| draft.id == line.id).unwrap_or_else(|| line.clone());
         let base = self.draft_base.clone().filter(|base| base.id == line.id).unwrap_or_else(|| line.clone());
         let timing = self.scene.protect_timings;
+        // Another participant's edit lease on this line (`editor.locked`).
+        let locked_by = self
+            .remote_presence
+            .iter()
+            .find(|(_, presence)| presence.editing.contains(&line.id))
+            .map(|(name, _)| name.clone());
         egui::Frame::new()
             .fill(palette.raised)
             .stroke(Stroke::new(1.0, palette.border))
@@ -795,6 +801,10 @@ impl Studio {
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
+                if let Some(name) = &locked_by {
+                    ui.label(RichText::new(format!("✎ {}", lang.tf("editor.locked", &[("name", name)]))).size(11.0).color(palette.warning_text));
+                    ui.disable();
+                }
                 ui.label(RichText::new(lang.tr("editor.caption")).size(11.0).color(palette.secondary));
                 ui.add(
                     egui::TextEdit::multiline(&mut draft.caption)

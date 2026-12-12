@@ -513,9 +513,23 @@ impl Studio {
             self.selected.iter().copied().collect()
         };
         selection.truncate(2_000);
+        // Edit leases: the line whose fields the inspector changes and the clips being dragged.
+        let mut editing = Vec::new();
+        if self.scene.editor_mode == "edit" {
+            if let Some(draft) = &self.draft
+                && let Some(line) = self.scene.lines.iter().find(|line| line.id == draft.id)
+                && (draft.caption != line.caption || draft.start != line.start || draft.end != line.end || draft.character != line.character)
+            {
+                editing.push(draft.id);
+            }
+            if let Some(drag) = &self.clip_drag {
+                editing.extend(drag.lines());
+            }
+        }
         crate::room::Presence {
             selection,
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
+            editing,
         }
     }
 
@@ -552,6 +566,10 @@ impl Studio {
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
         self.status = format!("{error:#}");
+        // Keyed room refusals: `key|name`.
+        if let Some(name) = self.status.split("editor.locked|").nth(1) {
+            self.status = self.prefs.locale.tf("editor.locked", &[("name", &name.trim())]);
+        }
         if self.task.is_none() && self.operation.is_none() {
             self.overlays.toast(self.status.clone());
         }

@@ -380,6 +380,9 @@ pub struct Presence {
     pub selection: Vec<u64>,
     #[serde(default)]
     pub cursor: Option<Cursor>,
+    /// Lines whose text, timing or role this participant is changing (an edit lease).
+    #[serde(default)]
+    pub editing: Vec<u64>,
 }
 
 /// A timeline pointer: time, row (`role`, `audio` or `ruler`) and the height within it.
@@ -394,6 +397,7 @@ pub struct Cursor {
 impl Presence {
     fn valid(&self, scene: &Scene) -> bool {
         self.selection.len() <= 2_000
+            && self.editing.len() <= 2_000
             && self.cursor.as_ref().is_none_or(|cursor| {
                 (0.0..=43_200.0).contains(&cursor.time)
                     && (0.0..=1.0).contains(&cursor.y)
@@ -460,6 +464,19 @@ fn shuffle<T>(items: &mut [T]) {
 }
 
 impl State {
+    /// Who else holds an edit lease on any of `ids` in Edit mode (`editor.locked`).
+    fn leased(&self, author: &str, ids: &[u64]) -> Result<()> {
+        if self.scene.editor_mode != "edit" {
+            return Ok(());
+        }
+        for (name, (presence, at)) in &self.presence {
+            if name != author && at.elapsed() < PRESENCE_TTL && presence.editing.iter().any(|id| ids.contains(id)) {
+                bail!("editor.locked|{name}");
+            }
+        }
+        Ok(())
+    }
+
     /// Fresh presence of everyone except `author`.
     fn presence_for(&mut self, author: &str) -> Vec<(String, Presence)> {
         self.presence.retain(|_, (_, at)| at.elapsed() < PRESENCE_TTL);
@@ -681,6 +698,10 @@ impl State {
                     SceneOp::Voice(_) => false,
                     SceneOp::AudioTracks { .. } => host,
                 };
+                match &op {
+                    SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
+                    _ => {}
+                }
                 let mut op = op;
                 if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {
                     *created_by = author.to_owned();
@@ -869,6 +890,7 @@ impl State {
                 self.caption_history.remove(&participant);
             }
             Edit::PatchLines(patches) => {
+                self.leased(author, &patches.iter().map(|patch| patch.id).collect::<Vec<_>>())?;
                 editor::apply(&mut self.scene, &patches)?;
                 let history = self.caption_history.entry(author.to_owned()).or_default();
                 if history.len() == 40 {
@@ -948,6 +970,9 @@ impl State {
                 line.claimed_by = (!release).then(|| author.into());
             }
             Edit::UpdateLine { expected, mut line } => {
+                if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
+                    self.leased(author, &[line.id])?;
+                }
                 let previous = self
                     .scene
                     .lines
@@ -1775,20 +1800,46 @@ mod tests {
         let pointer = Presence {
             selection: vec![1],
             cursor: Some(Cursor { time: 1.5, row_type: "role".into(), row_key: "Hero".into(), y: 0.5 }),
+            editing: Vec::new(),
         };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(pointer.clone()))?;
         assert!(others.is_empty());
-        let seen = host.presence(Some(Presence { selection: vec![1], cursor: None }));
+        let seen = host.presence(Some(Presence { selection: vec![1], cursor: None, editing: Vec::new() }));
         assert_eq!(seen, vec![("Bob".to_owned(), pointer)]);
         assert_eq!(host.snapshot().revision, revision, "Presence does not resend the scene");
-        let invalid = Presence { selection: Vec::new(), cursor: Some(Cursor { time: 1.0, row_type: "role".into(), row_key: "Nobody".into(), y: 0.5 }) };
+        let invalid = Presence { cursor: Some(Cursor { time: 1.0, row_type: "role".into(), row_key: "Nobody".into(), y: 0.5 }), ..Presence::default() };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
-        assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], cursor: None })]);
+        assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], cursor: None, editing: Vec::new() })]);
         assert_eq!(host.presence(None)[0].1.cursor.as_ref().map(|cursor| cursor.row_key.as_str()), Some("Hero"), "Invalid pointers are ignored");
         let entry = crate::workspace::Entry { id: "s1".into(), title: "Episode".into(), modified: 1, kind: "custom".into(), lines: 1, recorded: 0, takes: 0 };
         host.set_sessions(vec![entry.clone()], Some("s1".into()));
         let snapshot = guest.poll(0)?.context("snapshot")?;
         assert_eq!((snapshot.sessions, snapshot.active_session), (vec![entry], Some("s1".to_owned())));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_leases_block_other_participants() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.editor_mode = "edit".into();
+        scene.roles = vec!["Hero".into()];
+        scene.lines.push(Line { id: 1, character: "Hero".into(), caption: "Hi".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let revision = host.snapshot().revision;
+        guest.poll_presence(revision, None, None, Some(Presence { editing: vec![1], ..Presence::default() }))?;
+        let line = host.snapshot().scene.lines[0].clone();
+        let mut changed = line.clone();
+        changed.caption = "Hello".into();
+        let refused = host.apply(Edit::UpdateLine { expected: line.clone(), line: changed.clone() });
+        assert!(refused.err().is_some_and(|error| error.to_string().contains("editor.locked|Bob")));
+        guest.edit(Edit::PatchLines(vec![Patch { id: 1, expected: (&line).into(), value: (&changed).into() }]))?;
+        guest.poll_presence(revision, None, None, Some(Presence::default()))?;
+        let mut again = changed.clone();
+        again.caption = "Hey".into();
+        host.apply(Edit::UpdateLine { expected: changed, line: again })?;
         Ok(())
     }
 
