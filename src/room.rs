@@ -41,6 +41,11 @@ pub struct Snapshot {
     /// The host's Dubline version (`guestVersion`).
     #[serde(default)]
     pub version: String,
+    /// The room's sessions (the host's scene library) and the open one.
+    #[serde(default)]
+    pub sessions: Vec<crate::workspace::Entry>,
+    #[serde(default)]
+    pub active_session: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +447,8 @@ struct State {
     failures: VecDeque<Instant>,
     recording: BTreeMap<String, (u64, Instant)>,
     presence: BTreeMap<String, (Presence, Instant)>,
+    sessions: Vec<crate::workspace::Entry>,
+    active_session: Option<String>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -539,6 +546,8 @@ impl State {
                 signals
             },
             trash: self.trash.clone(),
+            sessions: self.sessions.clone(),
+            active_session: self.active_session.clone(),
         }
     }
 
@@ -1106,6 +1115,8 @@ impl Host {
             failures: VecDeque::new(),
             recording: BTreeMap::new(),
             presence: BTreeMap::new(),
+            sessions: Vec::new(),
+            active_session: None,
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1197,6 +1208,16 @@ impl Host {
     }
 
     /// Replaces the room trash, used when the host switches scenes.
+    /// Publishes the room's session list (read-only for guests).
+    pub fn set_sessions(&self, sessions: Vec<crate::workspace::Entry>, active: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if state.sessions != sessions || state.active_session != active {
+            state.sessions = sessions;
+            state.active_session = active;
+            state.revision += 1;
+        }
+    }
+
     pub fn set_trash(&self, trash: Vec<Line>) {
         let mut state = self.state.lock().unwrap();
         state.trash = trash;
@@ -1764,6 +1785,10 @@ mod tests {
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
         assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], cursor: None })]);
         assert_eq!(host.presence(None)[0].1.cursor.as_ref().map(|cursor| cursor.row_key.as_str()), Some("Hero"), "Invalid pointers are ignored");
+        let entry = crate::workspace::Entry { id: "s1".into(), title: "Episode".into(), modified: 1, kind: "custom".into(), lines: 1, recorded: 0, takes: 0 };
+        host.set_sessions(vec![entry.clone()], Some("s1".into()));
+        let snapshot = guest.poll(0)?.context("snapshot")?;
+        assert_eq!((snapshot.sessions, snapshot.active_session), (vec![entry], Some("s1".to_owned())));
         Ok(())
     }
 

@@ -217,6 +217,10 @@ pub struct Studio {
     pointer: Option<crate::room::Cursor>,
     /// Media cache size and when it was measured.
     cache_size: Option<(Instant, u64)>,
+    /// The room's sessions as the host lists them, and the open one (guests).
+    room_sessions: (Vec<SceneEntry>, Option<String>),
+    /// When the host last published its session list.
+    sessions_published: Instant,
     participants: Vec<String>,
     moderators: BTreeSet<String>,
     messages: Vec<crate::room::Message>,
@@ -398,6 +402,8 @@ impl Studio {
             remote_presence: Vec::new(),
             pointer: None,
             cache_size: None,
+            room_sessions: (Vec::new(), None),
+            sessions_published: Instant::now() - Duration::from_secs(60),
             participants: Vec::new(),
             moderators: BTreeSet::new(),
             messages: Vec::new(),
@@ -690,6 +696,7 @@ impl Studio {
         };
         self.scene = snapshot.scene;
         self.participants = snapshot.participants;
+        self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
         self.moderators = snapshot.moderators;
         self.messages = snapshot.chat;
         self.trash = snapshot.trash;
@@ -1676,6 +1683,12 @@ impl Studio {
         let own = self.own_presence();
         if let Some(host) = &self.host {
             self.remote_presence = host.presence(Some(own.clone()));
+            if self.sessions_published.elapsed() > Duration::from_secs(5) {
+                self.sessions_published = Instant::now();
+                if let Ok(entries) = self.library.list() {
+                    host.set_sessions(entries, self.prefs.active_scene.clone());
+                }
+            }
         }
         // Edit mode with collaborators polls faster so cursors move smoothly.
         let interval = if self.scene.editor_mode == "edit" && !self.remote_presence.is_empty() { 150 } else { 450 };
@@ -2781,13 +2794,19 @@ impl Studio {
         let mut open = None;
         let mut rename = None;
         let mut delete = None;
-        if self.library_entries.is_empty() {
+        // Guests see the host's sessions; only the host switches them.
+        let (entries, open_id) = if can {
+            (self.library_entries.clone(), self.prefs.active_scene.clone())
+        } else {
+            self.room_sessions.clone()
+        };
+        if entries.is_empty() {
             ui.label(RichText::new(lang.tr("sessions.empty")).color(palette.muted));
         }
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for entry in &self.library_entries {
-                let active = self.prefs.active_scene.as_deref() == Some(&entry.id);
+            for entry in &entries {
+                let active = open_id.as_deref() == Some(&entry.id);
                 let (fill, stroke) = if active {
                     (palette.accent_soft, palette.accent.gamma_multiply(0.55))
                 } else {
@@ -2820,6 +2839,9 @@ impl Studio {
                                     .color(palette.secondary),
                                 );
                             });
+                            if !can {
+                                return;
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.add_enabled_ui(can && !busy, |ui| {
