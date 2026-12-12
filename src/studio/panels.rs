@@ -298,7 +298,7 @@ impl Studio {
             });
             names
         };
-        let host_name = if self.host.is_some() {
+        let host_name = if self.session.host().is_some() {
             Some(self.prefs.name.clone())
         } else {
             self.participants.first().cloned()
@@ -445,7 +445,7 @@ impl Studio {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let menu = online && !me && self.host.is_some();
+                        let menu = online && !me && self.session.host().is_some();
                         if menu {
                             let response = ui.add(CssButton::new(Kind::Plain, "⋯").padding(8.0, 2.0));
                             egui::Popup::menu(&response).show(|ui| {

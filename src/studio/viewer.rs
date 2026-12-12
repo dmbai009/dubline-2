@@ -51,7 +51,7 @@ impl Studio {
     }
 
     pub(super) fn can_transport(&self) -> bool {
-        self.info.is_some() && self.recording.is_none() && (!self.watching() || self.host.is_some())
+        self.info.is_some() && self.recording.is_none() && (!self.watching() || self.session.host().is_some())
     }
 
     fn transport(&mut self, ui: &mut Ui) {
@@ -109,7 +109,7 @@ impl Studio {
                     .size(11.0)
                     .color(palette.accent),
                 );
-                if self.host.is_none()
+                if self.session.host().is_none()
                     && ui
                         .add(CssButton::new(Kind::Outline, lang.tr("watch.leave")).padding(6.0, 3.0).size(11.0))
                         .clicked()
@@ -148,7 +148,7 @@ impl Studio {
                 }
                 let rates: Vec<String> = RATES.iter().map(|rate| format!("{rate}×")).collect();
                 let current = RATES.iter().position(|rate| *rate == self.rate).unwrap_or(0);
-                let locked = self.recording.is_some() || self.watching() && self.host.is_none();
+                let locked = self.recording.is_some() || self.watching() && self.session.host().is_none();
                 ui.add_enabled_ui(!locked, |ui| {
                     if let Some(index) = select(ui, "preview-rate", lang.tr("playback.speed"), current, &rates, Some(56.0)) {
                         self.set_rate(RATES[index]);
@@ -220,11 +220,11 @@ impl Studio {
 
     /// Sends the host's playback state to everyone while watching together.
     pub(super) fn watch_sync(&mut self) {
-        if self.host.is_none() || !self.watching() {
+        if self.session.host().is_none() || !self.watching() {
             return;
         }
         let playing = self.playback.is_some() || self.playback_pending;
-        if let Some(host) = &self.host {
+        if let Some(host) = self.session.host() {
             let _ = host.apply(Edit::WatchSync {
                 playing,
                 position: self.position,

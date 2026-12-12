@@ -571,7 +571,7 @@ impl Studio {
         }
         if self.info.is_some() {
             let next = self.next_line_candidate();
-            let busy = self.recording.is_some() || self.watching() && self.host.is_none();
+            let busy = self.recording.is_some() || self.watching() && self.session.host().is_none();
             if ui
                 .add_enabled(
                     next.is_some() && !busy,
@@ -2764,7 +2764,7 @@ impl Studio {
             // Video audio tracks heard as the original and the background (host only).
             let tracks = &self.scene.media.audio_tracks;
             if tracks.len() >= 2 {
-                let host = self.local() || self.host.is_some();
+                let host = self.local() || self.session.host().is_some();
                 let mut options = vec![lang.tr("tracks.none").to_owned()];
                 options.extend(tracks.iter().map(|track| {
                     let name = if track.label.is_empty() { lang.language_name(&track.language) } else { track.label.clone() };

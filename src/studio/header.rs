@@ -10,7 +10,7 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let rect = ui.max_rect();
         let single = self.local();
-        let host = self.host.is_some();
+        let host = self.session.host().is_some();
         ui.spacing_mut().item_spacing.x = 10.0;
 
         // Left group: brand, invitation, connection settings and the room badge.
@@ -199,12 +199,12 @@ impl Studio {
             } else {
                 ui.label(RichText::new(lang.tr("room")).font(semibold(12.0)).color(palette.text));
                 ui.label(RichText::new("main").font(semibold(12.0)).color(palette.accent_text));
-                if self.host.is_some() {
+                if self.session.host().is_some() {
                     ui.label(RichText::new("🔒").size(12.0))
                         .on_hover_text(lang.tr("pw.statusOn"));
                 } else {
                     // `sync.*`: whether the host confirmed this guest's edits.
-                    let pending = self.edit_queue.len();
+                    let pending = self.session.queued_edits();
                     let (text, color) = if self.offline > 0 {
                         (lang.tr("sync.offline").to_owned(), palette.warning_text)
                     } else if pending > 0 {
@@ -234,8 +234,8 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let editing = self.scene.editor_mode == EditorMode::Edit;
-        let moderator = self.can_moderate() && self.host.is_none();
-        let host = self.host.is_some();
+        let moderator = self.can_moderate() && self.session.host().is_none();
+        let host = self.session.host().is_some();
         let (fill, stroke, color) = (
             rgba(0xf59e0b, 0.08),
             rgba(0xf59e0b, 0.25),
