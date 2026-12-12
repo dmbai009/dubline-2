@@ -35,6 +35,7 @@ mod i18n;
 mod inspector;
 mod launcher;
 mod layout;
+mod live;
 mod native;
 mod overlays;
 mod panels;
@@ -200,6 +201,8 @@ enum Event {
     Joined(Result<(Guest, Snapshot)>),
     /// A guest poll answer with its round trip in milliseconds.
     GuestSnapshot(u64, Result<(crate::room::PollAnswer, u32)>),
+    /// What the live room session of guest generation `0` reports.
+    Live(u64, crate::room::LinkEvent),
     Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
@@ -245,6 +248,10 @@ pub struct Studio {
     guest_revision: u64,
     guest_generation: u64,
     last_poll: Instant,
+    /// This guest's live room session; polling takes over when the host has none.
+    room_link: Option<live::Live>,
+    /// The host refused live sessions (an older release): poll it instead.
+    live_refused: bool,
     /// This guest's presence as the background poll sends it.
     poll_presence: Arc<std::sync::Mutex<crate::room::Presence>>,
     /// Since when the open scene has changes not yet saved to the library.
@@ -482,6 +489,8 @@ impl Studio {
             guest_generation: 0,
             guest_pending: false,
             last_poll: Instant::now(),
+            room_link: None,
+            live_refused: false,
             poll_presence: Default::default(),
             unsaved: None,
             unsaved_prefs: None,
@@ -2203,7 +2212,36 @@ impl Studio {
                 host.set_sessions(entries, self.prefs.active_scene.clone());
             }
         }
-        *self.poll_presence.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = own;
+        *self.poll_presence.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = own.clone();
+        // Guests keep a live session that pushes room updates; they poll only hosts without.
+        if let Some(guest) = self.guest.clone()
+            && self.room_link.is_none()
+            && !self.live_refused
+            && !self.guest_pending
+        {
+            let (store, events, ctx) = (self.store.clone(), self.events.clone(), self.ctx.clone());
+            self.room_link = Some(live::Live::start(&guest, store, self.guest_generation, events, ctx));
+        }
+        if let Some(live) = &self.room_link {
+            live.set_presence(own);
+            live.set_activity(self.download.map(|fraction| (fraction * 100.0) as u8));
+            // Offer the media this guest holds to the others (refreshed while the room runs).
+            if let (Some(server), Some(guest)) = (&self.peer_server, &self.guest)
+                && self.peer_announced.elapsed() > Duration::from_secs(20)
+            {
+                self.peer_announced = Instant::now();
+                let assets: Vec<String> = self
+                    .scene
+                    .asset_refs()
+                    .into_iter()
+                    .filter(|name| self.scene.media.original_video.as_deref() != Some(*name))
+                    .map(str::to_owned)
+                    .collect();
+                let (offer, guest, store) = (server.offer(), guest.clone(), self.store.clone());
+                std::thread::spawn(move || guest.announce(offer.share(&store, assets)));
+            }
+            return;
+        }
         // Guests poll in the background and wake the window only when something it shows
         // changed (or every few seconds for the ping and the host clock).
         if let Some(guest) = self.guest.clone()
@@ -2349,6 +2387,8 @@ impl Studio {
                         self.task = None;
                         self.launching = false;
                         self.guest = Some(guest);
+                        self.room_link = None;
+                        self.live_refused = false;
                         self.peer_server = crate::room::PeerServer::start(self.store.clone()).ok();
                         self.peer_announced = Instant::now() - Duration::from_secs(60);
                         self.guest_generation += 1;
@@ -2433,6 +2473,7 @@ impl Studio {
                         }
                     }
                 }
+                Event::Live(generation, event) if generation == self.guest_generation => self.live_event(event),
                 Event::MoveProgress(done, total) => {
                     if let Some(task) = &mut self.task {
                         task.progress = if total == 0 { 1.0 } else { done as f32 / total as f32 };
@@ -2510,6 +2551,7 @@ impl Studio {
                         Ok(guest) => {
                             self.guest = Some(guest);
                             self.guest_revision = 0;
+                            self.room_link = None;
                         }
                         Err(error) => {
                             if format!("{error:#}").contains(crate::room::REMOVED) {
@@ -4292,9 +4334,60 @@ impl Studio {
         );
     }
 
+    /// Handles what the live room session reports.
+    fn live_event(&mut self, event: crate::room::LinkEvent) {
+        use crate::room::LinkEvent;
+        let reached = |studio: &mut Self| {
+            if studio.offline > 0 {
+                studio.offline = 0;
+                studio.overlays.toast(studio.prefs.locale.tr("conn.restored"));
+            }
+        };
+        match event {
+            LinkEvent::Snapshot(snapshot) => {
+                reached(self);
+                self.take_snapshot(snapshot);
+            }
+            LinkEvent::Presence(presence) => self.remote_presence = presence,
+            LinkEvent::Peers(peers) => {
+                if !peers.is_empty() {
+                    self.peers = peers;
+                }
+            }
+            LinkEvent::Clock { ping, offset } => {
+                reached(self);
+                self.clock_offset = if self.ping.is_none() { offset } else { (self.clock_offset * 3 + offset) / 4 };
+                self.ping = Some(ping);
+            }
+            LinkEvent::Lost(_) => {
+                self.offline += 1;
+                if self.offline == 3 {
+                    self.overlays.toast(self.prefs.locale.tr("conn.lost"));
+                }
+            }
+            LinkEvent::Ended(message) => {
+                self.room_link = None;
+                if message.contains(crate::room::REMOVED) {
+                    self.removed = true;
+                    self.leave_room();
+                } else if !self.invite_input.is_empty() {
+                    // The host forgot this guest after a long outage: join again.
+                    self.offline += 1;
+                    self.rejoin();
+                }
+            }
+            LinkEvent::Unsupported => {
+                self.room_link = None;
+                self.live_refused = true;
+            }
+        }
+    }
+
     /// Closes the hosted room or leaves the joined one.
     pub(super) fn leave_room(&mut self) {
         self.save_pending(true);
+        self.room_link = None;
+        self.live_refused = false;
         let guest = self.guest();
         self.remote_presence.clear();
         // Unconfirmed edits stay on disk and replay when this room is joined again.
@@ -4793,6 +4886,27 @@ mod reliability_tests {
         wait(&mut app, |app| app.edit_queue.is_empty());
         assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
         assert!(!app.edit_queue_path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_follows_the_room_over_its_live_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.guest = Some(guest);
+        app.invite_input = invite;
+        app.poll();
+        assert!(app.room_link.is_some(), "The guest opened a live session instead of polling");
+        wait(&mut app, |app| app.participants.contains(&"Bob".to_owned()) && app.ping.is_some());
+        host.apply(Edit::Chat("pushed".into()))?;
+        wait(&mut app, |app| app.messages.iter().any(|message| message.text == "pushed"));
+        app.edit_room(Edit::ClaimRole { role: "Narrator".into(), release: false });
+        wait(&mut app, |app| app.edit_queue.is_empty() && app.scene.role_claims.get("Narrator").is_some());
+        assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
+        assert!(!app.guest_pending, "No poll ran");
         Ok(())
     }
 
