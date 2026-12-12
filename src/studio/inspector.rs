@@ -15,7 +15,7 @@ enum Group {
     History,
 }
 
-enum Command {
+pub(super) enum Command {
     Update(Line),
     Claim { role: Option<String>, line: u64, release: bool },
     Record,
@@ -479,7 +479,7 @@ impl Studio {
         self.take_history(ui, line, commands);
     }
 
-    fn has_reference(&self, line: &Line) -> bool {
+    pub(super) fn has_reference(&self, line: &Line) -> bool {
         line.reference.is_some() || self.scene.media.original.is_some() || self.scene.media.video_has_audio == Some(true)
     }
 
@@ -1044,7 +1044,7 @@ impl Studio {
         });
     }
 
-    fn inspector_command(&mut self, command: Command, line: &Line) {
+    pub(super) fn inspector_command(&mut self, command: Command, line: &Line) {
         match command {
             Command::Update(next) => {
                 self.edit_room(Edit::UpdateLine { expected: line.clone(), line: next.clone() });

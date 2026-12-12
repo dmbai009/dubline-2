@@ -7,7 +7,15 @@ use egui::{Align, Align2, CornerRadius, Layout};
 pub(super) struct Toast {
     text: String,
     until: Instant,
-    action: Option<(String, u64)>,
+    action: Option<(String, ToastAction)>,
+}
+
+/// What the button of a toast does.
+#[derive(Clone, Copy)]
+pub(super) enum ToastAction {
+    OpenLine(u64),
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +66,16 @@ impl Overlays {
         self.toast = Some(Toast {
             text,
             until: Instant::now() + Duration::from_secs(7),
-            action: Some((label, line)),
+            action: Some((label, ToastAction::OpenLine(line))),
+        });
+    }
+
+    /// "Undone: …" with a button that reverses it.
+    pub(super) fn toast_history(&mut self, text: String, label: String, action: ToastAction) {
+        self.toast = Some(Toast {
+            text,
+            until: Instant::now() + Duration::from_secs(6),
+            action: Some((label, action)),
         });
     }
 
@@ -347,18 +364,27 @@ impl Studio {
                                 ui.set_max_width((screen.width() * 0.9 - 32.0).max(100.0));
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(palette.text)).wrap());
-                                    if let Some((label, line)) = &action
-                                        && ui.add(CssButton::new(Kind::Record, label.clone()).padding(10.0, 3.0)).clicked()
-                                    {
-                                        open = Some(*line);
+                                    if let Some((label, kind)) = &action {
+                                        let button = match kind {
+                                            ToastAction::OpenLine(_) => CssButton::new(Kind::Record, label.clone()),
+                                            _ => CssButton::new(Kind::Outline, label.clone()),
+                                        };
+                                        if ui.add(button.padding(10.0, 3.0)).clicked() {
+                                            open = Some(*kind);
+                                        }
                                     }
                                 });
                             });
                     });
                 let _ = area;
-                if let Some(line) = open {
-                    self.overlays.toast = None;
-                    self.reveal_line(line);
+                match open {
+                    Some(ToastAction::OpenLine(line)) => {
+                        self.overlays.toast = None;
+                        self.reveal_line(line);
+                    }
+                    Some(ToastAction::Undo) => self.undo_edit(false),
+                    Some(ToastAction::Redo) => self.undo_edit(true),
+                    None => {}
                 }
                 ctx.request_repaint_after(Duration::from_millis(200));
             }

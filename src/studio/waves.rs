@@ -7,6 +7,8 @@ pub(super) const PEAKS_PER_SECOND: f64 = 100.0;
 
 pub(super) struct Wave {
     pub peaks: Vec<f32>,
+    /// Loudness (RMS) of the same buckets, on the scale of the peaks.
+    pub rms: Vec<f32>,
     pub duration: f64,
 }
 
@@ -25,16 +27,21 @@ pub(super) struct Waves {
 pub(super) fn compute(path: &Path) -> Result<Wave> {
     let bucket = (f64::from(audio::RATE) / PEAKS_PER_SECOND) as usize;
     let mut peaks = Vec::new();
+    let mut rms = Vec::new();
     let mut current = 0.0_f32;
+    let mut energy = 0.0_f64;
     let mut count = 0usize;
     let mut frames = 0u64;
     let mut consume = |[left, right]: [f32; 2]| -> Result<()> {
         current = current.max(left.abs()).max(right.abs());
+        energy += f64::from(left * left + right * right) / 2.0;
         count += 1;
         frames += 1;
         if count == bucket {
             peaks.push(current);
+            rms.push((energy / count as f64).sqrt() as f32);
             current = 0.0;
+            energy = 0.0;
             count = 0;
         }
         ensure!(frames < u64::from(audio::RATE) * 6 * 3600, "Audio is too long");
@@ -48,14 +55,16 @@ pub(super) fn compute(path: &Path) -> Result<Wave> {
     }
     if count > 0 {
         peaks.push(current);
+        rms.push((energy / count as f64).sqrt() as f32);
     }
     let top = peaks.iter().copied().fold(0.0_f32, f32::max).max(0.1);
-    for peak in &mut peaks {
-        *peak /= top;
+    for value in peaks.iter_mut().chain(rms.iter_mut()) {
+        *value /= top;
     }
     Ok(Wave {
         duration: frames as f64 / f64::from(audio::RATE),
         peaks,
+        rms,
     })
 }
 
@@ -90,6 +99,13 @@ impl Studio {
     }
 }
 
+/// Paints a source lane: the peak envelope faint, the loudness (RMS) body solid, so that
+/// dense audio such as a film mix keeps its shape instead of filling the lane.
+pub(super) fn paint_source(painter: &egui::Painter, rect: Rect, wave: &Wave, zoom: f32, origin_x: f32, color: Color32, scale: f32) {
+    columns(painter, rect, &wave.peaks, zoom, origin_x, |_| color.gamma_multiply(0.3), scale);
+    columns(painter, rect, &wave.rms, zoom, origin_x, |_| color.gamma_multiply(0.75), scale);
+}
+
 /// Paints peaks as one-pixel columns, centred vertically, like `drawWaveform`.
 pub(super) fn paint(
     painter: &egui::Painter,
@@ -100,6 +116,10 @@ pub(super) fn paint(
     color: impl Fn(f64) -> Color32,
     scale: f32,
 ) {
+    columns(painter, rect, &wave.peaks, zoom, origin_x, color, scale);
+}
+
+fn columns(painter: &egui::Painter, rect: Rect, peaks: &[f32], zoom: f32, origin_x: f32, color: impl Fn(f64) -> Color32, scale: f32) {
     let clip = painter.clip_rect().intersect(rect);
     if !clip.is_positive() {
         return;
@@ -111,13 +131,13 @@ pub(super) fn paint(
     let mut mesh = egui::epaint::Mesh::default();
     for x in first..last {
         let from = (x as f64 * per_px).floor() as usize;
-        if from >= wave.peaks.len() {
+        if from >= peaks.len() {
             break;
         }
         let to = ((((x + 1) as f64) * per_px).floor() as usize)
             .max(from + 1)
-            .min(wave.peaks.len());
-        let peak = wave.peaks[from..to].iter().copied().fold(0.0_f32, f32::max);
+            .min(peaks.len());
+        let peak = peaks[from..to].iter().copied().fold(0.0_f32, f32::max);
         let height = (peak * scale).max(1.0);
         let left = origin_x + x as f32;
         mesh.add_colored_rect(
