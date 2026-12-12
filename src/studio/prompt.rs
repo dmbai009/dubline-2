@@ -22,6 +22,8 @@ pub(super) enum PromptAction {
     ForcePause,
     RenameScene(String),
     DeleteScene(String),
+    CloseAnyway,
+    ClearData,
 }
 
 pub(super) struct Prompt {
@@ -209,6 +211,12 @@ impl Studio {
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ForcePause => self.edit_room(Edit::ForcePause),
+            PromptAction::CloseAnyway => {
+                self.close_confirmed = true;
+                self.recording = None;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PromptAction::ClearData => self.clear_all_data(),
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {

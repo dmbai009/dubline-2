@@ -80,6 +80,8 @@ struct Preferences {
     monitor_volume: f32,
     relay_address: String,
     device: String,
+    check_updates: bool,
+    dismissed_update: String,
 }
 
 impl Default for Preferences {
@@ -108,6 +110,8 @@ impl Default for Preferences {
             monitor_volume: 1.0,
             relay_address: String::new(),
             device: Uuid::new_v4().to_string(),
+            check_updates: true,
+            dismissed_update: String::new(),
         }
     }
 }
@@ -177,6 +181,7 @@ enum Event {
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
     Garbage(usize),
+    Release(Option<String>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -268,6 +273,9 @@ pub struct Studio {
     offline: u32,
     removed: bool,
     sent_recording: Option<u64>,
+    release: Option<String>,
+    close_confirmed: bool,
+    data_dir: PathBuf,
     watch: Option<crate::room::Watch>,
     watch_left: bool,
     watch_started: Option<u64>,
@@ -435,6 +443,9 @@ impl Studio {
             offline: 0,
             removed: false,
             sent_recording: None,
+            release: None,
+            close_confirmed: false,
+            data_dir: data.clone(),
             watch: None,
             watch_left: false,
             watch_started: None,
@@ -447,6 +458,9 @@ impl Studio {
             app.reload_video();
         }
         app.collect_garbage();
+        if app.prefs.check_updates {
+            app.job(|| Event::Release(crate::desktop::newer_release().ok().flatten()));
+        }
         Ok(app)
     }
 
@@ -1713,6 +1727,9 @@ impl Studio {
                     }
                 }
                 Event::Rejoined(..) | Event::Garbage(_) => {}
+                Event::Release(version) => {
+                    self.release = version.filter(|version| *version != self.prefs.dismissed_update);
+                }
                 Event::Wave(key, result) => {
                     self.waves.states.insert(
                         key,
@@ -1898,6 +1915,29 @@ impl eframe::App for Studio {
             self.open_path(path);
         }
         self.follow_watch(ctx);
+        if let Some(request) = crate::desktop::incoming() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(path) = request {
+                self.open_path(path);
+            }
+        }
+        // Closing with a take, export or save in progress asks first.
+        if ctx.input(|input| input.viewport().close_requested()) && !self.close_confirmed {
+            let busy = self.recording.is_some() || self.pending_take.is_some() || self.task.is_some();
+            if busy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let mut prompt = prompt::Prompt::confirm(
+                    format!("{}\n\n{}", self.prefs.locale.tr("unload.pendingTakes"), self.prefs.locale.choose(("Close Dubline anyway?", "Всё равно закрыть Dubline?", "Усе одно закрити Dubline?"))),
+                    prompt::PromptAction::CloseAnyway,
+                );
+                prompt.danger = true;
+                self.ask(prompt);
+            } else if let Err(error) = self.persist() {
+                // Keep the scene on disk before closing.
+                let _ = error;
+            }
+        }
         let recording = self.recording.as_ref().map(|recording| recording.line);
         if recording != self.sent_recording && (self.host.is_some() || self.guest()) {
             self.sent_recording = recording;

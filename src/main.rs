@@ -5,6 +5,10 @@ use eframe::egui::{Vec2, ViewportBuilder};
 
 fn main() -> eframe::Result {
     let open = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // A second launch hands its file to the running window and exits.
+    if dubline::desktop::forward_to_running(open.as_deref()) {
+        return Ok(());
+    }
     let mut viewport = ViewportBuilder::default()
         .with_inner_size(Vec2::new(1440.0, 900.0))
         .with_min_inner_size(Vec2::new(1000.0, 680.0));
@@ -21,6 +25,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let gpu = studio::adapter_description(cc);
+            let ctx = cc.egui_ctx.clone();
+            dubline::desktop::listen(move || ctx.request_repaint());
             Ok(Box::new(studio::Studio::new(cc.egui_ctx.clone(), gpu, open)?))
         }),
     )

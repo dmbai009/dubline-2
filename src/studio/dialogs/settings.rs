@@ -379,11 +379,68 @@ impl Studio {
                     self.window = Window::Room;
                 }
             });
+            section(&mut columns[1], lang.choose(("Dubline projects", "Проекты Dubline", "Проєкти Dubline")), |ui| {
+                muted(ui, lang.choose(("Open .dubline files with Dubline 2 when you double-click them.", "Открывать файлы .dubline в Dubline 2 двойным щелчком.", "Відкривати файли .dubline у Dubline 2 подвійним клацанням.")));
+                let mut registered = crate::desktop::association_registered();
+                if super::super::widgets::toggle(ui, &mut registered, lang.choose(("Associate .dubline files", "Связать файлы .dubline", "Пов’язати файли .dubline")), false).changed() {
+                    if let Err(error) = crate::desktop::set_association(registered) {
+                        self.failure(error);
+                    }
+                }
+            });
+            section(&mut columns[0], lang.choose(("Updates", "Обновления", "Оновлення")), |ui| {
+                muted(ui, lang.choose(("Check GitHub for a newer Dubline 2 release when the app starts.", "Проверять на GitHub новую версию Dubline 2 при запуске.", "Перевіряти на GitHub нову версію Dubline 2 під час запуску.")));
+                let mut check = self.prefs.check_updates;
+                if super::super::widgets::toggle(ui, &mut check, lang.choose(("Check for updates", "Проверять обновления", "Перевіряти оновлення")), false).changed() {
+                    self.prefs.check_updates = check;
+                    let _ = self.save_prefs();
+                    if check {
+                        self.job(|| Event::Release(crate::desktop::newer_release().ok().flatten()));
+                    }
+                }
+            });
+            section(&mut columns[1], lang.tr("desktop.clearData"), |ui| {
+                muted(ui, lang.tr("desktop.clearData.help"));
+                if ui
+                    .add_enabled(self.local() && self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Delete, lang.tr("desktop.clearData.button")))
+                    .clicked()
+                {
+                    let mut prompt = super::super::prompt::Prompt::confirm(lang.tr("desktop.clearData.confirm").into(), super::super::prompt::PromptAction::ClearData);
+                    prompt.danger = true;
+                    self.ask(prompt);
+                }
+            });
             section(&mut columns[1], "", |ui| {
                 egui::CollapsingHeader::new(lang.choose(("Diagnostics", "Расширенная диагностика", "Розширена діагностика"))).show(ui, |ui| self.build_info(ui));
             });
         });
         self.about_card(ui);
+    }
+
+    /// Deletes every scene, recording, imported file and setting, then restarts.
+    pub(in crate::studio) fn clear_all_data(&mut self) {
+        let lang = self.prefs.locale;
+        self.stop();
+        self.preview.load(None);
+        self.host = None;
+        let roots = [self.store.root().to_path_buf(), self.data_dir.clone()];
+        let mut failed = None;
+        for root in roots {
+            if root.exists()
+                && let Err(error) = std::fs::remove_dir_all(&root)
+            {
+                failed = Some(error);
+            }
+        }
+        if let Some(error) = failed {
+            self.failure(anyhow::anyhow!(lang.tf("desktop.clearData.error", &[("message", &error)])));
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+        self.close_confirmed = true;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn project_room_settings(&mut self, ui: &mut Ui) {

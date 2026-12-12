@@ -222,6 +222,43 @@ impl Studio {
             }
         }
 
+        if let Some(version) = self.release.clone() {
+            let mut close = false;
+            egui::Area::new(egui::Id::unique("app-update-banner"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(if palette.light { palette.panel } else { widgets::rgb(0x191329) })
+                        .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.65)))
+                        .corner_radius(10)
+                        .inner_margin(13)
+                        .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) })
+                        .show(ui, |ui| {
+                            ui.set_width(364.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("⬇").size(21.0).color(palette.accent_text));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(lang.tr("desktop.update.title")).font(bold(13.0)).color(palette.text));
+                                    ui.label(RichText::new(lang.tf("desktop.update.version", &[("version", &version)])).size(11.0).color(palette.secondary));
+                                    ui.horizontal(|ui| {
+                                        if ui.add(CssButton::new(Kind::Accent, lang.tr("desktop.update.download")).padding(9.0, 6.0).size(11.0)).clicked() {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/dmbai009/dubline-2/releases/latest"));
+                                        }
+                                        if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.update.later")).padding(9.0, 6.0).size(11.0)).clicked() {
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                });
+            if close {
+                self.prefs.dismissed_update = version;
+                self.release = None;
+                let _ = self.save_prefs();
+            }
+        }
         if let Some(toast) = &self.overlays.toast {
             if Instant::now() >= toast.until {
                 self.overlays.toast = None;

@@ -34,7 +34,7 @@ The port was compared with the original [Dubline main at 798b875](https://github
 | Sound | Separate project and monitor mix, offsets and ducking, ordered effects, live presets, RNNoise-compatible DSP and leveling | Match original DSP and denoiser model, expose remaining editor tools and verify against listening fixtures |
 | Projects | Streaming ZIP and SHA-256 checking, readers for project versions 1–15, writer for version 15 and workspace copy | Validate broad legacy fixture coverage and compatible-video preparation |
 | Files | SRT, ASS, VTT (with the original speaker-prefix rules, also by drag and drop), Voxalike, WAV mix and character stems, native H.264/AAC MP4 range export and whole-scene H.264 stream copy when supported | Custom codec export, advanced hardware controls and broader media coverage |
-| Delivery | Cargo release build with the Dubline 2 application icon | Installer, file association, updater and Steam packaging |
+| Delivery | Cargo release build with the Dubline 2 application icon, a single running instance that receives files from later launches, an optional per-user .dubline association, a release check with an update banner, a close guard for unsent takes and running exports, and Clear all data | Installer, self-updating and Steam packaging |
 
 Video support depends on installed Windows decoders, with H.264 MP4 as the primary format. The GPU adapter and backend selected by wgpu are reported in the status bar and Settings. UI acceleration is separate from hardware decoding and encoding.
 
