@@ -2694,7 +2694,8 @@ impl Studio {
             if editing && !self.scene.protect_timings && !self.selected.is_empty() {
                 self.nudge_selection(delta, None);
             } else {
-                self.seek(self.position + delta);
+                // `help.keys`: ← / → seek 3 s like J / L.
+                self.seek(self.position + 3.0_f64.copysign(delta));
             }
         }
         if editing

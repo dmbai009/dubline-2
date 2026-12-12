@@ -211,7 +211,7 @@ impl Studio {
             Window::Characters => (lang.t("Characters"), 510.0),
             Window::Trash => (lang.t("Trash"), 650.0),
             Window::Scenes => (lang.t("Scene library"), 640.0),
-            Window::Help => (lang.choose(("Help", "Справка", "Довідка")), 640.0),
+            Window::Help => (lang.tr("help.title"), 680.0),
         };
         let palette = self.prefs.theme.palette();
         let screen = ctx.content_rect();
@@ -315,78 +315,44 @@ impl Studio {
         }
     }
 
+    /// `help.*`: the workflow guide and hotkeys of the original.
     fn help_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        for (title, rows) in [
-            (
-                (
-                    "Playback and recording",
-                    "Просмотр и запись",
-                    "Перегляд і запис",
-                ),
-                &[
-                    (
-                        "Space",
-                        (
-                            "Play or pause",
-                            "Воспроизведение или пауза",
-                            "Відтворення або пауза",
-                        ),
-                    ),
-                    (
-                        "R",
-                        (
-                            "Start or stop recording",
-                            "Начать или остановить запись",
-                            "Почати або зупинити запис",
-                        ),
-                    ),
-                ][..],
-            ),
-            (
-                ("Timeline", "Таймлайн", "Таймлайн"),
-                &[
-                    ("Ctrl+F", ("Find a line", "Найти реплику", "Знайти репліку")),
-                    (
-                        "← / →",
-                        (
-                            "Move the selected line in Edit mode",
-                            "Сдвинуть реплику в редакторе",
-                            "Посунути репліку в редакторі",
-                        ),
-                    ),
-                    (
-                        "Alt+↑ / ↓",
-                        (
-                            "Move to another character track",
-                            "Перенести на дорожку другого персонажа",
-                            "Перенести на доріжку іншого персонажа",
-                        ),
-                    ),
-                    (
-                        "Ctrl+Z / Ctrl+Shift+Z",
-                        (
-                            "Undo or redo an edit",
-                            "Отменить или вернуть правку",
-                            "Скасувати або повторити зміну",
-                        ),
-                    ),
-                ][..],
-            ),
-        ] {
-            section(ui, lang.choose(title), |ui| {
-                egui::Grid::new(lang.choose(title))
-                    .num_columns(2)
-                    .spacing([18.0, 8.0])
-                    .show(ui, |ui| {
-                        for (shortcut, description) in rows {
-                            ui.monospace(*shortcut);
-                            ui.label(lang.choose(*description));
-                            ui.end_row();
-                        }
-                    });
+        let palette = self.prefs.theme.palette();
+        muted(ui, lang.tr("help.intro"));
+        Frame::new()
+            .fill(palette.warning_soft)
+            .stroke(Stroke::new(1.0, palette.warning.gamma_multiply(0.4)))
+            .corner_radius(8)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    // Every participant uses the native app: the browser advice does not apply.
+                    let equipment = lang.tr("help.equipment");
+                    let equipment = match equipment.rsplit_once(';') {
+                        Some((kept, browser)) if browser.contains("Chrome") => format!("{kept}."),
+                        _ => equipment.to_owned(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(format!("🎧 {equipment}")).size(12.0).color(palette.warning_text)).wrap());
+                });
+            });
+        ui.add_space(4.0);
+        for step in 1..=6 {
+            section(ui, lang.tr(&format!("help.step{step}.title")), |ui| {
+                muted(ui, lang.tr(&format!("help.step{step}")));
             });
         }
+        section(ui, lang.tr("help.hotkeys"), |ui| {
+            egui::Grid::new("help-keys").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                for item in lang.tr("help.keys").split(" · ") {
+                    let (keys, action) = item.split_once(" — ").unwrap_or((item, ""));
+                    ui.label(RichText::new(keys).monospace().color(palette.accent_text));
+                    ui.label(RichText::new(action).color(palette.text));
+                    ui.end_row();
+                }
+            });
+        });
     }
 
     /// "Check scene" (`scene-review-model.js`): recordings, retakes and file problems.
