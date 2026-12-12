@@ -252,6 +252,9 @@ impl Studio {
                 if !editing {
                     buttons.push((Kind::HostReset, lang.tr("host.reset").to_owned(), "♻", HostCommand::ResetRoles));
                 }
+                if self.scene.blind_mode || !self.scene.blind_players.is_empty() {
+                    buttons.push((Kind::HostReveal, lang.tr("blind.reveal").to_owned(), "👁", HostCommand::Reveal));
+                }
                 // Collapse to icons with tooltips when the header is narrow.
                 let needed: f32 = buttons
                     .iter()
@@ -287,6 +290,7 @@ pub(super) enum HostCommand {
     RandomCast,
     PauseEveryone,
     ResetRoles,
+    Reveal,
 }
 
 pub(super) fn pill_label(

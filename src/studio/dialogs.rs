@@ -56,7 +56,7 @@ pub(super) enum VideoQuality {
     Custom,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct VideoExport {
     pub quality: VideoQuality,
     height: u32,

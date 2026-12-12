@@ -36,6 +36,9 @@ pub struct Scene {
     pub protect_timings: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blind_mode: bool,
+    /// Participants who keep their own new takes hidden (`blindPlayers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blind_players: Vec<String>,
     pub roles: Vec<String>,
     pub lines: Vec<Line>,
     pub media: Media,
@@ -83,6 +86,9 @@ pub struct Take {
     pub pinned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Revealed to everyone by the host despite Blind Mode (`blindRevealed`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blind_revealed: bool,
     pub created_at: Option<u64>,
     pub archived_at: Option<u64>,
     pub duration: Option<f64>,
@@ -127,6 +133,7 @@ impl Default for Take {
             id: None,
             pinned: false,
             hidden: false,
+            blind_revealed: false,
             created_at: None,
             archived_at: None,
             duration: None,

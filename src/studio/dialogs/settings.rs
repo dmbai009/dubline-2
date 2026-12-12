@@ -188,8 +188,11 @@ impl Studio {
             });
             section(right, "", |ui| self.monitor_settings(ui));
             section(right, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut self.prefs.hide_my_takes, lang.choose(("Hide my new takes", "Скрывать мои записи", "Приховувати мої записи"))); });
-                muted(ui, lang.choose(("Room participants can listen to hidden takes after the host reveals them.", "Участники смогут прослушать скрытые записи после раскрытия хостом.", "Учасники зможуть прослухати приховані записи після розкриття хостом.")));
+                let changed = ui.horizontal(|ui| switch(ui, &mut self.prefs.hide_my_takes, lang.tr("blind.mine"))).inner.changed();
+                if changed && !self.local() {
+                    self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
+                }
+                muted(ui, lang.tr("blind.mine.help"));
             });
             section(right, "", |ui| {
                 ui.horizontal(|ui| { switch(ui, &mut self.prefs.check_recordings, lang.choose(("Check new recordings", "Проверять новые записи", "Перевіряти нові записи"))); });
@@ -458,62 +461,23 @@ impl Studio {
         ui.columns(2, |cols| {
             section(&mut cols[0], "", |ui| {
                 let mut blind = self.scene.blind_mode;
-                ui.add_enabled_ui(!self.guest(), |ui| {
-                    let changed = ui
-                        .horizontal(|ui| {
-                            switch(
-                                ui,
-                                &mut blind,
-                                lang.choose((
-                                    "Room Blind Mode",
-                                    "Blind Mode для комнаты",
-                                    "Blind Mode для кімнати",
-                                )),
-                            )
-                        })
-                        .inner
-                        .changed();
-                    if changed {
-                        self.edit_scene(|scene| {
-                            scene.blind_mode = blind;
-                            Ok(())
-                        });
-                    }
-                });
-                muted(
-                    ui,
-                    lang.choose((
-                        "Participants hear their own takes until the host reveals them.",
-                        "Участники слышат свои записи, пока хост не откроет их всем.",
-                        "Учасники чують власні записи, доки хост не відкриє їх усім.",
-                    )),
-                );
-                ui.add_enabled_ui(
-                    !self.guest()
-                        && (self.scene.blind_mode
-                            || self.scene.lines.iter().any(|line| line.take.hidden)),
-                    |ui| {
-                        if ui
-                            .button(lang.choose((
-                                "Reveal takes",
-                                "Открыть все записи",
-                                "Відкрити всі записи",
-                            )))
-                            .clicked()
-                        {
-                            self.edit_scene(|scene| {
-                                scene.blind_mode = false;
-                                for line in &mut scene.lines {
-                                    line.take.hidden = false;
-                                    for take in &mut line.take_history {
-                                        take.hidden = false;
-                                    }
-                                }
-                                Ok(())
-                            });
-                        }
-                    },
-                );
+                let moderator = self.can_moderate();
+                let response = ui
+                    .add_enabled_ui(moderator, |ui| ui.horizontal(|ui| switch(ui, &mut blind, lang.tr("blind.room"))).inner)
+                    .inner;
+                let response = if moderator { response } else { response.on_disabled_hover_text(lang.tr("moderator.only")) };
+                if response.changed() {
+                    self.edit_room(Edit::BlindMode(blind));
+                }
+                muted(ui, lang.tr("blind.room.help"));
+                muted(ui, lang.tr("blind.warning"));
+                let any_hidden = self.scene.blind_mode || !self.scene.blind_players.is_empty();
+                if ui
+                    .add_enabled(moderator && any_hidden, egui::Button::new(lang.tr("blind.reveal")))
+                    .clicked()
+                {
+                    self.edit_room(Edit::RevealTakes);
+                }
             });
             section(
                 &mut cols[1],

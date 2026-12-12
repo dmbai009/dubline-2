@@ -25,6 +25,8 @@ pub(super) enum PromptAction {
     CloseAnyway,
     ClearData,
     Fx(super::effects::FxPrompt),
+    /// Export with (confirm) or without (cancel) the takes hidden by Blind Mode.
+    ExportBlind(Option<super::dialogs::VideoExport>, bool, bool),
 }
 
 pub(super) struct Prompt {
@@ -170,6 +172,10 @@ impl Studio {
             self.fx_prompt(action, choice, prompt.text.unwrap_or_default());
             return;
         }
+        if let PromptAction::ExportBlind(video, stems, selected) = prompt.action {
+            self.export_media_with(video, stems, selected, accepted);
+            return;
+        }
         if !accepted {
             return;
         }
@@ -235,7 +241,7 @@ impl Studio {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PromptAction::ClearData => self.clear_all_data(),
-            PromptAction::Fx(_) => {}
+            PromptAction::Fx(_) | PromptAction::ExportBlind(..) => {}
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {

@@ -371,9 +371,11 @@ impl Studio {
                     }
                     let grow = |ui: &Ui, count: usize| Vec2::new(((ui.available_width() - 5.0 * (count as f32 - 1.0)) / count as f32).max(40.0), 28.0);
                     let count = usize::from(free) + usize::from(recorded);
+                    let audible = self.can_hear(line, &line.take);
                     if recorded
                         && ui
-                            .add(small(Kind::Play, lang.tr("playTake")).min_size(grow(ui, count)))
+                            .add_enabled(audible, small(Kind::Play, lang.tr("playTake")).min_size(grow(ui, count)))
+                            .on_disabled_hover_text(lang.tr("blind.hidden"))
                             .clicked()
                     {
                         commands.push(Command::PlayTake(line.take.clone()));
@@ -388,6 +390,9 @@ impl Studio {
                 });
             }
         });
+        if recorded && !self.can_hear(line, &line.take) {
+            ui.label(RichText::new(format!("🙈 {}", lang.tr("blind.hidden"))).size(11.0).color(palette.muted));
+        }
         if !self.local() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);

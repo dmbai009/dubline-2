@@ -746,6 +746,17 @@ impl Studio {
             | Edit::WatchStop
             | Edit::Recording(_)
             | Edit::UnbanAll => {}
+            Edit::BlindMode(enabled) => self.edit_scene(|scene| {
+                scene.blind_mode = enabled;
+                Ok(())
+            }),
+            Edit::BlindPreference(_) => {}
+            Edit::RevealTakes => self.edit_scene(|scene| {
+                for line in scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
+                    line.take.blind_revealed = true;
+                }
+                Ok(())
+            }),
             Edit::Rename(name) => self.prefs.name = name,
             Edit::Scene(op) => {
                 self.scene_op(op);
@@ -843,6 +854,7 @@ impl Studio {
             HostCommand::ResetRoles => {
                 self.ask(Prompt::confirm(lang.tr("confirm.reset").into(), PromptAction::ResetRoles))
             }
+            HostCommand::Reveal => self.edit_room(Edit::RevealTakes),
         }
     }
 
@@ -1058,6 +1070,25 @@ impl Studio {
     }
 
     fn export_media(&mut self, video: Option<VideoExport>, stems: bool, selected: bool) {
+        // `blind.exportConfirm`: takes hidden by Blind Mode join the export only on request.
+        let hidden = self
+            .scene
+            .lines
+            .iter()
+            .filter(|line| line.take.asset.is_some() && !self.can_hear(line, &line.take))
+            .count();
+        if hidden > 0 {
+            let lang = self.prefs.locale;
+            self.ask(prompt::Prompt::confirm(
+                lang.tf("blind.exportConfirm", &[("n", &hidden)]),
+                prompt::PromptAction::ExportBlind(video, stems, selected),
+            ));
+            return;
+        }
+        self.export_media_with(video, stems, selected, true);
+    }
+
+    pub(super) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
         let (ext, label) = if video.is_some() {
             ("mp4", "Video")
         } else if stems {
@@ -1078,10 +1109,10 @@ impl Studio {
         } else {
             (0.0, duration)
         };
-        let scene = if self.guest() {
-            self.listening_scene()
-        } else {
+        let scene = if include_hidden {
             self.scene.clone()
+        } else {
+            self.listening_scene()
         };
         let store = self.store.clone();
         let acceleration = self.prefs.acceleration;
@@ -1249,9 +1280,13 @@ impl Studio {
                 .role_claims
                 .get(&line.character)
                 .map(String::as_str));
+        // `canHearLine`: Blind Mode hides other people's takes until a reveal.
         self.local()
             || author.is_none_or(|name| name == self.prefs.name)
-            || (!self.scene.blind_mode && !take.hidden)
+            || take.blind_revealed
+            || (!self.scene.blind_mode
+                && !take.hidden
+                && !author.is_some_and(|name| self.scene.blind_players.iter().any(|player| player == name)))
     }
 
     fn listening_scene(&self) -> Scene {
@@ -1523,7 +1558,6 @@ impl Studio {
             recording.clock,
         ) {
             Ok((mut take, partial)) => {
-                take.hidden = self.prefs.hide_my_takes;
                 if !self.prefs.check_recordings {
                     take.quality = None;
                 }
@@ -1699,7 +1733,11 @@ impl Studio {
                         self.guest = Some(guest);
                         self.restore_pending_take();
                         self.guest_generation += 1;
+                        let hidden = snapshot.scene.blind_players.contains(&self.prefs.name);
                         self.take_snapshot(snapshot);
+                        if hidden != self.prefs.hide_my_takes {
+                            self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
+                        }
                         self.status("Connected to room");
                     }
                     Err(error) => {
@@ -2984,6 +3022,9 @@ impl Studio {
             self.store.clone(),
         ) {
             Ok(host) => {
+                if self.prefs.hide_my_takes {
+                    let _ = host.apply(Edit::BlindPreference(true));
+                }
                 let snapshot = host.snapshot();
                 self.host = Some(host);
                 self.take_snapshot(snapshot);

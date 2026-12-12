@@ -121,6 +121,12 @@ pub enum Edit {
     /// Changes the author's nickname, keeping claims and settings.
     Rename(String),
     UnbanAll,
+    /// Room Blind Mode: participants hear only their own takes until a reveal.
+    BlindMode(bool),
+    /// Keeps the author's own new takes hidden even without room Blind Mode.
+    BlindPreference(bool),
+    /// Reveals every take to everyone.
+    RevealTakes,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -505,6 +511,9 @@ impl State {
                 if self.moderators.remove(author) {
                     self.moderators.insert(next.clone());
                 }
+                for name in self.scene.blind_players.iter_mut().filter(|name| *name == author) {
+                    *name = next.clone();
+                }
                 if let Some(value) = self.recording.remove(author) {
                     self.recording.insert(next.clone(), value);
                 }
@@ -516,6 +525,33 @@ impl State {
             Edit::UnbanAll => {
                 ensure!(host, "Only the host can let removed participants back");
                 self.banned.clear();
+            }
+            Edit::BlindMode(enabled) => {
+                ensure!(moderator, "Only the host or a moderator can do this");
+                self.scene.blind_mode = enabled;
+                if enabled {
+                    for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
+                        line.take.blind_revealed = false;
+                    }
+                }
+            }
+            Edit::BlindPreference(enabled) => {
+                self.scene.blind_players.retain(|name| name != author);
+                if enabled {
+                    self.scene.blind_players.push(author.to_owned());
+                    for line in &mut self.scene.lines {
+                        if line.take.asset.is_some() && line.take.recorded_by.as_deref() == Some(author) {
+                            line.take.blind_revealed = false;
+                        }
+                    }
+                }
+            }
+            Edit::RevealTakes => {
+                ensure!(moderator, "Only the host or a moderator can do this");
+                for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
+                    line.take.blind_revealed = true;
+                }
+                self.system("system.takesRevealed", &[("nick", author)], format!("👁 {author} revealed the takes"));
             }
             Edit::Scene(op) => {
                 let editing = self.scene.editor_mode == "edit";
@@ -1581,6 +1617,29 @@ mod tests {
         assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 0.0);
         host.apply(Edit::Scene(SceneOp::Preset(PresetOp::Delete { id: "p1".into() })))?;
         assert!(!host.snapshot().scene.voice_presets.contains_key("p1"));
+        Ok(())
+    }
+
+    #[test]
+    fn blind_mode_preferences_and_reveal() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into()];
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        assert!(guest.edit(Edit::BlindMode(true)).is_err(), "Only moderators switch Blind Mode");
+        host.apply(Edit::BlindMode(true))?;
+        assert!(host.snapshot().scene.blind_mode);
+        guest.edit(Edit::BlindPreference(true))?;
+        assert_eq!(host.snapshot().scene.blind_players, ["Bob"]);
+        guest.edit(Edit::Rename("Bobby".into()))?;
+        assert_eq!(host.snapshot().scene.blind_players, ["Bobby"]);
+        guest.edit(Edit::BlindPreference(false))?;
+        assert!(host.snapshot().scene.blind_players.is_empty());
+        assert!(guest.edit(Edit::RevealTakes).is_err());
+        host.apply(Edit::RevealTakes)?;
+        assert!(host.snapshot().chat.iter().any(|message| message.system.as_deref() == Some("system.takesRevealed")));
         Ok(())
     }
 
