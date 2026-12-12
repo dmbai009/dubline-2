@@ -622,7 +622,7 @@ mod native {
     }
 
     fn info(reader: &IMFSourceReader, path: &Path) -> Result<VideoInfo> {
-        let matroska = matches!(crate::archive::extension(path).as_deref(), Some("mkv" | "webm"));
+        let matroska = crate::archive::is_matroska(path);
         let mut info = info_declared(reader)?;
         if matroska
             && let Some(measured) = measured_rate(path)
@@ -1714,6 +1714,22 @@ mod native {
             "Duration {}",
             exported.duration
         );
+        // QuickTime (`qt  ` brand) and M4V copies decode, also once stored as `.mp4`.
+        let mut quicktime = std::fs::read(&input)?;
+        assert_eq!(&quicktime[4..8], b"ftyp");
+        quicktime[8..12].copy_from_slice(b"qt  ");
+        let mov = dir.path().join("clip.mov");
+        let m4v = dir.path().join("clip.m4v");
+        std::fs::write(&mov, &quicktime)?;
+        std::fs::copy(&input, &m4v)?;
+        for path in [&mov, &m4v] {
+            let (info, codec, portable) = check_video(path)?;
+            assert_eq!((info.width, info.height, codec.tag.as_str(), portable), (WIDTH as u32, HEIGHT as u32, "h264", true));
+            let stored = store.path(&store.add(path, false)?)?;
+            assert_eq!(crate::archive::extension(&stored).as_deref(), Some("mp4"));
+            assert!((probe(&stored)?.duration - 1.0).abs() < 0.1);
+            Reader::open(&stored, false)?.frame(0.5, None)?;
+        }
         Ok(())
     }
 }

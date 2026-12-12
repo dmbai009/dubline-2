@@ -426,7 +426,7 @@ impl Studio {
 
     fn launch_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Dubline", &["dubline", "zip", "mp4", "mkv", "webm"])
+            .add_filter("Dubline", &[&["dubline", "zip"], archive::VIDEO_EXTENSIONS].concat())
             .pick_file()
         else {
             return;

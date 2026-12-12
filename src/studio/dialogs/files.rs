@@ -813,7 +813,7 @@ fn embedded_subtitles(ui: &mut Ui, lang: Locale, form: &mut SceneForm) {
         return;
     };
     if form.embedded_tracks.as_ref().is_none_or(|(path, _)| *path != video) {
-        let matroska = matches!(archive::extension(&video).as_deref(), Some("mkv" | "webm"));
+        let matroska = archive::is_matroska(&video);
         let tracks = if matroska { crate::mkv::subtitle_tracks(&video).unwrap_or_default() } else { Vec::new() };
         form.embedded = Embedded::Default;
         form.embedded_tracks = Some((video, tracks));

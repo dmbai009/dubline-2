@@ -1332,7 +1332,7 @@ impl Studio {
             return;
         }
         // Several embedded subtitle tracks: let the import form offer the choice.
-        if matches!(ext.as_str(), "mkv" | "webm")
+        if archive::is_matroska(&path)
             && crate::mkv::subtitle_tracks(&path).is_ok_and(|tracks| tracks.len() > 1)
         {
             self.dialogs.open_video_form(path);
@@ -2932,10 +2932,7 @@ impl Studio {
         if self.task.is_none()
             && self.recording.is_none()
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter(
-                    "Video, project or pack",
-                    &["mp4", "webm", "mkv", "dubline", "zip"],
-                )
+                .add_filter("Video, project or pack", &[archive::VIDEO_EXTENSIONS, &["dubline", "zip"]].concat())
                 .pick_file()
         {
             self.open_path(path);
