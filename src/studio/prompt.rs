@@ -33,6 +33,8 @@ pub(super) enum PromptAction {
     DiscardTake(String),
     /// Work from a folder that already holds Dubline projects, without copying.
     UseWorkspace(std::path::PathBuf),
+    /// Mark a line for a retake with an optional note (timeline menu).
+    RetakeNote(u64),
 }
 
 pub(super) struct Prompt {
@@ -141,7 +143,8 @@ impl Studio {
                     } else {
                         prompt.confirm_key
                     };
-                    let valid = !new_track || prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
+                    let optional = matches!(prompt.action, PromptAction::RetakeNote(_));
+                    let valid = !new_track || optional || prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
                     if ui.add_enabled(valid, CssButton::new(kind, lang.tr(key))).clicked() || submit && valid {
                         result = Some(true);
                     }
@@ -244,6 +247,14 @@ impl Studio {
                 self.scene_op(editor::SceneOp::SetCharacter { ids: vec![id], character });
                 self.refresh_draft();
                 self.tl.follow = true;
+            }
+            PromptAction::RetakeNote(id) => {
+                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                    let mut next = line.clone();
+                    next.needs_retake = true;
+                    next.retake_comment = (!text.trim().is_empty()).then(|| text.trim().to_owned());
+                    self.inspector_command(super::inspector::Command::Update(next), &line);
+                }
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ForcePause => self.edit_room(Edit::ForcePause),

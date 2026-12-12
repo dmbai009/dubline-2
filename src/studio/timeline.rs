@@ -14,6 +14,11 @@ const MIN_TILE: f32 = 22.;
 pub(super) const ZOOM_DEFAULT: f32 = 60.;
 const ZOOM_MAX: f32 = 120.;
 const SCROLLBAR: f32 = 10.;
+const FOOTER: f32 = 40.;
+/// Default and compact heights of one subtitle lane.
+pub(super) const LANE_DEFAULT: f32 = 48.;
+const LANE_COMPACT: f32 = 28.;
+const LANE_RANGE: std::ops::RangeInclusive<f32> = 24.0..=96.0;
 
 /// Visible-line scope of the original filter row.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -54,9 +59,12 @@ pub(super) struct TimelineView {
     selecting: Option<f64>,
     pub(super) take_drag: Option<TakeDrag>,
     pub follow: bool,
+    /// Where the lane context menu was opened: time and role.
+    menu_at: Option<(f64, Option<String>)>,
 }
 
 /// Dragging a recorded take in Dub mode; Shift moves all of your takes (microphone delay).
+/// Near the take's edges the drag trims it instead.
 #[derive(Clone, Copy)]
 pub(super) struct TakeDrag {
     line: u64,
@@ -64,6 +72,30 @@ pub(super) struct TakeDrag {
     start: f64,
     latency: Option<f64>,
     delta: f64,
+    /// `Some(false)`: trim start, `Some(true)`: trim end; `start` is then the trim value.
+    trim: Option<bool>,
+    /// The take's length, which bounds the trim.
+    length: f64,
+}
+
+impl TakeDrag {
+    /// The trim value a trim drag sets: snapped to 10 ms and kept inside the take.
+    fn trim_value(&self, take: &Take) -> f64 {
+        let (from, to) = trim_bounds(take, self.length);
+        let value = ((self.start + self.delta) * 100.0).round() / 100.0;
+        match self.trim {
+            Some(true) => value.clamp(from + 0.05, self.length),
+            _ => value.clamp(0.0, to - 0.05),
+        }
+    }
+}
+
+/// The audible part of a take in seconds from its start.
+fn trim_bounds(take: &Take, length: f64) -> (f64, f64) {
+    match (take.trim_enabled, take.trim_start, take.trim_end) {
+        (true, Some(from), Some(to)) => (from.max(0.0), to.min(length).max(from)),
+        _ => (0.0, length),
+    }
 }
 
 struct RoleDrag {
@@ -82,13 +114,20 @@ struct MapDrag {
     zoom: f32,
 }
 
-/// Row geometry of a role track (`laneGeometry` in the original).
-fn lane_geometry(count: usize, preferred: Option<f32>) -> (f32, f32, f32) {
+/// Padding around and between the lanes of a track.
+fn lane_padding(lane: f32) -> f32 {
+    if lane < LANE_DEFAULT { 4.0 } else { 6.0 }
+}
+
+/// Row geometry of a role track (`laneGeometry` in the original); `lane` is the preferred
+/// lane height, shorter in compact mode.
+fn lane_geometry(count: usize, preferred: Option<f32>, lane: f32) -> (f32, f32, f32) {
     let count = count.max(1) as f32;
-    let (padding, gap) = (6.0, 6.0);
-    let minimum = (padding * 2.0 + count * 48.0 + (count - 1.0) * gap).max(80.0);
+    let padding = lane_padding(lane);
+    let floor = if lane >= LANE_DEFAULT { 80.0 } else { lane + padding * 2.0 };
+    let minimum = (padding * 2.0 + count * lane + (count - 1.0) * padding).max(floor);
     let height = preferred.map_or(minimum, |value| value.min(600.0)).max(minimum);
-    let cue = (height - padding * 2.0 - (count - 1.0) * gap) / count;
+    let cue = (height - padding * 2.0 - (count - 1.0) * padding) / count;
     (height, cue, minimum)
 }
 
@@ -143,6 +182,8 @@ struct Row {
     top: f32,
     height: f32,
     cue: f32,
+    /// Padding around and between lanes.
+    pad: f32,
     lanes: BTreeMap<u64, usize>,
     lines: Vec<usize>,
     recorded: usize,
@@ -170,6 +211,21 @@ enum Action {
     AudioTracks(i32, i32),
     RemoveBacking,
     TakeShift(u64, f64, Option<f64>, f64),
+    /// Sets the trim start (`false`) or end (`true`) of a take; `None` removes that trim.
+    TakeTrim(u64, bool, Option<f64>),
+    Clip(ClipCommand),
+    /// Lane menu: selects every visible line of a role.
+    SelectRole(String),
+}
+
+/// Commands of the clip context menu.
+pub(super) enum ClipCommand {
+    Inspector(u64, inspector::Command),
+    Retake(u64, bool),
+    Copy(u64),
+    Duplicate(u64),
+    MoveTo(u64, String),
+    Select(u64),
 }
 
 impl Studio {
@@ -221,6 +277,7 @@ impl Studio {
         let band = |top: f32, height: f32| {
             Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), height))
         };
+        // One toolbar row: mode, edit tools, history, filters and the scene progress.
         let toolbar = band(y, 44.0);
         y += 44.0;
         ui.painter().rect_filled(
@@ -231,8 +288,8 @@ impl Studio {
         ui.painter().hline(toolbar.x_range(), toolbar.bottom() - 0.5, Stroke::new(1.0, palette.border));
         self.timeline_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
         if edit {
-            let banner = band(y, 28.0);
-            y += 28.0;
+            let banner = band(y, 24.0);
+            y += 24.0;
             paint_fill(
                 ui,
                 banner,
@@ -248,15 +305,12 @@ impl Studio {
                 palette.warning_text,
             );
         }
-        let filters = band(y, 42.0);
-        y += 42.0;
-        self.timeline_filters(&mut row_ui(ui, filters.shrink2(Vec2::new(10.0, 5.0)), "tl-filters"));
         if self.show_search {
             let search = band(y, 42.0);
             y += 42.0;
             self.timeline_search(&mut row_ui(ui, search.shrink2(Vec2::new(10.0, 5.0)), "tl-search"));
         }
-        let footer = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 72.0), rect.max);
+        let footer = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - FOOTER), rect.max);
         let container = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), footer.top()));
         if container.height() > 20.0 {
             self.timeline_body(ui, container);
@@ -267,17 +321,14 @@ impl Studio {
             palette.raised,
         );
         ui.painter().hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, palette.border));
-        let map = Rect::from_min_size(footer.min + Vec2::new(0.0, 1.0), Vec2::new(footer.width(), 36.0));
-        self.minimap(ui, map, container);
-        let controls = Rect::from_min_max(Pos2::new(footer.left(), map.bottom()), footer.max);
-        self.timeline_footer(&mut row_ui(ui, controls.shrink2(Vec2::new(10.0, 4.0)), "tl-footer"), container);
+        self.timeline_footer(&mut row_ui(ui, footer.shrink2(Vec2::new(10.0, 2.0)), "tl-footer"), container);
     }
 
     fn timeline_toolbar(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let edit = self.scene.editor_mode == "edit";
-        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         let can_switch = self.can_moderate() && self.recording.is_none() && self.info.is_some();
         egui::Frame::new()
             .fill(palette.panel)
@@ -298,6 +349,7 @@ impl Studio {
                         } else {
                             button.color(palette.secondary)
                         };
+                        let button = if mode == "edit" { button.hint(lang.tr("editor.banner")) } else { button };
                         if ui.add(button).clicked() && !active {
                             self.edit_room(Edit::SetEditMode(mode == "edit"));
                         }
@@ -328,14 +380,29 @@ impl Studio {
                     self.edit_room(Edit::ProtectTimings(!timing));
                     self.clip_drag = None;
                 }
-                if ui
-                    .add(CssButton::new(Kind::Icon, lang.tr("editor.undo")).hint(lang.tr("editor.undoTitle")))
-                    .clicked()
-                {
-                    self.undo_edit(false);
-                }
             });
         }
+        // Undo and redo in both modes; rooms undo your own edits only and cannot redo.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let local = self.local();
+            let idle = self.recording.is_none();
+            let can_undo = idle && (!local || !self.undo.is_empty());
+            let can_redo = idle && local && !self.redo.is_empty();
+            if ui
+                .add_enabled(can_undo, CssButton::new(Kind::Icon, "↶").padding(8.0, 3.0).hint(lang.tr("editor.undoTitle")))
+                .clicked()
+            {
+                self.undo_edit(false);
+            }
+            if ui
+                .add_enabled(can_redo, CssButton::new(Kind::Icon, "↷").padding(8.0, 3.0).hint(lang.tr("undo.redoTitle")))
+                .clicked()
+            {
+                self.undo_edit(true);
+            }
+        });
+        self.timeline_filters(ui);
         let ready = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
         let total = self.scene.lines.len();
         let fraction = if total == 0 { 0.0 } else { ready as f32 / total as f32 };
@@ -344,37 +411,55 @@ impl Studio {
             .iter()
             .filter(|deleted| !self.scene.lines.iter().any(|line| line.id == deleted.id))
             .count();
-        let trash_width = if trash > 0 { 120.0 } else { 0.0 };
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(RichText::new(lang.tr("progress.scene")).size(12.0).color(palette.secondary));
-            ui.label(RichText::new(format!("{ready} / {total}")).font(bold(12.0)).color(palette.text));
-            let width = (ui.available_width() - trash_width - 60.0).clamp(20.0, 260.0);
-            progress(ui, width, fraction, None);
-            ui.label(
-                RichText::new(format!("{}%", (fraction * 100.0).round()))
-                    .size(12.0)
-                    .color(palette.secondary),
-            );
-        });
-        if trash > 0 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            // The scene progress doubles as the "Check scene" button.
+            let reviewable = self.info.is_some();
+            let summary = lang.tf("review.summary", &[("n", &ready), ("total", &total)]);
+            let trash_width = if trash > 0 { 110.0 } else { 0.0 };
+            let group = ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("{}%", (fraction * 100.0).round()))
+                        .size(12.0)
+                        .color(palette.secondary),
+                );
+                let width = (ui.available_width() - trash_width - 120.0).clamp(24.0, 200.0);
+                progress(ui, width, fraction, None);
+                ui.label(RichText::new(format!("{ready} / {total}")).font(bold(12.0)).color(palette.text));
+                if ui.available_width() > trash_width + 120.0 {
+                    ui.label(RichText::new(lang.tr("progress.scene")).size(12.0).color(palette.secondary));
+                }
+            });
+            let response = ui.interact(group.response.rect.expand(4.0), ui.scope_id().with("tl-review"), if reviewable { Sense::click() } else { Sense::hover() });
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, reviewable, &summary));
+            if reviewable {
+                if response.hovered() {
+                    ui.painter().rect_stroke(group.response.rect.expand(4.0), 6, Stroke::new(1.0, palette.border_strong), StrokeKind::Inside);
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let response = response.on_hover_text(format!("{summary}\n{}", lang.tr("review.title")));
+                if response.clicked() {
+                    self.dialogs.review_files = None;
+                    self.window = Window::Review;
+                }
+            }
+            if trash > 0
+                && ui
                     .add(
                         CssButton::new(Kind::Host, lang.tf("trash.button", &[("n", &trash)]))
                             .hint(lang.tr("trash.hint")),
                     )
                     .clicked()
-                {
-                    self.window = Window::Trash;
-                }
-            });
-        }
+            {
+                self.window = Window::Trash;
+            }
+        });
     }
 
     fn timeline_filters(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         let scopes = [Scope::All, Scope::Mine, Scope::Choose];
         let names: Vec<String> = ["filter.all", "filter.mine", "filter.choose"]
             .iter()
@@ -408,11 +493,19 @@ impl Studio {
             self.tl.reveal = None;
         }
         if ui
-            .add(CssButton::new(Kind::Outline, lang.tr("find.open")).min_size(Vec2::new(0.0, 32.0)))
+            .add(
+                CssButton::new(Kind::Outline, "🔍")
+                    .min_size(Vec2::new(32.0, 32.0))
+                    .selected(self.show_search)
+                    .hint(lang.tr("find.open")),
+            )
             .clicked()
         {
-            self.show_search = true;
-            self.focus_search = true;
+            self.show_search = !self.show_search;
+            self.focus_search = self.show_search;
+            if !self.show_search {
+                self.filter.clear();
+            }
         }
         let retakes = self
             .scene
@@ -429,21 +522,6 @@ impl Studio {
             self.tl.status = Status::Retake;
         }
         if self.info.is_some() {
-            let recorded = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
-            if ui
-                .add(
-                    CssButton::new(
-                        Kind::Outline,
-                        lang.tf("review.summary", &[("n", &recorded), ("total", &self.scene.lines.len())]),
-                    )
-                    .min_size(Vec2::new(0.0, 32.0))
-                    .hint(lang.tr("review.title")),
-                )
-                .clicked()
-            {
-                self.dialogs.review_files = None;
-                self.window = Window::Review;
-            }
             let next = self.next_line_candidate();
             let busy = self.recording.is_some() || self.watching() && self.host.is_none();
             if ui
@@ -452,7 +530,7 @@ impl Studio {
                     CssButton::new(Kind::Play, lang.tr("nextLine.title"))
                         .size(11.0)
                         .padding(9.0, 5.0)
-                        .hint(lang.tr("nextLine.help")),
+                        .hint(format!("{}\n{}", lang.tr("nextLine.help"), lang.tr("keys.nextLineHint"))),
                 )
                 .clicked()
                 && let Some(id) = next
@@ -696,36 +774,44 @@ impl Studio {
         self.tl.scroll.x = (time as f32 * zoom + label - anchor_x).max(0.0);
     }
 
+    /// The footer row: the scene overview on the left, range and zoom controls on the right.
     fn timeline_footer(&mut self, ui: &mut Ui, container: Rect) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let zoom_width = 260.0;
-        let range_width = if self.range.is_some() { 330.0 } else { 0.0 };
-        let hint_width = (ui.available_width() - zoom_width - range_width).max(0.0);
-        widgets::label_in(
-            ui,
-            [hint_width, 20.0],
-            egui::Label::new(RichText::new(lang.tr("timeline.hint")).size(11.0).color(palette.muted)).truncate(),
-        );
+        let hint = lang.tr("timeline.hint");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.add(CssButton::new(Kind::Icon, lang.tr("zoom.fit"))).clicked() {
+            if ui.add(CssButton::new(Kind::Icon, lang.tr("zoom.fit")).hint(hint)).clicked() {
                 let fit = self.fit_zoom(container);
                 self.prefs.zoom = fit;
                 self.tl.fit = true;
                 self.tl.scroll.x = 0.0;
                 let _ = self.save_prefs();
             }
-            if ui.add(CssButton::new(Kind::Icon, "+").hint(lang.tr("zoom.in"))).clicked() {
+            if ui.add(CssButton::new(Kind::Icon, "+").hint(format!("{}\n{hint}", lang.tr("zoom.in")))).clicked() {
                 self.set_zoom(container, self.prefs.zoom * 1.25, container.width() / 2.0, None);
                 let _ = self.save_prefs();
             }
             let percent = self.prefs.zoom / ZOOM_DEFAULT * 100.0;
             let text = if percent < 1.0 { format!("{percent:.2}%") } else { format!("{}%", (percent * 10.0).round() / 10.0) };
-            ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(text).size(11.0).color(palette.secondary)));
-            if ui.add(CssButton::new(Kind::Icon, "−").hint(lang.tr("zoom.out"))).clicked() {
+            ui.add_sized([46.0, 20.0], egui::Label::new(RichText::new(text).size(11.0).color(palette.secondary)))
+                .on_hover_text(hint);
+            if ui.add(CssButton::new(Kind::Icon, "−").hint(format!("{}\n{hint}", lang.tr("zoom.out")))).clicked() {
                 self.set_zoom(container, self.prefs.zoom / 1.25, container.width() / 2.0, None);
+                let _ = self.save_prefs();
+            }
+            // Compact lanes: more roles fit on screen; Alt+wheel sets any height.
+            let compact = self.prefs.lane_height < LANE_DEFAULT;
+            if ui
+                .add(
+                    CssButton::new(Kind::Icon, "☰")
+                        .selected(compact)
+                        .hint(lang.tr("lanes.compactHint")),
+                )
+                .clicked()
+            {
+                self.prefs.lane_height = if compact { LANE_DEFAULT } else { LANE_COMPACT };
+                self.tl.heights.clear();
                 let _ = self.save_prefs();
             }
             if let Some((start, end)) = self.range {
@@ -746,18 +832,27 @@ impl Studio {
                     self.dialogs.open_export_range();
                     self.window = Window::Files;
                 }
-                ui.label(
-                    RichText::new(lang.tf(
-                        "range.selection",
-                        &[
-                            ("start", &range_clock(start)),
-                            ("end", &range_clock(end)),
-                            ("duration", &range_clock(end - start)),
-                        ],
-                    ))
-                    .size(11.0)
-                    .color(palette.text),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(lang.tf(
+                            "range.selection",
+                            &[
+                                ("start", &range_clock(start)),
+                                ("end", &range_clock(end)),
+                                ("duration", &range_clock(end - start)),
+                            ],
+                        ))
+                        .size(11.0)
+                        .color(palette.text),
+                    )
+                    .truncate(),
                 );
+            }
+            ui.add_space(6.0);
+            let rest = ui.available_rect_before_wrap();
+            let map = Rect::from_min_max(Pos2::new(rest.left(), rest.top() + 2.0), Pos2::new(rest.right(), rest.bottom() - 2.0));
+            if map.width() > 40.0 {
+                self.minimap(ui, map, container);
             }
         });
     }
@@ -768,7 +863,7 @@ impl Studio {
         let label = self.prefs.layout.role_column(container.width());
         let zoom = self.prefs.zoom;
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0, palette.raised);
+        painter.rect(rect, 4, palette.panel, Stroke::new(1.0, palette.border), StrokeKind::Inside);
         let x_of = |seconds: f64| rect.left() + (seconds / total) as f32 * rect.width();
         let mut mesh = egui::epaint::Mesh::default();
         for line in self.scene.lines.iter().filter(|line| self.line_visible(line)) {
@@ -1004,13 +1099,15 @@ impl Studio {
             let refs: Vec<&Line> = lines.iter().map(|index| &self.scene.lines[*index]).collect();
             let lanes = lanes(&refs);
             let count = lanes.values().max().map_or(1, |lane| lane + 1);
-            let (height, cue, _) = lane_geometry(count, self.tl.heights.get(role).copied());
+            let lane_height = self.prefs.lane_height.clamp(*LANE_RANGE.start(), *LANE_RANGE.end());
+            let (height, cue, _) = lane_geometry(count, self.tl.heights.get(role).copied(), lane_height);
             let recorded = refs.iter().filter(|line| line.take.asset.is_some()).count();
             rows.push(Row {
                 role: role.clone(),
                 top: cursor,
                 height,
                 cue,
+                pad: lane_padding(lane_height),
                 lanes,
                 lines: visible,
                 recorded,
@@ -1047,12 +1144,30 @@ impl Studio {
             }
         }
 
-        // Wheel: Ctrl zooms around the pointer, Shift scrolls sideways.
+        // Wheel: Ctrl zooms around the pointer, Shift scrolls sideways, Alt sets the lane height.
         if ui.rect_contains_pointer(container) {
-            let (delta, factor, shift, pointer) = ui.input(|input| {
-                (input.smooth_scroll_delta, input.zoom_delta(), input.modifiers.shift, input.pointer.hover_pos())
+            let (delta, factor, shift, alt, pointer, raw) = ui.input(|input| {
+                let raw: f32 = input
+                    .raw
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y + delta.x),
+                        _ => None,
+                    })
+                    .sum();
+                (input.smooth_scroll_delta, input.zoom_delta(), input.modifiers.shift, input.modifiers.alt, input.pointer.hover_pos(), raw)
             });
-            if (factor - 1.0).abs() > 0.001 {
+            if alt {
+                if raw != 0.0 {
+                    let next = (self.prefs.lane_height + 4.0_f32.copysign(raw)).clamp(*LANE_RANGE.start(), *LANE_RANGE.end());
+                    if next != self.prefs.lane_height {
+                        self.prefs.lane_height = next;
+                        self.tl.heights.clear();
+                        let _ = self.save_prefs();
+                    }
+                }
+            } else if (factor - 1.0).abs() > 0.001 {
                 if let Some(pointer) = pointer {
                     let factor = if factor > 1.0 { 1.15 } else { 1.0 / 1.15 };
                     self.set_zoom(container, zoom * factor, pointer.x - container.left(), None);
@@ -1126,6 +1241,7 @@ impl Studio {
         let mut wanted: Vec<String> = Vec::new();
         let mut clip_hit = false;
         let mut begin_drag = None;
+        let mut menu: Option<ClipCommand> = None;
         for row in &rows {
             let top = row_y(row.top);
             if top > view.bottom() || top + row.height < body_top {
@@ -1136,7 +1252,7 @@ impl Studio {
                 let lane = row.lanes.get(&line.id).copied().unwrap_or(0) as f32;
                 let left = x(line.start);
                 let width = ((line.end - line.start) as f32 * zoom).max(MIN_TILE);
-                let clip = Rect::from_min_size(Pos2::new(left, top + 6.0 + lane * (row.cue + 6.0)), Vec2::new(width, row.cue));
+                let clip = Rect::from_min_size(Pos2::new(left, top + row.pad + lane * (row.cue + row.pad)), Vec2::new(width, row.cue));
                 if !clip.intersects(tracks_area) {
                     continue;
                 }
@@ -1151,34 +1267,63 @@ impl Studio {
                     ui.scope_id().with(("clip", line.id)),
                     if can_edit || take_draggable { Sense::click_and_drag() } else { Sense::click() },
                 );
+                let gesture = self.tl.take_drag.is_some() || self.clip_drag.is_some();
                 if take_draggable {
-                    if response.hovered() && self.tl.take_drag.is_none() {
-                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    // The take's audible edges trim it; the rest of the clip shifts it.
+                    let edge = response.hover_pos().and_then(|pointer| self.trim_handle(line, clip, zoom, pointer.x));
+                    if response.hovered() && !gesture {
+                        ui.ctx().set_cursor_icon(if edge.is_some() { CursorIcon::ResizeHorizontal } else { CursorIcon::Grab });
+                    }
+                    if response.double_clicked()
+                        && let Some(end) = edge
+                    {
+                        actions.push(Action::TakeTrim(line.id, end, None));
                     }
                     if response.drag_started()
                         && let Some(pointer) = response.interact_pointer_pos()
                     {
                         let shift = ui.input(|i| i.modifiers.shift);
                         let mine = line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str());
-                        if !shift || mine {
-                            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                        let trim = self.trim_handle(line, clip, zoom, origin.x).filter(|_| !shift);
+                        let length = self.take_length(line).unwrap_or(0.0);
+                        if let Some(end) = trim {
+                            let (from, to) = trim_bounds(&line.take, length);
+                            self.tl.take_drag = Some(TakeDrag {
+                                line: line.id,
+                                origin: origin.x,
+                                start: if end { to } else { from },
+                                latency: None,
+                                delta: 0.0,
+                                trim: Some(end),
+                                length,
+                            });
+                        } else if !shift || mine {
                             self.tl.take_drag = Some(TakeDrag {
                                 line: line.id,
                                 origin: origin.x,
                                 start: line.take.audio_start.unwrap_or(line.start),
                                 latency: shift.then(|| self.scene.take_latency.get(&self.prefs.name).copied().unwrap_or(0.0)),
                                 delta: 0.0,
+                                trim: None,
+                                length,
                             });
                         }
                     }
                 }
-                clip_hit |= response.hovered() || response.dragged();
+                clip_hit |= response.hovered() || response.dragged() || response.context_menu_opened();
                 let dragging = self.clip_drag.as_ref().is_some_and(|drag| drag.original.iter().any(|row| row.id == line.id));
+                let number = numbers.get(&line.id).copied().unwrap_or(0);
                 if !dragging {
                     let hovered = response.hovered();
-                    self.draw_clip(&tracks_painter, clip, line, numbers.get(&line.id).copied().unwrap_or(0), hovered, false);
+                    self.draw_clip(&tracks_painter, clip, line, number, hovered, false);
                     self.remote_selection(&tracks_painter, clip, line.id);
                 }
+                if response.secondary_clicked() && !self.selected.contains(&line.id) {
+                    actions.push(Action::Select(line.id, false, false));
+                }
+                let response = if gesture { response } else { response.on_hover_ui(|ui| self.clip_tooltip(ui, line, number)) };
+                response.context_menu(|ui| self.clip_menu(ui, line, &mut menu));
                 if response.clicked() {
                     let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
                     actions.push(Action::Select(line.id, command, shift));
@@ -1211,12 +1356,15 @@ impl Studio {
         for asset in wanted {
             self.wave(&asset);
         }
+        if let Some(command) = menu {
+            actions.push(Action::Clip(command));
+        }
         // Take shift / microphone delay gesture.
         if let Some(mut drag) = self.tl.take_drag {
             let (pointer, down, cancel) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
             if let Some(pointer) = pointer {
                 drag.delta = f64::from((pointer.x - drag.origin) / zoom);
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                ui.ctx().set_cursor_icon(if drag.trim.is_some() { CursorIcon::ResizeHorizontal } else { CursorIcon::Grabbing });
             }
             if cancel || edit {
                 self.tl.take_drag = None;
@@ -1224,7 +1372,13 @@ impl Studio {
                 self.tl.take_drag = Some(drag);
             } else {
                 self.tl.take_drag = None;
-                if drag.delta.abs() * f64::from(zoom) >= 4.0 {
+                if let Some(end) = drag.trim {
+                    if drag.delta.abs() * f64::from(zoom) >= 2.0
+                        && let Some(line) = self.scene.lines.iter().find(|line| line.id == drag.line)
+                    {
+                        actions.push(Action::TakeTrim(drag.line, end, Some(drag.trim_value(&line.take))));
+                    }
+                } else if drag.delta.abs() * f64::from(zoom) >= 4.0 {
                     actions.push(Action::TakeShift(drag.line, drag.start, drag.latency, drag.delta));
                 }
             }
@@ -1259,7 +1413,7 @@ impl Studio {
                 let edited = drag.replacement(original, duration, locked);
                 if let Some(row) = rows.iter().find(|row| row.role == edited.character) {
                     let lane = row.lanes.get(&edited.id).copied().unwrap_or(0) as f32;
-                    let top = row_y(row.top) + 6.0 + lane * (row.cue + 6.0);
+                    let top = row_y(row.top) + row.pad + lane * (row.cue + row.pad);
                     let width = ((edited.end - edited.start) as f32 * zoom).max(MIN_TILE);
                     let clip = Rect::from_min_size(Pos2::new(x(edited.start), top), Vec2::new(width, row.cue));
                     self.draw_clip(&tracks_painter, clip, &edited, numbers.get(&edited.id).copied().unwrap_or(0), false, true);
@@ -1277,6 +1431,17 @@ impl Studio {
             self.apply_timeline_drag(drag);
         }
 
+        // Lane context menu: remembers where it was opened.
+        if body.secondary_clicked()
+            && let Some(pointer) = body.interact_pointer_pos()
+        {
+            let role = rows
+                .iter()
+                .find(|row| (row_y(row.top)..row_y(row.top) + row.height).contains(&pointer.y))
+                .map(|row| row.role.clone());
+            self.tl.menu_at = Some((time_at(pointer.x), role));
+        }
+        body.context_menu(|ui| self.lane_menu(ui, can_edit && !locked, &mut actions));
         if !clip_hit && self.clip_drag.is_none() {
             if let Some(pointer) = body.interact_pointer_pos() {
                 let row = rows.iter().find(|row| {
@@ -1358,10 +1523,14 @@ impl Studio {
             {
                 label_painter.rect_stroke(label, 0, Stroke::new(1.0, palette.accent), StrokeKind::Inside);
             }
-            let inner_top = top.max(body_top + 6.0 - 6.0).max(top) + 6.0;
+            // The whole label opens the role menu; its controls sit on top.
+            let background = ui.interact(label.intersect(label_area), ui.scope_id().with(("role-menu", &row.role)), Sense::click());
+            background.context_menu(|ui| self.role_menu(ui, &row.role, edit, claims_enabled && row.total > 0, &mut actions));
+            let pad = if row.height < 60.0 { 4.0 } else { 6.0 };
+            let inner_top = top + pad;
             let inner = Rect::from_min_max(
-                Pos2::new(label.left() + 10.0, inner_top.min(label.bottom() - 60.0).max(top + 6.0)),
-                Pos2::new(label.right() - 10.0, label.bottom() - 6.0),
+                Pos2::new(label.left() + 10.0, inner_top.min(label.bottom() - 60.0).max(top + pad)),
+                Pos2::new(label.right() - 10.0, label.bottom() - pad),
             );
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -1391,7 +1560,7 @@ impl Studio {
                 && role == &row.role
                 && let Some(pointer) = resize.interact_pointer_pos()
             {
-                let next = (height + pointer.y - origin).clamp(80.0, 600.0);
+                let next = (height + pointer.y - origin).clamp(36.0, 600.0);
                 self.tl.heights.insert(role.clone(), next);
             }
             if resize.drag_stopped() {
@@ -1732,7 +1901,11 @@ impl Studio {
             Action::MoveRole(role, index) => {
                 self.scene_op(editor::SceneOp::MoveTrack { role, index });
             }
-            Action::ToggleAudio => self.tl.audio_open = !self.tl.audio_open,
+            Action::ToggleAudio => {
+                self.tl.audio_open = !self.tl.audio_open;
+                self.prefs.audio_open = self.tl.audio_open;
+                let _ = self.save_prefs();
+            }
             Action::Mix(mix, personal) => {
                 if personal {
                     self.monitor = Some(*mix);
@@ -1801,6 +1974,31 @@ impl Studio {
                     }
                 }
             }
+            Action::TakeTrim(id, end, value) => {
+                let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() else { return };
+                let Some(length) = self.take_length(&line) else { return };
+                let (mut from, mut to) = trim_bounds(&line.take, length);
+                if end {
+                    to = value.unwrap_or(length);
+                } else {
+                    from = value.unwrap_or(0.0);
+                }
+                let mut next = line.clone();
+                next.take.trim_start = Some(from.clamp(0.0, length));
+                next.take.trim_end = Some(to.clamp(from + 0.01, length.max(from + 0.01)));
+                next.take.trim_enabled = true;
+                if next != line {
+                    self.inspector_command(inspector::Command::Update(next), &line);
+                }
+            }
+            Action::Clip(command) => self.clip_command(command),
+            Action::SelectRole(role) => {
+                let ids: Vec<u64> = self.scene.lines.iter().filter(|line| line.character == role && self.line_visible(line)).map(|line| line.id).collect();
+                if let Some(first) = ids.first() {
+                    self.select(*first, false);
+                    self.selected.extend(ids);
+                }
+            }
             Action::RemoveBacking => {
                 let mut prompt = prompt::Prompt::confirm(lang.tr("backing.removeConfirm").into(), prompt::PromptAction::RemoveBacking);
                 prompt.danger = true;
@@ -1809,9 +2007,14 @@ impl Studio {
         }
     }
 
+    /// The sticky label of a role track. Short (compact) tracks keep the name and the count;
+    /// every action stays available from the label's context menu.
     fn role_label(&mut self, ui: &mut Ui, row: &Row, edit: bool, claims: bool, actions: &mut Vec<Action>) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
+        let available = ui.available_height();
+        let (second_row, third_row) = (available >= 40.0, available >= 62.0);
+        let tools = self.can_moderate() || edit;
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1821,17 +2024,11 @@ impl Studio {
                     let y = ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y));
                     self.tl.role_drag = Some(RoleDrag { role: row.role.clone(), origin: y, pointer: y });
                 }
+            } else if tools {
+                self.role_effects_button(ui, row, &palette, actions);
             }
-            if self.can_moderate() || edit {
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
-                sliders_icon(ui, rect, &response, &palette);
-                let response = response.on_hover_text(lang.tr("fx.configureRole"));
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lang.tr("fx.configureRole")));
-                if response.clicked() {
-                    actions.push(Action::RoleEffects(row.role.clone()));
-                }
-            }
-            let trailing = if edit { 52.0 } else { 0.0 };
+            let count = format!("{} / {}", row.recorded, row.total);
+            let trailing = if second_row { 0.0 } else { ui.painter().layout_no_wrap(count.clone(), FontId::proportional(10.0), palette.secondary).size().x + 6.0 };
             let name = widgets::label_in(
                 ui,
                 [(ui.available_width() - trailing).max(20.0), 20.0],
@@ -1842,12 +2039,25 @@ impl Studio {
             if name.clicked() {
                 self.selected_role = Some(row.role.clone());
             }
+            name.context_menu(|ui| self.role_menu(ui, &row.role, edit, claims && row.total > 0, actions));
+            if !second_row {
+                ui.label(RichText::new(count).size(10.0).color(palette.secondary));
+            }
+        });
+        if !second_row {
+            return;
+        }
+        // Role progress: bar and "n / total". In Edit mode the track tools lead this row so
+        // that the name above is never squeezed.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if edit {
+                self.role_effects_button(ui, row, &palette, actions);
                 if ui
                     .add(
-                        CssButton::new(Kind::Plain, "✎")
-                            .color(palette.muted)
-                            .padding(3.0, 0.0)
+                        CssButton::new(Kind::Icon, "✎")
+                            .padding(6.0, 2.0)
+                            .color(palette.secondary)
                             .hint(lang.tf("char.renameTrack", &[("name", &row.role)])),
                     )
                     .clicked()
@@ -1855,16 +2065,13 @@ impl Studio {
                     actions.push(Action::RenameRole(row.role.clone()));
                 }
                 if ui
-                        .add(CssButton::new(Kind::Icon, "×").padding(4.0, 2.0).color(palette.secondary).hint(lang.tr("track.delete")))
-                        .clicked()
+                    .add(CssButton::new(Kind::Icon, "×").padding(6.0, 2.0).color(palette.secondary).hint(lang.tr("track.delete")))
+                    .clicked()
                 {
                     actions.push(Action::DeleteRole(row.role.clone()));
                 }
+                ui.add_space(2.0);
             }
-        });
-        // Role progress: bar and "n / total".
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
             let count = format!("{} / {}", row.recorded, row.total);
             let galley = ui.painter().layout_no_wrap(count.clone(), FontId::proportional(10.0), palette.secondary);
             let (bar, response) = ui.allocate_exact_size(Vec2::new((ui.available_width() - galley.size().x - 6.0).max(12.0), 12.0), Sense::hover());
@@ -1876,8 +2083,12 @@ impl Studio {
                 "role.progress",
                 &[("name", &row.role), ("recorded", &row.recorded), ("remaining", &(row.total - row.recorded)), ("total", &row.total)],
             ));
+            ui.add_space(2.0);
             ui.label(RichText::new(count).size(10.0).color(palette.secondary));
         });
+        if !third_row {
+            return;
+        }
         if claims && row.total > 0 {
             let owner = self.scene.role_claims.get(&row.role).cloned();
             ui.horizontal(|ui| {
@@ -1922,6 +2133,324 @@ impl Studio {
                     }
                 }
             });
+        }
+    }
+
+    /// The sliders button that opens the role's effects (`.track-fx`).
+    fn role_effects_button(&self, ui: &mut Ui, row: &Row, palette: &Palette, actions: &mut Vec<Action>) {
+        let lang = self.prefs.locale;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+        sliders_icon(ui, rect, &response, palette);
+        let response = response.on_hover_text(lang.tr("fx.configureRole"));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, lang.tr("fx.configureRole")));
+        if response.clicked() {
+            actions.push(Action::RoleEffects(row.role.clone()));
+        }
+    }
+
+    /// Right-click menu of a role label: the track tools, claims and selection.
+    fn role_menu(&self, ui: &mut Ui, role: &str, edit: bool, claims: bool, actions: &mut Vec<Action>) {
+        let lang = self.prefs.locale;
+        ui.set_min_width(200.0);
+        if (self.can_moderate() || edit) && ui.button(lang.tr("fx.configureRole")).clicked() {
+            actions.push(Action::RoleEffects(role.to_owned()));
+            ui.close();
+        }
+        if ui.button(lang.tr("menu.selectRole")).clicked() {
+            actions.push(Action::SelectRole(role.to_owned()));
+            ui.close();
+        }
+        if edit {
+            ui.separator();
+            if ui.button(lang.tf("char.renameTrack", &[("name", &role)])).clicked() {
+                actions.push(Action::RenameRole(role.to_owned()));
+                ui.close();
+            }
+            let order = characters(&self.scene);
+            if let Some(index) = order.iter().position(|name| name == role) {
+                if ui.add_enabled(index > 0, egui::Button::new(lang.tr("menu.moveUp"))).clicked() {
+                    actions.push(Action::MoveRole(role.to_owned(), index - 1));
+                    ui.close();
+                }
+                if ui.add_enabled(index + 1 < order.len(), egui::Button::new(lang.tr("menu.moveDown"))).clicked() {
+                    actions.push(Action::MoveRole(role.to_owned(), index + 1));
+                    ui.close();
+                }
+            }
+            if ui.button(lang.tr("track.delete")).clicked() {
+                actions.push(Action::DeleteRole(role.to_owned()));
+                ui.close();
+            }
+        }
+        if claims {
+            ui.separator();
+            match self.scene.role_claims.get(role) {
+                None => {
+                    if ui.button(lang.tf("claim.role", &[("character", &role)])).clicked() {
+                        actions.push(Action::ClaimRole(role.to_owned(), false));
+                        ui.close();
+                    }
+                }
+                Some(owner) if *owner == self.prefs.name => {
+                    if ui.button(lang.tf("release.role", &[("character", &role)])).clicked() {
+                        actions.push(Action::ClaimRole(role.to_owned(), true));
+                        ui.close();
+                    }
+                }
+                Some(owner) => {
+                    if self.can_moderate() && ui.button(lang.tf("host.releaseRole", &[("owner", owner)])).clicked() {
+                        actions.push(Action::ClaimRole(role.to_owned(), true));
+                        ui.close();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Right-click menu of the empty lane space.
+    fn lane_menu(&self, ui: &mut Ui, structural: bool, actions: &mut Vec<Action>) {
+        let lang = self.prefs.locale;
+        let Some((time, role)) = self.tl.menu_at.clone() else {
+            ui.close();
+            return;
+        };
+        ui.set_min_width(200.0);
+        let edit = self.scene.editor_mode == "edit";
+        if edit
+            && let Some(role) = &role
+            && ui.add_enabled(structural, egui::Button::new(lang.tr("menu.addLineHere"))).clicked()
+        {
+            actions.push(Action::CreateLine(role.clone(), time));
+            ui.close();
+        }
+        if self.can_transport() {
+            if ui.button(lang.tr("menu.seekHere")).clicked() {
+                actions.push(Action::Seek(time));
+                ui.close();
+            }
+            if !edit && ui.button(lang.tr("menu.rangeHere")).clicked() {
+                let (from, to) = (self.position.min(time), self.position.max(time));
+                actions.push(Action::Range((to - from > 0.01).then_some((from, to))));
+                ui.close();
+            }
+        }
+        if let Some(role) = role
+            && ui.button(lang.tr("menu.selectRole")).clicked()
+        {
+            actions.push(Action::SelectRole(role));
+            ui.close();
+        }
+    }
+
+    /// The length of a line's take in seconds, from the take or its decoded waveform.
+    fn take_length(&self, line: &Line) -> Option<f64> {
+        line.take.duration.filter(|length| *length > 0.0).or_else(|| {
+            match self.wave_state(line.take.asset.as_deref()?) {
+                Some(waves::WaveState::Ready(wave)) => Some(wave.duration),
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether the pointer at `x` is on a trim grip of the take: `Some(true)` for the end.
+    fn trim_handle(&self, line: &Line, clip: Rect, zoom: f32, x: f32) -> Option<bool> {
+        if clip.width() < 24.0 || line.take.asset.is_none() {
+            return None;
+        }
+        let length = self.take_length(line)?;
+        let latency = line.take.recorded_by.as_ref().and_then(|name| self.scene.take_latency.get(name)).copied().unwrap_or(0.0) / 1000.0;
+        let origin = clip.left() + ((line.take.audio_start.unwrap_or(line.start) - latency - line.start) as f32) * zoom;
+        let (from, to) = trim_bounds(&line.take, length);
+        let left = (origin + from as f32 * zoom).clamp(clip.left() + 2.0, clip.right() - 2.0);
+        let right = (origin + to as f32 * zoom).clamp(clip.left() + 2.0, clip.right() - 2.0);
+        let (near_left, near_right) = ((x - left).abs(), (x - right).abs());
+        if near_left.min(near_right) > 6.0 || right - left < 8.0 {
+            return None;
+        }
+        Some(near_right < near_left)
+    }
+
+    /// The hover card of a clip: full caption, role, author, take length, retake note, history.
+    fn clip_tooltip(&self, ui: &mut Ui, line: &Line, number: usize) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        ui.set_max_width(320.0);
+        ui.label(RichText::new(format!("#{number} · {}", line.character)).font(bold(12.0)).color(palette.text));
+        let caption = if line.caption.is_empty() { lang.tr("lineFallback") } else { line.caption.as_str() };
+        ui.add(egui::Label::new(RichText::new(caption).size(12.0).color(palette.text)).wrap());
+        let clock = |seconds: f64| {
+            let tenths = (seconds * 10.0).round().max(0.0) as u64;
+            format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+        };
+        let mut facts = vec![format!("{}–{}", clock(line.start), clock(line.end))];
+        if line.take.asset.is_some() {
+            if let Some(author) = &line.take.recorded_by {
+                facts.push(lang.tf("recordedBy", &[("owner", author)]));
+            }
+            if let Some(length) = self.take_length(line) {
+                facts.push(lang.tf("tip.take", &[("seconds", &format!("{length:.1}"))]));
+            }
+        } else {
+            facts.push(lang.tr("tip.noTake").to_owned());
+        }
+        if !line.take_history.is_empty() {
+            facts.push(lang.tf("tip.history", &[("n", &line.take_history.len())]));
+        }
+        ui.label(RichText::new(facts.join(" · ")).size(11.0).color(palette.secondary));
+        if line.needs_retake {
+            let note = line.retake_comment.as_deref().filter(|note| !note.trim().is_empty());
+            let text = match note {
+                Some(note) => format!("↻ {} — {note}", lang.tr("retake.label")),
+                None => format!("↻ {}", lang.tr("retake.label")),
+            };
+            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(palette.warning_text)).wrap());
+        }
+    }
+
+    /// Right-click menu of a clip. Every item follows the rules of the matching inspector
+    /// button, and runs through the same commands.
+    fn clip_menu(&self, ui: &mut Ui, line: &Line, out: &mut Option<ClipCommand>) {
+        use inspector::Command;
+        let lang = self.prefs.locale;
+        ui.set_min_width(220.0);
+        let id = line.id;
+        let edit = self.scene.editor_mode == "edit";
+        let recorded = line.take.asset.is_some();
+        let idle = self.recording.is_none();
+        let roles: Vec<String> = characters(&self.scene).into_iter().filter(|role| *role != line.character).collect();
+        let audible = self.can_hear(line, &line.take);
+        if edit {
+            // Another participant's edit lease locks the line, as in the inspector.
+            let leased = self.remote_presence.iter().any(|(_, presence)| presence.editing.contains(&id));
+            let structural = !self.scene.protect_timings && idle && !leased;
+            menu_item(ui, true, lang.tr("menu.editLine"), ClipCommand::Select(id), out);
+            menu_item(ui, self.can_transport(), lang.tr("editor.seek"), ClipCommand::Inspector(id, Command::Seek(line.start)), out);
+            menu_item(ui, structural, lang.tr("menu.duplicate"), ClipCommand::Duplicate(id), out);
+            role_submenu(ui, idle && !leased, lang.tr("menu.moveTo"), &roles, out, |role| ClipCommand::MoveTo(id, role));
+            if recorded {
+                menu_item(ui, audible, lang.tr("playTake"), ClipCommand::Inspector(id, Command::PlayTake(line.take.clone())), out);
+            }
+            menu_item(ui, true, lang.tr("menu.copyText"), ClipCommand::Copy(id), out);
+            ui.separator();
+            menu_item(ui, structural, lang.tr("editor.delete"), ClipCommand::Inspector(id, Command::DeleteLine), out);
+            return;
+        }
+        let owner = self.line_owner(line);
+        let mine = owner.as_deref() == Some(self.prefs.name.as_str());
+        let role_owner = self.scene.role_claims.get(&line.character).cloned();
+        let recording = self.recording.as_ref().is_some_and(|recording| recording.line == id);
+        if mine {
+            let label = if recording {
+                lang.t("Stop recording")
+            } else if recorded {
+                lang.tr("rerecord")
+            } else {
+                lang.tr("record")
+            };
+            menu_item(ui, self.task.is_none() && (recording || idle), label, ClipCommand::Inspector(id, Command::Record), out);
+        }
+        if recorded {
+            menu_item(ui, audible, lang.tr("playTake"), ClipCommand::Inspector(id, Command::PlayTake(line.take.clone())), out);
+        }
+        if self.has_reference(line) {
+            menu_item(ui, true, lang.tr("insp.original"), ClipCommand::Inspector(id, Command::Reference), out);
+        }
+        if recorded && self.can_moderate() {
+            ui.separator();
+            if line.needs_retake {
+                menu_item(ui, true, lang.tr("menu.retakeNote"), ClipCommand::Retake(id, true), out);
+                menu_item(ui, true, lang.tr("menu.retakeClear"), ClipCommand::Retake(id, false), out);
+            } else {
+                menu_item(ui, true, lang.tr("menu.retake"), ClipCommand::Retake(id, true), out);
+            }
+        }
+        menu_item(ui, self.can_edit_voice(line), lang.tr("menu.effects"), ClipCommand::Inspector(id, Command::Effects), out);
+        if self.can_moderate() || mine {
+            role_submenu(ui, idle, lang.tr("menu.assignRole"), &roles, out, |role| ClipCommand::Inspector(id, Command::Reassign(role)));
+        }
+        // Claims, as in the inspector (rooms only).
+        if !self.local() {
+            let claims = roles.len() + 1 > 1;
+            let role = || lang.tf("claim.role", &[("character", &line.character)]);
+            let claim = |role: Option<String>, release: bool| ClipCommand::Inspector(id, Command::Claim { role, line: id, release });
+            ui.separator();
+            if owner.is_none() {
+                menu_item(ui, true, lang.tr("claim.line"), claim(None, false), out);
+                if claims {
+                    menu_item(ui, true, &role(), claim(Some(line.character.clone()), false), out);
+                }
+            } else if mine && role_owner.is_none() {
+                menu_item(ui, true, lang.tr("release.line"), claim(None, true), out);
+                if claims {
+                    menu_item(ui, true, &role(), claim(Some(line.character.clone()), false), out);
+                }
+            } else if mine {
+                menu_item(ui, true, &lang.tf("release.role", &[("character", &line.character)]), claim(Some(line.character.clone()), true), out);
+            } else if let Some(owner) = &owner
+                && self.can_moderate()
+            {
+                let (text, role) = if role_owner.is_some() {
+                    (lang.tf("host.releaseRole", &[("owner", owner)]), Some(line.character.clone()))
+                } else {
+                    (lang.tf("host.releaseLine", &[("owner", owner)]), None)
+                };
+                menu_item(ui, true, &text, claim(role, true), out);
+            }
+        }
+        ui.separator();
+        menu_item(ui, true, lang.tr("menu.copyText"), ClipCommand::Copy(id), out);
+        if recorded && mine {
+            menu_item(ui, idle, lang.tr("menu.deleteTake"), ClipCommand::Inspector(id, Command::DeleteTake), out);
+        }
+    }
+
+    fn clip_command(&mut self, command: ClipCommand) {
+        let find = |studio: &Self, id: u64| studio.scene.lines.iter().find(|line| line.id == id).cloned();
+        match command {
+            ClipCommand::Inspector(id, command) => {
+                let Some(line) = find(self, id) else { return };
+                if matches!(command, inspector::Command::Record) {
+                    self.select(id, false);
+                }
+                self.inspector_command(command, &line);
+            }
+            ClipCommand::Select(id) => self.reveal_line(id),
+            ClipCommand::Copy(id) => {
+                if let Some(line) = find(self, id) {
+                    self.ctx.copy_text(line.caption);
+                    self.overlays.toast(self.prefs.locale.tr("menu.copied"));
+                }
+            }
+            ClipCommand::Retake(id, mark) => {
+                let Some(line) = find(self, id) else { return };
+                if mark {
+                    let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("retake.comment").into(), prompt::PromptAction::RetakeNote(id));
+                    prompt.text = Some(line.retake_comment.clone().unwrap_or_default());
+                    prompt.max = 1000;
+                    prompt.confirm_key = "menu.retake";
+                    self.ask(prompt);
+                } else {
+                    let mut next = line.clone();
+                    next.needs_retake = false;
+                    next.retake_comment = None;
+                    self.inspector_command(inspector::Command::Update(next), &line);
+                }
+            }
+            ClipCommand::Duplicate(id) => {
+                let Some(line) = find(self, id) else { return };
+                let length = line.end - line.start;
+                let duration = self.duration();
+                let start = if line.end + length <= duration { line.end } else { line.start };
+                let copy = Line { id: 0, start, end: start + length, claimed_by: None, take: Take::default(), take_history: Vec::new(), needs_retake: false, retake_comment: None, ..line };
+                if let Some(created) = self.scene_op(editor::SceneOp::CreateLine(copy)) {
+                    self.select(created, false);
+                }
+            }
+            ClipCommand::MoveTo(id, role) => {
+                self.scene_op(editor::SceneOp::SetCharacter { ids: vec![id], character: role });
+                self.refresh_draft();
+                self.tl.follow = true;
+            }
         }
     }
 
@@ -2018,11 +2547,13 @@ impl Studio {
                     }
                 }
                 let start = raw - latency;
-                let bounds = if line.take.trim_enabled {
-                    (line.take.trim_start.unwrap_or(0.0), line.take.trim_end.unwrap_or(f64::INFINITY))
-                } else {
-                    (0.0, f64::INFINITY)
-                };
+                let mut bounds = trim_bounds(&line.take, self.take_length(line).unwrap_or(f64::INFINITY));
+                if let Some(drag) = self.tl.take_drag.filter(|drag| drag.line == line.id)
+                    && let Some(end) = drag.trim
+                {
+                    let value = drag.trim_value(&line.take);
+                    if end { bounds.1 = value } else { bounds.0 = value }
+                }
                 (start - line.start, bounds)
             } else {
                 (0.0, (0.0, f64::INFINITY))
@@ -2040,6 +2571,15 @@ impl Studio {
                 |t| if t >= bounds.0 && t <= bounds.1 { active } else { trimmed },
                 clip.height() - 6.0,
             );
+            // Trim grips at the audible edges of an editable take.
+            let trimming = self.tl.take_drag.is_some_and(|drag| drag.line == line.id && drag.trim.is_some());
+            if recorded && !edit && !ghost && (hovered || trimming) && self.can_edit_take(line) && clip.width() >= 24.0 {
+                for edge in [bounds.0, bounds.1.min(wave.duration)] {
+                    let x = (origin + edge as f32 * zoom).clamp(clip.left() + 2.0, clip.right() - 2.0);
+                    let grip = Rect::from_center_size(Pos2::new(x, clip.center().y), Vec2::new(4.0, (clip.height() - 10.0).max(8.0)));
+                    painter.rect_filled(grip, 2, palette.success);
+                }
+            }
         }
         painter.rect_stroke(clip, radius, Stroke::new(1.0, border), StrokeKind::Inside);
         if selected {
@@ -2124,10 +2664,28 @@ impl Studio {
                 painter.rect_stroke(clip.expand(1.0), CornerRadius::same(9), Stroke::new(2.0, color.gamma_multiply(0.6)), StrokeKind::Outside);
             }
         }
+        // The caption, elided with "…"; short (compact) clips keep it on the number's row.
         let caption = if line.caption.is_empty() { lang.tr("lineFallback") } else { line.caption.lines().next().unwrap_or_default() };
-        let galley = text_painter.layout_no_wrap(caption.to_owned(), FontId::proportional(11.0), text.gamma_multiply(0.9));
-        let pos = Pos2::new(inner.left(), inner.bottom() - galley.size().y);
-        text_painter.with_clip_rect(text_painter.clip_rect().intersect(inner)).galley(pos, galley, text.gamma_multiply(0.9));
+        let single = inner.height() < head_h * 2.0 + 2.0;
+        let (left, width) = if single {
+            (head_right + 6.0, right - head_right - 6.0)
+        } else {
+            (inner.left(), inner.width())
+        };
+        if width >= 12.0 {
+            let mut job = egui::text::LayoutJob::single_section(
+                caption.to_owned(),
+                egui::TextFormat::simple(FontId::proportional(11.0), text.gamma_multiply(0.9)),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            let galley = text_painter.layout_job(job);
+            let pos = if single {
+                Pos2::new(left, inner.top() + (head_h - galley.size().y) / 2.0)
+            } else {
+                Pos2::new(left, inner.bottom() - galley.size().y)
+            };
+            text_painter.with_clip_rect(text_painter.clip_rect().intersect(inner)).galley(pos, galley, text.gamma_multiply(0.9));
+        }
     }
 
     fn audio_group(&mut self, ui: &mut Ui, view: Rect, top: f32, body_top: f32, label_w: f32, rows: &[(&str, &str)], actions: &mut Vec<Action>) {
@@ -2364,7 +2922,7 @@ impl Studio {
             Some(wave) => {
                 let start = origin + offset as f32 * zoom;
                 let area = Rect::from_min_max(Pos2::new(start, lane.top() + 8.0), Pos2::new(start + wave.duration as f32 * zoom, lane.top() + 80.0));
-                waves::paint(painter, area, &wave, zoom, start, |_| palette.accent, 72.0);
+                waves::paint_source(painter, area, &wave, zoom, start, palette.accent, 72.0);
             }
             None => {
                 let failed = matches!(self.wave_state(&asset), Some(waves::WaveState::Failed));
@@ -2379,6 +2937,31 @@ impl Studio {
         }
         painter.text(caption_pos, Align2::LEFT_TOP, caption, FontId::proportional(11.0), palette.secondary);
     }
+}
+
+/// One context-menu entry that closes the menu and reports its command.
+fn menu_item(ui: &mut Ui, enabled: bool, text: &str, command: ClipCommand, out: &mut Option<ClipCommand>) {
+    if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+        *out = Some(command);
+        ui.close();
+    }
+}
+
+/// A submenu listing the other roles of the scene.
+fn role_submenu(ui: &mut Ui, enabled: bool, text: &str, roles: &[String], out: &mut Option<ClipCommand>, command: impl Fn(String) -> ClipCommand) {
+    if roles.is_empty() {
+        return;
+    }
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(text, |ui| {
+            for role in roles {
+                if ui.button(role).clicked() {
+                    *out = Some(command(role.clone()));
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
@@ -2544,9 +3127,57 @@ mod tests {
 
     #[test]
     fn lane_geometry_matches_the_original() {
-        assert_eq!(lane_geometry(1, None), (80.0, 68.0, 80.0));
-        assert_eq!(lane_geometry(2, None).0, 114.0);
-        assert_eq!(lane_geometry(1, Some(900.0)).0, 600.0);
+        assert_eq!(lane_geometry(1, None, LANE_DEFAULT), (80.0, 68.0, 80.0));
+        assert_eq!(lane_geometry(2, None, LANE_DEFAULT).0, 114.0);
+        assert_eq!(lane_geometry(1, Some(900.0), LANE_DEFAULT).0, 600.0);
+        // Compact lanes: one lane is the lane plus its padding.
+        assert_eq!(lane_geometry(1, None, LANE_COMPACT), (36.0, 28.0, 36.0));
+        assert_eq!(lane_geometry(2, None, LANE_COMPACT).0, 68.0);
+    }
+
+    #[test]
+    fn trim_drags_snap_to_10_ms_and_stay_inside_the_take() {
+        let take = Take { trim_start: Some(0.5), trim_end: Some(2.3), trim_enabled: true, ..Take::default() };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let mut end = TakeDrag { line: 1, origin: 0.0, start: 2.3, latency: None, delta: -0.437, trim: Some(true), length: 3.0 };
+        assert!(near(end.trim_value(&take), 1.86));
+        end.delta = -5.0;
+        assert!(near(end.trim_value(&take), 0.55));
+        end.delta = 5.0;
+        assert!(near(end.trim_value(&take), 3.0));
+        let start = TakeDrag { start: 0.5, delta: -1.0, trim: Some(false), ..end };
+        assert!(near(start.trim_value(&take), 0.0));
+        let start = TakeDrag { start: 0.5, delta: 4.0, trim: Some(false), ..end };
+        assert!(near(start.trim_value(&take), 2.25));
+    }
+
+    #[test]
+    fn a_disabled_trim_keeps_the_whole_take() {
+        let take = Take { trim_start: Some(0.5), trim_end: Some(2.3), trim_enabled: false, ..Take::default() };
+        assert_eq!(trim_bounds(&take, 3.0), (0.0, 3.0));
+        let take = Take { trim_enabled: true, ..take };
+        assert_eq!(trim_bounds(&take, 2.0), (0.5, 2.0));
+    }
+
+    #[test]
+    fn undo_names_the_kind_of_edit() {
+        let mut scene = Scene::new("Scene".into());
+        scene.lines.push(Line { id: 1, start: 1.0, end: 2.0, character: "A".into(), caption: "Hi".into(), ..Default::default() });
+        let mut moved = scene.clone();
+        moved.lines[0].start = 1.5;
+        assert_eq!(change_kind(&scene, &moved), "undo.kind.timing");
+        let mut renamed = scene.clone();
+        renamed.lines[0].caption = "Hello".into();
+        assert_eq!(change_kind(&scene, &renamed), "undo.kind.caption");
+        let mut trimmed = scene.clone();
+        trimmed.lines[0].take.trim_enabled = false;
+        assert_eq!(change_kind(&scene, &trimmed), "undo.kind.takeSettings");
+        let mut removed = scene.clone();
+        removed.lines.clear();
+        assert_eq!(change_kind(&scene, &removed), "undo.kind.lines");
+        let mut mixed = scene.clone();
+        mixed.mix.dub.volume = 0.5;
+        assert_eq!(change_kind(&scene, &mixed), "undo.kind.mix");
     }
 
     #[test]

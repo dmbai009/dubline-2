@@ -50,6 +50,7 @@ use panels::StudioLayout;
 use theme::{Palette, Theme};
 use timeline::Drag;
 
+const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 const MINT: Color32 = Color32::from_rgb(113, 236, 199);
 const LAVENDER: Color32 = Color32::from_rgb(170, 164, 252);
 const SECONDARY: Color32 = Color32::from_rgb(162, 169, 176);
@@ -96,6 +97,10 @@ struct Preferences {
     /// a restart so that guests can come back.
     room_identity: Option<crate::room::Identity>,
     room_identity_used: u64,
+    /// Height of one subtitle lane on the timeline (compact lanes are shorter).
+    lane_height: f32,
+    /// Whether the timeline's Audio group is expanded.
+    audio_open: bool,
 }
 
 impl Default for Preferences {
@@ -132,6 +137,8 @@ impl Default for Preferences {
             dismissed_update: String::new(),
             room_identity: None,
             room_identity_used: 0,
+            lane_height: timeline::LANE_DEFAULT,
+            audio_open: false,
         }
     }
 }
@@ -294,7 +301,6 @@ pub struct Studio {
     output_devices: Vec<String>,
     fullscreen: bool,
     timeline_drag: Option<f64>,
-    timeline_seek: bool,
     status: String,
     error: bool,
     task: Option<RenderTask>,
@@ -505,7 +511,6 @@ impl Studio {
             output_devices: Vec::new(),
             fullscreen: false,
             timeline_drag: None,
-            timeline_seek: false,
             status: "Ready".into(),
             error: false,
             task: None,
@@ -545,6 +550,7 @@ impl Studio {
             events,
             queue,
         };
+        app.tl.audio_open = app.prefs.audio_open;
         if let Some(path) = open {
             app.open_path(path);
         } else {
@@ -1132,6 +1138,76 @@ impl Studio {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        self.open_files(path, None);
+    }
+
+    /// What dropping these files does (`None`: nothing that can be opened).
+    fn drop_plan(&self, paths: &[PathBuf]) -> Option<(&'static str, PathBuf, Option<PathBuf>)> {
+        let kind = |path: &PathBuf| archive::extension(path).unwrap_or_default();
+        let subtitles = paths.iter().find(|path| SUBTITLE_EXTENSIONS.contains(&kind(path).as_str())).cloned();
+        if let Some(video) = paths.iter().find(|path| archive::VIDEO_EXTENSIONS.contains(&kind(path).as_str())) {
+            let key = if subtitles.is_some() { "drop.videoSubtitles" } else { "drop.video" };
+            return Some((key, video.clone(), subtitles));
+        }
+        if let Some(path) = paths.iter().find(|path| matches!(kind(path).as_str(), "dubline" | "zip")) {
+            let key = if kind(path) == "dubline" { "drop.project" } else { "drop.pack" };
+            return Some((key, path.clone(), None));
+        }
+        subtitles.map(|path| ("drop.subtitles", path, None))
+    }
+
+    /// Opens dropped files: a project, a pack, a video (with subtitles dropped beside it)
+    /// or subtitles for the current scene.
+    fn open_dropped(&mut self, paths: Vec<PathBuf>) {
+        match self.drop_plan(&paths) {
+            Some((_, path, subtitles)) => self.open_files(path, subtitles),
+            None => self.overlays.toast(self.prefs.locale.tr("drop.unsupported")),
+        }
+    }
+
+    /// The overlay shown while files are dragged over the window.
+    fn drop_overlay(&self, ctx: &Context) {
+        let hovered: Vec<PathBuf> = ctx.input(|input| input.raw.hovered_files.iter().filter_map(|file| file.path.clone()).collect());
+        let any = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        if !any {
+            return;
+        }
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let busy = self.guest() || self.recording.is_some() || self.task.is_some();
+        let (title, detail, ok) = if busy {
+            (lang.tr("drop.busy").to_owned(), String::new(), false)
+        } else if hovered.is_empty() {
+            (lang.tr("drop.title").to_owned(), String::new(), true)
+        } else {
+            match self.drop_plan(&hovered) {
+                Some((key, path, subtitles)) => {
+                    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut detail = name(&path);
+                    if let Some(subtitles) = &subtitles {
+                        detail = format!("{detail} + {}", name(subtitles));
+                    }
+                    (lang.tr(key).to_owned(), detail, true)
+                }
+                None => (lang.tr("drop.unsupported").to_owned(), String::new(), false),
+            }
+        };
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop-overlay")));
+        painter.rect_filled(screen, 0, Color32::from_black_alpha(150));
+        let card = Rect::from_center_size(screen.center(), Vec2::new(460.0_f32.min(screen.width() - 40.0), 150.0));
+        let accent = if ok { palette.accent } else { palette.warning };
+        painter.rect(card, 16, palette.panel, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+        painter.text(card.center_top() + Vec2::new(0.0, 38.0), egui::Align2::CENTER_CENTER, if ok { "⬇" } else { "⚠" }, FontId::proportional(28.0), accent);
+        painter.text(card.center() + Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, title, layout::bold(16.0), palette.text);
+        if !detail.is_empty() {
+            let galley = painter.layout(detail, FontId::proportional(12.0), palette.secondary, card.width() - 40.0);
+            painter.galley(Pos2::new(card.center().x - galley.size().x / 2.0, card.center().y + 30.0), galley, palette.secondary);
+        }
+        ctx.request_repaint();
+    }
+
+    fn open_files(&mut self, path: PathBuf, subtitles: Option<PathBuf>) {
         if self.guest() || self.recording.is_some() || self.task.is_some() {
             return;
         }
@@ -1175,10 +1251,20 @@ impl Studio {
                         }
                         scene.media.video_has_audio = Some(info.has_audio);
                         scene.media.audio_tracks = extract_audio_tracks(&store, &path)?;
-                        // An MKV may carry its subtitles (`error.noEmbeddedSubtitles`).
-                        let embedded = if ext == "mkv" { crate::mkv::embedded_subtitles(&path).unwrap_or(None) } else { None };
-                        if let Some((text, format)) = embedded {
-                            for (index, mut line) in subtitles::parse(&text, format)?.into_iter().enumerate() {
+                        // Subtitles dropped with the video, or those an MKV carries
+                        // (`error.noEmbeddedSubtitles`).
+                        let embedded = if let Some(path) = &subtitles {
+                            Some(read_subtitles(path)?)
+                        } else if ext == "mkv" {
+                            match crate::mkv::embedded_subtitles(&path).unwrap_or(None) {
+                                Some((text, format)) => Some(subtitles::parse(&text, format)?),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(lines) = embedded {
+                            for (index, mut line) in lines.into_iter().enumerate() {
                                 ensure!(line.end <= info.duration + 0.25, "A subtitle extends past the scene video");
                                 line.id = index as u64 + 1;
                                 if !scene.roles.contains(&line.character) {
@@ -1719,36 +1805,6 @@ impl Studio {
             self.preview.request(expected);
         }
         self.watch_started = Some(watch.serial);
-    }
-
-    fn next_line(&mut self) {
-        let name = &self.prefs.name;
-        let local = self.local();
-        let mut lines: Vec<_> = self
-            .scene
-            .lines
-            .iter()
-            .filter(|line| line.take.asset.is_none() || line.needs_retake)
-            .filter(|line| {
-                local
-                    || line
-                        .claimed_by
-                        .as_ref()
-                        .or_else(|| self.scene.role_claims.get(&line.character))
-                        == Some(name)
-            })
-            .collect();
-        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        if let Some(line) = lines
-            .iter()
-            .find(|line| line.start > self.position + 0.01)
-            .or_else(|| lines.first())
-        {
-            let (id, start) = (line.id, line.start);
-            self.select(id, false);
-            self.seek(start);
-            self.timeline_seek = true;
-        }
     }
 
     fn start_recording(&mut self) {
@@ -2550,15 +2606,11 @@ fn export_stems(
 impl eframe::App for Studio {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.process_events();
-        let dropped = ctx.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .first()
-                .map(|file| file.path().to_owned())
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input.raw.dropped_files.iter().map(|file| file.path().to_owned()).collect()
         });
-        if let Some(path) = dropped {
-            self.open_path(path);
+        if !dropped.is_empty() {
+            self.open_dropped(dropped);
         }
         self.follow_watch(ctx);
         if let Some(request) = crate::desktop::incoming() {
@@ -2661,9 +2713,13 @@ impl eframe::App for Studio {
         if self.launching {
             self.launcher(ui);
             self.overlays(&ctx);
+            self.drop_overlay(&ctx);
             return;
         }
-        if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
+        if !self.workspace_moving
+            && !ctx.egui_wants_keyboard_input()
+            && self.window == Window::None
+            && self.prompt.is_none()
         {
             self.hotkeys(&ctx);
         }
@@ -2680,6 +2736,7 @@ impl eframe::App for Studio {
             self.prompt_dialog(&ctx);
         }
         self.overlays(&ctx);
+        self.drop_overlay(&ctx);
     }
 }
 
@@ -2924,23 +2981,38 @@ impl Studio {
     }
 
     fn hotkeys(&mut self, ctx: &Context) {
+        // Plain letter keys only: Ctrl/Alt combinations belong to other commands.
+        let plain = |key: egui::Key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.command && !i.modifiers.alt);
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.toggle_play();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+        if plain(egui::Key::R) {
             self.start_recording();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::J)) {
+        if plain(egui::Key::J) {
             self.seek(self.position - 3.0);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+        if plain(egui::Key::K) {
             self.stop();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+        if plain(egui::Key::L) {
             self.seek(self.position + 3.0);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F) && !i.modifiers.command) {
+        if plain(egui::Key::F) {
             self.toggle_fullscreen();
+        }
+        // The recording loop: N / Shift+N walk the lines, Enter plays the take, O the original.
+        if plain(egui::Key::N) {
+            self.step_line(!ctx.input(|i| i.modifiers.shift));
+        }
+        if plain(egui::Key::Enter) {
+            self.play_selected(false);
+        }
+        if plain(egui::Key::O) {
+            self.play_selected(true);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F8) && !i.modifiers.command && !i.modifiers.alt) {
+            self.next_issue(!ctx.input(|i| i.modifiers.shift));
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.fullscreen {
@@ -2956,7 +3028,9 @@ impl Studio {
         let editing = self.scene.editor_mode == "edit" && self.recording.is_none();
         let step: f64 = ctx.input(|i| if i.modifiers.shift { 1.0 } else { 0.1 });
         let delta = ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowLeft) {
+            if i.modifiers.alt || i.modifiers.command {
+                0.0
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
                 -step
             } else if i.key_pressed(egui::Key::ArrowRight) {
                 step
@@ -2999,11 +3073,96 @@ impl Studio {
                 self.nudge_selection(0., Some(target.clone()));
             }
         }
-        if self.recording.is_none()
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
-        {
-            self.undo_edit(ctx.input(|i| i.modifiers.shift));
+        if self.recording.is_none() {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+                self.undo_edit(ctx.input(|i| i.modifiers.shift));
+            } else if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Y)) {
+                self.undo_edit(true);
+            }
         }
+    }
+
+    /// The selected line as it is in the scene now.
+    fn current_line(&self) -> Option<Line> {
+        let id = self.draft.as_ref()?.id;
+        self.scene.lines.iter().find(|line| line.id == id).cloned()
+    }
+
+    /// N / Shift+N: selects the next or previous line that the timeline shows, seeks to its
+    /// pre-roll and scrolls it into view. In a room's Dub mode an actor walks their own lines.
+    fn step_line(&mut self, forward: bool) {
+        if self.recording.is_some() || self.watching() && self.host.is_none() {
+            return;
+        }
+        let me = self.prefs.name.clone();
+        let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.line_visible(line)).collect();
+        if !self.local() && self.scene.editor_mode != "edit" && lines.iter().any(|line| self.line_owner(line).as_deref() == Some(me.as_str())) {
+            lines.retain(|line| self.line_owner(line).as_deref() == Some(me.as_str()));
+        }
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
+        let index = self.draft.as_ref().and_then(|draft| lines.iter().position(|line| line.id == draft.id));
+        let target = match index {
+            Some(index) if forward => lines.get(index + 1),
+            Some(index) => index.checked_sub(1).and_then(|index| lines.get(index)),
+            None if forward => lines.iter().find(|line| line.start > self.position + 0.01).or(lines.first()),
+            None => lines.iter().rev().find(|line| line.start < self.position - 0.01).or(lines.last()),
+        };
+        let Some((id, start)) = target.map(|line| (line.id, line.start)) else {
+            return;
+        };
+        self.reveal_line(id);
+        self.seek((start - self.prefs.preroll).max(0.0));
+    }
+
+    /// Enter plays the selected line's take, O its original voice.
+    fn play_selected(&mut self, original: bool) {
+        if self.recording.is_some() || self.watching() && self.host.is_none() {
+            return;
+        }
+        let Some(line) = self.current_line() else {
+            self.overlays.toast(self.prefs.locale.tr("inspector.empty"));
+            return;
+        };
+        if original {
+            self.reference(&line);
+        } else if line.take.asset.is_some() {
+            self.audition(line.clone(), line.take.clone());
+        } else {
+            self.overlays.toast(self.prefs.locale.tr("keys.noTake"));
+        }
+    }
+
+    /// Whether a line still needs attention: no take, marked for retake, or a clipped take.
+    fn line_issue(line: &Line) -> bool {
+        line.take.asset.is_none()
+            || line.needs_retake
+            || line.take.quality.as_ref().is_some_and(|quality| quality.warnings.iter().any(|warning| warning == "clipped"))
+    }
+
+    /// F8 / Shift+F8: the next or previous line that needs attention, wrapping around.
+    fn next_issue(&mut self, forward: bool) {
+        if self.recording.is_some() {
+            return;
+        }
+        let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| Self::line_issue(line)).collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
+        let key = self
+            .current_line()
+            .map(|line| (line.start, line.id))
+            .unwrap_or((self.position, if forward { 0 } else { u64::MAX }));
+        let after = |line: &&&Line| (line.start, line.id) > key;
+        let before = |line: &&&Line| (line.start, line.id) < key;
+        let target = if forward {
+            lines.iter().find(after).or(lines.first())
+        } else {
+            lines.iter().rev().find(before).or(lines.last())
+        };
+        let Some((id, start)) = target.map(|line| (line.id, line.start)) else {
+            self.overlays.toast(self.prefs.locale.tr("review.ready"));
+            return;
+        };
+        self.reveal_line(id);
+        self.seek((start - self.prefs.preroll).max(0.0));
     }
 
     fn undo_edit(&mut self, redo: bool) {
@@ -3036,7 +3195,13 @@ impl Studio {
         }
         let before = self.scene.clone();
         let mut history = if redo { &mut self.redo } else { &mut self.undo };
-        let Some(next) = history.pop() else { return };
+        let Some(next) = history.pop() else {
+            if !redo {
+                self.overlays.toast(self.prefs.locale.tr("editor.undoNothing"));
+            }
+            return;
+        };
+        let what = change_kind(&before, &next);
         match self.set_scene(next.clone(), false) {
             Ok(()) => {
                 if redo {
@@ -3045,6 +3210,14 @@ impl Studio {
                     self.redo.push(before);
                 }
                 self.refresh_draft();
+                let lang = self.prefs.locale;
+                let what = lang.tr(what);
+                let (text, label, action) = if redo {
+                    (lang.tf("undo.redone", &[("what", &what)]), lang.tr("undo.undo"), overlays::ToastAction::Undo)
+                } else {
+                    (lang.tf("undo.undone", &[("what", &what)]), lang.tr("undo.redo"), overlays::ToastAction::Redo)
+                };
+                self.overlays.toast_history(text, label.to_owned(), action);
             }
             Err(error) => {
                 history = if redo { &mut self.redo } else { &mut self.undo };
@@ -3576,6 +3749,49 @@ impl Studio {
         self.fullscreen = !self.fullscreen;
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+}
+
+/// Names what differs between two versions of a scene, as a locale key (`undo.kind.*`),
+/// so that "Undone: …" says which edit was reversed.
+fn change_kind(before: &Scene, after: &Scene) -> &'static str {
+    let ids = |scene: &Scene| scene.lines.iter().map(|line| line.id).collect::<BTreeSet<_>>();
+    if ids(before) != ids(after) {
+        return "undo.kind.lines";
+    }
+    for line in &before.lines {
+        let Some(other) = after.lines.iter().find(|other| other.id == line.id) else { continue };
+        if line == other {
+            continue;
+        }
+        return if line.take.asset != other.take.asset {
+            "undo.kind.take"
+        } else if line.take != other.take || line.take_history != other.take_history {
+            "undo.kind.takeSettings"
+        } else if line.start != other.start || line.end != other.end {
+            "undo.kind.timing"
+        } else if line.character != other.character {
+            "undo.kind.role"
+        } else if line.caption != other.caption {
+            "undo.kind.caption"
+        } else if line.needs_retake != other.needs_retake || line.retake_comment != other.retake_comment {
+            "undo.kind.retake"
+        } else {
+            "undo.kind.line"
+        };
+    }
+    if before.roles != after.roles || before.role_claims != after.role_claims {
+        "undo.kind.roles"
+    } else if before.mix != after.mix {
+        "undo.kind.mix"
+    } else if before.role_effects != after.role_effects || before.voice_presets != after.voice_presets {
+        "undo.kind.voice"
+    } else if before.editor_mode != after.editor_mode {
+        "undo.kind.mode"
+    } else if before.media != after.media {
+        "undo.kind.media"
+    } else {
+        "undo.kind.scene"
     }
 }
 

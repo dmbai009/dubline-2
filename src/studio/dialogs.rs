@@ -415,8 +415,9 @@ impl Studio {
         if pending > 0 {
             issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
         }
+        let unrecorded_text = lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]);
         if recorded < self.scene.lines.len() {
-            issues.push((lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]), None, false));
+            issues.push((unrecorded_text.clone(), None, false));
         }
         let mut lines: Vec<&Line> = self.scene.lines.iter().collect();
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -450,12 +451,14 @@ impl Studio {
             issues.push((lang.tf("review.sourceFile", &[("resource", &name)]), None, true));
         }
         let mut go = None;
+        let mut show_unrecorded = false;
         if issues.is_empty() {
             ui.label(RichText::new(format!("✓ {}", lang.tr("review.ready"))).color(palette.success));
         }
         // Errors first, then warnings.
         issues.sort_by_key(|(_, _, error)| !*error);
         for (text, line, error) in issues {
+            let unrecorded = line.is_none() && text == unrecorded_text;
             ui.horizontal_wrapped(|ui| {
                 let (mark, color) = if error { ("⛔", palette.danger) } else { ("⚠", palette.warning_text) };
                 ui.label(RichText::new(mark).color(color));
@@ -471,10 +474,51 @@ impl Studio {
                     go = Some(id);
                 }
             });
+            // The lines without a take, each one a step away.
+            if unrecorded {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    if ui
+                        .add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr("review.showUnrecorded")).padding(8.0, 3.0).size(11.0))
+                        .clicked()
+                    {
+                        show_unrecorded = true;
+                    }
+                });
+                let mut missing: Vec<&Line> = self.scene.lines.iter().filter(|line| line.take.asset.is_none()).collect();
+                missing.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
+                ui.indent("review-unrecorded", |ui| {
+                    egui::CollapsingHeader::new(RichText::new(lang.tr("review.unrecordedList")).size(12.0).color(palette.text))
+                        .id_salt("review-unrecorded-list")
+                        .default_open(missing.len() <= 8)
+                        .show(ui, |ui| {
+                            for line in missing {
+                                let caption: String = line.caption.lines().next().unwrap_or_default().chars().take(70).collect();
+                                let text = format!("#{} · {} · {}", numbers.get(&line.id).copied().unwrap_or(0), line.character, caption);
+                                let response = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(palette.accent_text)).truncate().sense(egui::Sense::click()));
+                                if response.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if response.on_hover_text(lang.tr("review.go")).clicked() {
+                                    go = Some(line.id);
+                                }
+                            }
+                        });
+                });
+            }
+        }
+        muted(ui, lang.tr("review.nextIssue"));
+        if show_unrecorded {
+            self.window = Window::None;
+            self.tl.status = super::timeline::Status::Unrecorded;
+            self.tl.reveal = None;
         }
         if let Some(id) = go {
             self.window = Window::None;
             self.reveal_line(id);
+            if let Some(start) = self.scene.lines.iter().find(|line| line.id == id).map(|line| line.start) {
+                self.seek((start - self.prefs.preroll).max(0.0));
+            }
         }
     }
 
