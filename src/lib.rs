@@ -8,6 +8,7 @@ pub mod loudness;
 pub mod media;
 pub mod mkv;
 pub mod model;
+pub mod permissions;
 pub mod recovery;
 pub mod relay;
 pub mod rnnoise;

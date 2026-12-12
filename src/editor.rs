@@ -1,4 +1,4 @@
-use crate::model::{Chain, Effect, Line, Mix, PitchMode, Preset, Scene, Take};
+use crate::model::{Chain, EditorMode, Effect, Line, Mix, PitchMode, Preset, Scene, Take};
 use crate::voice;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ impl Patch {
 
 pub fn apply(scene: &mut Scene, patches: &[Patch]) -> Result<()> {
     ensure!(
-        scene.editor_mode == "edit",
+        scene.editor_mode == EditorMode::Edit,
         "Switch to Edit mode before editing a line"
     );
     ensure!(
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn a_stale_patch_rolls_back_the_entire_batch() {
         let mut scene = Scene::new("Scene".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.roles.push("Narrator".into());
         for id in 1..=2 {
             scene.lines.push(Line {

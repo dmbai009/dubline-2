@@ -5,7 +5,7 @@ use crate::{
     audio::{self, Capture, Mixer, Output},
     editor,
     media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
-    model::{self, Chain, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
+    model::{self, Chain, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
     relay::Published,
     room::{Edit, Guest, Host, Snapshot},
     subtitles::{self, Format},
@@ -54,10 +54,6 @@ use timeline::Drag;
 
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 const MINT: Color32 = Color32::from_rgb(113, 236, 199);
-const LAVENDER: Color32 = Color32::from_rgb(170, 164, 252);
-const SECONDARY: Color32 = Color32::from_rgb(162, 169, 176);
-const ACCENT_TEXT: Color32 = Color32::from_rgb(251, 154, 74);
-const RECORD: Color32 = Color32::from_rgb(239, 68, 68);
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -158,10 +154,8 @@ impl Default for Preferences {
 enum Window {
     None,
     Room,
-    Audio,
     Settings,
     Effects,
-    Characters,
     Trash,
     Scenes,
     Files,
@@ -197,7 +191,9 @@ enum Event {
     NewScene(Result<Scene>),
     /// An audio track left out of an import because it cannot be decoded.
     CodecNotice(media::Unsupported),
-    Output(u64, Result<Mixer>, f64, f64, bool),
+    /// A playback mix is ready: the play request it answers, the span to play and whether it
+    /// drives the transport position (and so plays at the chosen rate).
+    Output { serial: u64, mixer: Result<Mixer>, from: f64, until: f64, update_position: bool },
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
@@ -212,7 +208,7 @@ enum Event {
     Progress(f32),
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
-    Garbage(usize),
+    Garbage,
     Release(Option<crate::desktop::Release>),
     UpdateReady(Result<PathBuf>),
     /// A take upload finished: its `upload_id` and the outcome.
@@ -314,14 +310,11 @@ pub struct Studio {
     draft_base: Option<Line>,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
-    role_name: String,
-    rename_role: Option<(String, String)>,
     filter: String,
     show_search: bool,
     focus_search: bool,
     trash: Vec<Line>,
     clip_drag: Option<Drag>,
-    only_missing: bool,
     window: Window,
     dialogs: DialogState,
     local_video: Option<PathBuf>,
@@ -331,7 +324,6 @@ pub struct Studio {
     input_devices: Vec<String>,
     output_devices: Vec<String>,
     fullscreen: bool,
-    timeline_drag: Option<f64>,
     status: String,
     error: bool,
     task: Option<RenderTask>,
@@ -444,7 +436,7 @@ impl Studio {
             prefs.active_scene = Some(Uuid::new_v4().to_string());
             (
                 workspace::read_legacy(&store)
-                    .unwrap_or_else(|_| Scene::new(prefs.locale.t("Untitled scene").into())),
+                    .unwrap_or_else(|_| Scene::new(prefs.locale.tr("studio.untitledScene").into())),
                 Vec::new(),
             )
         };
@@ -535,14 +527,11 @@ impl Studio {
             draft_base: None,
             undo: Vec::new(),
             redo: Vec::new(),
-            role_name: String::new(),
-            rename_role: None,
             filter: String::new(),
             show_search: false,
             focus_search: false,
             trash,
             clip_drag: None,
-            only_missing: false,
             window: Window::None,
             dialogs: DialogState::default(),
             local_video: None,
@@ -551,8 +540,7 @@ impl Studio {
             input_devices: Vec::new(),
             output_devices: Vec::new(),
             fullscreen: false,
-            timeline_drag: None,
-            status: "Ready".into(),
+            status: String::new(),
             error: false,
             task: None,
             overlays: overlays::Overlays::default(),
@@ -634,7 +622,7 @@ impl Studio {
         selection.truncate(2_000);
         // Edit leases: the line whose fields the inspector changes and the clips being dragged.
         let mut editing = Vec::new();
-        if self.scene.editor_mode == "edit" {
+        if self.scene.editor_mode == EditorMode::Edit {
             if let Some(draft) = &self.draft
                 && let Some(line) = self.scene.lines.iter().find(|line| line.id == draft.id)
                 && (draft.caption != line.caption || draft.start != line.start || draft.end != line.end || draft.character != line.character)
@@ -661,7 +649,7 @@ impl Studio {
         };
         crate::room::Presence {
             selection,
-            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
+            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit),
             editing,
             busy: busy.map(str::to_owned),
         }
@@ -670,7 +658,7 @@ impl Studio {
     /// Downloads the release setup in the background (`Install update`).
     pub(super) fn download_update(&mut self) {
         let Some(asset) = self.release.as_ref().and_then(|release| release.setup.clone()) else { return };
-        let cancel = self.begin("Downloading update");
+        let cancel = self.begin("task.downloadingUpdate");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |value: f32| {
@@ -745,8 +733,8 @@ impl Studio {
     fn status(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.error = false;
-        self.status = self.prefs.locale.t(&message).to_owned();
-        if !matches!(message.as_str(), "Room updated" | "Ready" | "Recording")
+        self.status = self.prefs.locale.tr_or(&message).to_owned();
+        if !matches!(message.as_str(), "status.roomUpdated" | "status.recording")
             && self.task.is_none()
             && self.operation.is_none()
         {
@@ -1058,17 +1046,11 @@ impl Studio {
             return;
         }
         match edit {
-            Edit::UpdateLine { expected, line } => self.edit_scene(|scene| {
-                let row = scene
-                    .lines
-                    .iter_mut()
-                    .find(|row| row.id == line.id)
-                    .context("Line was deleted")?;
-                ensure!(
-                    *row == expected,
-                    "The line changed. Review it before saving"
-                );
-                *row = line;
+            Edit::UpdateLine { expected, line } => self.edit_scene(|scene| update_line(scene, expected, line)),
+            Edit::UpdateLines(changes) => self.edit_scene(|scene| {
+                for (expected, line) in changes {
+                    update_line(scene, expected, line)?;
+                }
                 Ok(())
             }),
             Edit::ClaimRole { role, release } => {
@@ -1098,7 +1080,7 @@ impl Studio {
             Edit::PatchLines(patches) => self.edit_scene(|scene| editor::apply(scene, &patches)),
             Edit::UndoCaptionEdit => self.undo_edit(false),
             Edit::SetEditMode(edit) => self.edit_scene(|scene| {
-                scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+                scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
                 Ok(())
             }),
             Edit::ProtectTimings(enabled) => self.edit_scene(|scene| {
@@ -1244,14 +1226,9 @@ impl Studio {
         if patches.is_empty() {
             return Ok(());
         }
-        if let Some(guest) = self.guest.clone() {
-            self.job(move || {
-                Event::Operation(
-                    guest
-                        .edit(Edit::PatchLines(patches))
-                        .map(|()| "Room updated".into()),
-                )
-            });
+        if self.guest() {
+            // In order with every other edit, and retried while the connection is down.
+            self.edit_room(Edit::PatchLines(patches));
         } else if let Some(host) = &self.host {
             host.apply(Edit::PatchLines(patches))?;
             let snapshot = host.snapshot();
@@ -1353,7 +1330,7 @@ impl Studio {
             self.window = Window::Files;
             return;
         }
-        let cancel = self.begin("Importing scene");
+        let cancel = self.begin("task.importingScene");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
         self.job(move || {
@@ -1482,11 +1459,11 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store) = (self.scene.clone(), self.store.clone());
-        self.begin("Saving project");
+        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        self.begin("task.savingProject");
         self.job(move || {
             Event::Operation(
-                archive::save(&path, &scene, &store).map(|()| format!("Saved {}", path.display())),
+                archive::save(&path, &scene, &store).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
             )
         });
     }
@@ -1503,7 +1480,7 @@ impl Studio {
         match subtitles::serialize(&self.scene.lines, format).and_then(|text| {
             archive::atomic_write(&path, |file| Ok(file.write_all(text.as_bytes())?))
         }) {
-            Ok(()) => self.status(format!("Saved {}", path.display())),
+            Ok(()) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
         }
     }
@@ -1516,12 +1493,12 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store) = (self.scene.clone(), self.store.clone());
-        self.begin("Exporting Voxalike pack");
+        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        self.begin("task.exportingPack");
         self.job(move || {
             Event::Operation(
                 voxalike::export(&path, &store, &scene)
-                    .map(|()| format!("Saved {}", path.display())),
+                    .map(|()| lang.tf("status.saved", &[("path", &path.display())])),
             )
         });
     }
@@ -1546,12 +1523,12 @@ impl Studio {
     }
 
     pub(in crate::studio) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
-        let (ext, label) = if video.is_some() {
-            ("mp4", "Video")
+        let (ext, label, task) = if video.is_some() {
+            ("mp4", "Video", "task.exportingVideo")
         } else if stems {
-            ("zip", "Character stems")
+            ("zip", "Character stems", "task.exportingStems")
         } else {
-            ("wav", "Audio mix")
+            ("wav", "Audio mix", "task.exportingMix")
         };
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{label}.{ext}"))
@@ -1574,7 +1551,8 @@ impl Studio {
         let store = self.store.clone();
         let cache = self.mix_cache.clone();
         let acceleration = self.prefs.acceleration;
-        let cancel = self.begin(&format!("Exporting {label}"));
+        let lang = self.prefs.locale;
+        let cancel = self.begin(task);
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |progress: f32| {
@@ -1614,7 +1592,7 @@ impl Studio {
                         })?;
                     }
                 }
-                Ok(format!("Saved {}", path.display()))
+                Ok(lang.tf("status.saved", &[("path", &path.display())]))
             })();
             match video {
                 Some(options) => Event::VideoExported(result, options.signal),
@@ -1640,13 +1618,16 @@ impl Studio {
         &mut self,
         from: f64,
         until: f64,
-        update: bool,
+        update_position: bool,
         setup: impl FnOnce() -> Result<Mixer> + Send + 'static,
     ) {
         self.stop();
         self.playback_pending = true;
         let serial = self.play_serial;
-        self.job_or(move || Event::Output(serial, setup(), from, until, update), move |error| Event::Output(serial, Err(error), from, until, update));
+        self.job_or(
+            move || Event::Output { serial, mixer: setup(), from, until, update_position },
+            move |error| Event::Output { serial, mixer: Err(error), from, until, update_position },
+        );
     }
 
     /// Where playback starts and stops: the selected range or the playhead to the end.
@@ -1724,7 +1705,7 @@ impl Studio {
                     .map(|asset| (asset, self.scene.mix.backing.offset))
             })
         else {
-            self.status("No original/reference audio");
+            self.status("status.noReference");
             return;
         };
         let asset = asset.to_owned();
@@ -1735,15 +1716,7 @@ impl Studio {
     }
 
     fn can_hear(&self, line: &Line, take: &Take) -> bool {
-        let author = take
-            .recorded_by
-            .as_deref()
-            .or(line.claimed_by.as_deref())
-            .or(self
-                .scene
-                .role_claims
-                .get(&line.character)
-                .map(String::as_str));
+        let author = take.recorded_by.as_deref().or_else(|| self.scene.owner(line));
         // `canHearLine`: Blind Mode hides other people's takes until a reveal.
         self.local()
             || author.is_none_or(|name| name == self.prefs.name)
@@ -1765,11 +1738,7 @@ impl Studio {
 
     fn audition(&mut self, line: Line, take: Take) {
         if !self.can_hear(&line, &take) {
-            self.status(self.prefs.locale.choose((
-                "This take is hidden",
-                "Этот дубль скрыт",
-                "Цей дубль приховано",
-            )));
+            self.status("status.takeHidden");
             return;
         }
         let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
@@ -1936,8 +1905,8 @@ impl Studio {
             self.stop_recording();
             return;
         }
-        if self.scene.editor_mode == "edit" {
-            self.status(self.prefs.locale.t("Switch to Dub mode to record"));
+        if self.scene.editor_mode == EditorMode::Edit {
+            self.status("status.switchToDub");
             return;
         }
         let Some(line) = self
@@ -1946,15 +1915,11 @@ impl Studio {
             .and_then(|draft| self.scene.lines.iter().find(|line| line.id == draft.id))
             .cloned()
         else {
-            self.status("Select a line to record");
+            self.status("status.selectLine");
             return;
         };
-        let owner = line
-            .claimed_by
-            .as_ref()
-            .or_else(|| self.scene.role_claims.get(&line.character));
-        if self.guest() && owner != Some(&self.prefs.name) {
-            self.status("Claim the role or line first");
+        if self.guest() && !crate::permissions::owns(&self.scene, &line, &self.prefs.name) {
+            self.status("status.claimFirst");
             return;
         }
         self.stop();
@@ -2003,7 +1968,7 @@ impl Studio {
                     stop: (line.end + 0.25).min(self.duration()),
                     clock,
                 });
-                self.status("Recording");
+                self.status("status.recording");
             }
             Err(error) => self.failure(error),
         }
@@ -2038,11 +2003,7 @@ impl Studio {
                     self.send_pending(true);
                 } else {
                     match self.place_take(line, previous.clone(), take.clone()) {
-                        Ok(()) => self.status(if partial {
-                            "Saved captured audio with a device interruption"
-                        } else {
-                            "Take saved"
-                        }),
+                        Ok(()) => self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" }),
                         // Never drop a recording: it waits in the unsent takes.
                         Err(error) => self.keep_unplaced(line, previous, take, &error),
                     }
@@ -2113,7 +2074,7 @@ impl Studio {
         let Some(guest) = self.guest.clone() else { return };
         if self.upload_in_flight.is_some()
             || self.recording.is_some()
-            || self.scene.editor_mode == "edit"
+            || self.scene.editor_mode == EditorMode::Edit
             || (!now && self.last_upload.elapsed() < Duration::from_secs(5))
         {
             return;
@@ -2155,7 +2116,7 @@ impl Studio {
             );
         }
         // Edit mode holds a finished take locally until the room is back in Dub mode.
-        let held = self.scene.editor_mode == "edit";
+        let held = self.scene.editor_mode == EditorMode::Edit;
         if held && self.guest() && self.room_has_unsent() && self.upload_failures == 0 {
             self.upload_failures = 1;
             self.overlays.toast(self.prefs.locale.tr("toast.takeQueued"));
@@ -2192,7 +2153,7 @@ impl Studio {
             && !self.guest_pending
         {
             self.guest_pending = true;
-            let fast = self.scene.editor_mode == "edit";
+            let fast = self.scene.editor_mode == EditorMode::Edit;
             let delay = guest_interval(fast, &self.remote_presence).saturating_sub(self.last_poll.elapsed());
             let (generation, revision, store) = (
                 self.guest_generation,
@@ -2273,7 +2234,7 @@ impl Studio {
                             self.selected_role = None;
                             self.draft = None;
                             self.draft_base = None;
-                            self.status("Scene loaded");
+                            self.status("status.sceneLoaded");
                             if std::mem::take(&mut self.launch_after_open) && self.host.is_none() {
                                 self.start_host();
                             }
@@ -2311,15 +2272,14 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::Output(serial, result, from, until, update)
-                    if serial == self.play_serial =>
-                {
+                Event::Output { serial, mixer, from, until, update_position } if serial == self.play_serial => {
                     self.playback_pending = false;
-                    let output = result.and_then(|mixer| {
-                        if update {
+                    let output = mixer.and_then(|mixer| {
+                        if update_position {
                             self.prepared = Some(mixer.clone());
                         }
-                        Output::start_at(mixer, from, until, &self.prefs.output, if update { self.rate } else { 1.0 })
+                        let rate = if update_position { self.rate } else { 1.0 };
+                        Output::start_at(mixer, from, until, &self.prefs.output, rate)
                     });
                     match output {
                         Ok(output) => {
@@ -2328,7 +2288,7 @@ impl Studio {
                                 output,
                                 start: from,
                                 until,
-                                update_position: update,
+                                update_position,
                             })
                         }
                         Err(error) => self.failure(error),
@@ -2360,7 +2320,7 @@ impl Studio {
                         if hidden != self.prefs.hide_my_takes {
                             self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
                         }
-                        self.status("Connected to room");
+                        self.status("status.connectedToRoom");
                     }
                     Err(error) => {
                         self.task = None;
@@ -2472,7 +2432,7 @@ impl Studio {
                     }) {
                         Ok(leftovers) => {
                             if leftovers.is_empty() {
-                                self.status(lang.t("Workspace moved"));
+                                self.status("status.workspaceMoved");
                             } else {
                                 let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
                                 self.overlays.toast(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
@@ -2509,7 +2469,7 @@ impl Studio {
                         }
                     }
                 }
-                Event::Rejoined(..) | Event::Garbage(_) => {}
+                Event::Rejoined(..) | Event::Garbage => {}
                 Event::Download(fraction) => self.download = fraction,
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
@@ -2522,6 +2482,10 @@ impl Studio {
                 }
                 Event::EditSent(id, result) => {
                     self.edit_in_flight = false;
+                    let undo = self
+                        .edit_queue
+                        .front()
+                        .is_some_and(|(front, edit)| *front == id && matches!(edit, Edit::UndoCaptionEdit));
                     match result {
                         Ok(()) => {
                             self.edit_retry = None;
@@ -2529,7 +2493,11 @@ impl Studio {
                                 self.edit_queue.pop_front();
                                 self.save_edit_queue();
                             }
-                            self.status("Room updated");
+                            if undo {
+                                self.undo_result(Ok(()));
+                            } else {
+                                self.status("status.roomUpdated");
+                            }
                         }
                         // The host refused it: dropping it keeps the queue moving.
                         Err(error) if error.downcast_ref::<crate::room::Refused>().is_some() => {
@@ -2537,7 +2505,11 @@ impl Studio {
                                 self.edit_queue.pop_front();
                                 self.save_edit_queue();
                             }
-                            self.failure(error);
+                            if undo {
+                                self.undo_result(Err(error));
+                            } else {
+                                self.failure(error);
+                            }
                         }
                         Err(_) => self.edit_retry = Some(Instant::now() + Duration::from_secs(2)),
                     }
@@ -2553,7 +2525,7 @@ impl Studio {
                             if self.upload_failures > 0 {
                                 self.overlays.toast(lang.tr("toast.takeSent"));
                             } else {
-                                self.status("Take uploaded");
+                                self.status("status.takeUploaded");
                             }
                             self.upload_failures = 0;
                             if let Some(item) = self.pending.remove(&id) {
@@ -2799,7 +2771,7 @@ impl eframe::App for Studio {
                     reasons.push(lang.tr("unload.saveFailed").to_owned());
                 }
                 let mut prompt = prompt::Prompt::confirm(
-                    format!("{}\n\n{}", reasons.join("\n"), lang.choose(("Close Dubline anyway?", "Всё равно закрыть Dubline?", "Усе одно закрити Dubline?"))),
+                    format!("{}\n\n{}", reasons.join("\n"), lang.tr("unload.closeAnyway")),
                     prompt::PromptAction::CloseAnyway,
                 );
                 prompt.danger = true;
@@ -2928,162 +2900,6 @@ impl Studio {
         }
     }
 
-    fn roles(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        ui.label(RichText::new(lang.t("Characters")).strong().size(17.0));
-        let recorded = self
-            .scene
-            .lines
-            .iter()
-            .filter(|line| line.take.asset.is_some() && !line.needs_retake)
-            .count();
-        ui.add(
-            egui::ProgressBar::new(
-                (recorded as f32 / self.scene.lines.len().max(1) as f32).clamp(0.0, 1.0),
-            )
-            .fill(MINT.gamma_multiply(0.55))
-            .text(format!("{recorded} / {} ready", self.scene.lines.len())),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text(lang.t("Find a caption or role"))
-                .desired_width(f32::INFINITY),
-        );
-        ui.checkbox(&mut self.only_missing, lang.t("Needs recording"));
-        ui.separator();
-        ui.add_enabled_ui(!self.guest(), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 44.0).max(70.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.role_name)
-                        .hint_text(lang.t("New role"))
-                        .desired_width(width),
-                );
-                if ui.button(lang.t("Add")).clicked() {
-                    let name = self.role_name.trim().to_owned();
-                    if !name.is_empty() && !self.scene.roles.contains(&name) {
-                        self.edit_scene(|scene| {
-                            scene.roles.push(name.clone());
-                            Ok(())
-                        });
-                        self.selected_role = Some(name);
-                        self.role_name.clear();
-                    }
-                }
-            });
-        });
-        if let Some((role, mut proposed)) = self.rename_role.take() {
-            let mut completed = false;
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut proposed).char_limit(40));
-                if ui.button(lang.t("Rename")).clicked() {
-                    let to = proposed.trim();
-                    let mut scene = self.scene.clone();
-                    match editor::rename_role(&mut scene, &role, to)
-                        .and_then(|()| self.set_scene(scene, true))
-                    {
-                        Ok(()) => {
-                            for line in self.trash.iter_mut().filter(|line| line.character == role)
-                            {
-                                line.character = to.into();
-                            }
-                            let _ = self.persist();
-                            self.selected_role = Some(to.to_owned());
-                            self.refresh_draft();
-                            completed = true;
-                        }
-                        Err(error) => self.failure(error),
-                    }
-                }
-                completed |= ui.small_button(lang.t("Cancel")).clicked();
-            });
-            if !completed {
-                self.rename_role = Some((role, proposed));
-            }
-        }
-        let roles = self.scene.roles.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("roles-list")
-            .show(ui, |ui| {
-                for (index, role) in roles.iter().enumerate() {
-                    let total = self
-                        .scene
-                        .lines
-                        .iter()
-                        .filter(|line| line.character == *role)
-                        .count();
-                    let ready = self
-                        .scene
-                        .lines
-                        .iter()
-                        .filter(|line| {
-                            line.character == *role
-                                && line.take.asset.is_some()
-                                && !line.needs_retake
-                        })
-                        .count();
-                    let owner = self.scene.role_claims.get(role).cloned();
-                    let color = role_color(index);
-                    let selected = self.selected_role.as_ref() == Some(role);
-                    let response = ui.selectable_label(
-                        selected,
-                        RichText::new(format!("{role} · {ready}/{total}")).color(color),
-                    );
-                    if response.clicked() {
-                        self.selected_role = (!selected).then(|| role.clone());
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button(lang.t("Role effects…")).clicked() {
-                            ui.close();
-                            self.open_effects(FxScope::Role(role.clone()));
-                        }
-                        if !self.guest() && ui.button(lang.t("Rename")).clicked() {
-                            ui.close();
-                            self.rename_role = Some((role.clone(), role.clone()));
-                        }
-                        if !self.guest() && index > 0 && ui.button(lang.t("Move up")).clicked() {
-                            ui.close();
-                            self.edit_scene(|scene| {
-                                scene.roles.swap(index, index - 1);
-                                Ok(())
-                            });
-                        }
-                        if !self.guest()
-                            && index + 1 < roles.len()
-                            && ui.button(lang.t("Move down")).clicked()
-                        {
-                            ui.close();
-                            self.edit_scene(|scene| {
-                                scene.roles.swap(index, index + 1);
-                                Ok(())
-                            });
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(owner.as_deref().unwrap_or(lang.t("Unassigned")))
-                                .small()
-                                .color(SECONDARY),
-                        );
-                        if !self.local()
-                            && ui
-                                .small_button(if owner.is_some() {
-                                    lang.t("Release")
-                                } else {
-                                    lang.t("Claim")
-                                })
-                                .clicked()
-                        {
-                            self.edit_room(Edit::ClaimRole {
-                                role: role.clone(),
-                                release: owner.is_some(),
-                            });
-                        }
-                    });
-                }
-            });
-    }
-
     fn select_range(&mut self, id: u64) {
         let first = self.draft.as_ref();
         let last = self.scene.lines.iter().find(|line| line.id == id);
@@ -3129,15 +2945,9 @@ impl Studio {
             .unwrap_or_else(|| "Character".into());
         let duration = self.duration();
         let start = self.position.min((duration - 0.1).max(0.0));
-        let id = self.scene.next_id().max(
-            self.trash
-                .iter()
-                .map(|line| line.id.saturating_add(1))
-                .max()
-                .unwrap_or(1),
-        );
+        // `apply_op` gives the line the next free id.
         let line = Line {
-            id,
+            id: 0,
             character: role,
             caption: String::new(),
             start,
@@ -3198,7 +3008,7 @@ impl Studio {
             self.show_search = true;
             self.focus_search = true;
         }
-        let editing = self.scene.editor_mode == "edit" && self.recording.is_none();
+        let editing = self.scene.editor_mode == EditorMode::Edit && self.recording.is_none();
         let step: f64 = ctx.input(|i| if i.modifiers.shift { 1.0 } else { 0.1 });
         let delta = ctx.input(|i| {
             if i.modifiers.alt || i.modifiers.command {
@@ -3269,7 +3079,7 @@ impl Studio {
         }
         let me = self.prefs.name.clone();
         let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.line_visible(line)).collect();
-        if !self.local() && self.scene.editor_mode != "edit" && lines.iter().any(|line| self.line_owner(line).as_deref() == Some(me.as_str())) {
+        if !self.local() && self.scene.editor_mode != EditorMode::Edit && lines.iter().any(|line| self.line_owner(line).as_deref() == Some(me.as_str())) {
             lines.retain(|line| self.line_owner(line).as_deref() == Some(me.as_str()));
         }
         lines.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
@@ -3338,30 +3148,30 @@ impl Studio {
         self.seek((start - self.prefs.preroll).max(0.0));
     }
 
+    /// Reports how undoing one's last room edit went.
+    fn undo_result(&mut self, result: Result<()>) {
+        let lang = self.prefs.locale;
+        let message = match result {
+            Ok(()) => lang.tr("editor.undone").to_owned(),
+            Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => lang.tr("editor.undoNothing").to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        self.overlays.toast(message);
+    }
+
     fn undo_edit(&mut self, redo: bool) {
         if self.guest() || self.host.is_some() {
             if redo {
                 return;
             }
-            let lang = self.prefs.locale;
-            let (done, nothing) = (lang.tr("editor.undone").to_owned(), lang.tr("editor.undoNothing").to_owned());
-            let localize = move |result: Result<()>| -> Result<String> {
-                match result {
-                    Ok(()) => Ok(done.clone()),
-                    Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => Err(anyhow::anyhow!(nothing.clone())),
-                    Err(error) => Err(error),
-                }
-            };
-            if let Some(guest) = self.guest.clone() {
-                self.job(move || Event::Operation(localize(guest.edit(Edit::UndoCaptionEdit))));
+            if self.guest() {
+                // Queued behind the edits it may undo; the answer arrives as `EditSent`.
+                self.edit_room(Edit::UndoCaptionEdit);
             } else if let Some(host) = &self.host {
-                let result = localize(host.apply(Edit::UndoCaptionEdit));
+                let result = host.apply(Edit::UndoCaptionEdit);
                 let snapshot = host.snapshot();
                 self.take_snapshot(snapshot);
-                match result {
-                    Ok(message) => self.overlays.toast(message),
-                    Err(error) => self.overlays.toast(format!("{error:#}")),
-                }
+                self.undo_result(result);
                 self.refresh_draft();
             }
             return;
@@ -3401,7 +3211,7 @@ impl Studio {
     }
 
     fn delete_lines(&mut self, ids: BTreeSet<u64>) {
-        if self.scene.protect_timings || self.scene.editor_mode != "edit" || self.recording.is_some() {
+        if self.scene.protect_timings || self.scene.editor_mode != EditorMode::Edit || self.recording.is_some() {
             return;
         }
         self.scene_op(editor::SceneOp::DeleteLines(ids.into_iter().collect()));
@@ -3481,7 +3291,7 @@ impl Studio {
                 }
             });
         }
-        let can_restore = self.scene.editor_mode == "edit" && self.can_moderate() && !self.scene.protect_timings;
+        let can_restore = self.scene.editor_mode == EditorMode::Edit && self.can_moderate() && !self.scene.protect_timings;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_restore, |ui| {
@@ -3507,7 +3317,7 @@ impl Studio {
             }
         });
         if !can_restore {
-            ui.label(RichText::new(lang.tr(if self.scene.editor_mode != "edit" { "help.mode" } else { "help.moderator" })).size(11.0).color(palette.muted));
+            ui.label(RichText::new(lang.tr(if self.scene.editor_mode != EditorMode::Edit { "help.mode" } else { "help.moderator" })).size(11.0).color(palette.muted));
         }
         match action {
             Some((false, ids)) => {
@@ -3705,7 +3515,13 @@ impl Studio {
         let keep = self.active_media();
         let limit = if clear { 0 } else { (f64::from(self.prefs.cache_gb.clamp(0.25, 20.0)) * f64::from(1u32 << 30)) as u64 };
         let (store, library) = (self.store.clone(), self.library.clone());
-        self.job_or(move || Event::Garbage(workspace::collect_garbage(&store, &library, &keep, limit).unwrap_or(0)), |_| Event::Garbage(0));
+        self.job_or(
+            move || {
+                let _ = workspace::collect_garbage(&store, &library, &keep, limit);
+                Event::Garbage
+            },
+            |_| Event::Garbage,
+        );
     }
 
     fn collect_garbage(&self) {
@@ -3759,7 +3575,7 @@ impl Studio {
         let previous_scene = self.prefs.active_scene.clone();
         let (id, scene, trash) = match newest {
             Some((id, document)) => (id, document.scene, document.trash),
-            None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.t("Untitled scene").into()), Vec::new()),
+            None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.tr("studio.untitledScene").into()), Vec::new()),
         };
         self.prefs.active_scene = Some(id);
         if let Err(error) = self.save_prefs() {
@@ -3816,7 +3632,7 @@ impl Studio {
         match self.place_take(entry.line, previous, entry.take.clone()) {
             Ok(()) => {
                 self.pending.remove(id);
-                self.status("Take saved");
+                self.status("status.takeSaved");
             }
             Err(error) => self.failure(error),
         }
@@ -3839,7 +3655,7 @@ impl Studio {
             return;
         };
         match self.store.path(&asset).and_then(|source| Ok(fs::copy(source, &path)?)) {
-            Ok(_) => self.status(format!("Saved {}", path.display())),
+            Ok(_) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
         }
     }
@@ -3897,7 +3713,7 @@ impl Studio {
             return;
         }
         self.workspace_moving = true;
-        let cancel = self.begin("Moving project data");
+        let cancel = self.begin("task.movingData");
         self.stop();
         let source = self.store.clone();
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -3969,14 +3785,12 @@ fn change_kind(before: &Scene, after: &Scene) -> &'static str {
     }
 }
 
-fn role_color(index: usize) -> Color32 {
-    [
-        LAVENDER,
-        Color32::from_rgb(118, 189, 246),
-        Color32::from_rgb(244, 162, 211),
-        Color32::from_rgb(248, 201, 133),
-        Color32::from_rgb(158, 223, 161),
-    ][index % 5]
+/// Replaces a line of the scene open alone, provided it is still as `expected`.
+fn update_line(scene: &mut Scene, expected: Line, line: Line) -> Result<()> {
+    let row = scene.lines.iter_mut().find(|row| row.id == line.id).context("Line was deleted")?;
+    ensure!(*row == expected, "The line changed. Review it before saving");
+    *row = line;
+    Ok(())
 }
 
 fn clock(seconds: f64) -> String {
@@ -3987,20 +3801,6 @@ fn clock(seconds: f64) -> String {
         millis / 1000 % 60,
         millis % 1000
     )
-}
-
-fn transport_clock(seconds: f64) -> String {
-    let second = seconds.max(0.0).floor() as u64;
-    if second >= 3600 {
-        format!(
-            "{}:{:02}:{:02}",
-            second / 3600,
-            (second / 60) % 60,
-            second % 60
-        )
-    } else {
-        format!("{:02}:{:02}", second / 60, second % 60)
-    }
 }
 
 impl Studio {
@@ -4021,17 +3821,13 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let public_key = host.public_key.clone();
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(
-            RichText::new(lang.choose((
-                "Dubline creates a secure public link automatically. Cloudflare may be unavailable for some networks or regions.",
-                "Dubline сам создаёт безопасную публичную ссылку. Cloudflare может быть недоступен в некоторых сетях или регионах.",
-                "Dubline сам створює безпечне публічне посилання. Cloudflare може бути недоступний у деяких мережах або регіонах.",
-            )))
+            RichText::new(lang.tr("room.dublineCreatesSecurePublic"))
             .size(12.0)
             .color(palette.secondary),
         ));
         if crate::tunnel::cloudflared().is_none() {
             ui.label(RichText::new("cloudflared.exe").color(palette.danger));
-            if ui.add(CssButton::new(Kind::Outline, lang.choose(("Open / install", "Открыть / установить", "Відкрити / встановити")))).clicked() {
+            if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.openTool"))).clicked() {
                 crate::desktop::open_tool("cloudflared");
             }
             return;
@@ -4039,13 +3835,13 @@ impl Studio {
         let mut ready = None;
         ui.horizontal_wrapped(|ui| match self.tunnel.as_ref().map(|tunnel| (tunnel.status(), tunnel.invitation(&public_key))) {
             None => {
-                if ui.add(CssButton::new(Kind::Play, lang.choose(("Create public link", "Создать публичную ссылку", "Створити публічне посилання")))).clicked() {
+                if ui.add(CssButton::new(Kind::Play, lang.tr("room.createPublicLink"))).clicked() {
                     self.start_tunnel();
                 }
             }
             Some((Status::Connecting, _)) => {
                 ui.spinner();
-                ui.label(lang.choose(("Creating a public link…", "Создаём публичную ссылку…", "Створюємо публічне посилання…")));
+                ui.label(lang.tr("room.creatingPublicLink"));
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
             Some((Status::Ready(url), invitation)) => {
@@ -4053,7 +3849,7 @@ impl Studio {
             }
             Some((Status::Failed(error), _)) => {
                 ui.label(RichText::new(error).color(palette.danger));
-                if ui.add(CssButton::new(Kind::Outline, lang.choose(("Try again", "Повторить", "Повторити")))).clicked() {
+                if ui.add(CssButton::new(Kind::Outline, lang.tr("room.tryAgain"))).clicked() {
                     self.tunnel = None;
                     self.start_tunnel();
                 }
@@ -4079,11 +3875,7 @@ impl Studio {
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(lang.choose((
-                        "Guests connect through your Dubline relay server. Enter its address and connect.",
-                        "Гости подключаются через ваш сервер-ретранслятор Dubline. Укажите его адрес и подключитесь.",
-                        "Гості підключаються через ваш сервер-ретранслятор Dubline. Вкажіть його адресу й підключіться.",
-                    )))
+                    RichText::new(lang.tr("room.guestsConnectThroughYour"))
                     .color(secondary),
                 )
                 .wrap(),
@@ -4095,7 +3887,7 @@ impl Studio {
         ui.add_enabled(
             self.published.is_none(),
             egui::TextEdit::singleline(&mut self.prefs.relay_address)
-                .hint_text(lang.t("Relay host:port"))
+                .hint_text(lang.tr("room.relayHostPort"))
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
@@ -4105,16 +3897,16 @@ impl Studio {
                     relay_invitation = Some(published.invitation(&public_key));
                 }
                 if !ready {
-                    ui.label(lang.t("Waiting for relay"));
+                    ui.label(lang.tr("room.waitingForRelay"));
                     ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
-                if ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Stop relay"))).clicked() {
+                if ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("room.stopRelay"))).clicked() {
                     self.published = None;
                 }
             } else if ui
                 .add_enabled(
                     !self.prefs.relay_address.trim().is_empty(),
-                    widgets::CssButton::new(widgets::Kind::Play, lang.t("Enable relay")),
+                    widgets::CssButton::new(widgets::Kind::Play, lang.tr("room.enableRelay")),
                 )
                 .clicked()
             {
@@ -4138,14 +3930,14 @@ impl Studio {
             self.connection_card(ui);
         } else if !self.guest() {
             ui.horizontal(|ui| {
-                ui.label(lang.t("Nickname"));
+                ui.label(lang.tr("room.nickname"));
                 ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
             });
             ui.horizontal(|ui| {
-                ui.label(lang.t("Listen port"));
+                ui.label(lang.tr("room.listenPort"));
                 ui.add(egui::DragValue::new(&mut self.port));
                 if ui
-                    .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Host room")))
+                    .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.hostRoom")))
                     .clicked()
                 {
                     self.start_host();
@@ -4154,16 +3946,16 @@ impl Studio {
             ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_input)
-                    .hint_text(lang.t("Host invitation"))
+                    .hint_text(lang.tr("room.hostInvitation"))
                     .desired_width(f32::INFINITY),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_code)
-                    .hint_text(lang.t("Room code"))
+                    .hint_text(lang.tr("room.roomCode"))
                     .password(true),
             );
             if ui
-                .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Join room")))
+                .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.joinRoom")))
                 .clicked()
             {
                 self.join_room();
@@ -4184,11 +3976,11 @@ impl Studio {
         ui.horizontal(|ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.message)
-                    .hint_text(lang.t("Message… (Enter)"))
+                    .hint_text(lang.tr("chat.placeholder"))
                     .char_limit(1000),
             );
             if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Send"))).clicked()
+                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("room.send"))).clicked()
             {
                 let text = std::mem::take(&mut self.message);
                 if !text.trim().is_empty() {
@@ -4202,7 +3994,7 @@ impl Studio {
                 self.recording.is_none(),
                 widgets::CssButton::new(
                     widgets::Kind::Delete,
-                    if guest { lang.t("Leave room") } else { lang.t("Close room") },
+                    if guest { lang.tr("room.leaveRoom") } else { lang.tr("room.closeRoom") },
                 ),
             )
             .clicked()
@@ -4239,7 +4031,7 @@ impl Studio {
                 self.take_snapshot(snapshot);
                 self.refresh_library();
                 let _ = self.save_prefs();
-                self.status("Room open");
+                self.status("status.roomOpen");
                 true
             }
             Err(error) => {
@@ -4258,7 +4050,7 @@ impl Studio {
             self.store.clone(),
         );
         let device = self.prefs.device.clone();
-        self.begin("Joining room");
+        self.begin("task.joiningRoom");
         self.job(move || {
             Event::Joined((|| {
                 let guest = Guest::join_as(&invite, &code, &name, &device)?;
@@ -4333,7 +4125,7 @@ impl Studio {
                     .unwrap_or_else(|| {
                         (
                             workspace::read_legacy(&self.store).unwrap_or_else(|_| {
-                                Scene::new(self.prefs.locale.t("Untitled scene").into())
+                                Scene::new(self.prefs.locale.tr("studio.untitledScene").into())
                             }),
                             Vec::new(),
                         )
@@ -4344,131 +4136,7 @@ impl Studio {
                 self.draft_base = None;
                 self.monitor = None;
             }
-        self.status("Room closed");
-    }
-
-    fn audio_dialog(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        let before = self.monitor.clone();
-        let monitor = self.monitor.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(!monitor, lang.t("Project mix"))
-                .clicked()
-            {
-                self.monitor = None;
-                self.invalidate_mix();
-            }
-            if ui
-                .selectable_label(monitor, lang.t("Personal monitoring"))
-                .clicked()
-                && self.monitor.is_none()
-            {
-                self.monitor = Some(self.scene.mix.clone());
-                self.invalidate_mix();
-            }
-            if monitor && ui.small_button(lang.t("Reset")).clicked() {
-                self.monitor = Some(self.scene.mix.clone());
-                self.mix_draft = None;
-                self.invalidate_mix();
-            }
-        });
-        let monitor = self.monitor.is_some();
-        let mut mix = self
-            .mix_draft
-            .take()
-            .filter(|(personal, _)| *personal == monitor)
-            .map(|(_, mix)| mix)
-            .unwrap_or_else(|| self.monitor.as_ref().unwrap_or(&self.scene.mix).clone());
-        let mut applied = false;
-        ui.add_enabled_ui(monitor || !self.guest(), |ui| {
-            for (name, channel, offset) in [
-                ("Original", &mut mix.original, true),
-                ("Background / M&E", &mut mix.backing, true),
-                ("Dub", &mut mix.dub, false),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(name);
-                    widgets::slider(ui, &mut channel.volume, 0.0..=1.5, 2, "");
-                    ui.checkbox(&mut channel.muted, lang.t("Mute"));
-                    ui.checkbox(&mut channel.solo, lang.t("Solo"));
-                    if offset {
-                        ui.add(
-                            egui::DragValue::new(&mut channel.offset)
-                                .speed(0.01)
-                                .range(-43_200.0..=43_200.0)
-                                .suffix(" s"),
-                        );
-                    }
-                });
-            }
-            ui.checkbox(&mut mix.auto_duck_enabled, lang.t("Auto-duck source audio"));
-            ui.add_enabled_ui(mix.auto_duck_enabled, |ui| {
-                ui.horizontal(|ui| {
-                    widgets::slider(ui, &mut mix.auto_duck_amount, 0.0..=0.8, 2, "");
-                    ui.label(lang.t("Depth"));
-                });
-            });
-            ui.checkbox(&mut mix.normalize_voices, lang.t("Level voices"));
-            if ui.button(lang.t("Apply mix")).clicked() {
-                applied = true;
-                if monitor {
-                    self.monitor = Some(mix.clone());
-                    self.invalidate_mix();
-                } else {
-                    self.edit_scene(|scene| {
-                        scene.mix = mix.clone();
-                        Ok(())
-                    });
-                }
-            }
-        });
-        if self.monitor != before {
-            self.prefs.monitor_mix = self.monitor.clone();
-            if let Err(error) = self.save_prefs() {
-                self.failure(error);
-            }
-        }
-        self.mix_draft = (!applied).then_some((monitor, mix));
-        if !self.guest() && !monitor {
-            ui.separator();
-            for (name, backing) in [("Original", false), ("Background", true)] {
-                ui.horizontal(|ui| {
-                    if ui.button(format!("Import {name}…")).clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Audio", archive::AUDIO_EXTENSIONS)
-                            .pick_file()
-                    {
-                        match self.store.add(&path, false) {
-                            Ok(asset) => self.edit_scene(|scene| {
-                                if backing {
-                                    scene.media.backing = Some(asset);
-                                } else {
-                                    scene.media.original = Some(asset);
-                                }
-                                Ok(())
-                            }),
-                            Err(error) => self.failure(error),
-                        }
-                    }
-                    let present = if backing {
-                        self.scene.media.backing.is_some()
-                    } else {
-                        self.scene.media.original.is_some()
-                    };
-                    if present && ui.small_button(lang.t("Remove")).clicked() {
-                        self.edit_scene(|scene| {
-                            if backing {
-                                scene.media.backing = scene.media.base_backing.clone();
-                            } else {
-                                scene.media.original = None;
-                            }
-                            Ok(())
-                        });
-                    }
-                });
-            }
-        }
+        self.status("status.roomClosed");
     }
 
     fn refresh_devices(&mut self) {
@@ -4616,12 +4284,12 @@ mod reliability_tests {
         let generation = app.guest_generation;
         app.job_or(|| panic!("poll exploded"), move |error| Event::GuestSnapshot(generation, Err(error)));
         wait(&mut app, |app| !app.guest_pending);
-        app.begin("Exporting");
+        app.begin("task.exportingMix");
         app.job(|| panic!("export exploded"));
         wait(&mut app, |app| app.task.is_none());
         assert!(app.error && app.status.contains("export exploded"));
         // A task whose job never answers is let go by a second Cancel.
-        let cancel = app.begin("Stuck");
+        let cancel = app.begin("task.exportingMix");
         assert!(!cancel.swap(true, Ordering::Relaxed));
         assert!(cancel.swap(true, Ordering::Relaxed), "The second press sees the first");
         Ok(())
@@ -4721,6 +4389,33 @@ mod reliability_tests {
     }
 
     #[test]
+    fn line_drags_and_their_undo_reach_the_host_in_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.guest = Some(guest.clone());
+        app.invite_input = invite;
+        app.take_snapshot(guest.poll(0)?.context("snapshot")?);
+        // Both wait behind an edit still in flight, so the undo cannot overtake the drag.
+        app.edit_in_flight = true;
+        let line = app.scene.lines[0].clone();
+        let moved = Line { start: line.start + 0.2, end: line.end + 0.2, ..line.clone() };
+        app.submit_editor_lines(&[(&line, moved)])?;
+        app.undo_edit(false);
+        assert_eq!(app.edit_queue.len(), 2);
+        assert!(matches!(app.edit_queue[1].1, Edit::UndoCaptionEdit));
+        app.edit_in_flight = false;
+        app.flush_edits();
+        wait(&mut app, |app| app.edit_queue.is_empty() && !app.edit_in_flight);
+        assert_eq!(host.snapshot().scene.lines[0].start, line.start, "The drag was undone");
+        let again = guest.edit(Edit::UndoCaptionEdit);
+        assert!(again.is_err_and(|error| format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO)), "Both were applied");
+        Ok(())
+    }
+
+    #[test]
     fn settings_fall_back_to_the_copy_made_before_the_last_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let chosen = dir.path().join("Projects");
@@ -4776,7 +4471,7 @@ mod frame_tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
             ..Default::default()
         };
-        let mut frame = |studio: &mut Studio| {
+        let frame = |studio: &mut Studio| {
             let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
             ctx.tessellate(output.shapes, output.pixels_per_point).len()
         };
@@ -4794,7 +4489,7 @@ mod frame_tests {
             .sum();
         println!("vertices per frame: {vertices}");
         // Median and fastest frame: the median is robust against other load on the machine.
-        let mut measure = |studio: &mut Studio, label: &str| {
+        let measure = |studio: &mut Studio, label: &str| {
             let mut times: Vec<Duration> = (0..300)
                 .map(|_| {
                     let started = Instant::now();

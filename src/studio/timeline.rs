@@ -254,7 +254,6 @@ struct Row {
 enum Action {
     Select(u64, bool, bool),
     Seek(f64),
-    SeekAndCenter(f64),
     Range(Option<(f64, f64)>),
     BeginDrag(Line, Edge, Pos2),
     CreateLine(String, f64),
@@ -290,24 +289,13 @@ pub(super) enum ClipCommand {
 }
 
 impl Studio {
-    fn owner_of(&self, line: &Line) -> Option<String> {
-        if self.local() {
-            return Some(self.prefs.name.clone());
-        }
-        self.scene
-            .role_claims
-            .get(&line.character)
-            .cloned()
-            .or_else(|| line.claimed_by.clone())
-    }
-
     /// `DublineTimelineFilters.visible`.
     pub(super) fn line_visible(&self, line: &Line) -> bool {
         if self.tl.reveal == Some(line.id) {
             return true;
         }
         let view = &self.tl;
-        let owned = view.scope != Scope::Mine || self.owner_of(line).as_deref() == Some(&self.prefs.name);
+        let owned = view.scope != Scope::Mine || self.line_owner(line).as_deref() == Some(&self.prefs.name);
         let chosen = view.scope != Scope::Choose
             || view
                 .overrides
@@ -333,7 +321,7 @@ impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
         let palette = self.prefs.theme.palette();
         let rect = ui.max_rect();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut y = rect.top();
         let band = |top: f32, height: f32| {
             Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), height))
@@ -388,7 +376,7 @@ impl Studio {
     fn timeline_toolbar(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         ui.spacing_mut().item_spacing.x = 8.0;
         let can_switch = self.can_moderate() && self.recording.is_none() && self.info.is_some();
         egui::Frame::new()
@@ -399,7 +387,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.add_enabled_ui(can_switch, |ui| {
-                    for (mode, key) in [("dub", "mode.dub"), ("edit", "mode.edit")] {
+                    for (mode, key) in [(EditorMode::Dub, "mode.dub"), (EditorMode::Edit, "mode.edit")] {
                         let active = self.scene.editor_mode == mode;
                         let mut button = CssButton::new(Kind::Plain, lang.tr(key))
                             .padding(9.0, 4.0)
@@ -410,9 +398,9 @@ impl Studio {
                         } else {
                             button.color(palette.secondary)
                         };
-                        let button = if mode == "edit" { button.hint(lang.tr("editor.banner")) } else { button };
+                        let button = if mode == EditorMode::Edit { button.hint(lang.tr("editor.banner")) } else { button };
                         if ui.add(button).clicked() && !active {
-                            self.edit_room(Edit::SetEditMode(mode == "edit"));
+                            self.edit_room(Edit::SetEditMode(mode == EditorMode::Edit));
                         }
                     }
                 });
@@ -572,7 +560,7 @@ impl Studio {
             .scene
             .lines
             .iter()
-            .filter(|line| line.take.asset.is_some() && line.needs_retake && self.owner_of(line).as_deref() == Some(self.prefs.name.as_str()))
+            .filter(|line| line.take.asset.is_some() && line.needs_retake && self.line_owner(line).as_deref() == Some(self.prefs.name.as_str()))
             .count();
         if retakes > 0
             && ui
@@ -783,7 +771,7 @@ impl Studio {
             .iter()
             .copied()
             .filter(|line| Some(line.id) != current && line.take.asset.is_none())
-            .filter(|line| self.owner_of(line).as_deref() == Some(me.as_str()))
+            .filter(|line| self.line_owner(line).as_deref() == Some(me.as_str()))
             .collect();
         let index = current.and_then(|id| ordered.iter().position(|line| line.id == id));
         if let Some(index) = index {
@@ -1099,11 +1087,11 @@ impl Drag {
 
 impl Studio {
     fn can_mix(&self) -> bool {
-        self.host.is_some() || self.local() || self.moderators.contains(&self.prefs.name) || self.scene.editor_mode == "edit"
+        crate::permissions::can_mix(&self.scene, self.can_moderate())
     }
 
     fn can_add_track(&self) -> bool {
-        self.info.is_some() && (self.scene.editor_mode == "edit" || self.host.is_some() || self.local())
+        self.info.is_some() && crate::permissions::can_add_track(&self.scene, !self.guest())
     }
 
     fn timeline_body(&mut self, ui: &mut Ui, container: Rect) {
@@ -1119,7 +1107,7 @@ impl Studio {
         let seconds = self.timeline_seconds();
         let track_w = ((seconds + TAIL) as f32 * zoom).max(1.0);
         let duration = self.duration();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let can_edit = edit && self.recording.is_none();
         let locked = self.scene.protect_timings;
         let single = self.local();
@@ -1883,10 +1871,6 @@ impl Studio {
                 self.tl.reveal = self.tl.reveal.filter(|reveal| *reveal == id);
             }
             Action::Seek(time) => self.seek(time),
-            Action::SeekAndCenter(time) => {
-                self.seek(time);
-                self.tl.follow = true;
-            }
             Action::Range(range) => self.range = range,
             Action::BeginDrag(line, edge, origin) => {
                 if !self.selected.contains(&line.id) || edge != Edge::Move {
@@ -2268,7 +2252,7 @@ impl Studio {
             return;
         };
         ui.set_min_width(200.0);
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         if edit
             && let Some(role) = &role
             && ui.add_enabled(structural, egui::Button::new(lang.tr("menu.addLineHere"))).clicked()
@@ -2367,7 +2351,7 @@ impl Studio {
         let lang = self.prefs.locale;
         ui.set_min_width(220.0);
         let id = line.id;
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let recorded = line.take.asset.is_some();
         let idle = self.recording.is_none();
         let roles: Vec<String> = characters(&self.scene).into_iter().filter(|role| *role != line.character).collect();
@@ -2394,7 +2378,7 @@ impl Studio {
         let recording = self.recording.as_ref().is_some_and(|recording| recording.line == id);
         if mine {
             let label = if recording {
-                lang.t("Stop recording")
+                lang.tr("inspector.stopRecording")
             } else if recorded {
                 lang.tr("rerecord")
             } else {
@@ -2511,8 +2495,8 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let clip = if hovered && !ghost { clip.translate(Vec2::new(0.0, -2.0)) } else { clip };
-        let owner = self.owner_of(line);
-        let edit = self.scene.editor_mode == "edit";
+        let owner = self.line_owner(line);
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let recorded = line.take.asset.is_some();
         let light = palette.light;
         let (fill, border) = if recorded && line.needs_retake {

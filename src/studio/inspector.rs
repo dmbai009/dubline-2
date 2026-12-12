@@ -80,24 +80,17 @@ pub(super) fn effect_key(kind: EffectKind) -> &'static str {
 }
 
 impl Studio {
+    /// Who owns a line ([`Scene::owner`]); working alone, every line is yours.
     pub(super) fn line_owner(&self, line: &Line) -> Option<String> {
         if self.local() {
             return Some(self.prefs.name.clone());
         }
-        self.scene
-            .role_claims
-            .get(&line.character)
-            .cloned()
-            .or_else(|| line.claimed_by.clone())
+        self.scene.owner(line).map(str::to_owned)
     }
 
     pub(super) fn can_edit_take(&self, line: &Line) -> bool {
         line.take.asset.is_some()
-            && (self.host.is_some()
-                || self.local()
-                || self.can_moderate()
-                || self.line_owner(line).as_deref() == Some(self.prefs.name.as_str())
-                || line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str()))
+            && crate::permissions::can_edit_line(&self.scene, line, &self.prefs.name, self.can_moderate())
     }
 
     pub(super) fn inspector(&mut self, ui: &mut Ui) {
@@ -120,7 +113,7 @@ impl Studio {
         };
         let numbers = self.line_numbers();
         let number = numbers.get(&line.id).copied().unwrap_or(0);
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut commands = Vec::new();
         let outer = ui.available_width();
         egui::ScrollArea::vertical()
@@ -224,7 +217,7 @@ impl Studio {
         match group {
             Group::Mix => line.take.asset.is_some(),
             Group::History => line.take.asset.is_some() && self.can_moderate() || line.take.quality.as_ref().is_some_and(|q| !q.warnings.is_empty()),
-            Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != "edit",
+            Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != EditorMode::Edit,
             _ => true,
         }
     }
@@ -437,7 +430,7 @@ impl Studio {
             let width_of = |text: &str, ui: &Ui| button(Kind::Outline, text).natural_width(ui);
             if mine {
                 let label = if recording {
-                    lang.t("Stop recording").to_owned()
+                    lang.tr("inspector.stopRecording").to_owned()
                 } else if recorded {
                     lang.tr("rerecord").to_owned()
                 } else {
@@ -470,7 +463,7 @@ impl Studio {
                     record = record.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
                 }
                 if ui
-                    .add_enabled(self.task.is_none() && self.scene.editor_mode == "dub", record)
+                    .add_enabled(self.task.is_none() && self.scene.editor_mode == EditorMode::Dub, record)
                     .clicked()
                 {
                     commands.push(Command::Record);
@@ -990,7 +983,7 @@ impl Studio {
         // Borrowed, not copied: hundreds of selected lines are shown every frame.
         let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).collect();
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut commands = Vec::new();
         let outer = ui.available_width();
         egui::ScrollArea::vertical().id_salt("multi-inspector").auto_shrink([false; 2]).show(ui, |ui| {

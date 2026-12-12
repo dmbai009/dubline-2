@@ -20,8 +20,14 @@ fn no_track() -> i32 {
 fn custom() -> String {
     "custom".into()
 }
-fn dub() -> String {
-    "dub".into()
+
+/// Whether a scene is being dubbed or edited (`"dub"` / `"edit"` in saved scenes and rooms).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorMode {
+    #[default]
+    Dub,
+    Edit,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -30,8 +36,8 @@ pub struct Scene {
     pub title: String,
     #[serde(default = "custom")]
     pub kind: String,
-    #[serde(default = "dub")]
-    pub editor_mode: String,
+    #[serde(default)]
+    pub editor_mode: EditorMode,
     #[serde(default)]
     pub protect_timings: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -455,13 +461,21 @@ impl Scene {
         Self {
             title,
             kind: custom(),
-            editor_mode: dub(),
+            editor_mode: EditorMode::Dub,
             ..Self::default()
         }
     }
 
     pub fn next_id(&self) -> u64 {
         self.lines.iter().map(|line| line.id).max().unwrap_or(0) + 1
+    }
+
+    /// Who owns a line (`getLineOwner`): the claim on its role wins, then the line's own claim.
+    pub fn owner<'a>(&'a self, line: &'a Line) -> Option<&'a str> {
+        self.role_claims
+            .get(&line.character)
+            .map(String::as_str)
+            .or(line.claimed_by.as_deref())
     }
 
     pub fn asset_refs(&self) -> BTreeSet<&str> {
@@ -518,8 +532,7 @@ impl Scene {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             text_len(&self.title) <= 2_000
-                && matches!(self.kind.as_str(), "custom" | "pack")
-                && matches!(self.editor_mode.as_str(), "edit" | "dub"),
+                && matches!(self.kind.as_str(), "custom" | "pack"),
             "Invalid scene metadata"
         );
         ensure!(
@@ -856,5 +869,29 @@ impl Line {
         let mut restored = self.take_history.remove(index);
         restored.archived_at = None;
         self.install_take(restored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_mode_reads_and_writes_the_saved_strings() -> Result<()> {
+        // A scene as saved before the mode was an enum.
+        let saved = r#"{"title":"Old","kind":"custom","editorMode":"edit","protectTimings":false,"roles":["Hero"],"lines":[{"id":1,"character":"Hero","caption":"Hi","start":0.0,"end":1.0,"claimedBy":null,"reference":null}],"media":{}}"#;
+        let scene: Scene = serde_json::from_str(saved)?;
+        assert_eq!(scene.editor_mode, EditorMode::Edit);
+        scene.validate()?;
+        let written = serde_json::to_value(&scene)?;
+        assert_eq!(written["editorMode"], "edit");
+        let again: Scene = serde_json::from_value(written)?;
+        assert_eq!(again, scene);
+        assert_eq!(serde_json::to_string(&EditorMode::Dub)?, r#""dub""#);
+        // Scenes saved without a mode open in Dub mode; unknown modes are refused.
+        let unset: Scene = serde_json::from_str(r#"{"title":"","roles":[],"lines":[],"media":{}}"#)?;
+        assert_eq!(unset.editor_mode, EditorMode::Dub);
+        assert!(serde_json::from_str::<Scene>(r#"{"title":"","editorMode":"mix","roles":[],"lines":[],"media":{}}"#).is_err());
+        Ok(())
     }
 }

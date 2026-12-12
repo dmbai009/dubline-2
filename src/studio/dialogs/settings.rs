@@ -1,10 +1,10 @@
 use super::*;
 
-const AUDIO: Label = ("Audio and recording", "Аудио и запись", "Аудіо й запис");
-const ROOM: Label = ("Room and project", "Комната и проект", "Кімната й проєкт");
-const INTERFACE: Label = ("Interface", "Интерфейс", "Інтерфейс");
-const STORAGE: Label = ("Network and storage", "Сеть и хранение", "Мережа й сховище");
-const RESET: Label = ("Reset", "Сброс", "Скинути");
+const AUDIO: Key = "settings.audioAndRecording";
+const ROOM: Key = "settings.roomAndProject";
+const INTERFACE: Key = "settings.category.interface";
+const STORAGE: Key = "settings.networkAndStorage";
+const RESET: Key = "reset";
 
 impl Studio {
     pub(super) fn settings_tabs(&mut self, ui: &mut Ui) {
@@ -16,9 +16,9 @@ impl Studio {
             &[
                 (
                     SettingsScope::Personal,
-                    lang.choose(("Personal", "Личные", "Особисті")),
+                    lang.tr("settings.personal"),
                 ),
-                (SettingsScope::Room, lang.choose(ROOM)),
+                (SettingsScope::Room, lang.tr(ROOM)),
             ],
         );
         let (current, options): (_, &[_]) = match self.dialogs.scope {
@@ -49,7 +49,7 @@ impl Studio {
                 } else {
                     palette.border_strong
                 };
-                let text = RichText::new(lang.choose(label))
+                let text = RichText::new(lang.tr(label))
                     .strong()
                     .color(if selected {
                         palette.accent_text
@@ -99,36 +99,28 @@ impl Studio {
         );
         section(
             ui,
-            lang.choose(("Audio devices", "Аудиоустройства", "Аудіопристрої")),
+            lang.tr("audio.device.title"),
             |ui| {
                 ui.columns(2, |cols| {
                     device(
                         &mut cols[0],
                         lang,
-                        (
-                            "Microphone",
-                            "Устройство записи — микрофон",
-                            "Пристрій запису — мікрофон",
-                        ),
+                        "settings.microphone",
                         &mut self.prefs.input,
                         &self.input_devices,
                     );
                     device(
                         &mut cols[1],
                         lang,
-                        (
-                            "Playback device",
-                            "Устройство воспроизведения",
-                            "Пристрій відтворення",
-                        ),
+                        "audio.device.output",
                         &mut self.prefs.output,
                         &self.output_devices,
                     );
                 });
-                muted(ui, lang.choose(("The output device is used for video, takes, previews and ADR cues.", "Аудиовыход используется для видео, дублей, предпрослушивания и ADR-сигналов.", "Аудіовихід використовується для відео, дублів, попереднього прослуховування й сигналів ADR.")));
+                muted(ui, lang.tr("settings.outputDeviceIsUsed"));
                 if ui
                     .add(
-                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Refresh devices"))
+                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("settings.refreshDevices"))
                             .min_size(Vec2::new(ui.available_width(), 29.0)),
                     )
                     .clicked()
@@ -157,38 +149,38 @@ impl Studio {
         }
         ui.columns(2, |columns| {
             let left = &mut columns[0];
-            section(left, lang.choose(("Microphone gain", "Чувствительность микрофона (Gain)", "Підсилення мікрофона (Gain)")), |ui| {
-                muted(ui, lang.choose(("Boost quiet microphones and headsets.", "Усиление звука для тихих гарнитур и микрофонов.", "Підсилення звуку для тихих гарнітур і мікрофонів.")));
+            section(left, lang.tr("micGain"), |ui| {
+                muted(ui, lang.tr("settings.boostQuietMicrophonesAnd"));
                 percentage(ui, &mut self.prefs.mic_gain, 0.30..=3.0);
             });
             section(left, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut noise.enabled, lang.choose(("RNNoise noise reduction", "Шумоподавление RNNoise", "Шумозаглушення RNNoise"))); });
-                muted(ui, lang.choose(("Applies to your recordings in this scene.", "Для всех ваших записей в этой сцене.", "Для всіх ваших записів у цій сцені.")));
+                ui.horizontal(|ui| { switch(ui, &mut noise.enabled, lang.tr("noise.title")); });
+                muted(ui, lang.tr("settings.appliesToYourRecordings"));
                 ui.add_enabled_ui(noise.enabled, |ui| percentage(ui, &mut noise.strength, 0.0..=1.0));
                 self.preview_buttons(ui, AudioSample::Noise(noise.clone()));
             });
             section(left, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut self.prefs.visual_countdown, lang.choose(("Visual countdown", "Визуальный отсчёт перед записью", "Візуальний відлік перед записом"))); });
-                muted(ui, lang.choose(("The indicator over the video shows when to start speaking.", "Полоска над видео показывает, когда начинать говорить.", "Смужка над відео показує, коли починати говорити.")));
+                ui.horizontal(|ui| { switch(ui, &mut self.prefs.visual_countdown, lang.tr("settings.visualCountdown")); });
+                muted(ui, lang.tr("settings.indicatorOverVideoShows"));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = (ui.available_width() - 200.0).max(64.0);
                     super::super::widgets::slider(ui, &mut self.prefs.preroll, 0.0..=5.0, 1, " s");
-                    ui.label(lang.choose(("Pre-roll", "Время подготовки", "Час підготовки")));
+                    ui.label(lang.tr("settings.preRoll"));
                 });
             });
             section(left, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut self.prefs.adr_cues, lang.choose(("ADR cues", "ADR-сигналы", "Сигнали ADR"))); });
-                muted(ui, lang.choose(("Three cues one second apart, then start speaking on the silent beat.", "Три сигнала с интервалом 1 с. Начало реплики — на четвёртый, беззвучный удар.", "Три сигнали з інтервалом 1 с. Початок репліки — на четвертий, беззвучний удар.")));
+                ui.horizontal(|ui| { switch(ui, &mut self.prefs.adr_cues, lang.tr("studio.adr")); });
+                muted(ui, lang.tr("settings.threeCuesOneSecond"));
                 percentage(ui, &mut self.prefs.adr_volume, 0.0..=1.0);
             });
             let right = &mut columns[1];
-            section(right, lang.choose(("Recording delay adjustment", "Коррекция задержки записи", "Корекція затримки запису")), |ui| {
-                muted(ui, lang.choose(("Shift your takes to compensate for device latency.", "Сдвиг ваших дублей для компенсации задержки устройства.", "Зсув ваших дублів для компенсації затримки пристрою.")));
+            section(right, lang.tr("settings.recordingDelayAdjustment"), |ui| {
+                muted(ui, lang.tr("settings.shiftYourTakesTo"));
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, "−10 ms")).clicked() { delay = (delay - 10.0).max(-1000.0); }
                     ui.add(egui::DragValue::new(&mut delay).range(-1000.0..=1000.0).suffix(" ms"));
                     if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, "+10 ms")).clicked() { delay = (delay + 10.0).min(1000.0); }
-                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET))).clicked() { delay = 0.0; }
+                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(RESET))).clicked() { delay = 0.0; }
                 });
             });
             section(right, "", |ui| self.monitor_settings(ui));
@@ -203,12 +195,12 @@ impl Studio {
                 ui.horizontal(|ui| switch(ui, &mut self.prefs.show_cursors, lang.tr("cursor.show")));
             });
             section(right, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut self.prefs.check_recordings, lang.choose(("Check new recordings", "Проверять новые записи", "Перевіряти нові записи"))); });
-                muted(ui, lang.choose(("Show take warnings for clipping, silence, or a short recording.", "Показывать предупреждения о перегрузе, тишине и слишком короткой записи.", "Показувати попередження про перевантаження, тишу й надто короткий запис.")));
+                ui.horizontal(|ui| { switch(ui, &mut self.prefs.check_recordings, lang.tr("quality.title")); });
+                muted(ui, lang.tr("settings.showTakeWarningsFor"));
             });
         });
         if (noise.clone(), delay) != old_audio {
-            if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Apply scene voice settings"))).clicked() {
+            if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("settings.applySceneVoiceSettings"))).clicked() {
                 self.edit_room(Edit::ActorAudio { noise, delay });
             } else {
                 self.dialogs.actor_audio = Some((noise, delay));
@@ -236,12 +228,12 @@ impl Studio {
 
     fn monitor_settings(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        let local = lang.choose(("Local monitoring", "Личный микс", "Особистий мікс"));
-        let shared = lang.choose(("Project mix", "Микс проекта", "Мікс проєкту"));
+        let local = lang.tr("settings.localMonitoring");
+        let shared = lang.tr("studio.projectMix");
         let before = self.monitor.clone();
         let mut custom = before.is_some();
         ui.horizontal(|ui| {
-            ui.label(lang.choose(("Mix control", "Управление миксом", "Керування міксом")));
+            ui.label(lang.tr("settings.mixControl"));
             egui::ComboBox::from_id_salt("monitor-mode")
                 .selected_text(if custom { local } else { shared })
                 .show_ui(ui, |ui| {
@@ -255,7 +247,7 @@ impl Studio {
                 switch(
                     ui,
                     &mut mix.auto_duck_enabled,
-                    lang.choose(("My auto-ducking", "Мой автодакинг", "Моє автоприглушення")),
+                    lang.tr("settings.myAutoDucking"),
                 );
             });
             ui.add_enabled_ui(mix.auto_duck_enabled, |ui| {
@@ -266,11 +258,7 @@ impl Studio {
         }
         muted(
             ui,
-            lang.choose((
-                "Export uses the project mix.",
-                "Экспорт использует микс проекта.",
-                "Експорт використовує мікс проєкту.",
-            )),
+            lang.tr("settings.exportUsesProjectMix"),
         );
         if self.monitor != before {
             self.prefs.monitor_mix = self.monitor.clone();
@@ -290,15 +278,15 @@ impl Studio {
         );
         ui.columns(2, |columns| {
             let left = &mut columns[0];
-            section(left, lang.choose(("Your nickname", "Ваш никнейм в комнате", "Ваш нікнейм у кімнаті")), |ui| {
-                muted(ui, lang.choose(("Displayed on your takes and in chat. In a room your claims, delay and noise settings move to the new name.", "Отображается на дублях и в чате. В комнате ваши роли, задержка и шумоподавление переходят на новое имя.", "Відображається в дублях і чаті. У кімнаті ваші ролі, затримка й шумозаглушення переходять на нове ім’я.")));
+            section(left, lang.tr("settings.yourNickname"), |ui| {
+                muted(ui, lang.tr("settings.displayedOnYourTakes"));
                 ui.add_enabled_ui(true, |ui| {
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 100.0).max(80.0);
                         let text = ui.add(egui::TextEdit::singleline(&mut self.dialogs.nickname).desired_width(width).char_limit(16));
                         let valid = model::nickname(self.dialogs.nickname.trim());
                         let enter = text.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        if ui.add_enabled(valid, primary(lang.t("Save"))).clicked() || (valid && enter) {
+                        if ui.add_enabled(valid, primary(lang.tr("save"))).clicked() || (valid && enter) {
                             let next = self.dialogs.nickname.trim().to_owned();
                             if !self.local() && next != self.prefs.name {
                                 self.edit_room(Edit::Rename(next.clone()));
@@ -310,7 +298,7 @@ impl Studio {
                     });
                 });
             });
-            section(left, lang.t("Language"), |ui| {
+            section(left, lang.tr("language"), |ui| {
                 let language = |value| match value {
                     Locale::English => "English",
                     Locale::Russian => "Русский",
@@ -322,16 +310,16 @@ impl Studio {
                     }
                 });
             });
-            section(left, lang.choose(("Visual theme", "Визуальная тема", "Візуальна тема")), |ui| {
+            section(left, lang.tr("theme"), |ui| {
                 egui::ComboBox::from_id_salt("interface-theme").selected_text(self.prefs.theme.label(lang)).show_ui(ui, |ui| {
                     for theme in Theme::ALL {
                         ui.selectable_value(&mut self.prefs.theme, theme, theme.label(lang));
                     }
                 });
             });
-            section(left, lang.choose(("Hardware acceleration", "Аппаратное ускорение", "Апаратне прискорення")), |ui| {
+            section(left, lang.tr("acceleration.title"), |ui| {
                 let options = [
-                    (Acceleration::Auto, lang.choose(("Automatic", "Автоматически", "Автоматично"))),
+                    (Acceleration::Auto, lang.tr("acceleration.auto")),
                     (Acceleration::On, "GPU"),
                     (Acceleration::Off, "CPU"),
                 ];
@@ -341,12 +329,12 @@ impl Studio {
                         ui.selectable_value(&mut self.prefs.acceleration, value, label);
                     }
                 });
-                muted(ui, lang.choose(("Applies to new video encodes on this device.", "Применяется к новым операциям кодирования видео на этом устройстве.", "Застосовується до нових операцій кодування відео на цьому пристрої.")));
+                muted(ui, lang.tr("settings.appliesToNewVideo"));
             });
             let right = &mut columns[1];
             section(right, "", |ui| {
-                ui.horizontal(|ui| { switch(ui, &mut self.prefs.captions, lang.choose(("Video prompter", "Суфлёр на видео", "Суфлер на відео"))); });
-                muted(ui, lang.choose(("Shows the active line and its character over the video.", "Показывает текущую реплику и персонажа поверх видео.", "Показує поточну репліку й персонажа поверх відео.")));
+                ui.horizontal(|ui| { switch(ui, &mut self.prefs.captions, lang.tr("prompter")); });
+                muted(ui, lang.tr("settings.showsActiveLineAnd"));
                 ui.add_enabled_ui(self.prefs.captions, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().slider_width = (ui.available_width() - 76.0).max(64.0);
@@ -371,7 +359,7 @@ impl Studio {
                         self.persist_settings();
                     }
                     if ui
-                        .add_enabled((self.prefs.ui_zoom - 1.0).abs() > 0.001, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET)).hint("Ctrl+0"))
+                        .add_enabled((self.prefs.ui_zoom - 1.0).abs() > 0.001, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(RESET)).hint("Ctrl+0"))
                         .clicked()
                     {
                         self.prefs.ui_zoom = 1.0;
@@ -379,9 +367,9 @@ impl Studio {
                     }
                 });
             });
-            section(right, lang.choose(("Panel layout", "Раскладка панелей", "Розкладка панелей")), |ui| {
-                muted(ui, lang.choose(("Drag dividers to resize panels. Double-click a divider to reset it.", "Перетаскивайте разделители. Двойной щелчок сбрасывает размер панели.", "Перетягуйте роздільники. Подвійне натискання скидає розмір панелі.")));
-                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET))).clicked() {
+            section(right, lang.tr("layout.reset"), |ui| {
+                muted(ui, lang.tr("settings.dragDividersToResize"));
+                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(RESET))).clicked() {
                     self.prefs.layout = StudioLayout::new();
                     self.persist_settings();
                 }
@@ -406,7 +394,7 @@ impl Studio {
     fn storage_settings(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         ui.columns(2, |columns| {
-            section(&mut columns[0], lang.choose(("Project storage folder", "Папка хранения проектов", "Папка зберігання проєктів")), |ui| {
+            section(&mut columns[0], lang.tr("storage.title"), |ui| {
                 muted(ui, lang.tr("storage.help"));
                 // The whole path, selectable, with a way to open it.
                 let root = std::path::absolute(self.store.root()).unwrap_or_else(|_| self.store.root().to_owned());
@@ -463,27 +451,27 @@ impl Studio {
                     }
                 }
             });
-            section(&mut columns[1], lang.choose(("Connection", "Подключение", "Підключення")), |ui| {
-                muted(ui, lang.choose(("Manage the native room connection and invitations.", "Настройте адрес комнаты и приглашения участников.", "Налаштуйте адресу кімнати й запрошення учасників.")));
-                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
+            section(&mut columns[1], lang.tr("settings.connection"), |ui| {
+                muted(ui, lang.tr("settings.manageNativeRoomConnection"));
+                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("dialog.multiplayerRoom"))).clicked() {
                     self.window = Window::Room;
                 }
             });
-            section(&mut columns[1], lang.choose(("Dubline projects", "Проекты Dubline", "Проєкти Dubline")), |ui| {
-                muted(ui, lang.choose(("Open .dubline files with Dubline 2 when you double-click them.", "Открывать файлы .dubline в Dubline 2 двойным щелчком.", "Відкривати файли .dubline у Dubline 2 подвійним клацанням.")));
+            section(&mut columns[1], lang.tr("settings.dublineProjects"), |ui| {
+                muted(ui, lang.tr("settings.openDublineFilesWith"));
                 // Read once: the check runs reg.exe, which must not happen every frame.
                 let mut registered = *self.dialogs.association.get_or_insert_with(crate::desktop::association_registered);
-                if super::super::widgets::toggle(ui, &mut registered, lang.choose(("Associate .dubline files", "Связать файлы .dubline", "Пов’язати файли .dubline")), false).changed() {
+                if super::super::widgets::toggle(ui, &mut registered, lang.tr("settings.associateDublineFiles"), false).changed() {
                     if let Err(error) = crate::desktop::set_association(registered) {
                         self.failure(error);
                     }
                     self.dialogs.association = None;
                 }
             });
-            section(&mut columns[0], lang.choose(("Updates", "Обновления", "Оновлення")), |ui| {
-                muted(ui, lang.choose(("Check GitHub for a newer Dubline 2 release when the app starts.", "Проверять на GitHub новую версию Dubline 2 при запуске.", "Перевіряти на GitHub нову версію Dubline 2 під час запуску.")));
+            section(&mut columns[0], lang.tr("settings.updates"), |ui| {
+                muted(ui, lang.tr("settings.checkGithubForNewer"));
                 let mut check = self.prefs.check_updates;
-                if super::super::widgets::toggle(ui, &mut check, lang.choose(("Check for updates", "Проверять обновления", "Перевіряти оновлення")), false).changed() {
+                if super::super::widgets::toggle(ui, &mut check, lang.tr("settings.checkForUpdates"), false).changed() {
                     self.prefs.check_updates = check;
                     let _ = self.save_prefs();
                     if check {
@@ -503,7 +491,7 @@ impl Studio {
                 }
             });
             section(&mut columns[1], "", |ui| {
-                egui::CollapsingHeader::new(lang.choose(("Diagnostics", "Расширенная диагностика", "Розширена діагностика"))).show(ui, |ui| self.build_info(ui));
+                egui::CollapsingHeader::new(lang.tr("settings.diagnostics")).show(ui, |ui| self.build_info(ui));
             });
         });
         self.about_card(ui);
@@ -570,16 +558,12 @@ impl Studio {
             });
             section(
                 &mut cols[1],
-                lang.choose((
-                    "Editing permissions",
-                    "Права редактирования",
-                    "Права редагування",
-                )),
+                lang.tr("settings.editingPermissions"),
                 |ui| {
                     let mut locked = self.scene.protect_timings;
                     ui.add_enabled_ui(self.can_moderate(), |ui| {
                         if ui
-                            .horizontal(|ui| switch(ui, &mut locked, lang.t("Protect timings")))
+                            .horizontal(|ui| switch(ui, &mut locked, lang.tr("settings.protectTimings")))
                             .inner
                             .changed()
                         {
@@ -602,21 +586,13 @@ impl Studio {
                         switch(
                             ui,
                             &mut mix.normalize_voices,
-                            lang.choose((
-                                "Level dialogue",
-                                "Выравнивать громкость реплик",
-                                "Вирівнювати гучність реплік",
-                            )),
+                            lang.tr("settings.levelDialogue"),
                         );
                     });
                 });
                 muted(
                     ui,
-                    lang.choose((
-                        "Limited volume correction for recorded takes.",
-                        "Небольшая коррекция громкости записанных дублей.",
-                        "Невелика корекція гучності записаних дублів.",
-                    )),
+                    lang.tr("settings.limitedVolumeCorrectionFor"),
                 );
                 self.preview_buttons(ui, AudioSample::Normalize);
             });
@@ -626,16 +602,12 @@ impl Studio {
                         switch(
                             ui,
                             &mut mix.auto_duck_enabled,
-                            lang.choose(("Auto-ducking", "Автодакинг", "Автоприглушення")),
+                            lang.tr("autoDuck"),
                         );
                     });
                     muted(
                         ui,
-                        lang.choose((
-                            "Lowers original and backing audio while recorded takes play.",
-                            "Приглушает оригинал и фон во время дублей.",
-                            "Приглушує оригінал і фон під час дублів.",
-                        )),
+                        lang.tr("settings.lowersOriginalAndBacking"),
                     );
                     ui.add_enabled_ui(mix.auto_duck_enabled, |ui| {
                         percentage(ui, &mut mix.auto_duck_amount, 0.0..=0.8)
@@ -677,7 +649,7 @@ impl Studio {
             ui.horizontal_wrapped(|ui| match sample {
                 AudioSample::Noise(settings) => {
                     if ui
-                        .button(lang.choose(("Listen", "Прослушать", "Прослухати")))
+                        .button(lang.tr("settings.listen"))
                         .clicked()
                         && let Some(line) = current.clone()
                     {
@@ -689,7 +661,7 @@ impl Studio {
                         self.listen_sample(scene, line);
                     }
                     if ui
-                        .button(lang.choose(("Another line", "Другая реплика", "Інша репліка")))
+                        .button(lang.tr("settings.anotherLine"))
                         .clicked()
                     {
                         self.dialogs.preview_line = next;
@@ -697,17 +669,13 @@ impl Studio {
                 }
                 AudioSample::Normalize => {
                     for (enabled, label) in [
-                        (false, ("Listen before", "Прослушать до", "Прослухати до")),
+                        (false, "level.before"),
                         (
                             true,
-                            (
-                                "Listen with leveling",
-                                "Прослушать с выравниванием",
-                                "Прослухати з вирівнюванням",
-                            ),
+                            "settings.listenWithLeveling",
                         ),
                     ] {
-                        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(label))).clicked()
+                        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(label))).clicked()
                             && let Some(line) = current.clone()
                         {
                             let mut scene = self.scene.clone();
@@ -736,11 +704,7 @@ impl Studio {
                 }
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(lang.choose((
-                            "About Dubline",
-                            "О приложении",
-                            "Про застосунок",
-                        )))
+                        RichText::new(lang.tr("desktop.about.title"))
                         .strong(),
                     );
                     muted(ui, format!("Dubline {}", env!("CARGO_PKG_VERSION")));
@@ -748,11 +712,7 @@ impl Studio {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.hyperlink_to(
-                        lang.choose((
-                            "GitHub repository",
-                            "Репозиторий GitHub",
-                            "Репозиторій GitHub",
-                        )),
+                        lang.tr("desktop.about.github"),
                         "https://github.com/dmbai009/dubline-2",
                     );
                 });
@@ -762,11 +722,7 @@ impl Studio {
 
     fn build_card(&self, ui: &mut Ui) {
         section(ui, "", |ui| {
-            egui::CollapsingHeader::new(self.prefs.locale.choose((
-                "Build information",
-                "Информация о сборке",
-                "Інформація про збірку",
-            )))
+            egui::CollapsingHeader::new(self.prefs.locale.tr("settings.buildInformation"))
             .show(ui, |ui| self.build_info(ui));
         });
     }
@@ -776,7 +732,7 @@ impl Studio {
         let lang = self.prefs.locale;
         let report = self.diagnostics(ui.ctx());
         ui.add(egui::Label::new(RichText::new(&report).monospace().size(11.0)).wrap().selectable(true));
-        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(("Copy", "Скопировать", "Скопіювати")))).clicked() {
+        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("settings.copy"))).clicked() {
             ui.ctx().copy_text(report);
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -861,13 +817,9 @@ fn percentage(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>
     }
 }
 
-fn device(ui: &mut Ui, lang: Locale, title: Label, current: &mut String, devices: &[String]) {
-    let title = lang.choose(title);
-    let fallback = lang.choose((
-        "System default",
-        "Системное устройство по умолчанию",
-        "Системний пристрій за замовчуванням",
-    ));
+fn device(ui: &mut Ui, lang: Locale, title: Key, current: &mut String, devices: &[String]) {
+    let title = lang.tr(title);
+    let fallback = lang.tr("audio.device.default");
     ui.label(title);
     egui::ComboBox::from_id_salt(title)
         .width(ui.available_width().max(100.0))

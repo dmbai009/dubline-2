@@ -1,8 +1,8 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
     editor::{self, Patch, PresetOp, SceneOp},
-    model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
-    relay,
+    model::{EditorMode, Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
+    permissions, relay,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -136,6 +136,8 @@ pub enum Edit {
     BlindPreference(bool),
     /// Reveals every take to everyone.
     RevealTakes,
+    /// Several `UpdateLine` changes at once (effects applied to a selection), all or nothing.
+    UpdateLines(Vec<(Line, Line)>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -565,7 +567,7 @@ fn shuffle<T>(items: &mut [T]) {
 impl State {
     /// Who else holds an edit lease on any of `ids` in Edit mode (`editor.locked`).
     fn leased(&self, author: &str, ids: &[u64]) -> Result<()> {
-        if self.scene.editor_mode != "edit" {
+        if self.scene.editor_mode != EditorMode::Edit {
             return Ok(());
         }
         for (name, (presence, at)) in &self.presence {
@@ -759,29 +761,28 @@ impl State {
                 self.system("system.takesRevealed", &[("nick", author)], format!("👁 {author} revealed the takes"));
             }
             Edit::Scene(op) => {
-                let editing = self.scene.editor_mode == "edit";
+                let editing = self.scene.editor_mode == EditorMode::Edit;
                 let allowed = match &op {
                     SceneOp::CreateLine(_)
                     | SceneOp::DeleteLines(_)
                     | SceneOp::MoveTrack { .. }
                     | SceneOp::DeleteTrack { .. }
                     | SceneOp::RenameTrack { .. } => editing,
-                    SceneOp::AddTrack(_) => editing || host,
+                    SceneOp::AddTrack(_) => permissions::can_add_track(&self.scene, host),
                     SceneOp::RestoreLines(_) => editing && moderator,
                     SceneOp::PurgeLines(_) => host,
                     SceneOp::SetCharacter { ids, .. } => {
                         editing
                             || moderator
                             || ids.iter().all(|id| {
-                                self.scene.lines.iter().find(|line| line.id == *id).is_some_and(|line| {
-                                    line.claimed_by
-                                        .as_deref()
-                                        .or_else(|| self.scene.role_claims.get(&line.character).map(String::as_str))
-                                        == Some(author)
-                                })
+                                self.scene
+                                    .lines
+                                    .iter()
+                                    .find(|line| line.id == *id)
+                                    .is_some_and(|line| permissions::owns(&self.scene, line, author))
                             })
                     }
-                    SceneOp::ProjectMix(_) => editing || moderator,
+                    SceneOp::ProjectMix(_) => permissions::can_mix(&self.scene, moderator),
                     SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
                         crate::voice::can_edit_role(&self.scene, role, author, moderator)
                     }
@@ -827,7 +828,7 @@ impl State {
             }
             Edit::RandomCast => {
                 ensure!(moderator, "Only a moderator can cast roles");
-                ensure!(self.scene.editor_mode == "dub", "Switch to Dub mode first");
+                ensure!(self.scene.editor_mode == EditorMode::Dub, "Switch to Dub mode first");
                 let mut players = self.online();
                 let mut roles: Vec<String> = Vec::new();
                 for line in &self.scene.lines {
@@ -935,7 +936,7 @@ impl State {
                     host || self.moderators.contains(author),
                     "Only a moderator can change the room mode"
                 );
-                self.scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+                self.scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
             }
             Edit::ProtectTimings(enabled) => {
                 ensure!(
@@ -1056,45 +1057,52 @@ impl State {
                 }
             }
             Edit::ClaimLine { id, release } => {
-                let line = self
+                let index = self
                     .scene
                     .lines
-                    .iter_mut()
-                    .find(|line| line.id == id)
+                    .iter()
+                    .position(|line| line.id == id)
                     .context("Line is unavailable")?;
-                let current = line
-                    .claimed_by
-                    .as_ref()
-                    .or_else(|| self.scene.role_claims.get(&line.character));
                 ensure!(
-                    host || current.is_none_or(|owner| owner == author),
+                    permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
                     "The line is already claimed"
                 );
-                line.claimed_by = (!release).then(|| author.into());
+                self.scene.lines[index].claimed_by = (!release).then(|| author.into());
+            }
+            Edit::UpdateLines(changes) => {
+                ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
+                let (scene, notices) = (self.scene.clone(), self.signals.notices.clone());
+                for (expected, line) in changes {
+                    if let Err(error) = self.edit(author, Edit::UpdateLine { expected, line }, host) {
+                        self.scene = scene;
+                        self.signals.notices = notices;
+                        return Err(error);
+                    }
+                }
             }
             Edit::UpdateLine { expected, mut line } => {
                 if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
                     self.leased(author, &[line.id])?;
                 }
-                let previous = self
+                let index = self
                     .scene
                     .lines
-                    .iter_mut()
-                    .find(|stored| stored.id == line.id)
+                    .iter()
+                    .position(|stored| stored.id == line.id)
                     .context("Line is unavailable")?;
+                let previous = &self.scene.lines[index];
                 ensure!(
                     *previous == expected,
                     "The line changed. Review the updated line and retry"
                 );
                 if !host {
-                    let owner = previous
-                        .claimed_by
-                        .as_ref()
-                        .or_else(|| self.scene.role_claims.get(&previous.character));
                     let took = previous.take.recorded_by.as_deref() == Some(author);
-                    let owns = owner.is_some_and(|owner| owner == author);
+                    let owns = permissions::owns(&self.scene, previous, author);
                     let moderates = self.moderators.contains(author);
-                    ensure!(owns || took || moderates, "This line belongs to another participant");
+                    ensure!(
+                        permissions::can_edit_line(&self.scene, previous, author, moderates),
+                        "This line belongs to another participant"
+                    );
                     ensure!(
                         !self.scene.protect_timings
                             || (line.start == previous.start && line.end == previous.end),
@@ -1139,15 +1147,16 @@ impl State {
                     }
                 }
                 let notice = (!previous.needs_retake && line.needs_retake).then(|| {
+                    // `sceneReview`: whoever recorded the take, otherwise the owner of the line.
                     let owner = previous
                         .take
                         .recorded_by
-                        .clone()
-                        .or_else(|| previous.claimed_by.clone())
-                        .or_else(|| self.scene.role_claims.get(&previous.character).cloned());
+                        .as_deref()
+                        .or_else(|| self.scene.owner(previous))
+                        .map(str::to_owned);
                     (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
                 });
-                let original = std::mem::replace(previous, line);
+                let original = std::mem::replace(&mut self.scene.lines[index], line);
                 if let Some((Some(owner), id, comment)) = notice
                     && owner != author
                 {
@@ -1176,7 +1185,7 @@ impl State {
 
     fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
         ensure!(
-            self.scene.editor_mode == "dub",
+            self.scene.editor_mode == EditorMode::Dub,
             "Switch to Dub mode to record"
         );
         let line = self
@@ -1185,12 +1194,8 @@ impl State {
             .iter()
             .find(|line| line.id == id)
             .context("Line is unavailable")?;
-        let owner = line
-            .claimed_by
-            .as_ref()
-            .or_else(|| self.scene.role_claims.get(&line.character));
         ensure!(
-            owner.is_some_and(|owner| owner == author),
+            permissions::owns(&self.scene, line, author),
             "Claim this role or line before recording"
         );
         ensure!(
@@ -2277,7 +2282,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.roles = vec!["Hero".into(), "Friend".into()];
         for (id, role) in [(1, "Hero"), (2, "Friend")] {
             scene.lines.push(Line { id, character: role.into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
@@ -2387,7 +2392,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.roles = vec!["Hero".into()];
         scene.lines.push(Line { id: 1, character: "Hero".into(), caption: "Hi".into(), start: 1.0, end: 2.0, ..Line::default() });
         let host = Host::start(0, "Alice".into(), scene, store)?;
@@ -2511,6 +2516,30 @@ mod tests {
         let mut changed = other.clone();
         changed.caption = "Hijack".into();
         assert!(guest.edit(Edit::UpdateLine { expected: other, line: changed }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn several_line_updates_apply_all_or_nothing() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Hero"), (3, "Friend")] {
+            scene.lines.push(Line { id, character: role.into(), caption: "Line".into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+        let lines = host.snapshot().scene.lines;
+        let recaption = |line: &Line| (line.clone(), Line { caption: "Again".into(), ..line.clone() });
+        // The Friend line is not Bob's, so nothing changes.
+        assert!(guest.edit(Edit::UpdateLines(lines.iter().map(recaption).collect())).is_err());
+        assert_eq!(host.snapshot().scene.lines, lines);
+        guest.edit(Edit::UpdateLines(lines[..2].iter().map(recaption).collect()))?;
+        let after = host.snapshot().scene.lines;
+        assert!(after[..2].iter().all(|line| line.caption == "Again"));
+        assert_eq!(after[2], lines[2]);
         Ok(())
     }
 
@@ -2744,7 +2773,7 @@ mod tests {
             enabled: true,
         })?;
         guest.edit(Edit::SetEditMode(true))?;
-        assert_eq!(host.snapshot().scene.editor_mode, "edit");
+        assert_eq!(host.snapshot().scene.editor_mode, EditorMode::Edit);
         guest
             .edit(Edit::ClaimRole {
                 role: "Narrator".into(),
@@ -2763,7 +2792,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.protect_timings = true;
         scene.roles.push("Narrator".into());
         let line = Line {
