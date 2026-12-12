@@ -481,26 +481,34 @@ pub fn destination_for(parent: &Path) -> PathBuf {
     if parent.file_name().is_some_and(|name| name == "Dubline") { parent.to_path_buf() } else { parent.join("Dubline") }
 }
 
-/// Completes a move after the copy: files that appeared in `old` meanwhile (a take that arrived
-/// during the copy) are copied too, then each old file is removed once its copy is in place.
+/// Completes a move after the copy: files that appeared or scenes that were saved again in `old`
+/// meanwhile (a take that arrived during the copy) are copied too, then each old file is
+/// removed once its copy is in place.
 /// Returns the files that stay in the old folder.
 pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
     let mut leftovers = Vec::new();
     for (path, subdir, size) in workspace_files(old).unwrap_or_default() {
         let Some(name) = path.file_name() else { continue };
         let target = new.join(&subdir).join(name);
-        let copied = match fs::metadata(&target) {
-            Ok(meta) => meta.len() == size,
-            Err(_) => (|| -> Result<()> {
+        // Media and takes never change once written, but a scene is saved again in place (a
+        // room keeps saving during the copy): then the old folder holds the newer version.
+        let scene = subdir == LIBRARY;
+        let current = fs::metadata(&target)
+            .is_ok_and(|meta| meta.len() == size && (!scene || fs::read(&path).ok() == fs::read(&target).ok()));
+        let copied = current
+            || (|| -> Result<()> {
                 fs::create_dir_all(new.join(&subdir))?;
                 let mut file = tempfile::NamedTempFile::new_in(new.join(&subdir))?;
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
-                file.persist_noclobber(&target)?;
+                if scene {
+                    file.persist(&target)?;
+                } else {
+                    file.persist_noclobber(&target)?;
+                }
                 Ok(())
             })()
-            .is_ok(),
-        };
+            .is_ok();
         if !copied || fs::remove_file(&path).is_err() {
             leftovers.push(path);
         }
