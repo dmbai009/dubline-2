@@ -19,6 +19,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub mod delta;
+
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 const PROTOCOL: u16 = 3;
 const CHUNK: usize = 60 * 1024;
