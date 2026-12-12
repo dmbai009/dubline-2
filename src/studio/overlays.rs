@@ -414,7 +414,9 @@ impl Studio {
                             return;
                         }
                         ui.set_max_width(360.0);
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        // An area anchored to the bottom offers little height of its own.
+                        let height = (shown.len() as f32 * 96.0).min(300.0);
+                        egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
                             for item in &shown {
                                 ui.separator();
                                 let caption: String = item.caption.chars().take(60).collect();
@@ -423,7 +425,11 @@ impl Studio {
                                 if !caption.is_empty() {
                                     ui.add(egui::Label::new(RichText::new(caption).size(11.0).color(palette.secondary)).wrap());
                                 }
-                                let reason = item.held.clone().unwrap_or_else(|| lang.tr("unsent.waiting").to_owned());
+                                let reason = match item.held.as_deref() {
+                                    Some(key) if key.starts_with("unsent.") => lang.tr(key).to_owned(),
+                                    Some(reason) => reason.to_owned(),
+                                    None => lang.tr("unsent.waiting").to_owned(),
+                                };
                                 ui.add(egui::Label::new(RichText::new(reason).size(10.0).color(palette.warning_text)).wrap());
                                 ui.horizontal_wrapped(|ui| {
                                     let button = |text: &str| CssButton::new(Kind::Outline, text).padding(8.0, 4.0).size(11.0);

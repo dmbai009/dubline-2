@@ -3533,7 +3533,8 @@ impl Studio {
                 recorded_at: model::timestamp_ms(),
                 caption: text("caption"),
                 character: text("character"),
-                held: Some(lang.tr("unsent.recovered").to_owned()),
+                // Localized when shown.
+                held: Some("unsent.recovered".into()),
             };
             let _ = self.pending.push(entry, None);
         }
