@@ -135,20 +135,24 @@ impl Studio {
                     )),
                 );
                 ui.horizontal(|ui| {
-                    let edit_width = (ui.available_width() - 126.0).max(80.0);
-                    let entry = ui.add(
+                    // Field and button share one height and center line.
+                    let open = super::super::widgets::CssButton::new(
+                        super::super::widgets::Kind::Success,
+                        lang.choose(("Open pack", "Открыть пак", "Відкрити пак")),
+                    )
+                    .min_size(Vec2::new(0.0, 30.0));
+                    let edit_width = (ui.available_width() - open.natural_width(ui) - ui.spacing().item_spacing.x).max(80.0);
+                    let entry = ui.add_sized(
+                        [edit_width, 30.0],
                         egui::TextEdit::singleline(&mut self.dialogs.workshop)
                             .hint_text("https://voxalike.com/workshop/…")
-                            .desired_width(edit_width),
+                            .align(egui::Align2::LEFT_CENTER),
                     );
                     let enter =
                         entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let ready = can_import && !self.dialogs.workshop.trim().is_empty();
                     if ui
-                        .add_enabled(
-                            ready,
-                            primary(lang.choose(("Open pack", "Открыть пак", "Відкрити пак"))),
-                        )
+                        .add_enabled(ready, open)
                         .clicked()
                         || (ready && enter)
                     {

@@ -35,6 +35,7 @@ mod i18n;
 mod inspector;
 mod launcher;
 mod layout;
+mod native;
 mod overlays;
 mod panels;
 mod prompt;
@@ -92,6 +93,12 @@ struct Preferences {
     device: String,
     check_updates: bool,
     dismissed_update: String,
+    /// Interface zoom (Ctrl+= / Ctrl+- / Ctrl+0 and Settings → Interface).
+    ui_zoom: f32,
+    /// Inspector sections the user folded.
+    folded: BTreeSet<String>,
+    /// Position and size of the popped-out video window: x, y, width, height in points.
+    video_window: Option<[f32; 4]>,
 }
 
 impl Default for Preferences {
@@ -126,6 +133,9 @@ impl Default for Preferences {
             device: Uuid::new_v4().to_string(),
             check_updates: true,
             dismissed_update: String::new(),
+            ui_zoom: 1.0,
+            folded: BTreeSet::new(),
+            video_window: None,
         }
     }
 }
@@ -318,6 +328,7 @@ pub struct Studio {
     watch: Option<crate::room::Watch>,
     watch_left: bool,
     watch_started: Option<u64>,
+    native: native::Native,
     events: Sender<Event>,
     queue: Receiver<Event>,
 }
@@ -518,6 +529,7 @@ impl Studio {
             watch: None,
             watch_left: false,
             watch_started: None,
+            native: native::Native::default(),
             events,
             queue,
         };
@@ -818,6 +830,7 @@ impl Studio {
         } else {
             self.guest_revision
         };
+        self.notice_arrivals(&snapshot);
         self.scene = snapshot.scene;
         self.participants = snapshot.participants;
         self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
@@ -2386,7 +2399,8 @@ fn export_stems(
 }
 
 impl eframe::App for Studio {
-    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.native_logic(ctx, frame);
         self.process_events();
         let dropped = ctx.input(|input| {
             input
@@ -2486,11 +2500,12 @@ impl eframe::App for Studio {
             self.overlays(&ctx);
             return;
         }
+        self.shortcut_key(&ctx);
         if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
         {
-            self.hotkeys(&ctx);
+            self.guarded_hotkeys(&ctx);
         }
-        if self.fullscreen {
+        if self.fullscreen && !self.native.popped {
             let rect = ui.max_rect();
             self.video(ui, rect);
             return;
@@ -2503,6 +2518,7 @@ impl eframe::App for Studio {
             self.prompt_dialog(&ctx);
         }
         self.overlays(&ctx);
+        self.video_window(&ctx);
     }
 }
 
@@ -3221,8 +3237,9 @@ impl Studio {
 
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
+        let window = if self.native.popped { native::video_viewport() } else { egui::ViewportId::ROOT };
         self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            .send_viewport_cmd_to(window, egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 }
 
@@ -3628,7 +3645,7 @@ impl Studio {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
-                    ui.add(egui::Slider::new(&mut channel.volume, 0.0..=1.5));
+                    widgets::slider(ui, &mut channel.volume, 0.0..=1.5, 2, "");
                     ui.checkbox(&mut channel.muted, lang.t("Mute"));
                     ui.checkbox(&mut channel.solo, lang.t("Solo"));
                     if offset {
@@ -3642,10 +3659,12 @@ impl Studio {
                 });
             }
             ui.checkbox(&mut mix.auto_duck_enabled, lang.t("Auto-duck source audio"));
-            ui.add_enabled(
-                mix.auto_duck_enabled,
-                egui::Slider::new(&mut mix.auto_duck_amount, 0.0..=0.8).text(lang.t("Depth")),
-            );
+            ui.add_enabled_ui(mix.auto_duck_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    widgets::slider(ui, &mut mix.auto_duck_amount, 0.0..=0.8, 2, "");
+                    ui.label(lang.t("Depth"));
+                });
+            });
             ui.checkbox(&mut mix.normalize_voices, lang.t("Level voices"));
             if ui.button(lang.t("Apply mix")).clicked() {
                 applied = true;

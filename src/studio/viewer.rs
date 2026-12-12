@@ -126,13 +126,23 @@ impl Studio {
                 {
                     self.toggle_fullscreen();
                 }
-                if ui
-                    .add(small(if self.expanded { "⤡" } else { "⤢" }).hint(lang.tr(if self.expanded {
-                        "video.collapse"
-                    } else {
-                        "video.expand"
-                    })))
-                    .clicked()
+                let popped = self.native.popped;
+                let (glyph, hint) = if popped {
+                    (widgets::Glyph::Dock, lang.tr("video.dock"))
+                } else {
+                    (widgets::Glyph::PopOut, lang.tr("video.popOut"))
+                };
+                if ui.add(small("").glyph(glyph).hint(hint)).clicked() {
+                    self.pop_video(!popped);
+                }
+                if !popped
+                    && ui
+                        .add(small(if self.expanded { "⤡" } else { "⤢" }).hint(lang.tr(if self.expanded {
+                            "video.collapse"
+                        } else {
+                            "video.expand"
+                        })))
+                        .clicked()
                 {
                     self.expanded = !self.expanded;
                 }

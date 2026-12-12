@@ -11,6 +11,15 @@ pub(super) enum Locale {
 }
 
 impl Locale {
+    /// The interface language, for widgets drawn without the studio at hand.
+    pub(super) fn of(ctx: &Context) -> Self {
+        ctx.data(|data| data.get_temp::<Locale>(egui::Id::unique("dubline-locale")).unwrap_or_default())
+    }
+
+    pub(super) fn remember(self, ctx: &Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("dubline-locale"), self));
+    }
+
     pub(super) fn choose<'a>(self, (en, ru, uk): (&'a str, &'a str, &'a str)) -> &'a str {
         match self {
             Self::English => en,

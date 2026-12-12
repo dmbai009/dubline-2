@@ -342,9 +342,10 @@ impl Studio {
         for row in modes.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                let inner_width = width - 28.0;
+                let mut cards = Vec::new();
                 for &mode in row {
                     let copy = mode_copy(mode);
-                    let active = self.launch.mode == mode;
                     let (badge, color) = match mode {
                         HostMode::Direct | HostMode::Relay => (text(lang, BUILT_IN).to_owned(), rgb(0x34d399)),
                         HostMode::Cloudflare => {
@@ -367,20 +368,31 @@ impl Studio {
                         HostMode::Porthole => tool_badge(lang, self.launch.tools.map(|tools| tools.porthole)),
                         HostMode::Custom => (text(lang, ADVANCED).to_owned(), palette.secondary),
                     };
-                    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 122.0), Sense::click());
+                    let painter = ui.painter();
+                    let title = painter.layout(text(lang, copy.title).to_owned(), bold(15.0), palette.text, inner_width);
+                    let short = painter.layout(text(lang, copy.short).to_owned(), FontId::proportional(12.0), palette.secondary, inner_width);
+                    let badge = painter.layout(badge, bold(11.0), color, inner_width);
+                    cards.push((mode, copy, title, short, badge, color));
+                }
+                // Every card of a row is as tall as its longest text, so the badge never covers it.
+                let height = cards
+                    .iter()
+                    .map(|(_, _, title, short, badge, _)| title.size().y + 5.0 + short.size().y + 8.0 + badge.size().y + 28.0)
+                    .fold(122.0, f32::max);
+                for (mode, copy, title, short, badge, color) in cards {
+                    let active = self.launch.mode == mode;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, text(lang, copy.title)));
                     let fill = if active { if palette.light { palette.accent_soft } else { rgb(0x211934) } } else { palette.raised };
                     let stroke = if active { palette.accent_text } else if response.hovered() { palette.border_strong } else { palette.border };
                     ui.painter().rect(rect, CornerRadius::same(9), fill, Stroke::new(if active { 2.0 } else { 1.0 }, stroke), egui::StrokeKind::Inside);
                     let inner = rect.shrink(14.0);
                     let painter = ui.painter().with_clip_rect(inner);
-                    let title = painter.layout(text(lang, copy.title).to_owned(), bold(15.0), palette.text, inner.width());
                     let title_h = title.size().y;
                     painter.galley(inner.min, title, palette.text);
-                    let short = painter.layout(text(lang, copy.short).to_owned(), FontId::proportional(12.0), palette.secondary, inner.width());
                     painter.galley(inner.min + Vec2::new(0.0, title_h + 5.0), short, palette.secondary);
-                    let badge = painter.layout(badge, bold(11.0), color, inner.width());
                     painter.galley(Pos2::new(inner.left(), inner.bottom() - badge.size().y), badge, color);
+                    super::widgets::focus_ring(ui, &response, rect, 9.0);
                     if response.clicked() {
                         self.launch.mode = mode;
                     }

@@ -84,6 +84,8 @@ impl Studio {
         let defaults = defaults(screen);
         let single = self.local();
         let expanded = self.expanded;
+        // The video lives in its own window: the inspector takes its place.
+        let popped = self.native.popped;
         let body = Rect::from_min_max(
             Pos2::new(rect.left(), head.bottom()),
             rect.max,
@@ -119,6 +121,8 @@ impl Studio {
         };
         let inspector_w = if expanded {
             0.0
+        } else if popped {
+            (top.width() - if show_chat { chat_w + GAP } else { 0.0 }).max(200.0)
         } else {
             layout
                 .inspector
@@ -147,7 +151,9 @@ impl Studio {
         if lobby_w > 0.0 {
             self.participants_panel(&mut panel(ui, "participants", lobby, palette.panel));
         }
-        self.viewer(&mut panel(ui, "viewer", video, Color32::BLACK));
+        if !popped {
+            self.viewer(&mut panel(ui, "viewer", video, Color32::BLACK));
+        }
         if !expanded {
             let inspector_fill = palette.panel;
             let mut inspector_ui = panel(ui, "inspector", inspector, inspector_fill);
@@ -178,11 +184,13 @@ impl Studio {
         if lobby_w > 0.0 && !self.prefs.layout.lobby_compact {
             handles.push((Split::Lobby, Rect::from_min_size(lobby.right_top(), Vec2::new(GAP, lobby.height())), lobby_w));
         }
-        handles.push((
-            Split::Inspector,
-            Rect::from_min_size(Pos2::new(inspector.left() - GAP, top.top()), Vec2::new(GAP, top.height())),
-            inspector_w,
-        ));
+        if !popped {
+            handles.push((
+                Split::Inspector,
+                Rect::from_min_size(Pos2::new(inspector.left() - GAP, top.top()), Vec2::new(GAP, top.height())),
+                inspector_w,
+            ));
+        }
         if show_chat {
             handles.push((
                 Split::Chat,
@@ -775,7 +783,7 @@ fn child(ui: &mut Ui, id: &str, rect: Rect) -> Ui {
 }
 
 /// `.panel`: rounded card with a 1 px border.
-fn panel(ui: &mut Ui, id: &str, rect: Rect, fill: Color32) -> Ui {
+pub(super) fn panel(ui: &mut Ui, id: &str, rect: Rect, fill: Color32) -> Ui {
     let palette = Palette::of(ui.ctx());
     ui.painter().rect(
         rect,
@@ -803,7 +811,7 @@ fn splitter(ui: &mut Ui, id: u8, handle: Rect, vertical: bool) -> egui::Response
         } else {
             CursorIcon::ResizeColumn
         })
-        .on_hover_text(Locale::English.tr("splitter.hint"));
+        .on_hover_text(Locale::of(ui.ctx()).tr("splitter.hint"));
     if response.hovered() || response.dragged() {
         let line = if vertical {
             Rect::from_min_max(

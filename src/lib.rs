@@ -11,6 +11,7 @@ pub mod model;
 pub mod relay;
 pub mod room;
 pub mod setup_ui;
+pub mod shell;
 pub mod studio;
 pub mod subtitles;
 pub mod tunnel;

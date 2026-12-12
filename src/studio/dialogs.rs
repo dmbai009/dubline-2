@@ -49,6 +49,14 @@ enum ConnectionTab {
     Tunnel,
 }
 
+/// The two pages of Help: the workflow guide and the keyboard shortcut sheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HelpTab {
+    #[default]
+    Guide,
+    Keys,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VideoQuality {
     #[default]
@@ -145,6 +153,7 @@ pub(super) struct DialogState {
     settings: SettingsTab,
     room_settings: SettingsTab,
     connection: ConnectionTab,
+    pub help: HelpTab,
     pub nickname: String,
     show_code: bool,
     vpn_address: String,
@@ -257,13 +266,20 @@ impl Studio {
                 match view {
                     Window::Files => self.files_tabs(ui),
                     Window::Settings => self.settings_tabs(ui),
+                    Window::Help => {
+                        let choices = [(HelpTab::Guide, lang.tr("keys.guide")), (HelpTab::Keys, lang.tr("keys.title"))];
+                        tabs(ui, "help-tabs", &mut self.dialogs.help, &choices);
+                    }
                     _ => {}
                 }
                 egui::ScrollArea::vertical()
                     .id_salt(("dialog-scroll", format!("{view:?}")))
                     .max_height(height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| match view {
+                    .show(ui, |ui| {
+                        // A gutter keeps the scroll bar off the right column's border.
+                        let gutter = egui::Margin { right: 12, ..egui::Margin::ZERO };
+                        Frame::new().inner_margin(gutter).show(ui, |ui| match view {
                         Window::Files => self.files_content(ui),
                         Window::Settings => self.settings_content(ui),
                         Window::Connection => self.connection_dialog(ui),
@@ -276,6 +292,7 @@ impl Studio {
                         Window::Scenes => self.scene_library(ui),
                         Window::Help => self.help_dialog(ui),
                         Window::None => {}
+                        });
                     });
                 if self.error
                     && matches!(
@@ -317,8 +334,12 @@ impl Studio {
         }
     }
 
-    /// `help.*`: the workflow guide and hotkeys of the original.
+    /// `help.*`: the workflow guide and the keyboard shortcut sheet (F1).
     fn help_dialog(&mut self, ui: &mut Ui) {
+        if self.dialogs.help == HelpTab::Keys {
+            self.shortcut_sheet(ui);
+            return;
+        }
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         muted(ui, lang.tr("help.intro"));
@@ -330,12 +351,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    // Every participant uses the native app: the browser advice does not apply.
                     let equipment = lang.tr("help.equipment");
-                    let equipment = match equipment.rsplit_once(';') {
-                        Some((kept, browser)) if browser.contains("Chrome") => format!("{kept}."),
-                        _ => equipment.to_owned(),
-                    };
                     ui.add(egui::Label::new(RichText::new(format!("🎧 {equipment}")).size(12.0).color(palette.warning_text)).wrap());
                 });
             });
@@ -345,16 +361,102 @@ impl Studio {
                 muted(ui, lang.tr(&format!("help.step{step}")));
             });
         }
-        section(ui, lang.tr("help.hotkeys"), |ui| {
-            egui::Grid::new("help-keys").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                for item in lang.tr("help.keys").split(" · ") {
-                    let (keys, action) = item.split_once(" — ").unwrap_or((item, ""));
-                    ui.label(RichText::new(keys).monospace().color(palette.accent_text));
-                    ui.label(RichText::new(action).color(palette.text));
-                    ui.end_row();
+        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, format!("⌨  {}", lang.tr("keys.open")))).clicked() {
+            self.dialogs.help = HelpTab::Keys;
+        }
+    }
+
+    /// Every keyboard shortcut of the studio, grouped like the workflow.
+    fn shortcut_sheet(&self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let space = lang.tr("keys.space");
+        let groups: [(&str, Option<&str>, Vec<(Vec<&str>, &str)>); 4] = [
+            (
+                "keys.group.playback",
+                None,
+                vec![
+                    (vec![space], "keys.playPause"),
+                    (vec!["K"], "keys.stop"),
+                    (vec!["J / L", "← / →"], "keys.seek"),
+                    (vec!["Enter"], "keys.playTake"),
+                    (vec!["O"], "keys.playOriginal"),
+                    (vec!["F"], "keys.fullscreen"),
+                    (vec!["Esc"], "keys.escape"),
+                ],
+            ),
+            (
+                "keys.group.recording",
+                None,
+                vec![
+                    (vec!["R"], "keys.record"),
+                    (vec!["N", "Shift+N"], "keys.nextLine"),
+                    (vec!["F8"], "keys.nextIssue"),
+                ],
+            ),
+            (
+                "keys.group.editing",
+                Some("keys.editOnly"),
+                vec![
+                    (vec!["← / →"], "keys.nudge"),
+                    (vec!["Shift+← / →"], "keys.nudgeBig"),
+                    (vec!["Alt+↑ / ↓"], "keys.moveRole"),
+                    (vec!["Delete"], "keys.delete"),
+                    (vec![lang.tr("keys.click")], "keys.select"),
+                    (vec!["Ctrl+Z"], "keys.undo"),
+                    (vec!["Ctrl+Shift+Z", "Ctrl+Y"], "keys.redo"),
+                ],
+            ),
+            (
+                "keys.group.interface",
+                None,
+                vec![
+                    (vec!["F1"], "keys.sheet"),
+                    (vec!["Ctrl+F"], "keys.find"),
+                    (vec!["Ctrl+=", "Ctrl+-"], "keys.zoom"),
+                    (vec!["Ctrl+0"], "keys.zoomReset"),
+                    (vec![lang.tr("keys.wheel")], "keys.timelineZoom"),
+                    (vec!["Tab", "Shift+Tab"], "keys.focus"),
+                    (vec![space, "Enter"], "keys.activate"),
+                ],
+            ),
+        ];
+        let columns = if ui.available_width() >= 600.0 { 2 } else { 1 };
+        let show = |ui: &mut Ui, (title, note, rows): &(&str, Option<&str>, Vec<(Vec<&str>, &str)>)| {
+            section(ui, lang.tr(title), |ui| {
+                if let Some(note) = note {
+                    ui.add_space(-4.0);
+                    ui.label(RichText::new(lang.tr(note)).size(11.0).color(palette.muted));
                 }
+                egui::Grid::new(("shortcut-sheet", *title)).num_columns(2).spacing([12.0, 7.0]).min_col_width(0.0).show(ui, |ui| {
+                    for (keys, action) in rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (index, key) in keys.iter().enumerate() {
+                                if index > 0 {
+                                    ui.label(RichText::new(lang.tr("keys.or")).size(10.0).color(palette.muted));
+                                }
+                                super::widgets::keycap(ui, key);
+                            }
+                        });
+                        ui.add(egui::Label::new(RichText::new(lang.tr(action)).size(12.0).color(palette.text)).wrap());
+                        ui.end_row();
+                    }
+                });
             });
-        });
+        };
+        if columns == 1 {
+            for group in &groups {
+                show(ui, group);
+            }
+        } else {
+            ui.columns(2, |cols| {
+                show(&mut cols[0], &groups[0]);
+                show(&mut cols[0], &groups[1]);
+                show(&mut cols[1], &groups[2]);
+                show(&mut cols[1], &groups[3]);
+            });
+        }
     }
 
     /// "Check scene" (`scene-review-model.js`): recordings, retakes and file problems.
