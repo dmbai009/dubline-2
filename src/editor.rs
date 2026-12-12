@@ -278,6 +278,11 @@ fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitc
     Ok(())
 }
 
+/// A role's own preset leaves with the role: only that role could link to it.
+fn drop_role_preset(scene: &mut Scene, role: &str) {
+    scene.voice_presets.retain(|_, preset| preset.role.as_deref() != Some(role));
+}
+
 /// Track order: declared roles first, then characters that only appear on lines.
 pub fn track_order(scene: &Scene) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -392,6 +397,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
             staged.roles.retain(|name| *name != role);
             staged.role_claims.remove(&role);
             staged.role_effects.remove(&role);
+            drop_role_preset(&mut staged, &role);
         }
         SceneOp::RenameTrack { from, to } => {
             let to = to.trim().to_owned();
@@ -406,6 +412,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
                     staged.roles.retain(|name| *name != from);
                     staged.role_claims.remove(&from);
                     staged.role_effects.remove(&from);
+                    drop_role_preset(&mut staged, &from);
                 } else {
                     if !staged.roles.contains(&from) {
                         staged.roles.push(from.clone());
