@@ -232,11 +232,32 @@ pub fn options(compress: bool, unpacked_size: u64) -> SimpleFileOptions {
         })
 }
 
+/// How many records the central directory at `start` holds. The ZIP reader keeps one entry
+/// per name, so a name listed twice (a second `project.json`) shows only in this count.
+fn central_records(file: &File, start: u64) -> Result<usize> {
+    let mut reader = io::BufReader::new(file);
+    io::Seek::seek(&mut reader, io::SeekFrom::Start(start))?;
+    let mut header = [0u8; 46];
+    let mut count = 0;
+    while reader.read_exact(&mut header).is_ok() && header[..4] == [0x50, 0x4b, 0x01, 0x02] {
+        let field = |at: usize| i64::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        // The name, extra field and comment follow the fixed part.
+        reader.seek_relative(field(28) + field(30) + field(32))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 pub fn open(path: &Path, store: &Store) -> Result<Scene> {
-    let mut zip = ZipArchive::new(File::open(path)?).context("Invalid Dubline ZIP archive")?;
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file.try_clone()?).context("Invalid Dubline ZIP archive")?;
     ensure!(
         !zip.is_empty() && zip.len() <= ENTRY_LIMIT,
         "Invalid project entry count"
+    );
+    ensure!(
+        central_records(&file, zip.central_directory_start())? == zip.len(),
+        "Unsafe or duplicate project entry"
     );
     let mut entries = BTreeSet::new();
     for index in 0..zip.len() {
