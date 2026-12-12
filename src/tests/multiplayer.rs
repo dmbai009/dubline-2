@@ -1,6 +1,6 @@
 //! Scenario tests: multiplayer. Hosts and guests run in this process over loopback.
 use crate::archive::Store;
-use crate::model::{Line, Scene};
+use crate::model::{Line, Scene, Take};
 use crate::room::{Edit, Error, Guest, Host};
 use anyhow::{Context, Result};
 
@@ -127,5 +127,32 @@ fn opening_another_scene_ends_the_screening_and_recording_marks() -> Result<()> 
     // The host can start a new screening of the new scene.
     host.apply(Edit::WatchStart { position: 0.0, rate: 1.0 })?;
     assert_eq!(host.snapshot().signals.watch.context("watch")?.position, 0.0);
+    Ok(())
+}
+
+#[test]
+fn a_refused_retake_request_notifies_nobody() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut scene = scene();
+    scene.lines[0].take = Take { asset: Some("recordings/bob.wav".into()), id: Some("bob-take".into()), recorded_by: Some("Bob".into()), ..Take::default() };
+    let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let _bob = Guest::join(&invite, &host.code, "Bob")?;
+    let carol = Guest::join(&invite, &host.code, "Carol")?;
+    host.apply(Edit::SetModerator { participant: "Carol".into(), enabled: true })?;
+    let line = host.snapshot().scene.lines[0].clone();
+    let flag = |comment: String| Edit::UpdateLine { expected: line.clone(), line: Line { needs_retake: true, retake_comment: Some(comment), ..line.clone() } };
+    // A comment over the limit is refused for the host and a moderator alike, and leaves no
+    // notice behind that every snapshot would carry.
+    let huge = "x".repeat(100_000);
+    assert!(host.apply(flag(huge.clone())).is_err());
+    assert!(carol.edit(flag(huge)).is_err());
+    let after = host.snapshot();
+    assert!(after.signals.notices.is_empty(), "{} notices", after.signals.notices.len());
+    assert!(!after.scene.lines[0].needs_retake);
+    // A valid request reaches whoever recorded the take, once.
+    carol.edit(flag("Louder".into()))?;
+    let notices = host.snapshot().signals.notices;
+    assert_eq!(notices.iter().map(|notice| (notice.to.as_str(), notice.by.as_str(), notice.comment.as_str())).collect::<Vec<_>>(), [("Bob", "Carol", "Louder")]);
     Ok(())
 }

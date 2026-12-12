@@ -823,15 +823,6 @@ impl State {
                     (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
                 });
                 let original = std::mem::replace(&mut self.scene.lines[index], line);
-                if let Some((Some(owner), id, comment)) = notice
-                    && owner != author
-                {
-                    let serial = self.signals.notices.last().map_or(0, |notice| notice.serial) + 1;
-                    self.signals.notices.push(Notice { serial, to: owner, line: id, by: author.into(), comment });
-                    if self.signals.notices.len() > 30 {
-                        self.signals.notices.remove(0);
-                    }
-                }
                 if let Err(error) = self.scene.validate() {
                     if let Some(previous) = self
                         .scene
@@ -842,6 +833,16 @@ impl State {
                         *previous = original;
                     }
                     return Err(error);
+                }
+                // Only a change the room keeps notifies the owner.
+                if let Some((Some(owner), id, comment)) = notice
+                    && owner != author
+                {
+                    let serial = self.signals.notices.last().map_or(0, |notice| notice.serial) + 1;
+                    self.signals.notices.push(Notice { serial, to: owner, line: id, by: author.into(), comment });
+                    if self.signals.notices.len() > 30 {
+                        self.signals.notices.remove(0);
+                    }
                 }
             }
         }
