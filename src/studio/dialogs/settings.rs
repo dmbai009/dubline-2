@@ -387,6 +387,42 @@ impl Studio {
                     self.choose_workspace();
                 }
             });
+            section(&mut columns[0], lang.tr("cache.title"), |ui| {
+                let before = (self.prefs.cache_gb, self.prefs.upload_limit);
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr("cache.limit"));
+                    ui.add(egui::DragValue::new(&mut self.prefs.cache_gb).range(0.25..=20.0).speed(0.05).fixed_decimals(2).suffix(" GB"));
+                });
+                if self.cache_size.is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5)) {
+                    let size = crate::workspace::cache_usage(&self.store, &self.library, &self.active_media());
+                    self.cache_size = Some((std::time::Instant::now(), size));
+                }
+                let size = self.cache_size.map_or(0, |(_, size)| size);
+                muted(ui, lang.tf("cache.usage", &[("size", &super::files::file_size(size))]));
+                if ui.add_enabled(size > 0, Button::new(lang.tr("cache.clear"))).clicked() {
+                    self.collect_garbage_to(true);
+                    self.cache_size = None;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr("cache.uploadLimit"));
+                    let options: Vec<String> = [0u32, 2, 5, 10, 20]
+                        .iter()
+                        .map(|n| if *n == 0 { lang.tr("cache.unlimited").to_owned() } else { format!("{n} MB/s") })
+                        .collect();
+                    let current = [0u32, 2, 5, 10, 20].iter().position(|n| *n == self.prefs.upload_limit).unwrap_or(0);
+                    if let Some(index) = super::super::widgets::select(ui, "upload-limit", lang.tr("cache.uploadLimit"), current, &options, Some(150.0)) {
+                        self.prefs.upload_limit = [0u32, 2, 5, 10, 20][index];
+                    }
+                });
+                if before != (self.prefs.cache_gb, self.prefs.upload_limit) {
+                    crate::room::set_upload_limit(self.prefs.upload_limit);
+                    let _ = self.save_prefs();
+                    if before.0 > self.prefs.cache_gb {
+                        self.collect_garbage();
+                        self.cache_size = None;
+                    }
+                }
+            });
             section(&mut columns[1], lang.choose(("Connection", "Подключение", "Підключення")), |ui| {
                 muted(ui, lang.choose(("Manage the native room connection and invitations.", "Настройте адрес комнаты и приглашения участников.", "Налаштуйте адресу кімнати й запрошення учасників.")));
                 if ui.button(lang.t("Multiplayer room")).clicked() {

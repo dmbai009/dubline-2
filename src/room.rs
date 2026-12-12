@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -305,11 +305,22 @@ impl Wire {
     fn send_file(&mut self, mut file: File, size: u64) -> Result<()> {
         let mut block = vec![0; CHUNK];
         let mut remaining = size;
+        let started = Instant::now();
+        let mut sent = 0u64;
         while remaining > 0 {
             let count = remaining.min(CHUNK as u64) as usize;
             file.read_exact(&mut block[..count])?;
             self.write(&block[..count])?;
             remaining -= count as u64;
+            sent += count as u64;
+            // `cache.uploadLimit`: keep the average rate under the chosen limit.
+            let limit = UPLOAD_LIMIT.load(Ordering::Relaxed);
+            if limit > 0 {
+                let due = Duration::from_secs_f64(sent as f64 / limit as f64);
+                if let Some(wait) = due.checked_sub(started.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
         }
         Ok(())
     }
@@ -386,6 +397,14 @@ impl Presence {
                     }
             })
     }
+}
+
+/// Upload speed limit for media and takes sent from this app, in bytes per second (0: none).
+static UPLOAD_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the upload speed limit in megabytes per second (0 removes it).
+pub fn set_upload_limit(megabytes: u32) {
+    UPLOAD_LIMIT.store(u64::from(megabytes) * 1024 * 1024, Ordering::Relaxed);
 }
 
 /// Presence older than this is dropped, healing lost updates.

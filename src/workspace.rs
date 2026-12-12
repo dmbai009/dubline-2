@@ -167,17 +167,15 @@ pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<S
 
 /// Deletes media and recordings that no scene of the library, nor `keep`, references.
 /// Files younger than ten minutes are kept so imports and uploads in progress survive.
-pub fn collect_garbage(
-    store: &Store,
-    library: &Library,
-    keep: &std::collections::BTreeSet<String>,
-) -> Result<usize> {
+/// Files no saved scene (nor `keep`) refers to: the media cache of rooms and leftovers,
+/// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped.
+fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
     let mut referenced = keep.clone();
     for entry in library.list()? {
         let document = library.read(&entry.id)?;
         referenced.extend(references(&document.scene, &document.trash));
     }
-    let mut removed = 0;
+    let mut found = Vec::new();
     for folder in ["media", "recordings"] {
         let Ok(files) = fs::read_dir(store.root().join(folder)) else {
             continue;
@@ -185,17 +183,39 @@ pub fn collect_garbage(
         for file in files.flatten() {
             let name = format!("{folder}/{}", file.file_name().to_string_lossy());
             let Ok(meta) = file.metadata() else { continue };
-            let young = meta
-                .modified()
-                .ok()
-                .and_then(|time| time.elapsed().ok())
-                .is_none_or(|age| age.as_secs() < 600);
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let young = modified.elapsed().map_or(true, |age| age.as_secs() < 600);
             if !meta.is_file() || young || referenced.contains(&name) || !archive::safe_asset(&name) {
                 continue;
             }
-            if fs::remove_file(file.path()).is_ok() {
-                removed += 1;
-            }
+            found.push((file.path(), meta.len(), modified));
+        }
+    }
+    found.sort_by(|a, b| b.2.cmp(&a.2));
+    Ok(found)
+}
+
+/// Bytes held by the media cache (`cache.usage`).
+pub fn cache_usage(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> u64 {
+    unreferenced(store, library, keep).map(|files| files.iter().map(|(_, size, _)| size).sum()).unwrap_or(0)
+}
+
+/// Trims the media cache to `limit` bytes, removing the oldest files first; returns how many went.
+pub fn collect_garbage(
+    store: &Store,
+    library: &Library,
+    keep: &std::collections::BTreeSet<String>,
+    limit: u64,
+) -> Result<usize> {
+    let mut kept = 0u64;
+    let mut removed = 0;
+    for (path, size, _) in unreferenced(store, library, keep)? {
+        if kept + size <= limit {
+            kept += size;
+            continue;
+        }
+        if fs::remove_file(path).is_ok() {
+            removed += 1;
         }
     }
     Ok(removed)
@@ -351,12 +371,14 @@ mod gc_tests {
         scene.lines[0].take.id = Some("take".into());
         library.save(&Uuid::new_v4().to_string(), &scene, &[])?;
         // Recent files survive.
-        assert_eq!(collect_garbage(&store, &library, &Default::default())?, 0);
+        assert_eq!(collect_garbage(&store, &library, &Default::default(), 0)?, 0);
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for name in [&used, &orphan] {
             File::options().write(true).open(store.path(name)?)?.set_modified(old)?;
         }
-        assert_eq!(collect_garbage(&store, &library, &Default::default())?, 1);
+        assert!(cache_usage(&store, &library, &Default::default()) > 0);
+        assert_eq!(collect_garbage(&store, &library, &Default::default(), u64::MAX)?, 0, "Within the limit the cache stays");
+        assert_eq!(collect_garbage(&store, &library, &Default::default(), 0)?, 1);
         assert!(store.path(&used)?.exists() && !store.path(&orphan)?.exists());
         Ok(())
     }

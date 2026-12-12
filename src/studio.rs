@@ -69,6 +69,10 @@ struct Preferences {
     workspace: Option<PathBuf>,
     /// A storage move chosen during a room, applied at the next launch.
     pending_workspace: Option<PathBuf>,
+    /// Media cache limit in gigabytes (`cache.limit`).
+    cache_gb: f32,
+    /// Upload speed limit in MB/s, 0 for none (`cache.uploadLimit`).
+    upload_limit: u32,
     active_scene: Option<String>,
     locale: Locale,
     layout: StudioLayout,
@@ -102,6 +106,8 @@ impl Default for Preferences {
             zoom: timeline::ZOOM_DEFAULT,
             workspace: None,
             pending_workspace: None,
+            cache_gb: 2.0,
+            upload_limit: 0,
             active_scene: None,
             locale: Locale::Russian,
             layout: StudioLayout::new(),
@@ -208,6 +214,8 @@ pub struct Studio {
     remote_presence: Vec<(String, crate::room::Presence)>,
     /// This participant's timeline pointer in Edit mode.
     pointer: Option<crate::room::Cursor>,
+    /// Media cache size and when it was measured.
+    cache_size: Option<(Instant, u64)>,
     participants: Vec<String>,
     moderators: BTreeSet<String>,
     messages: Vec<crate::room::Message>,
@@ -388,6 +396,7 @@ impl Studio {
             last_poll: Instant::now(),
             remote_presence: Vec::new(),
             pointer: None,
+            cache_size: None,
             participants: Vec::new(),
             moderators: BTreeSet::new(),
             messages: Vec::new(),
@@ -476,6 +485,7 @@ impl Studio {
         } else {
             app.reload_video();
         }
+        crate::room::set_upload_limit(app.prefs.upload_limit);
         // A storage move chosen during a room runs now that no room is open.
         if let Some(parent) = app.prefs.pending_workspace.clone() {
             app.move_workspace(parent);
@@ -2878,16 +2888,25 @@ impl Studio {
     }
 
     /// Removes unreferenced media and recordings in the background.
-    fn collect_garbage(&self) {
-        if self.guest() {
-            return;
-        }
+    /// Media the current scene and the unsent take need.
+    fn active_media(&self) -> BTreeSet<String> {
         let mut keep = workspace::references(&self.scene, &self.trash);
         if let Some((_, _, take)) = &self.pending_take {
             keep.extend(take.asset.iter().cloned());
         }
+        keep
+    }
+
+    /// Trims the media cache to its limit (`clear`: to nothing).
+    pub(super) fn collect_garbage_to(&self, clear: bool) {
+        let keep = self.active_media();
+        let limit = if clear { 0 } else { (f64::from(self.prefs.cache_gb.clamp(0.25, 20.0)) * f64::from(1u32 << 30)) as u64 };
         let (store, library) = (self.store.clone(), self.library.clone());
-        self.job(move || Event::Garbage(workspace::collect_garbage(&store, &library, &keep).unwrap_or(0)));
+        self.job(move || Event::Garbage(workspace::collect_garbage(&store, &library, &keep, limit).unwrap_or(0)));
+    }
+
+    fn collect_garbage(&self) {
+        self.collect_garbage_to(false);
     }
 
     fn choose_workspace(&mut self) {
@@ -3175,6 +3194,10 @@ impl Studio {
     pub(super) fn leave_room(&mut self) {
         let guest = self.guest();
         self.remote_presence.clear();
+        if guest {
+            // Room media stays cached up to the limit.
+            self.collect_garbage();
+        }
         self.ping = None;
         self.download = None;
         self.peers.clear();
