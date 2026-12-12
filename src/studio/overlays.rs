@@ -104,6 +104,14 @@ impl Studio {
                     .find(|operation| operation.id == id)
                 {
                     operation.progress = Some(task.progress);
+                    let percent = (task.progress * 100.0).round();
+                    operation.text = if task.progress <= 0.0 {
+                        String::new()
+                    } else if task.description == "Importing scene" {
+                        lang.tf("proxy.compressing", &[("percent", &percent)])
+                    } else {
+                        format!("{percent}%")
+                    };
                 }
             }
             (Some(task), None) => {
@@ -174,10 +182,7 @@ impl Studio {
                                         });
                                     }
                                 });
-                                let text = match operation.state {
-                                    OperationState::Running => lang.tr("background.running").to_owned(),
-                                    _ => operation.text.clone(),
-                                };
+                                let text = operation.text.clone();
                                 if !text.is_empty() {
                                     ui.add_space(2.0);
                                     ui.add(

@@ -124,7 +124,121 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
 }
 
 pub fn decode_audio(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-    native::decode_audio(path, consume)
+    native::decode_audio_stream(path, None, consume)
+}
+
+/// One audio stream of a video file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioStream {
+    pub stream: u32,
+    pub language: String,
+    pub label: String,
+    pub codec: String,
+}
+
+/// The audio streams of a media file, in file order.
+pub fn audio_streams(path: &Path) -> Result<Vec<AudioStream>> {
+    native::audio_streams(path)
+}
+
+/// The ISO 639-2 languages of the sound tracks of an MP4/MOV file, in file order.
+fn mp4_sound_languages(path: &Path) -> Option<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    // Finds the `moov` box among the top-level boxes.
+    let mut at = 0u64;
+    let moov = loop {
+        if at + 8 > length {
+            return None;
+        }
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8]).ok()?;
+        let mut size = u64::from(u32::from_be_bytes(header[..4].try_into().ok()?));
+        let mut body = 8;
+        if size == 1 {
+            file.read_exact(&mut header[8..]).ok()?;
+            size = u64::from_be_bytes(header[8..].try_into().ok()?);
+            body = 16;
+        } else if size == 0 {
+            size = length - at;
+        }
+        if size < body {
+            return None;
+        }
+        if &header[4..8] == b"moov" {
+            if size > 64 << 20 {
+                return None;
+            }
+            let mut data = vec![0u8; (size - body) as usize];
+            file.read_exact(&mut data).ok()?;
+            break data;
+        }
+        at += size;
+    };
+    fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at + 8 <= data.len() {
+            let size = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+            if size < 8 || at + size > data.len() {
+                break;
+            }
+            found.push(([data[at + 4], data[at + 5], data[at + 6], data[at + 7]], &data[at + 8..at + size]));
+            at += size;
+        }
+        found
+    }
+    let mut languages = Vec::new();
+    for (kind, trak) in boxes(&moov) {
+        if &kind != b"trak" {
+            continue;
+        }
+        let Some((_, mdia)) = boxes(trak).into_iter().find(|(kind, _)| kind == b"mdia") else { continue };
+        let parts = boxes(mdia);
+        let sound = parts.iter().any(|(kind, body)| kind == b"hdlr" && body.get(8..12) == Some(b"soun"));
+        if !sound {
+            continue;
+        }
+        let language = parts
+            .iter()
+            .find(|(kind, _)| kind == b"mdhd")
+            .and_then(|(_, body)| {
+                let offset = if body.first() == Some(&1) { 4 + 28 } else { 4 + 16 };
+                let packed = u16::from_be_bytes([*body.get(offset)?, *body.get(offset + 1)?]);
+                let letters: String = [10, 5, 0].iter().map(|shift| char::from(((packed >> shift) & 0x1f) as u8 + 0x60)).collect();
+                Some(letters)
+            })
+            .unwrap_or_default();
+        languages.push(language);
+    }
+    (languages.len() > 1).then_some(languages)
+}
+
+/// Whether a BCP 47 / ISO 639-1 code and an ISO 639-2 code name the same language.
+fn same_language(short: &str, long: &str) -> bool {
+    const PAIRS: &[(&str, &str)] = &[
+        ("ja", "jpn"), ("es", "spa"), ("pt", "por"), ("pl", "pol"), ("nl", "nld"), ("nl", "dut"), ("de", "ger"), ("fr", "fre"),
+        ("zh", "chi"), ("cs", "cze"), ("el", "gre"), ("sv", "swe"), ("da", "dan"), ("fi", "fin"), ("hu", "hun"), ("he", "heb"),
+        ("ar", "ara"), ("tr", "tur"), ("vi", "vie"), ("th", "tha"), ("id", "ind"), ("ko", "kor"), ("no", "nor"), ("nb", "nob"),
+    ];
+    let short = short.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    let long = long.to_ascii_lowercase();
+    if short.is_empty() || long == "und" {
+        return short.is_empty() && (long.is_empty() || long == "und");
+    }
+    short == long || long.starts_with(&short) || PAIRS.iter().any(|(a, b)| *a == short && *b == long)
+}
+
+/// Writes one audio stream of `path` to `out` as AAC in an M4A container.
+pub fn extract_audio_stream(path: &Path, stream: u32, out: &Path) -> Result<()> {
+    native::extract_audio_stream(path, stream, out)
+}
+
+/// Decodes one audio stream (see [`audio_streams`]) to stereo at the project rate.
+pub fn decode_audio_stream(path: &Path, stream: u32, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    native::decode_audio_stream(path, Some(stream), consume)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -196,7 +310,13 @@ mod native {
     pub fn probe(_: &Path) -> Result<VideoInfo> {
         bail!("Video requires Windows Media Foundation")
     }
-    pub fn decode_audio(_: &Path, _: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    pub fn decode_audio_stream(_: &Path, _: Option<u32>, _: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+        bail!("Audio codec is unavailable")
+    }
+    pub fn audio_streams(_: &Path) -> Result<Vec<AudioStream>> {
+        Ok(Vec::new())
+    }
+    pub fn extract_audio_stream(_: &Path, _: u32, _: &Path) -> Result<()> {
         bail!("Audio codec is unavailable")
     }
     pub fn encode(
@@ -232,7 +352,8 @@ mod native {
             Media::MediaFoundation::*,
             System::Com::{
                 COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
-                StructuredStorage::{PROPVARIANT, PropVariantToUInt64},
+                CoTaskMemFree,
+                StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc, PropVariantToUInt64},
             },
         },
         core::{GUID, Interface, PCWSTR},
@@ -610,20 +731,105 @@ mod native {
         Ok(())
     }
 
-    pub fn decode_audio(path: &Path, mut consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    fn presentation_text(reader: &IMFSourceReader, stream: u32, key: &GUID) -> String {
+        unsafe {
+            let Ok(value) = reader.GetPresentationAttribute(stream, key) else {
+                return String::new();
+            };
+            let Ok(text) = PropVariantToStringAlloc(&value) else {
+                return String::new();
+            };
+            let result = text.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(text.0 as *const _));
+            result
+        }
+    }
+
+    pub fn audio_streams(path: &Path) -> Result<Vec<AudioStream>> {
         let _mf = Mf::new()?;
         let reader = source(path, false, false)?;
+        let mut streams = Vec::new();
+        for stream in 0..64u32 {
+            let native = match unsafe { reader.GetNativeMediaType(stream, 0) } {
+                Ok(native) => native,
+                Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => break,
+                Err(_) => continue,
+            };
+            let (major, subtype) = unsafe { (native.GetGUID(&MF_MT_MAJOR_TYPE)?, native.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default()) };
+            if major != MFMediaType_Audio {
+                continue;
+            }
+            let codec = [
+                (MFAudioFormat_AAC, "aac"),
+                (MFAudioFormat_MP3, "mp3"),
+                (MFAudioFormat_Dolby_AC3, "ac3"),
+                (MFAudioFormat_Dolby_DDPlus, "eac3"),
+                (MFAudioFormat_PCM, "pcm"),
+                (MFAudioFormat_Float, "pcm"),
+                (MFAudioFormat_FLAC, "flac"),
+                (MFAudioFormat_Opus, "opus"),
+                (MFAudioFormat_WMAudioV8, "wma"),
+            ]
+            .into_iter()
+            .find(|(guid, _)| *guid == subtype)
+            .map_or("audio", |(_, name)| name);
+            streams.push((identifier(&reader, stream).unwrap_or(stream), AudioStream {
+                stream,
+                language: presentation_text(&reader, stream, &MF_SD_LANGUAGE),
+                label: presentation_text(&reader, stream, &MF_SD_STREAM_NAME),
+                codec: codec.into(),
+            }));
+        }
+        streams.sort_by_key(|(id, _)| *id);
+        let mut streams: Vec<AudioStream> = streams.into_iter().map(|(_, stream)| stream).collect();
+        // Media Foundation may put the system language first; restore the file order.
+        if let Some(order) = super::mp4_sound_languages(path) {
+            let mut sorted = Vec::new();
+            for language in &order {
+                if let Some(index) = streams.iter().position(|stream| super::same_language(&stream.language, language)) {
+                    sorted.push(streams.remove(index));
+                }
+            }
+            sorted.append(&mut streams);
+            streams = sorted;
+        }
+        Ok(streams)
+    }
+
+    /// The container's track identifier of a source reader stream.
+    fn identifier(reader: &IMFSourceReader, stream: u32) -> Result<u32> {
+        unsafe {
+            let mut raw = ptr::null_mut();
+            reader.GetServiceForStream(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &GUID::zeroed(),
+                &IMFMediaSource::IID,
+                &mut raw,
+            )?;
+            let source = IMFMediaSource::from_raw(raw);
+            let presentation = source.CreatePresentationDescriptor()?;
+            let mut selected = windows::core::BOOL::default();
+            let mut descriptor = None;
+            presentation.GetStreamDescriptorByIndex(stream, &mut selected, &mut descriptor)?;
+            Ok(descriptor.context("No stream descriptor")?.GetStreamIdentifier()?)
+        }
+    }
+
+    pub fn decode_audio_stream(path: &Path, stream: Option<u32>, mut consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+        let _mf = Mf::new()?;
+        let reader = source(path, false, false)?;
+        let audio = stream.unwrap_or(AUDIO);
         let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
         set_pcm(&pcm, 2, RATE)?;
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            reader.SetStreamSelection(AUDIO, true)?;
-            if reader.SetCurrentMediaType(AUDIO, None, &pcm).is_err() {
+            reader.SetStreamSelection(audio, true)?;
+            if reader.SetCurrentMediaType(audio, None, &pcm).is_err() {
                 let fallback = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
-                reader.SetCurrentMediaType(AUDIO, None, &fallback)?;
+                reader.SetCurrentMediaType(audio, None, &fallback)?;
             }
         }
-        let actual = unsafe { reader.GetCurrentMediaType(AUDIO)? };
+        let actual = unsafe { reader.GetCurrentMediaType(audio)? };
         let (rate, channels, bits) = unsafe {
             (
                 actual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
@@ -637,7 +843,7 @@ mod native {
         );
         let mut written = 0;
         let mut phase = 0;
-        while let Some((sample, _)) = read(&reader, AUDIO)? {
+        while let Some((sample, _)) = read(&reader, audio)? {
             with_sample(&sample, |bytes| {
                 for frame in bytes.chunks_exact(channels as usize * 2) {
                     let a = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
@@ -657,6 +863,41 @@ mod native {
             })?;
         }
         Ok(written)
+    }
+
+    pub fn extract_audio_stream(path: &Path, stream: u32, out: &Path) -> Result<()> {
+        let _mf = Mf::new()?;
+        let url = wide(out);
+        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, None)? };
+        let audio = add_aac(&writer)?;
+        unsafe { writer.BeginWriting()? };
+        let block = RATE as usize / 10;
+        let mut bytes = Vec::with_capacity(block * 4);
+        let mut written: u64 = 0;
+        let flush = |bytes: &mut Vec<u8>, written: &mut u64| -> Result<()> {
+            let frames = (bytes.len() / 4) as u64;
+            if frames == 0 {
+                return Ok(());
+            }
+            let at = audio_ticks(*written);
+            let duration = audio_ticks(*written + frames) - at;
+            unsafe { writer.WriteSample(audio, &sink_sample(bytes, at, duration)?)? };
+            *written += frames;
+            bytes.clear();
+            Ok(())
+        };
+        decode_audio_stream(path, Some(stream), |[left, right]| {
+            bytes.extend_from_slice(&pcm16(left).to_le_bytes());
+            bytes.extend_from_slice(&pcm16(right).to_le_bytes());
+            if bytes.len() >= block * 4 {
+                flush(&mut bytes, &mut written)?;
+            }
+            Ok(())
+        })?;
+        flush(&mut bytes, &mut written)?;
+        ensure!(written > 0, "The audio track is empty");
+        unsafe { writer.Finalize()? };
+        Ok(())
     }
 
     fn sink_sample(bytes: &[u8], at: i64, duration: i64) -> Result<IMFSample> {

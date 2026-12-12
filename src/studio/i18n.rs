@@ -35,7 +35,59 @@ impl Locale {
         if let Some(text) = catalogs()[0].get(key) {
             return text;
         }
-        Box::leak(key.to_owned().into_boxed_str())
+        // Unknown keys are shown as is; each is allocated once.
+        static MISSING: OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+        let mut missing = MISSING.get_or_init(Default::default).lock().unwrap_or_else(|error| error.into_inner());
+        missing.entry(key.to_owned()).or_insert_with(|| Box::leak(key.to_owned().into_boxed_str()))
+    }
+
+    /// The name of an ISO 639 language code in this interface language (`languageName`).
+    pub(crate) fn language_name(self, code: &str) -> String {
+        const NAMES: &[(&[&str], [&str; 3])] = &[
+            (&["en", "eng"], ["English", "Английский", "Англійська"]),
+            (&["ru", "rus"], ["Russian", "Русский", "Російська"]),
+            (&["uk", "ukr"], ["Ukrainian", "Украинский", "Українська"]),
+            (&["ja", "jpn"], ["Japanese", "Японский", "Японська"]),
+            (&["ko", "kor"], ["Korean", "Корейский", "Корейська"]),
+            (&["zh", "zho", "chi"], ["Chinese", "Китайский", "Китайська"]),
+            (&["de", "deu", "ger"], ["German", "Немецкий", "Німецька"]),
+            (&["fr", "fra", "fre"], ["French", "Французский", "Французька"]),
+            (&["es", "spa"], ["Spanish", "Испанский", "Іспанська"]),
+            (&["it", "ita"], ["Italian", "Итальянский", "Італійська"]),
+            (&["pt", "por"], ["Portuguese", "Португальский", "Португальська"]),
+            (&["pl", "pol"], ["Polish", "Польский", "Польська"]),
+            (&["tr", "tur"], ["Turkish", "Турецкий", "Турецька"]),
+            (&["ar", "ara"], ["Arabic", "Арабский", "Арабська"]),
+            (&["hi", "hin"], ["Hindi", "Хинди", "Гінді"]),
+            (&["nl", "nld", "dut"], ["Dutch", "Нидерландский", "Нідерландська"]),
+            (&["sv", "swe"], ["Swedish", "Шведский", "Шведська"]),
+            (&["no", "nor", "nob"], ["Norwegian", "Норвежский", "Норвезька"]),
+            (&["da", "dan"], ["Danish", "Датский", "Данська"]),
+            (&["fi", "fin"], ["Finnish", "Финский", "Фінська"]),
+            (&["cs", "ces", "cze"], ["Czech", "Чешский", "Чеська"]),
+            (&["hu", "hun"], ["Hungarian", "Венгерский", "Угорська"]),
+            (&["el", "ell", "gre"], ["Greek", "Греческий", "Грецька"]),
+            (&["he", "heb"], ["Hebrew", "Иврит", "Іврит"]),
+            (&["th", "tha"], ["Thai", "Тайский", "Тайська"]),
+            (&["vi", "vie"], ["Vietnamese", "Вьетнамский", "Вʼєтнамська"]),
+            (&["id", "ind"], ["Indonesian", "Индонезийский", "Індонезійська"]),
+            (&["kk", "kaz"], ["Kazakh", "Казахский", "Казахська"]),
+            (&["be", "bel"], ["Belarusian", "Белорусский", "Білоруська"]),
+        ];
+        let code = code.trim().to_ascii_lowercase();
+        if code.is_empty() || code == "und" {
+            return String::new();
+        }
+        let base = code.split(['-', '_']).next().unwrap_or_default();
+        let column = match self {
+            Self::English => 0,
+            Self::Russian => 1,
+            Self::Ukrainian => 2,
+        };
+        NAMES
+            .iter()
+            .find(|(codes, _)| codes.contains(&base))
+            .map_or_else(|| code.to_uppercase(), |(_, names)| names[column].to_owned())
     }
 
     /// Looks up a catalog key and substitutes `{name}` parameters.

@@ -886,8 +886,16 @@ impl Studio {
             self.import_subtitles(&path);
             return;
         }
-        self.begin("Importing scene");
+        let cancel = self.begin("Importing scene");
+        let (tx, ctx) = (self.events.clone(), self.ctx.clone());
+        let acceleration = self.prefs.acceleration;
         self.job(move || {
+            let progress = |value: f32| {
+                ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+                let _ = tx.send(Event::Progress(value));
+                ctx.request_repaint();
+                Ok(())
+            };
             Event::NewScene((|| {
                 let mut scene = match ext.as_str() {
                     "dubline" => archive::open(&path, &store)?,
@@ -900,9 +908,32 @@ impl Studio {
                                 .to_string_lossy()
                                 .into_owned(),
                         );
-                        scene.media.video = Some(store.add(&path, false)?);
+                        // Large videos get a light working copy; exports keep the original.
+                        if fs::metadata(&path)?.len() > WORKING_COPY_ABOVE {
+                            scene.media.video = Some(working_video(&store, &path, info, acceleration, &progress)?);
+                            scene.media.original_video = Some(store.add(&path, false)?);
+                            scene.media.original_video_name =
+                                path.file_name().map(|name| name.to_string_lossy().chars().take(200).collect());
+                        } else {
+                            scene.media.video = Some(store.add(&path, false)?);
+                        }
                         scene.media.video_has_audio = Some(info.has_audio);
-                        scene.roles.push("Character".into());
+                        scene.media.audio_tracks = extract_audio_tracks(&store, &path)?;
+                        // An MKV may carry its subtitles (`error.noEmbeddedSubtitles`).
+                        let embedded = if ext == "mkv" { crate::mkv::embedded_subtitles(&path).unwrap_or(None) } else { None };
+                        if let Some((text, format)) = embedded {
+                            for (index, mut line) in subtitles::parse(&text, format)?.into_iter().enumerate() {
+                                ensure!(line.end <= info.duration + 0.25, "A subtitle extends past the scene video");
+                                line.id = index as u64 + 1;
+                                if !scene.roles.contains(&line.character) {
+                                    scene.roles.push(line.character.clone());
+                                }
+                                scene.lines.push(line);
+                            }
+                        }
+                        if scene.roles.is_empty() {
+                            scene.roles.push("Character".into());
+                        }
                         scene
                     }
                     _ => anyhow::bail!("Choose a video, .dubline project, or Voxalike ZIP"),
@@ -3173,4 +3204,74 @@ impl Studio {
         self.input_devices = audio::audio_devices(true);
         self.output_devices = audio::audio_devices(false);
     }
+}
+
+/// Separates the audio streams of a multilingual video into project tracks
+/// (`media.extractAudioTracks`); a single stream keeps playing from the video.
+fn extract_audio_tracks(store: &Store, video: &Path) -> Result<Vec<model::AudioTrack>> {
+    let streams = media::audio_streams(video).unwrap_or_default();
+    if streams.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut tracks = Vec::new();
+    for (index, stream) in streams.into_iter().enumerate() {
+        let out = dir.path().join(format!("track_{index}.m4a"));
+        media::extract_audio_stream(video, stream.stream, &out)?;
+        tracks.push(model::AudioTrack {
+            index,
+            asset: store.add(&out, false)?,
+            label: stream.label,
+            language: stream.language,
+            codec: stream.codec,
+        });
+    }
+    Ok(tracks)
+}
+
+/// Videos above this size are imported with a working copy (`import.js`).
+const WORKING_COPY_ABOVE: u64 = 300 * 1024 * 1024;
+
+/// A 720p working copy within the 300 MB video budget (`video-proxy.createVideoProxy`).
+fn working_video(
+    store: &Store,
+    path: &Path,
+    info: media::VideoInfo,
+    acceleration: media::Acceleration,
+    progress: &dyn Fn(f32) -> Result<()>,
+) -> Result<String> {
+    ensure!(info.duration > 0.0 && info.duration <= 86_400.0, "Cannot determine video duration");
+    let budget = WORKING_COPY_ABOVE as f64;
+    let bitrate = ((budget * 0.78 * 8.0 / info.duration) - 96_000.0).clamp(64_000.0, 1_200_000.0) as u32;
+    let factor = (1280.0 / f64::from(info.width)).min(720.0 / f64::from(info.height)).min(1.0);
+    let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
+    let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("dub_video.mp4");
+    let mut mixer = if info.has_audio {
+        Mixer::reference(path, 0.0)?
+    } else {
+        Mixer::prepare(&Scene::new(String::new()), store, None, None)?
+    };
+    let mut options = media::VideoOptions {
+        from: 0.0,
+        to: info.duration,
+        width,
+        height,
+        fps: (info.fps.round() as u32).clamp(1, 60),
+        bitrate,
+        acceleration,
+        copy_video: false,
+    };
+    for attempt in 0..2 {
+        media::export(&out, path, &mut mixer, options, |value| progress(value))?;
+        if fs::metadata(&out)?.len() <= WORKING_COPY_ABOVE {
+            break;
+        }
+        ensure!(attempt == 0, "The working copy exceeds the video limit");
+        options.bitrate = (f64::from(bitrate) * 0.65) as u32;
+    }
+    let copy = media::probe(&out)?;
+    ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
+    store.add(&out, false)
 }

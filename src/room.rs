@@ -558,6 +558,7 @@ impl State {
                             .is_some_and(|preset| crate::voice::can_edit_preset(&self.scene, preset, author, moderator, true)),
                     },
                     SceneOp::Voice(_) => false,
+                    SceneOp::AudioTracks { .. } => host,
                 };
                 let mut op = op;
                 if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {

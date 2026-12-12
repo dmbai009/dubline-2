@@ -167,6 +167,7 @@ enum Action {
     MixMode(bool),
     ResetMonitor,
     ImportBacking,
+    AudioTracks(i32, i32),
     RemoveBacking,
     TakeShift(u64, f64, Option<f64>, f64),
 }
@@ -966,7 +967,7 @@ impl Studio {
         let filtering = self.tl.scope != Scope::All || self.tl.status != Status::All;
 
         // Rows below the ruler, in content coordinates.
-        let has_backing = self.scene.media.backing.is_some();
+        let has_backing = self.scene.backing_audio().is_some();
         let audio_rows: Vec<(&str, &str)> = if !self.tl.audio_open {
             Vec::new()
         } else if has_backing {
@@ -1676,6 +1677,9 @@ impl Studio {
                     self.invalidate_mix();
                 }
             }
+            Action::AudioTracks(original, backing) => {
+                self.scene_op(editor::SceneOp::AudioTracks { original, backing });
+            }
             Action::ImportBacking => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Audio", archive::AUDIO_EXTENSIONS)
@@ -2086,6 +2090,31 @@ impl Studio {
             child.set_clip_rect(sources.intersect(clip));
             child.spacing_mut().item_spacing.x = 6.0;
             let can = !self.guest() && self.can_mix();
+            // Video audio tracks heard as the original and the background (host only).
+            let tracks = &self.scene.media.audio_tracks;
+            if tracks.len() >= 2 {
+                let host = self.local() || self.host.is_some();
+                let mut options = vec![lang.tr("tracks.none").to_owned()];
+                options.extend(tracks.iter().map(|track| {
+                    let name = if track.label.is_empty() { lang.language_name(&track.language) } else { track.label.clone() };
+                    lang.tf("tracks.label", &[("n", &(track.index + 1)), ("name", &if name.is_empty() { "?".to_owned() } else { name })])
+                }));
+                let (original, backing) = (self.scene.media.original_track, self.scene.media.backing_track);
+                let external = self.scene.media.original.is_some();
+                for (key, value, id) in [("tracks.original", original, "original-track"), ("tracks.backing", backing, "backing-track")] {
+                    child.label(RichText::new(lang.tr(key)).size(11.0).color(palette.text));
+                    let enabled = host && !(id == "original-track" && external);
+                    let chosen = child.add_enabled_ui(enabled, |ui| select(ui, id, lang.tr(key), (value + 1).max(0) as usize, &options, Some(150.0))).inner;
+                    if let Some(index) = chosen {
+                        let next = index as i32 - 1;
+                        actions.push(if id == "original-track" { Action::AudioTracks(next, backing) } else { Action::AudioTracks(original, next) });
+                    }
+                }
+                if !host {
+                    child.label(RichText::new(lang.tr("tracks.onlyHost")).size(11.0).color(palette.secondary));
+                }
+                child.add_space(6.0);
+            }
             if let Some(name) = self.scene.media.backing.as_ref().map(|asset| {
                 self.scene.audio_metadata.get("backing").map(|meta| meta.name.clone()).unwrap_or_else(|| asset.rsplit('/').next().unwrap_or(asset).to_owned())
             }) {
@@ -2224,22 +2253,25 @@ impl Studio {
             painter.text(caption_pos, Align2::LEFT_TOP, lang.tr("studio.coverage"), FontId::proportional(11.0), palette.secondary);
             return;
         }
-        let (asset, offset, caption) = if channel == "backing" {
-            (
-                self.scene.media.backing.clone(),
-                mix.backing.offset,
-                self.scene.audio_metadata.get("backing").map(|meta| meta.name.clone()).unwrap_or_else(|| lang.tr("studio.separateAudio").to_owned()),
-            )
-        } else if self.scene.media.backing.is_none() || self.scene.media.original.is_none() {
-            // Without a separate background the original lane shows the video sound.
-            (
-                self.scene.media.original.clone().or_else(|| self.scene.media.video.clone()),
-                mix.original.offset,
-                lang.tr(if self.scene.media.original.is_some() { "studio.separateAudio" } else { "studio.videoAudio" }).to_owned(),
-            )
-        } else {
-            (self.scene.media.original.clone(), mix.original.offset, lang.tr("studio.separateAudio").to_owned())
+        // `sourceCaption`: video audio, a video track or a separate file.
+        let tracks = &self.scene.media.audio_tracks;
+        let caption = |asset: &str, channel: &str| -> String {
+            if let Some(track) = tracks.iter().find(|track| track.asset == asset) {
+                let name = if track.label.is_empty() { lang.language_name(&track.language) } else { track.label.clone() };
+                let detail = lang.tf("tracks.label", &[("n", &(track.index + 1)), ("name", &if name.is_empty() { "?".to_owned() } else { name })]);
+                return if tracks.len() > 1 { format!("{} · {detail}", lang.tr("studio.videoAudio")) } else { lang.tr("studio.videoAudio").to_owned() };
+            }
+            if channel == "original" && self.scene.media.original.is_none() {
+                return lang.tr("studio.videoAudio").to_owned();
+            }
+            self.scene.audio_metadata.get(channel).map(|meta| meta.name.clone()).unwrap_or_else(|| lang.tr("studio.separateAudio").to_owned())
         };
+        let (asset, offset) = if channel == "backing" {
+            (self.scene.backing_audio().map(str::to_owned), mix.backing.offset)
+        } else {
+            (self.scene.original_audio().map(str::to_owned), mix.original.offset)
+        };
+        let caption = asset.as_deref().map(|asset| caption(asset, channel)).unwrap_or_default();
         let Some(asset) = asset else {
             painter.text(Pos2::new(lane.left().max(origin) + 10.0, lane.top() + 25.0), Align2::LEFT_TOP, lang.tr("studio.noSource"), FontId::proportional(11.0), palette.secondary);
             return;

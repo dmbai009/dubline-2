@@ -710,17 +710,8 @@ fn prepare_take(
     {
         process(&mut audio, effect);
     }
-    let rms = (audio
-        .iter()
-        .map(|[l, r]| f64::from(l * l + r * r))
-        .sum::<f64>()
-        / (2 * audio.len()) as f64)
-        .sqrt() as f32;
-    let inferred = if normalize && rms > 0.008 {
-        (0.14 / rms).clamp(0.4, 2.2)
-    } else {
-        1.0
-    };
+    // Post-effect voice leveling (`project-audio` normalizeVoices).
+    let inferred = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
     let base = channel_gain * take.volume * inferred;
     let gain = [
         base * (1.0 - take.pan.max(0.0)).sqrt(),

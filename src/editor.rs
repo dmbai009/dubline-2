@@ -170,6 +170,8 @@ pub enum SceneOp {
     Preset(PresetOp),
     /// Restores earlier voice settings; produced only by undo.
     Voice(VoiceRestore),
+    /// Chooses the video audio tracks heard as the original and the background (-1: none).
+    AudioTracks { original: i32, backing: i32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -501,6 +503,10 @@ pub fn inverse(before: &Scene, op: &SceneOp, created: Option<u64>) -> Vec<SceneO
             chain: before.role_effects.get(role).cloned().unwrap_or_default(),
         }],
         SceneOp::RoleVoice { .. } | SceneOp::Preset(_) | SceneOp::Voice(_) => Vec::new(),
+        SceneOp::AudioTracks { .. } => vec![SceneOp::AudioTracks {
+            original: before.media.original_track,
+            backing: before.media.backing_track,
+        }],
     }
 }
 
@@ -647,6 +653,12 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         SceneOp::RoleVoice { role, effects, pitch, icon } => apply_role_voice(&mut staged, role, effects, pitch, icon)?,
         SceneOp::Preset(op) => apply_preset(&mut staged, &mut bin, op)?,
         SceneOp::Voice(restore) => apply_restore(&mut staged, &mut bin, restore),
+        SceneOp::AudioTracks { original, backing } => {
+            let count = staged.media.audio_tracks.len() as i32;
+            ensure!(count > 0 && (-1..count).contains(&original) && (-1..count).contains(&backing), "Invalid audio track");
+            staged.media.original_track = original;
+            staged.media.backing_track = backing;
+        }
     }
     staged.validate()?;
     if bin.len() > crate::model::MAX_LINES {
