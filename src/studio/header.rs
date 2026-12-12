@@ -189,12 +189,24 @@ impl Studio {
                 if self.host.is_some() {
                     ui.label(RichText::new("🔒").size(12.0))
                         .on_hover_text(lang.tr("pw.statusOn"));
-                } else if ui
-                    .add(CssButton::new(Kind::Share, lang.tr("share")).hint(lang.tr("share.title")))
-                    .clicked()
-                {
-                    if let Some(guest) = &self.guest {
-                        let _ = guest;
+                } else {
+                    // `sync.*`: whether the host confirmed this guest's edits.
+                    let pending = self.edit_queue.len();
+                    let (text, color) = if self.offline > 0 {
+                        (lang.tr("sync.offline").to_owned(), palette.warning_text)
+                    } else if pending > 0 {
+                        (format!("{} · {}", lang.tr("sync.pending"), lang.tf("editor.pending", &[("n", &pending)])), palette.secondary)
+                    } else {
+                        (lang.tr("sync.confirmed").to_owned(), palette.success)
+                    };
+                    let response = ui.label(RichText::new(text).size(11.0).color(color));
+                    if pending == 0 && self.offline == 0 {
+                        response.on_hover_text(lang.tr("sync.confirmedHelp"));
+                    }
+                    if ui
+                        .add(CssButton::new(Kind::Share, lang.tr("share")).hint(lang.tr("share.title")))
+                        .clicked()
+                    {
                         ui.ctx().copy_text(self.invite_input.clone());
                     }
                 }

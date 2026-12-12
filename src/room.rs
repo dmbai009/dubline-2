@@ -164,6 +164,9 @@ enum Request {
     Edit {
         token: String,
         edit: Box<Edit>,
+        /// Identifies the operation so that a replay after a lost answer applies once.
+        #[serde(default)]
+        operation: Option<String>,
     },
     Download {
         token: String,
@@ -305,7 +308,7 @@ impl Wire {
 
     fn response(&mut self) -> Result<Response> {
         match self.receive(MANIFEST_LIMIT + 1024 * 1024)? {
-            Response::Error(message) => bail!("{message}"),
+            Response::Error(message) => Err(Refused(message).into()),
             response => Ok(response),
         }
     }
@@ -419,6 +422,21 @@ pub fn set_upload_limit(megabytes: u32) {
     UPLOAD_LIMIT.store(u64::from(megabytes) * 1024 * 1024, Ordering::Relaxed);
 }
 
+/// The host answered and refused a request; retrying the same request will not help.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Recently applied edit operations, so that a replayed edit applies once.
+const OPERATION_MEMORY: usize = 500;
+
 /// Presence older than this is dropped, healing lost updates.
 const PRESENCE_TTL: Duration = Duration::from_secs(6);
 
@@ -453,6 +471,7 @@ struct State {
     presence: BTreeMap<String, (Presence, Instant)>,
     sessions: Vec<crate::workspace::Entry>,
     active_session: Option<String>,
+    operations: VecDeque<String>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -1142,6 +1161,7 @@ impl Host {
             presence: BTreeMap::new(),
             sessions: Vec::new(),
             active_session: None,
+            operations: VecDeque::new(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1366,11 +1386,20 @@ fn respond(
             }
             wire.send(&Response::Ok)?;
         }
-        Request::Edit { token, edit } => {
+        Request::Edit { token, edit, operation } => {
             {
                 let mut state = state.lock().unwrap();
                 let author = state.authorize(&token)?;
-                state.edit(&author, *edit, false)?;
+                let seen = operation.as_ref().is_some_and(|id| state.operations.contains(id));
+                if !seen {
+                    state.edit(&author, *edit, false)?;
+                    if let Some(id) = operation {
+                        if state.operations.len() == OPERATION_MEMORY {
+                            state.operations.pop_front();
+                        }
+                        state.operations.push_back(id);
+                    }
+                }
             }
             wire.send(&Response::Ok)?;
         }
@@ -1589,10 +1618,16 @@ impl Guest {
     }
 
     pub fn edit(&self, edit: Edit) -> Result<()> {
+        self.edit_once(edit, Uuid::new_v4().to_string())
+    }
+
+    /// Sends an edit identified by `operation`; sending it again never applies it twice.
+    pub fn edit_once(&self, edit: Edit, operation: String) -> Result<()> {
         let mut wire = self.connect()?;
         wire.send(&Request::Edit {
             token: self.token.clone(),
             edit: Box::new(edit),
+            operation: Some(operation),
         })?;
         ensure!(
             matches!(wire.response()?, Response::Ok),
@@ -1815,6 +1850,20 @@ mod tests {
         host.set_sessions(vec![entry.clone()], Some("s1".into()));
         let snapshot = guest.poll(0)?.context("snapshot")?;
         assert_eq!((snapshot.sessions, snapshot.active_session), (vec![entry], Some("s1".to_owned())));
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_edits_apply_once_and_refusals_are_typed() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit_once(Edit::Chat("Hello".into()), "op-1".into())?;
+        guest.edit_once(Edit::Chat("Hello".into()), "op-1".into())?;
+        assert_eq!(host.snapshot().chat.iter().filter(|message| message.text == "Hello").count(), 1);
+        let refused = guest.edit(Edit::RandomCast).err().context("Guests cannot cast")?;
+        assert!(refused.downcast_ref::<Refused>().is_some());
         Ok(())
     }
 

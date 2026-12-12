@@ -188,6 +188,7 @@ enum Event {
     Uploaded(Result<()>),
     FxPreview(u64, Result<Mixer>),
     Tools(crate::desktop::NetworkTools),
+    EditSent(String, Result<()>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -221,6 +222,10 @@ pub struct Studio {
     room_sessions: (Vec<SceneEntry>, Option<String>),
     /// When the host last published its session list.
     sessions_published: Instant,
+    /// Guest edits not yet confirmed by the host, oldest first (`editor.pending`).
+    edit_queue: std::collections::VecDeque<(String, Edit)>,
+    edit_in_flight: bool,
+    edit_retry: Option<Instant>,
     participants: Vec<String>,
     moderators: BTreeSet<String>,
     messages: Vec<crate::room::Message>,
@@ -404,6 +409,9 @@ impl Studio {
             cache_size: None,
             room_sessions: (Vec::new(), None),
             sessions_published: Instant::now() - Duration::from_secs(60),
+            edit_queue: Default::default(),
+            edit_in_flight: false,
+            edit_retry: None,
             participants: Vec::new(),
             moderators: BTreeSet::new(),
             messages: Vec::new(),
@@ -531,6 +539,18 @@ impl Studio {
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
             editing,
         }
+    }
+
+    /// Sends the oldest queued room edit.
+    fn flush_edits(&mut self) {
+        if self.edit_in_flight || self.edit_retry.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        let (Some(guest), Some((id, edit))) = (self.guest.clone(), self.edit_queue.front().cloned()) else {
+            return;
+        };
+        self.edit_in_flight = true;
+        self.job(move || Event::EditSent(id.clone(), guest.edit_once(edit, id)));
     }
 
     fn guest(&self) -> bool {
@@ -734,8 +754,10 @@ impl Studio {
     }
 
     fn edit_room(&mut self, edit: Edit) {
-        if let Some(guest) = self.guest.clone() {
-            self.job(move || Event::Operation(guest.edit(edit).map(|()| "Room updated".into())));
+        if self.guest.is_some() {
+            // Edits wait in order while the connection is down and replay once afterwards.
+            self.edit_queue.push_back((Uuid::new_v4().to_string(), edit));
+            self.flush_edits();
             return;
         }
         if let Some(host) = &self.host {
@@ -1698,6 +1720,10 @@ impl Studio {
         {
             self.take_snapshot(snapshot);
         }
+        if !self.edit_queue.is_empty() {
+            self.flush_edits();
+            self.ctx.request_repaint_after(Duration::from_millis(500));
+        }
         let own = self.own_presence();
         if let Some(host) = &self.host {
             self.remote_presence = host.presence(Some(own.clone()));
@@ -1968,6 +1994,27 @@ impl Studio {
                 Event::Download(fraction) => self.download = fraction,
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
+                Event::EditSent(id, result) => {
+                    self.edit_in_flight = false;
+                    match result {
+                        Ok(()) => {
+                            self.edit_retry = None;
+                            if self.edit_queue.front().is_some_and(|(front, _)| *front == id) {
+                                self.edit_queue.pop_front();
+                            }
+                            self.status("Room updated");
+                        }
+                        // The host refused it: dropping it keeps the queue moving.
+                        Err(error) if error.downcast_ref::<crate::room::Refused>().is_some() => {
+                            if self.edit_queue.front().is_some_and(|(front, _)| *front == id) {
+                                self.edit_queue.pop_front();
+                            }
+                            self.failure(error);
+                        }
+                        Err(_) => self.edit_retry = Some(Instant::now() + Duration::from_secs(2)),
+                    }
+                    self.flush_edits();
+                }
                 Event::Uploaded(result) => {
                     self.upload_in_flight = false;
                     let lang = self.prefs.locale;
@@ -3249,6 +3296,8 @@ impl Studio {
     pub(super) fn leave_room(&mut self) {
         let guest = self.guest();
         self.remote_presence.clear();
+        self.edit_queue.clear();
+        self.edit_in_flight = false;
         if guest {
             // Room media stays cached up to the limit.
             self.collect_garbage();
