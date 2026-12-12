@@ -1819,3 +1819,165 @@ mod capture_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+    use crate::model::{Effect, EffectKind, NoiseSetting};
+
+    fn scene() -> Scene {
+        let mut scene = Scene::new("Mix".into());
+        scene.roles.push("Hero".into());
+        scene.lines.push(Line { id: 1, character: "Hero".into(), start: 2.0, end: 4.0, ..Line::default() });
+        scene
+    }
+
+    fn recorded(by: &str) -> Take {
+        Take { asset: Some("recordings/take.wav".into()), id: Some("take".into()), recorded_by: Some(by.into()), ..Take::default() }
+    }
+
+    #[test]
+    fn a_take_is_placed_with_its_volume_pan_delay_and_trim() -> Result<()> {
+        let processed = Cached { file: Arc::new(Mutex::new(tempfile::tempfile()?)), frames: 48_000, level: 0.5, used: 0 };
+        let mut scene = scene();
+        let line = scene.lines[0].clone();
+        let near = |a: Stereo, b: Stereo| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        let mut take = Take { volume: 0.8, ..recorded("Ann") };
+        // Centred, the leveled clip plays at its volume on both sides from the line start.
+        let placed = place_take(&scene, &line, &take, &processed, 0.9);
+        assert!(near(placed.gain, [0.36, 0.36]));
+        assert_eq!((placed.offset, placed.frames, placed.role.as_deref()), (96_000, 48_000, Some("Hero")));
+        // Panning fades only the opposite side, with equal power.
+        for (pan, expected) in [(1.0, [0.0, 0.36]), (-1.0, [0.36, 0.0]), (0.5, [0.36 * 0.5f32.sqrt(), 0.36])] {
+            take.pan = pan;
+            assert!(near(place_take(&scene, &line, &take, &processed, 0.9).gain, expected), "pan {pan}");
+        }
+        // The actor's microphone delay moves it earlier, a trim later by what it cuts.
+        scene.take_latency.insert("Ann".into(), 30.0);
+        take.trim_start = Some(0.25);
+        take.trim_end = Some(1.0);
+        assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, (2.22f64 * 48_000.0).round() as i64);
+        take.trim_enabled = false;
+        assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, (1.97f64 * 48_000.0).round() as i64);
+        // A dragged take starts where it was put; another actor's delay does not apply.
+        take.audio_start = Some(1.5);
+        take.recorded_by = Some("Bob".into());
+        assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, 72_000);
+        take.audio_start = Some(-0.5);
+        assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, -24_000);
+        Ok(())
+    }
+
+    #[test]
+    fn processing_depends_on_sound_settings_but_not_on_the_mix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_path_buf())?;
+        let mut scene = scene();
+        let line = scene.lines[0].clone();
+        let base = recorded("Ann");
+        let key = |scene: &Scene, take: &Take, normalize: bool| take_key(scene, &store, &line, take, normalize).expect("key").expect("recorded");
+        let plain = key(&scene, &base, false);
+        assert!(take_key(&scene, &store, &line, &Take::default(), false)?.is_none());
+        // Volume, pan, placement and delay are applied while mixing: the processed take is reused.
+        scene.take_latency.insert("Ann".into(), 40.0);
+        for take in [
+            Take { volume: 0.2, pan: -1.0, ..base.clone() },
+            Take { audio_start: Some(9.0), recorded_start: Some(8.0), ..base.clone() },
+            Take { trim_start: Some(0.1), trim_end: Some(0.9), trim_enabled: false, ..base.clone() },
+            Take { effects: Some(vec![Effect { enabled: false, ..Effect::new(EffectKind::Cave) }]), ..base.clone() },
+        ] {
+            assert_eq!(key(&scene, &take, false), plain);
+        }
+        // Trim, pitch, each effect's amount and leveling change the processed sound.
+        let echo = |amount: f32| Take { effects: Some(vec![Effect { id: "echo".into(), amount, ..Effect::new(EffectKind::Echo) }]), ..base.clone() };
+        let variants = [
+            key(&scene, &Take { trim_start: Some(0.1), trim_end: Some(0.9), ..base.clone() }, false),
+            key(&scene, &Take { pitch: 2.0, pitch_mode: crate::model::PitchMode::Override, ..base.clone() }, false),
+            key(&scene, &echo(1.0), false),
+            key(&scene, &echo(0.5), false),
+            key(&scene, &base, true),
+        ];
+        assert!(variants.iter().all(|variant| *variant != plain));
+        assert_ne!(variants[2], variants[3]);
+        // Noise reduction follows the recording's author, and only when it does something.
+        for (actor, setting) in [("Bob", NoiseSetting { enabled: true, strength: 0.6 }), ("Ann", NoiseSetting { enabled: false, strength: 0.6 }), ("Ann", NoiseSetting { enabled: true, strength: 0.0 })] {
+            scene.noise_reduction.actors.insert(actor.into(), setting);
+            assert_eq!(noise_strength(&scene, &base), None);
+            assert_eq!(key(&scene, &base, false), plain);
+        }
+        scene.noise_reduction.actors.insert("Ann".into(), NoiseSetting { enabled: true, strength: 0.25 });
+        assert_eq!(noise_strength(&scene, &base), Some(0.25));
+        assert_eq!(noise_strength(&scene, &Take { recorded_by: Some("Bob".into()), ..base.clone() }), Some(0.6));
+        assert_eq!(noise_strength(&scene, &Take { recorded_by: None, ..base.clone() }), None);
+        assert_ne!(key(&scene, &base, false), plain);
+        Ok(())
+    }
+
+    #[test]
+    fn noise_reduction_keeps_every_length_and_bypasses_at_zero() {
+        // Partial frames, one frame, just over a frame and the network delay itself.
+        for length in [1, 99, 480, 481, 960, 4_801] {
+            let dry: Vec<Stereo> = (0..length).map(|index| [(index as f32 * 0.07).sin() * 0.1, (index as f32 * 0.13).cos() * 0.2]).collect();
+            let mut wet = dry.clone();
+            denoise(&mut wet, 1.0);
+            assert_eq!(wet.len(), length);
+            assert!(wet.iter().flatten().all(|sample| sample.is_finite()));
+            let mut bypassed = dry.clone();
+            denoise(&mut bypassed, 0.0);
+            assert_eq!(bypassed, dry, "{length} samples");
+        }
+        let mut nothing: Vec<Stereo> = Vec::new();
+        denoise(&mut nothing, 1.0);
+        assert!(nothing.is_empty());
+    }
+
+    fn stored_wav(store: &Store, recording: bool) -> Result<String> {
+        let (name, mut temp) = store.allocate("wav", recording)?;
+        {
+            let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+            for index in 0..4_800 {
+                writer.write_sample(((index % 48) as i16 - 24) * 300)?;
+            }
+            writer.finalize()?;
+        }
+        store.commit(&name, temp)?;
+        Ok(name)
+    }
+
+    #[test]
+    fn mute_solo_volume_and_offsets_shape_the_mix_and_the_stems() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_path_buf())?;
+        let mut scene = scene();
+        scene.media.original = Some(stored_wav(&store, false)?);
+        scene.media.backing = Some(stored_wav(&store, false)?);
+        scene.lines[0].take = Take { volume: 0.5, ..recorded("Ann") };
+        scene.lines[0].take.asset = Some(stored_wav(&store, true)?);
+        scene.mix.original = crate::model::Channel { volume: 1.5, offset: -1.42, ..Default::default() };
+        scene.mix.backing.volume = 0.25;
+        scene.mix.auto_duck_enabled = false;
+        // (original, backing, dub) gains as mixed; a missing channel is absent.
+        let gains = |scene: &Scene, role: Option<&str>| -> Result<Vec<(Option<String>, f32, i64)>> {
+            let mixer = Mixer::prepare(scene, &store, None, role)?;
+            Ok(mixer.sources.iter().map(|source| (source.role.clone(), source.gain[0], source.offset)).collect())
+        };
+        assert_eq!(gains(&scene, None)?, [(None, 1.5, -68_160), (None, 0.25, 0), (Some("Hero".into()), 0.5, 96_000)]);
+        // Solo keeps only the soloed channels; a muted one is left out altogether.
+        scene.mix.dub.solo = true;
+        assert_eq!(gains(&scene, None)?, [(Some("Hero".into()), 0.5, 96_000)]);
+        scene.mix.backing.solo = true;
+        scene.mix.dub.muted = true;
+        assert_eq!(gains(&scene, None)?, [(None, 0.25, 0)]);
+        // A solo on a channel the scene does not have silences nothing.
+        scene.mix = Mix { auto_duck_enabled: false, ..Mix::default() };
+        scene.media.backing = None;
+        scene.mix.backing.solo = true;
+        assert_eq!(gains(&scene, None)?.len(), 2);
+        // Character stems hold only that role's takes at the dub volume, whatever is muted.
+        scene.mix.dub = crate::model::Channel { volume: 0.8, muted: true, ..Default::default() };
+        assert_eq!(gains(&scene, Some("Hero"))?, [(Some("Hero".into()), 0.4, 96_000)]);
+        assert!(gains(&scene, Some("Nobody"))?.is_empty());
+        Ok(())
+    }
+}

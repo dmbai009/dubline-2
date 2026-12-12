@@ -187,7 +187,15 @@ impl State {
     fn step(&mut self, author: &str, redo: bool) -> Result<()> {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let change = from.get(author).and_then(|steps| steps.last()).ok_or(Error::NothingToUndo)?;
-        let inverse = change.revert(&mut self.scene, &mut self.trash)?;
+        let (mut scene, mut trash) = (self.scene.clone(), self.trash.clone());
+        let inverse = change.revert(&mut scene, &mut trash)?;
+        // Protected timings hold for undo too: no line may appear, leave or move.
+        let timings = |scene: &Scene| scene.lines.iter().map(|line| (line.id, line.start.to_bits(), line.end.to_bits())).collect::<BTreeSet<_>>();
+        ensure!(
+            !(self.scene.protect_timings && scene.protect_timings) || timings(&self.scene) == timings(&scene),
+            "Timings are protected"
+        );
+        (self.scene, self.trash) = (scene, trash);
         from.get_mut(author).map(Vec::pop);
         let steps = to.entry(author.to_owned()).or_default();
         if steps.len() == HISTORY {

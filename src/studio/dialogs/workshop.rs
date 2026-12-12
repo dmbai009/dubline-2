@@ -246,4 +246,46 @@ mod tests {
             assert!(Pack::parse(address).is_err(), "{address}");
         }
     }
+
+    #[test]
+    fn workshop_accepts_categories_and_refuses_other_pages() {
+        for (address, slug, filename) in [
+            ("https://voxalike.com/workshop/My-Pack?ref=dubline", "my-pack", "voxalike-my-pack.zip"),
+            ("https://www.voxalike.com/workshop/demo/download/", "demo", "voxalike-demo.zip"),
+            ("  https://VOXALIKE.com/workshop/judge-mods/bankai  ", "judge-mods/bankai", "voxalike-judge-mods--bankai.zip"),
+            ("https://voxalike.com/workshop/judge-mods/bankai/download", "judge-mods/bankai", "voxalike-judge-mods--bankai.zip"),
+            ("https://voxalike.com/workshop/judge-mods/download", "judge-mods", "voxalike-judge-mods.zip"),
+            ("https://voxalike.com/workshop/pack_1#reviews", "pack_1", "voxalike-pack_1.zip"),
+        ] {
+            let pack = Pack::parse(address).unwrap_or_else(|error| panic!("{address}: {error}"));
+            assert_eq!((pack.slug.as_str(), pack.filename().as_str()), (slug, filename), "{address}");
+            assert_eq!(pack.path, format!("/workshop/{slug}/download"));
+        }
+        for address in [
+            "https://voxalike.com/workshop/download",
+            "https://voxalike.com/workshop/",
+            "https://voxalike.com/docs/dub-pack-format",
+            "https://example.com/workshop/demo",
+            "https://voxalike.com",
+            "voxalike.com/workshop/demo",
+            "https://voxalike.com/workshop/-demo",
+            "https://voxalike.com/workshop/de..mo",
+            &format!("https://voxalike.com/workshop/{}", "a".repeat(81)),
+        ] {
+            assert!(Pack::parse(address).is_err(), "{address}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workshop_redirects_stay_on_voxalike() {
+        let resource = "/workshop/demo/download?x=1";
+        let follow = |location: &str| redirect_resource(HOST, resource, location);
+        assert_eq!(follow("/files/demo.zip#part").unwrap(), (HOST, "/files/demo.zip".to_owned()));
+        assert_eq!(follow("demo-pack.zip").unwrap(), (HOST, "/workshop/demo/demo-pack.zip".to_owned()));
+        assert_eq!(follow("https://www.voxalike.com/cdn/demo.zip").unwrap(), ("www.voxalike.com", "/cdn/demo.zip".to_owned()));
+        for location in ["https://evil.test/p.zip", "http://voxalike.com/p.zip", "//evil.test/p.zip", "ftp://voxalike.com/p.zip", "", "#only", "/p.zip\\..", "/p\r\nHost: evil", "https://user@voxalike.com/p.zip"] {
+            assert!(follow(location).is_err(), "{location:?}");
+        }
+    }
 }

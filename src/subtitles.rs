@@ -1,5 +1,5 @@
 use crate::model::{Line, MAX_DURATION, MAX_LINES, text_len};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -112,6 +112,35 @@ fn strip_tags(mut text: &str, start: char, end: char) -> String {
     result
 }
 
+/// A cue worth importing (`validCueTiming`): text, a start, and an end at least a
+/// millisecond later. The original leaves the others out instead of refusing the file.
+fn usable(start: f64, end: f64, caption: &str) -> bool {
+    start >= 0.0 && (end * 1000.0).round() > (start * 1000.0).round() && end <= MAX_DURATION && !caption.trim().is_empty()
+}
+
+/// Typesetting drawn with vector commands (`{\p1}m 0 0 l 157 0 …`), not dialogue.
+fn ass_drawing(raw: &str) -> bool {
+    let mut rest = raw;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { break };
+        let tag = rest[open..open + close].to_ascii_lowercase();
+        if tag.split("\\p").skip(1).any(|after| after.starts_with(|c: char| ('1'..='9').contains(&c))) {
+            return true;
+        }
+        rest = &rest[open + close + 1..];
+    }
+    let text = strip_tags(raw, '{', '}');
+    let mut words = text.split_whitespace();
+    let number = |word: &str| word.parse::<f64>().is_ok_and(f64::is_finite);
+    let command = |word: &str| {
+        let numeric = word.trim_start_matches(|c: char| "mlbspcMLBSPC".contains(c));
+        word.len() - numeric.len() <= 1 && (numeric.is_empty() && word.len() == 1 || number(numeric))
+    };
+    words.next().is_some_and(|first| first.eq_ignore_ascii_case("m"))
+        && words.clone().take(2).filter(|word| number(word)).count() == 2
+        && words.all(command)
+}
+
 fn line(id: u64, start: f64, end: f64, character: String, caption: String) -> Result<Line> {
     ensure!(
         (0.0..end).contains(&start)
@@ -216,17 +245,20 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
                         .position(|key| names.contains(&key.as_str()))
                         .and_then(|i| values.get(i).copied())
                 };
-                let start = field(&["start"])
-                    .and_then(time)
-                    .context("Invalid ASS start")?;
-                let end = field(&["end"]).and_then(time).context("Invalid ASS end")?;
+                let raw = field(&["text"]).unwrap_or("");
+                let (Some(start), Some(end)) = (field(&["start"]).and_then(time), field(&["end"]).and_then(time)) else {
+                    continue;
+                };
                 let character = field(&["name", "actor"])
                     .filter(|name| !name.is_empty())
                     .unwrap_or("Character");
-                let caption = strip_tags(field(&["text"]).unwrap_or(""), '{', '}')
+                let caption = strip_tags(raw, '{', '}')
                     .replace("\\N", "\n")
                     .replace("\\n", "\n")
                     .replace("\\h", " ");
+                if ass_drawing(raw) || !usable(start, end, &caption) {
+                    continue;
+                }
                 result.push(line(id, start, end, character.into(), caption)?);
             }
         }
@@ -245,12 +277,8 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             let Some((from, to)) = row.split_once("-->") else {
                 continue;
             };
-            let start = time(from.trim()).context("Invalid subtitle start")?;
-            let end = to
-                .split_whitespace()
-                .next()
-                .and_then(time)
-                .context("Invalid subtitle end")?;
+            let start = time(from.trim());
+            let end = to.split_whitespace().next().and_then(time);
             let first = cursor;
             while cursor < rows.len()
                 && !rows[cursor].trim().is_empty()
@@ -258,12 +286,19 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             {
                 cursor += 1;
             }
-            let caption = rows[first..cursor].join("\n");
-            let (character, body) = if let Some(rest) = caption.strip_prefix("<v ") {
-                rest.split_once('>').unwrap_or(("Character", &caption))
-            } else {
-                ("", caption.as_str())
+            // A cue whose times cannot be read is left out, as the original does.
+            let (Some(start), Some(end)) = (start, end) else {
+                continue;
             };
+            let caption = rows[first..cursor].join("\n");
+            // A WebVTT voice, with optional classes: `<v Name>` or `<v.loud Name>`.
+            let (character, body) = caption
+                .strip_prefix("<v")
+                .filter(|rest| rest.starts_with(|c: char| c == '.' || c.is_whitespace()))
+                .and_then(|rest| rest.split_once('>'))
+                .map(|(tag, body)| (tag.split_once(char::is_whitespace).map_or("", |(_, name)| name.trim()), body))
+                .filter(|(name, _)| !name.is_empty())
+                .unwrap_or(("", caption.as_str()));
             let stripped = strip_tags(body, '<', '>');
             let (character, body) = if character.is_empty() {
                 match prefixed_speaker(stripped.trim()) {
@@ -273,14 +308,12 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             } else {
                 (character.to_owned(), stripped)
             };
+            let (character, body) = (unescape(&character), unescape(&body));
+            if !usable(start, end, &body) {
+                continue;
+            }
             ensure!(result.len() < MAX_LINES, "Too many subtitle cues");
-            result.push(line(
-                result.len() as u64 + 1,
-                start,
-                end,
-                unescape(&character),
-                unescape(&body),
-            )?);
+            result.push(line(result.len() as u64 + 1, start, end, character, body)?);
         }
     }
     ensure!(!result.is_empty(), "No subtitle cues found");

@@ -2741,6 +2741,13 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.interface(ui);
+    }
+}
+
+impl Studio {
+    /// One frame of the whole interface, keyboard included.
+    fn interface(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.launching {
             self.launcher(ui);
@@ -4472,6 +4479,378 @@ mod frame_tests {
         measure(&mut studio, "studio frame with a selected line");
         studio.selected = (1..=400).collect();
         measure(&mut studio, "studio frame with 400 selected lines");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod workflow_tests {
+    use super::*;
+    use crate::model::Quality;
+    use crate::room::Host;
+
+    /// A single-player studio, past the launcher, in a window of its own.
+    fn studio(dir: &Path) -> Result<(Studio, Context)> {
+        fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Ann"}"#)?;
+        let ctx = Context::default();
+        let mut app = Studio::new_at(ctx.clone(), "test".into(), None, dir.to_path_buf())?;
+        app.launching = false;
+        Ok((app, ctx))
+    }
+
+    fn line(id: u64, character: &str, start: f64) -> Line {
+        Line { id, character: character.into(), caption: format!("Line {id}"), start, end: start + 1.0, ..Line::default() }
+    }
+
+    fn recorded(mut line: Line) -> Line {
+        line.take = Take { asset: Some(format!("recordings/{}.wav", line.id)), id: Some(format!("t{}", line.id)), recorded_by: Some("Ann".into()), ..Take::default() };
+        line
+    }
+
+    /// Lines out of id order, with a tie in time and a recorded one.
+    fn scene() -> Scene {
+        let mut scene = Scene::new("Keys".into());
+        scene.roles = vec!["A".into(), "B".into()];
+        scene.lines = vec![line(5, "B", 1.0), line(4, "A", 10.0), line(1, "A", 2.0), recorded(line(2, "A", 4.0)), line(3, "A", 6.0), line(6, "A", 10.0)];
+        scene
+    }
+
+    /// One frame with these keys pressed (and their text typed).
+    fn press(app: &mut Studio, ctx: &Context, keys: &[(egui::Key, egui::Modifiers)]) {
+        let held = keys.first().map(|(_, modifiers)| *modifiers).unwrap_or_default();
+        let mut events = vec![egui::Event::ModifiersChanged(held)];
+        for (key, modifiers) in keys {
+            events.push(egui::Event::Key { key: *key, physical_key: None, pressed: true, repeat: false, modifiers: *modifiers });
+            if modifiers.is_none() && let Some(text) = key.name().chars().next().filter(|_| key.name().len() == 1) {
+                events.push(egui::Event::Text(text.to_lowercase().to_string()));
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.interface(ui)).textures_delta.clear();
+    }
+
+    fn key(app: &mut Studio, ctx: &Context, key: egui::Key) {
+        press(app, ctx, &[(key, egui::Modifiers::NONE)]);
+    }
+
+    fn selected(app: &Studio) -> Option<u64> {
+        app.draft.as_ref().map(|line| line.id)
+    }
+
+    fn toast(app: &Studio) -> String {
+        app.overlays.toast.as_ref().map(|toast| toast.text.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn n_and_shift_n_walk_the_shown_lines_in_time_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        key(&mut app, &ctx, egui::Key::Escape);
+        // From the playhead: every line in time, equal times by id, stopping at the last.
+        let mut order = Vec::new();
+        for _ in 0..7 {
+            key(&mut app, &ctx, egui::Key::N);
+            order.push(selected(&app).context("selected")?);
+        }
+        assert_eq!(order, [5, 1, 2, 3, 4, 6, 6]);
+        assert_eq!(app.transport.position, 10.0 - app.prefs.preroll, "The playhead waits a preroll before the line");
+        press(&mut app, &ctx, &[(egui::Key::N, egui::Modifiers::SHIFT)]);
+        assert_eq!(selected(&app), Some(4));
+        // Ctrl+N belongs to another command.
+        press(&mut app, &ctx, &[(egui::Key::N, egui::Modifiers::COMMAND)]);
+        assert_eq!(selected(&app), Some(4));
+        // A status filter hides recorded lines from the walk.
+        app.select(1, false);
+        app.tl.status = timeline::Status::Unrecorded;
+        key(&mut app, &ctx, egui::Key::N);
+        assert_eq!(selected(&app), Some(3));
+        // The first line seeks no earlier than the start.
+        app.select(1, false);
+        app.tl.status = timeline::Status::All;
+        press(&mut app, &ctx, &[(egui::Key::N, egui::Modifiers::SHIFT)]);
+        assert_eq!((selected(&app), app.transport.position), (Some(5), 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn typing_in_a_text_field_never_triggers_shortcuts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        app.edit_room(Edit::SetEditMode(true));
+        app.select(3, false);
+        // Ctrl+F opens the search with the focus in it.
+        press(&mut app, &ctx, &[(egui::Key::F, egui::Modifiers::COMMAND)]);
+        key(&mut app, &ctx, egui::Key::Escape);
+        press(&mut app, &ctx, &[(egui::Key::F, egui::Modifiers::COMMAND)]);
+        press(&mut app, &ctx, &[]);
+        assert!(app.show_search && ctx.text_edit_focused());
+        let lines = app.scene.lines.clone();
+        for typed in [egui::Key::N, egui::Key::R, egui::Key::F, egui::Key::Space, egui::Key::Delete, egui::Key::ArrowRight] {
+            key(&mut app, &ctx, typed);
+        }
+        assert_eq!(app.filter, "nrf");
+        assert_eq!((selected(&app), &app.scene.lines, app.fullscreen, app.recording.is_none()), (Some(3), &lines, false, true));
+        assert!(!app.transport.playing());
+        // Escape leaves the search; the keys are shortcuts again.
+        key(&mut app, &ctx, egui::Key::Escape);
+        press(&mut app, &ctx, &[]);
+        assert!(!app.show_search && app.filter.is_empty() && !ctx.text_edit_focused());
+        key(&mut app, &ctx, egui::Key::N);
+        assert_eq!(selected(&app), Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn f8_walks_the_lines_that_need_attention_and_wraps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let mut scene = Scene::new("Review".into());
+        scene.roles = vec!["A".into()];
+        let warned = |id, warnings: &[&str]| {
+            let mut line = recorded(line(id, "A", id as f64));
+            line.take.quality = Some(Quality { version: 1, duration: 1.0, peak: 1.0, rms: 0.1, silence_ratio: 0.0, clipped_samples: 3, warnings: warnings.iter().map(|warning| (*warning).to_owned()).collect() });
+            line
+        };
+        let mut retake = recorded(line(3, "A", 3.0));
+        retake.needs_retake = true;
+        scene.lines = vec![recorded(line(1, "A", 1.0)), line(2, "A", 2.0), retake, warned(4, &["clipped"]), warned(5, &["quiet"])];
+        app.adopt(scene, Vec::new());
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            key(&mut app, &ctx, egui::Key::F8);
+            order.push(selected(&app).context("selected")?);
+        }
+        assert_eq!(order, [2, 3, 4, 2], "Unrecorded, marked for a retake, clipped; then from the start");
+        press(&mut app, &ctx, &[(egui::Key::F8, egui::Modifiers::SHIFT)]);
+        assert_eq!(selected(&app), Some(4));
+        // Nothing left to check: the selection stays and the studio says so.
+        let mut ready = app.scene.clone();
+        ready.lines.retain(|line| line.id == 1 || line.id == 5);
+        app.adopt(ready, Vec::new());
+        app.select(5, false);
+        key(&mut app, &ctx, egui::Key::F8);
+        assert_eq!((selected(&app), toast(&app)), (Some(5), app.prefs.locale.tr("review.ready").to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn enter_explains_what_is_missing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        key(&mut app, &ctx, egui::Key::Enter);
+        assert_eq!(toast(&app), app.prefs.locale.tr("inspector.empty"));
+        app.select(1, false);
+        key(&mut app, &ctx, egui::Key::Enter);
+        assert_eq!(toast(&app), app.prefs.locale.tr("keys.noTake"));
+        key(&mut app, &ctx, egui::Key::O);
+        assert_eq!(app.status, app.prefs.locale.tr("status.noReference"), "No original voice to play");
+        Ok(())
+    }
+
+    #[test]
+    fn edit_keys_nudge_delete_undo_and_redo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        let start = |app: &Studio, id: u64| app.scene.lines.iter().find(|line| line.id == id).map(|line| line.start);
+        // In Dub mode the arrows seek and Delete deletes nothing.
+        app.select(3, false);
+        key(&mut app, &ctx, egui::Key::ArrowRight);
+        key(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!((start(&app, 3), app.transport.position), (Some(6.0), 3.0));
+        app.edit_room(Edit::SetEditMode(true));
+        key(&mut app, &ctx, egui::Key::ArrowRight);
+        press(&mut app, &ctx, &[(egui::Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        assert!((start(&app, 3).context("line")? - 5.1).abs() < 1e-9);
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert!((start(&app, 3).context("line")? - 6.1).abs() < 1e-9);
+        key(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!((start(&app, 3), app.trash.len()), (None, 1));
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((app.scene.lines.len(), app.trash.len()), (6, 0));
+        let lang = app.prefs.locale;
+        assert_eq!(toast(&app), lang.tf("undo.undone", &[("what", &lang.tr("undo.kind.lines"))]));
+        press(&mut app, &ctx, &[(egui::Key::Y, egui::Modifiers::COMMAND)]);
+        assert_eq!(app.trash.len(), 1);
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)]);
+        assert_eq!(app.trash.len(), 1, "Ctrl+Shift+Z redoes too");
+        // Protected timings: the arrows seek instead of moving lines.
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        app.edit_room(Edit::ProtectTimings(true));
+        app.select(1, false);
+        app.transport.position = 0.0;
+        key(&mut app, &ctx, egui::Key::ArrowRight);
+        assert_eq!((start(&app, 1), app.transport.position), (Some(2.0), 3.0));
+        key(&mut app, &ctx, egui::Key::Delete);
+        assert!(app.trash.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn next_line_prefers_the_current_role_and_skips_others_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        let owned = |mut line: Line, owner: &str| {
+            line.claimed_by = Some(owner.into());
+            line
+        };
+        let mut scene = Scene::new("Next".into());
+        scene.roles = vec!["A".into(), "B".into()];
+        scene.lines = vec![
+            owned(line(5, "B", 1.0), "Ann"),
+            owned(line(4, "A", 10.0), "Ann"),
+            owned(line(1, "A", 2.0), "Ann"),
+            owned(recorded(line(2, "A", 4.0)), "Ann"),
+            owned(line(3, "A", 6.0), "Bob"),
+        ];
+        // Alone, every line is one's own.
+        app.adopt(scene.clone(), Vec::new());
+        app.select(2, false);
+        assert_eq!(app.next_line_candidate(), Some(3));
+        // Hosting a room, the claims decide.
+        let host = Host::start(0, "Ann".into(), scene.clone(), Store::new(dir.path().join("host"))?)?;
+        app.session = Session::Hosting(Box::new(HostSession::new(host)));
+        let next = |app: &mut Studio, current: Option<u64>| {
+            match current {
+                Some(id) => app.select(id, false),
+                None => app.draft = None,
+            }
+            app.next_line_candidate()
+        };
+        assert_eq!(next(&mut app, Some(2)), Some(4), "The current role first, later lines first");
+        assert_eq!(next(&mut app, Some(4)), Some(1), "then its earlier lines");
+        assert_eq!(next(&mut app, None), Some(5), "Without a selection, the earliest own line");
+        let mut done = scene.clone();
+        done.lines.retain(|line| line.id != 1 && line.id != 4);
+        app.adopt(done, Vec::new());
+        assert_eq!(next(&mut app, Some(2)), Some(5), "A finished role moves on to another");
+        app.adopt(Scene { lines: vec![owned(line(9, "A", 1.0), "Ann"), owned(line(8, "A", 1.0), "Ann")], ..scene.clone() }, Vec::new());
+        assert_eq!(next(&mut app, None), Some(8), "Equal times go by id");
+        assert_eq!(next(&mut app, Some(8)), Some(9));
+        app.adopt(Scene { lines: vec![owned(line(9, "A", 1.0), "Ann")], ..scene.clone() }, Vec::new());
+        assert_eq!(next(&mut app, Some(9)), None, "The current line is not next");
+        app.prefs.name = "Absent".into();
+        app.adopt(scene, Vec::new());
+        assert_eq!(next(&mut app, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn shift_selection_takes_one_track_or_a_rectangle_of_tracks_and_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        let mut scene = Scene::new("Range".into());
+        scene.roles = vec!["A".into(), "B".into(), "C".into()];
+        scene.lines = [(90, "A", 2.0, 3.0), (1, "B", 3.0, 4.0), (50, "A", 5.0, 6.0), (2, "C", 4.0, 5.0), (3, "B", 8.0, 9.0), (4, "B", 1.0, 2.0), (5, "B", 5.5, 7.0)]
+            .map(|(id, role, start, end)| Line { id, character: role.into(), start, end, ..Line::default() })
+            .to_vec();
+        app.adopt(scene.clone(), Vec::new());
+        let range = |app: &mut Studio, from: u64, to: u64| {
+            app.select(from, false);
+            app.select_range(to);
+            app.selected.iter().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(range(&mut app, 90, 50), [50, 90]);
+        assert_eq!(range(&mut app, 90, 5), [1, 5, 50, 90]);
+        assert_eq!(range(&mut app, 5, 90), [1, 5, 50, 90]);
+        scene.roles.reverse();
+        app.adopt(scene, Vec::new());
+        assert_eq!(range(&mut app, 5, 90), [1, 5, 50, 90], "Track order does not change the rectangle");
+        // Without an anchor, the line alone.
+        app.draft = None;
+        app.select_range(3);
+        assert_eq!(app.selected.iter().copied().collect::<Vec<_>>(), [3]);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_review_lists_blocking_problems_before_warnings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        let lang = app.prefs.locale;
+        let mut scene = Scene::new("Review".into());
+        scene.roles = vec!["A".into()];
+        let mut retake = recorded(line(2, "A", 2.0));
+        retake.needs_retake = true;
+        let mut dangling = recorded(line(3, "A", 3.0));
+        crate::voice::link(&mut dangling.take, "deleted", false);
+        let mut unsafe_chain = recorded(line(4, "A", 4.0));
+        unsafe_chain.take.effects = Some((0..9).map(|index| crate::model::Effect { id: format!("e{index}"), ..crate::model::Effect::new(crate::model::EffectKind::Radio) }).collect());
+        let mut quiet = recorded(line(5, "A", 5.0));
+        quiet.take.quality = Some(Quality { version: 1, duration: 1.0, peak: 0.01, rms: 0.001, silence_ratio: 0.5, clipped_samples: 0, warnings: vec!["quiet".into()] });
+        scene.lines = vec![quiet, unsafe_chain, dangling, retake, line(1, "A", 1.0)];
+        app.adopt(scene, Vec::new());
+        let entry = app.pending_entry(1, None, Take { asset: Some("recordings/unsent.wav".into()), ..Take::default() }, None);
+        app.pending.push(entry, None)?;
+        let issues = app.review_issues(&BTreeSet::from([2]), &["backing"]);
+        let found: Vec<(String, Option<u64>, bool)> = issues;
+        let expected = vec![
+            (lang.tr("review.noVideo").to_owned(), None, true),
+            (lang.tf("review.pending", &[("n", &1)]), None, true),
+            (lang.tr("review.missingTake").to_owned(), Some(2), true),
+            (lang.tr("review.presetMissing").to_owned(), Some(3), true),
+            (lang.tr("review.chain").to_owned(), Some(4), true),
+            (lang.tf("review.sourceFile", &[("resource", &lang.tr("review.source.backing"))]), None, true),
+            (lang.tf("review.unrecorded", &[("n", &1)]), None, false),
+            (lang.tr("review.retake").to_owned(), Some(2), false),
+            (lang.tr("quality.quiet").to_owned(), Some(5), false),
+        ];
+        assert_eq!(found, expected);
+        // Takes the player may not hear are not reported in a room's Blind Mode.
+        let mut blind = app.scene.clone();
+        blind.blind_mode = true;
+        for line in &mut blind.lines {
+            line.take.recorded_by = Some("Bob".into());
+        }
+        let host = Host::start(0, "Ann".into(), Scene::new("Room".into()), Store::new(dir.path().join("host"))?)?;
+        app.session = Session::Hosting(Box::new(HostSession::new(host)));
+        app.adopt(blind, Vec::new());
+        assert!(app.review_issues(&BTreeSet::new(), &[]).iter().all(|(_, line, _)| line.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn group_moves_keep_their_shape_and_new_lines_fit_the_video() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        app.edit_room(Edit::SetEditMode(true));
+        let place = |app: &Studio, id: u64| app.scene.lines.iter().find(|line| line.id == id).map(|line| (line.character.clone(), line.start));
+        // Alt+Down moves a selection of one track to the next track in one undo step.
+        app.select(3, false);
+        app.select(1, true);
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 3)), (Some(("B".into(), 2.0)), Some(("B".into(), 6.0))));
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!(place(&app, 1), Some(("B".into(), 2.0)), "There is no track below the last");
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((place(&app, 1), place(&app, 3)), (Some(("A".into(), 2.0)), Some(("A".into(), 6.0))));
+        // A selection across tracks moves only in time, all together, and stops at the start.
+        app.select(3, false);
+        app.select(5, true);
+        press(&mut app, &ctx, &[(egui::Key::ArrowUp, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 5), place(&app, 3)), (Some(("B".into(), 1.0)), Some(("A".into(), 6.0))));
+        press(&mut app, &ctx, &[(egui::Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        press(&mut app, &ctx, &[(egui::Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        assert_eq!((place(&app, 5), place(&app, 3)), (Some(("B".into(), 0.0)), Some(("A".into(), 5.0))));
+        // New lines start at the playhead, last two seconds and end with the video.
+        app.info = Some(crate::media::VideoInfo { duration: 8.0, width: 640, height: 360, fps: 25.0, has_audio: false });
+        app.selected_role = Some("B".into());
+        for (position, expected) in [(1.234, (1.234, 3.234)), (7.99, (7.9, 8.0)), (8.0, (7.9, 8.0))] {
+            app.transport.position = position;
+            app.add_line();
+            let created = app.draft.clone().context("created")?;
+            assert_eq!(created.character, "B");
+            assert!((created.start - expected.0).abs() < 1e-9 && (created.end - expected.1).abs() < 1e-9, "{position}: {created:?}");
+        }
         Ok(())
     }
 }

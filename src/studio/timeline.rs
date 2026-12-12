@@ -720,7 +720,8 @@ impl Studio {
             input.request_focus();
         }
         if ui.add(CssButton::new(Kind::Icon, "×").hint(lang.tr("find.close"))).clicked()
-            || input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            // egui takes the focus from the field as Escape arrives.
+            || (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.show_search = false;
             self.filter.clear();
@@ -761,7 +762,7 @@ impl Studio {
     }
 
     /// `DublineNextLineModel.next`: the current role first, then other owned roles.
-    fn next_line_candidate(&self) -> Option<u64> {
+    pub(super) fn next_line_candidate(&self) -> Option<u64> {
         let mut ordered: Vec<&Line> = self.scene.lines.iter().collect();
         ordered.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
         let current = self.draft.as_ref().map(|line| line.id);
@@ -3246,5 +3247,32 @@ mod tests {
         assert_eq!((left.start, right.end), (3., 8.));
         assert_eq!(left.character, "B");
         assert_eq!(drag.replacement(&a, 8., true).start, 2.);
+    }
+
+    #[test]
+    fn resize_handles_stay_inside_the_media_and_keep_a_minimum_length() {
+        let line = Line { id: 1, start: 1.0, end: 2.0, character: "A".into(), ..Default::default() };
+        let resize = |edge: Edge, offset: f64, locked: bool, line: &Line| {
+            let drag = Drag { original: vec![line.clone()], primary: 1, edge, pointer: Pos2::ZERO, hovered_role: None, offset };
+            let edited = drag.replacement(line, 8.0, locked);
+            (edited.start, edited.end)
+        };
+        assert_eq!(resize(Edge::Start, -50.0, false, &line), (0.0, 2.0));
+        assert_eq!(resize(Edge::End, 50.0, false, &line), (1.0, 8.0));
+        assert_eq!(resize(Edge::Start, 50.0, false, &line), (1.9, 2.0));
+        assert_eq!(resize(Edge::End, -50.0, false, &line), (1.0, 1.1));
+        assert_eq!(resize(Edge::Start, -0.5, true, &line), (1.0, 2.0), "Protected timings do not move");
+        // A cue shorter than the minimum keeps its own length; one past the media end is not cut.
+        let short = Line { start: 3.0, end: 3.05, ..line.clone() };
+        assert_eq!(resize(Edge::End, -1.0, false, &short), (3.0, 3.05));
+        let late = Line { start: 7.5, end: 9.0, ..line.clone() };
+        assert_eq!(resize(Edge::End, 1.0, false, &late), (7.5, 9.0));
+        // A move never resizes, and a group stops where its first or last line meets an edge.
+        let pair = vec![line.clone(), Line { id: 2, start: 4.0, end: 6.0, ..line.clone() }];
+        for (offset, expected) in [(-50.0, -1.0), (50.0, 2.0), (0.25, 0.25)] {
+            let drag = Drag { original: pair.clone(), primary: 1, edge: Edge::Move, pointer: Pos2::ZERO, hovered_role: None, offset };
+            let moved: Vec<(f64, f64)> = pair.iter().map(|line| drag.replacement(line, 8.0, false)).map(|line| (line.start, line.end)).collect();
+            assert_eq!(moved, [(1.0 + expected, 2.0 + expected), (4.0 + expected, 6.0 + expected)], "offset {offset}");
+        }
     }
 }

@@ -626,4 +626,27 @@ mod tests {
         let wet = convolve(&click, &reverb_impulse(0.65, 3.8, 17, 48_000.0), 48_000.0);
         assert!(wet.iter().any(|x| x.abs() > 0.0) && wet.iter().all(|x| x.abs() < 1.0));
     }
+
+    #[test]
+    fn level_correction_matches_the_speech_and_never_lifts_silence() {
+        // Speech between two silences, as `voice-level.test.js` builds it.
+        let speech = |level: f32| -> Signal { (0..4_800).map(|i| if !(960..=3_800).contains(&i) { 0.0 } else { level * (i as f32 * 0.12).sin() }).collect() };
+        let dry = speech(0.1);
+        let wet: Signal = dry.iter().map(|x| x * 4.0).collect();
+        assert!((correction(&dry, &wet, 48_000.0) - 0.25).abs() < 1e-6);
+        // A long loud tail after the take does not count.
+        let mut tail = wet.clone();
+        tail.resize(24_000, 0.4);
+        assert!((correction(&dry, &tail, 48_000.0) - 0.25).abs() < 1e-6);
+        // Near silence is not lifted, the lift stops at 2× and the peak stays under 0.95.
+        assert_eq!(correction(&speech(1e-5), &speech(1e-6), 48_000.0), 1.0);
+        assert_eq!(correction(&speech(0.2), &speech(0.001), 48_000.0), 2.0);
+        let mut spike = speech(0.6);
+        spike[2_000] = 3.0;
+        assert!(correction(&speech(0.8), &spike, 48_000.0) * 3.0 <= 0.95 + 1e-6);
+        assert_eq!(correction(&[0.0; 20], &[0.0; 20], 48_000.0), 1.0);
+        // A take shorter than one window still gets a finite, exact correction.
+        let short = [0.02, -0.03, 0.01];
+        assert_eq!(correction(&short, &short.map(|x| x * 2.0), 48_000.0), 0.5);
+    }
 }
