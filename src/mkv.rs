@@ -658,4 +658,70 @@ mod tests {
         assert!(track_subtitles(&path, Some(9))?.is_none());
         Ok(())
     }
+
+    #[test]
+    fn follows_the_timecode_scale_and_ends_open_cues_at_the_next_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Ticks of 0.1 ms: the cluster starts at 1 s.
+        let info = element(INFO, &element(TIMECODE_SCALE, &[0x01, 0x86, 0xA0]));
+        let mut cluster = element(CLUSTER_TIMECODE, &[0x27, 0x10]);
+        // Two laced cues at 1 s, one at 1.5 s, none with a duration.
+        let mut laced = vec![0x81, 0x00, 0x00, 0x82, 1, 3];
+        laced.extend_from_slice(b"OneTwo");
+        cluster.extend(element(SIMPLE_BLOCK, &laced));
+        cluster.extend(element(SIMPLE_BLOCK, &[0x81, 0x13, 0x88, 0x80, b'L', b'a', b's', b't']));
+        let mut segment = info;
+        segment.extend(element(TRACKS, &element(TRACK_ENTRY, &srt_track(1, &[]))));
+        segment.extend(element(CLUSTER, &cluster));
+        let mut bytes = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+        bytes.extend(element(SEGMENT, &segment));
+        let path = dir.path().join("scaled.mkv");
+        std::fs::write(&path, bytes)?;
+        let (text, format) = embedded_subtitles(&path)?.context("subtitles")?;
+        let lines = crate::subtitles::parse(&text, format)?;
+        let cues: Vec<(&str, f64, f64)> = lines.iter().map(|line| (line.caption.as_str(), line.start, line.end)).collect();
+        assert_eq!(cues, [("One", 1.0, 1.5), ("Two", 1.0, 1.5), ("Last", 1.5, 3.5)], "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn inflates_ass_headers_and_refuses_inflated_floods() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let zlib = |data: &[u8]| -> Result<Vec<u8>> {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(data)?;
+            Ok(encoder.finish()?)
+        };
+        // Frames and the codec private header both compressed (scope 3).
+        let header = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nStyle: Shout,Arial,48\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
+        let mut compression = element(CONTENT_COMP_ALGO, &[0]);
+        compression = element(CONTENT_COMPRESSION, &compression);
+        compression.extend(element(CONTENT_ENCODING_SCOPE, &[3]));
+        let encodings = element(CONTENT_ENCODINGS, &element(CONTENT_ENCODING, &compression));
+        let mut entry = element(TRACK_NUMBER, &[1]);
+        entry.extend(element(TRACK_TYPE, &[0x11]));
+        entry.extend(element(CODEC_ID, b"S_TEXT/ASS"));
+        entry.extend(element(CODEC_PRIVATE, &zlib(header.as_bytes())?));
+        entry.extend(encodings);
+        let frame = |payload: &[u8]| -> Result<Vec<u8>> {
+            let mut block = vec![0x81, 0x00, 0x00, 0x80];
+            block.extend(zlib(payload)?);
+            Ok(element(SIMPLE_BLOCK, &block))
+        };
+        let mut cluster = element(CLUSTER_TIMECODE, &[0x00]);
+        cluster.extend(frame(b"0,0,Shout,Hero,0,0,0,,Packed {\\i1}words")?);
+        let path = dir.path().join("ass.mkv");
+        std::fs::write(&path, file(&[entry.clone()], &cluster))?;
+        let (text, format) = embedded_subtitles(&path)?.context("subtitles")?;
+        assert!(text.starts_with("[Script Info]") && text.contains("Style: Shout"), "{text}");
+        let lines = crate::subtitles::parse(&text, format)?;
+        assert_eq!((lines[0].character.as_str(), lines[0].caption.as_str()), ("Hero", "Packed words"));
+        // A frame that inflates past the subtitle limit is refused, not held in memory.
+        let mut cluster = element(CLUSTER_TIMECODE, &[0x00]);
+        cluster.extend(frame(&vec![b'a'; MAX_TEXT + 1])?);
+        std::fs::write(&path, file(&[entry], &cluster))?;
+        assert!(embedded_subtitles(&path).is_err());
+        Ok(())
+    }
 }

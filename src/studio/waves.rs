@@ -205,3 +205,47 @@ fn columns(painter: &egui::Painter, rect: Rect, peaks: &[f32], zoom: f32, origin
     }
     painter.add(egui::Shape::mesh(mesh));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav(path: &Path, rate: u32, frames: usize, sample: impl Fn(usize) -> f32) -> Result<()> {
+        let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(path, spec)?;
+        for frame in 0..frames {
+            writer.write_sample(audio::pcm16(sample(frame)))?;
+        }
+        writer.finalize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn peaks_follow_the_sound_a_hundred_times_a_second() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // 2.005 s at 44.1 kHz: quiet for a second, then twice as loud.
+        let path = dir.path().join("voice.wav");
+        wav(&path, 44_100, 88_421, |frame| if frame < 44_100 { 0.25 } else { 0.5 } * if frame % 2 == 0 { 1.0 } else { -1.0 })?;
+        let wave = compute(&path)?;
+        assert!((wave.duration - 2.005).abs() < 0.001, "{}", wave.duration);
+        // A partial last bucket still counts.
+        assert_eq!((wave.peaks.len(), wave.rms.len()), (201, 201));
+        assert!((wave.peaks[50] - 0.5).abs() < 0.01 && (wave.peaks[150] - 1.0).abs() < 0.01, "{} {}", wave.peaks[50], wave.peaks[150]);
+        assert!(wave.rms.iter().zip(&wave.peaks).all(|(rms, peak)| rms <= &(peak + 1e-6)));
+        // Near silence is not blown up to full height.
+        let quiet = dir.path().join("quiet.wav");
+        wav(&quiet, 48_000, 4_800, |_| 0.01)?;
+        let wave = compute(&quiet)?;
+        assert_eq!(wave.peaks.len(), 10);
+        assert!(wave.peaks.iter().all(|peak| (peak - 0.1).abs() < 0.01), "{:?}", wave.peaks);
+        // An empty recording has no peaks; a damaged file has no waveform.
+        let empty = dir.path().join("empty.wav");
+        wav(&empty, 48_000, 0, |_| 0.0)?;
+        let wave = compute(&empty)?;
+        assert!(wave.peaks.is_empty() && wave.duration == 0.0);
+        let broken = dir.path().join("broken.wav");
+        std::fs::write(&broken, b"RIFF....WAVEjunk")?;
+        assert!(compute(&broken).is_err());
+        Ok(())
+    }
+}
