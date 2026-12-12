@@ -1,0 +1,853 @@
+use crate::{
+    archive::{self, Asset, MANIFEST_LIMIT, Store},
+    model::{Line, Scene, Take, nickname, timestamp_ms},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use snow::{Builder, TransportState};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
+const PROTOCOL: u16 = 2;
+const CHUNK: usize = 60 * 1024;
+const MAX_CONNECTIONS: usize = 24;
+const MAX_TAKE_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub scene: Scene,
+    pub participants: Vec<String>,
+    pub chat: Vec<Message>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub author: String,
+    pub text: String,
+    pub stamp: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Edit {
+    ClaimRole { role: String, release: bool },
+    ClaimLine { id: u64, release: bool },
+    UpdateLine { expected: Line, line: Line },
+    Chat(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Request {
+    Join {
+        version: u16,
+        code: String,
+        author: String,
+    },
+    Poll {
+        token: String,
+        revision: u64,
+    },
+    Edit {
+        token: String,
+        edit: Box<Edit>,
+    },
+    Download {
+        token: String,
+        asset: String,
+    },
+    Record {
+        token: String,
+        line: u64,
+        previous: Option<String>,
+        take: Box<Take>,
+        asset: Asset,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Response {
+    Error(String),
+    Joined(String),
+    Snapshot(Option<Box<Snapshot>>),
+    Asset(Asset),
+    Ready,
+    Ok,
+}
+
+struct Wire {
+    socket: TcpStream,
+    noise: TransportState,
+    encrypted: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+fn recv_frame(socket: &mut TcpStream, buf: &mut Vec<u8>) -> Result<()> {
+    let mut length = [0u8; 2];
+    socket.read_exact(&mut length)?;
+    let length = usize::from(u16::from_be_bytes(length));
+    ensure!(length > 0, "Empty room packet");
+    buf.resize(length, 0);
+    socket.read_exact(buf)?;
+    Ok(())
+}
+
+fn send_frame(socket: &mut TcpStream, bytes: &[u8]) -> Result<()> {
+    let len = u16::try_from(bytes.len())?.to_be_bytes();
+    socket.write_all(&len)?;
+    socket.write_all(bytes)?;
+    Ok(())
+}
+
+impl Wire {
+    fn connect(mut socket: TcpStream, key: &[u8], host: bool) -> Result<Self> {
+        // On Windows an accepted socket inherits the listener's non-blocking mode.
+        socket.set_nonblocking(false)?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .context("Setting the room read timeout")?;
+        socket
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .context("Setting the room write timeout")?;
+        socket
+            .set_nodelay(true)
+            .context("Configuring the room socket")?;
+        let builder = Builder::new(NOISE.parse()?).prologue(b"Dubline native room v2")?;
+        let mut handshake = if host {
+            builder.local_private_key(key)?.build_responder()?
+        } else {
+            builder.remote_public_key(key)?.build_initiator()?
+        };
+        let mut incoming = Vec::new();
+        let mut out = vec![0; u16::MAX as usize];
+        let mut scratch = vec![0; u16::MAX as usize];
+        if !host {
+            let count = handshake.write_message(&[], &mut out)?;
+            send_frame(&mut socket, &out[..count]).context("Sending the host handshake request")?;
+        }
+        recv_frame(&mut socket, &mut incoming).context("Receiving the room handshake")?;
+        handshake.read_message(&incoming, &mut scratch)?;
+        if host {
+            let count = handshake.write_message(&[], &mut out)?;
+            send_frame(&mut socket, &out[..count])?;
+        }
+        Ok(Self {
+            socket,
+            noise: handshake.into_transport_mode()?,
+            encrypted: out,
+            plain: scratch,
+        })
+    }
+
+    fn write(&mut self, raw: &[u8]) -> Result<()> {
+        self.encrypted.resize(u16::MAX as usize, 0);
+        let count = self.noise.write_message(raw, &mut self.encrypted)?;
+        send_frame(&mut self.socket, &self.encrypted[..count])
+    }
+
+    fn read(&mut self) -> Result<&[u8]> {
+        recv_frame(&mut self.socket, &mut self.encrypted)?;
+        let count = self.noise.read_message(&self.encrypted, &mut self.plain)?;
+        Ok(&self.plain[..count])
+    }
+
+    fn send<T: Serialize>(&mut self, data: &T) -> Result<()> {
+        let data = serde_json::to_vec(data)?;
+        ensure!(
+            data.len() as u64 <= MANIFEST_LIMIT + 1024 * 1024,
+            "Room message too large"
+        );
+        self.write(&(data.len() as u32).to_be_bytes())?;
+        for chunk in data.chunks(CHUNK) {
+            self.write(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn receive<T: DeserializeOwned>(&mut self, limit: u64) -> Result<T> {
+        let length = u32::from_be_bytes(self.read()?.try_into()?) as u64;
+        ensure!(
+            (1..=limit).contains(&length),
+            "Room message exceeds its limit"
+        );
+        let mut data = Vec::with_capacity(length as usize);
+        while data.len() < length as usize {
+            let chunk = self.read()?;
+            ensure!(
+                !chunk.is_empty() && data.len() + chunk.len() <= length as usize,
+                "Invalid room message length"
+            );
+            data.extend_from_slice(chunk);
+        }
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    fn response(&mut self) -> Result<Response> {
+        match self.receive(MANIFEST_LIMIT + 1024 * 1024)? {
+            Response::Error(message) => bail!("{message}"),
+            response => Ok(response),
+        }
+    }
+
+    fn send_file(&mut self, mut file: File, size: u64) -> Result<()> {
+        let mut block = vec![0; CHUNK];
+        let mut remaining = size;
+        while remaining > 0 {
+            let count = remaining.min(CHUNK as u64) as usize;
+            file.read_exact(&mut block[..count])?;
+            self.write(&block[..count])?;
+            remaining -= count as u64;
+        }
+        Ok(())
+    }
+
+    fn receive_file(&mut self, target: &mut impl Write, asset: &Asset) -> Result<()> {
+        ensure!(
+            archive::valid_asset(asset),
+            "Invalid room asset description"
+        );
+        let mut hash = Sha256::new();
+        let mut remaining = asset.size;
+        while remaining > 0 {
+            let chunk = self.read()?;
+            ensure!(
+                !chunk.is_empty() && chunk.len() as u64 <= remaining,
+                "Invalid room asset length"
+            );
+            target.write_all(chunk)?;
+            hash.update(chunk);
+            remaining -= chunk.len() as u64;
+        }
+        ensure!(
+            hex::encode(hash.finalize()) == asset.sha256,
+            "Media hash mismatch"
+        );
+        Ok(())
+    }
+}
+
+struct Peer {
+    author: String,
+    seen: Instant,
+}
+
+struct State {
+    scene: Scene,
+    revision: u64,
+    host: String,
+    clients: BTreeMap<String, Peer>,
+    chat: VecDeque<Message>,
+}
+
+impl State {
+    fn refresh_presence(&mut self) {
+        let count = self.clients.len();
+        self.clients
+            .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
+        if self.clients.len() != count {
+            self.revision += 1;
+        }
+    }
+
+    fn authorize(&mut self, token: &str) -> Result<String> {
+        self.refresh_presence();
+        let peer = self
+            .clients
+            .get_mut(token)
+            .context("Room session expired. Join again")?;
+        peer.seen = Instant::now();
+        Ok(peer.author.clone())
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        self.refresh_presence();
+        let mut participants = vec![self.host.clone()];
+        participants.extend(self.clients.values().map(|peer| peer.author.clone()));
+        Snapshot {
+            revision: self.revision,
+            scene: self.scene.clone(),
+            participants,
+            chat: self.chat.iter().cloned().collect(),
+        }
+    }
+
+    fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
+        match edit {
+            Edit::Chat(text) => {
+                ensure!(
+                    !text.trim().is_empty() && text.chars().count() <= 1000,
+                    "Invalid chat message"
+                );
+                if self.chat.len() == 100 {
+                    self.chat.pop_front();
+                }
+                self.chat.push_back(Message {
+                    author: author.into(),
+                    text,
+                    stamp: timestamp_ms(),
+                });
+                self.revision += 1;
+                return Ok(());
+            }
+            Edit::ClaimRole { role, release } => {
+                ensure!(self.scene.roles.contains(&role), "Role is unavailable");
+                let current = self.scene.role_claims.get(&role);
+                ensure!(
+                    host || current.is_none_or(|owner| owner == author),
+                    "The role is already claimed"
+                );
+                if release {
+                    self.scene.role_claims.remove(&role);
+                } else {
+                    self.scene.role_claims.insert(role, author.into());
+                }
+            }
+            Edit::ClaimLine { id, release } => {
+                let line = self
+                    .scene
+                    .lines
+                    .iter_mut()
+                    .find(|line| line.id == id)
+                    .context("Line is unavailable")?;
+                let current = line
+                    .claimed_by
+                    .as_ref()
+                    .or_else(|| self.scene.role_claims.get(&line.character));
+                ensure!(
+                    host || current.is_none_or(|owner| owner == author),
+                    "The line is already claimed"
+                );
+                line.claimed_by = (!release).then(|| author.into());
+            }
+            Edit::UpdateLine { expected, mut line } => {
+                let previous = self
+                    .scene
+                    .lines
+                    .iter_mut()
+                    .find(|stored| stored.id == line.id)
+                    .context("Line is unavailable")?;
+                ensure!(
+                    *previous == expected,
+                    "The line changed. Review the updated line and retry"
+                );
+                if !host {
+                    let owner = previous
+                        .claimed_by
+                        .as_ref()
+                        .or_else(|| self.scene.role_claims.get(&previous.character));
+                    let took = previous.take.recorded_by.as_deref() == Some(author);
+                    ensure!(
+                        owner.is_some_and(|owner| owner == author) || took,
+                        "This line belongs to another participant"
+                    );
+                    ensure!(
+                        !self.scene.protect_timings
+                            || (line.start == previous.start && line.end == previous.end),
+                        "Timings are locked"
+                    );
+                    ensure!(
+                        line.character == previous.character
+                            && line.claimed_by == previous.claimed_by
+                            && line.reference == previous.reference
+                            && line.take.asset == previous.take.asset
+                            && line.take.id == previous.take.id
+                            && line.take.recorded_by == previous.take.recorded_by
+                            && line.take_history == previous.take_history,
+                        "This change requires the host"
+                    );
+                    if owner.is_none_or(|owner| owner != author) {
+                        line.start = previous.start;
+                        line.end = previous.end;
+                        line.caption = previous.caption.clone();
+                    }
+                }
+                let original = std::mem::replace(previous, line);
+                if let Err(error) = self.scene.validate() {
+                    if let Some(previous) = self
+                        .scene
+                        .lines
+                        .iter_mut()
+                        .find(|line| line.id == original.id)
+                    {
+                        *previous = original;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
+        let line = self
+            .scene
+            .lines
+            .iter()
+            .find(|line| line.id == id)
+            .context("Line is unavailable")?;
+        let owner = line
+            .claimed_by
+            .as_ref()
+            .or_else(|| self.scene.role_claims.get(&line.character));
+        ensure!(
+            owner.is_some_and(|owner| owner == author),
+            "Claim this role or line before recording"
+        );
+        ensure!(
+            line.take.id.as_deref() == previous,
+            "The active take changed while you were recording"
+        );
+        Ok(())
+    }
+}
+
+pub struct Host {
+    state: Arc<Mutex<State>>,
+    closed: Arc<AtomicBool>,
+    pub port: u16,
+    pub public_key: String,
+    pub code: String,
+}
+
+impl Host {
+    pub fn start(port: u16, author: String, scene: Scene, store: Store) -> Result<Self> {
+        ensure!(
+            nickname(&author),
+            "Enter a nickname from 1 to 16 characters"
+        );
+        scene.validate()?;
+        let server = TcpListener::bind(("0.0.0.0", port))
+            .context("Could not listen on the requested port")?;
+        server.set_nonblocking(true)?;
+        let port = server.local_addr()?.port();
+        let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+        let public_key = hex::encode(keys.public);
+        let code = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let state = Arc::new(Mutex::new(State {
+            scene,
+            revision: 1,
+            host: author,
+            clients: BTreeMap::new(),
+            chat: VecDeque::new(),
+        }));
+        let closed = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let shared = state.clone();
+        let shutdown = closed.clone();
+        let secret = code.clone();
+        std::thread::spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                match server.accept() {
+                    Ok((socket, _)) if active.load(Ordering::Relaxed) < MAX_CONNECTIONS => {
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let (shared, store, key, secret, active, shutdown) = (
+                            shared.clone(),
+                            store.clone(),
+                            keys.private.clone(),
+                            secret.clone(),
+                            active.clone(),
+                            shutdown.clone(),
+                        );
+                        std::thread::spawn(move || {
+                            match Wire::connect(socket, &key, true) {
+                                Ok(mut wire) => {
+                                    if let Err(error) =
+                                        respond(&mut wire, &shared, &store, &secret, &shutdown)
+                                    {
+                                        #[cfg(test)]
+                                        eprintln!("Room request failed: {error:#}");
+                                        let _ = wire.send(&Response::Error(format!("{error:#}")));
+                                    }
+                                }
+                                Err(_error) => {
+                                    #[cfg(test)]
+                                    eprintln!("Room handshake failed: {_error:#}");
+                                }
+                            }
+                            active.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            state,
+            closed,
+            port,
+            public_key,
+            code,
+        })
+    }
+
+    pub fn invite(&self, address: &str) -> String {
+        format!("{address}:{}#{}", self.port, self.public_key)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.lock().unwrap().snapshot()
+    }
+
+    pub fn since(&self, revision: u64) -> Option<Snapshot> {
+        let mut state = self.state.lock().unwrap();
+        state.refresh_presence();
+        (state.revision != revision).then(|| state.snapshot())
+    }
+
+    pub fn apply(&self, edit: Edit) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let author = state.host.clone();
+        state.edit(&author, edit, true)
+    }
+
+    pub fn replace(&self, expected: u64, scene: Scene) -> Result<u64> {
+        scene.validate()?;
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            expected == state.revision,
+            "A participant changed the scene. Retry after reviewing the update"
+        );
+        state.scene = scene;
+        state.revision += 1;
+        Ok(state.revision)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+fn respond(
+    wire: &mut Wire,
+    state: &Mutex<State>,
+    store: &Store,
+    code: &str,
+    shutdown: &AtomicBool,
+) -> Result<()> {
+    let request: Request = wire.receive(128 * 1024)?;
+    ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
+    match request {
+        Request::Join {
+            version,
+            code: candidate,
+            author,
+        } => {
+            ensure!(version == PROTOCOL, "Incompatible Dubline room protocol");
+            ensure!(
+                candidate == code && nickname(&author),
+                "Invalid invitation code or nickname"
+            );
+            let token = Uuid::new_v4().simple().to_string();
+            {
+                let mut state = state.lock().unwrap();
+                state.refresh_presence();
+                ensure!(
+                    state.clients.len() < MAX_CONNECTIONS
+                        && !state.host.eq_ignore_ascii_case(&author)
+                        && !state
+                            .clients
+                            .values()
+                            .any(|peer| peer.author.to_lowercase() == author.to_lowercase()),
+                    "That name is in use or the room is full"
+                );
+                state.clients.insert(
+                    token.clone(),
+                    Peer {
+                        author,
+                        seen: Instant::now(),
+                    },
+                );
+                state.revision += 1;
+            }
+            wire.send(&Response::Joined(token))?;
+        }
+        Request::Poll { token, revision } => {
+            let response = {
+                let mut state = state.lock().unwrap();
+                state.authorize(&token)?;
+                Response::Snapshot((state.revision != revision).then(|| {
+                    let mut snapshot = state.snapshot();
+                    snapshot.scene.media.original_video = None;
+                    snapshot.scene.media.original_video_name = None;
+                    Box::new(snapshot)
+                }))
+            };
+            wire.send(&response)?;
+        }
+        Request::Edit { token, edit } => {
+            {
+                let mut state = state.lock().unwrap();
+                let author = state.authorize(&token)?;
+                state.edit(&author, *edit, false)?;
+            }
+            wire.send(&Response::Ok)?;
+        }
+        Request::Download { token, asset } => {
+            {
+                let mut state = state.lock().unwrap();
+                state.authorize(&token)?;
+                ensure!(
+                    state.scene.media.original_video.as_deref() != Some(&asset)
+                        && state.scene.asset_refs().contains(asset.as_str()),
+                    "Asset is unavailable to guests"
+                );
+            }
+            let info = store.describe(&asset)?;
+            wire.send(&Response::Asset(info.clone()))?;
+            wire.send_file(File::open(store.path(&info.path)?)?, info.size)?;
+        }
+        Request::Record {
+            token,
+            line,
+            previous,
+            mut take,
+            asset,
+        } => {
+            ensure!(
+                archive::valid_asset(&asset)
+                    && asset.path.starts_with("recordings/")
+                    && asset.path.ends_with(".wav")
+                    && asset.size <= MAX_TAKE_BYTES,
+                "Invalid take upload"
+            );
+            let author = {
+                let mut state = state.lock().unwrap();
+                let author = state.authorize(&token)?;
+                state.can_record(line, &author, previous.as_deref())?;
+                author
+            };
+            let (name, mut temp) = store.allocate("wav", true)?;
+            wire.send(&Response::Ready)?;
+            wire.receive_file(&mut temp, &asset)?;
+            let wav = hound::WavReader::new(temp.reopen()?)?;
+            let spec = wav.spec();
+            ensure!(
+                wav.duration() > 0
+                    && (8_000..=192_000).contains(&spec.sample_rate)
+                    && spec.channels == 1
+                    && spec.bits_per_sample == 16,
+                "Invalid recording PCM"
+            );
+            take.duration = Some(f64::from(wav.duration()) / f64::from(spec.sample_rate));
+            take.asset = Some(name.clone());
+            take.id = Some(Uuid::new_v4().to_string());
+            take.recorded_by = Some(author.clone());
+            take.pinned = false;
+            take.created_at = Some(timestamp_ms());
+            take.archived_at = None;
+            let mut state = state.lock().unwrap();
+            ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
+            state.authorize(&token)?;
+            state.can_record(line, &author, previous.as_deref())?;
+            let mut candidate = state.scene.clone();
+            candidate
+                .lines
+                .iter_mut()
+                .find(|current| current.id == line)
+                .context("Line is unavailable")?
+                .install_take(*take)?;
+            candidate.validate()?;
+            store.commit(&name, temp)?;
+            state.scene = candidate;
+            state.revision += 1;
+            drop(state);
+            wire.send(&Response::Ok)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Guest {
+    addresses: Vec<SocketAddr>,
+    key: Vec<u8>,
+    token: String,
+}
+
+impl Guest {
+    pub fn join(invite: &str, code: &str, author: &str) -> Result<Self> {
+        ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
+        let (address, key) = invite
+            .trim()
+            .split_once('#')
+            .context("Enter the invitation provided by the host")?;
+        let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
+        ensure!(!addresses.is_empty(), "Host address not found");
+        let key = hex::decode(key)?;
+        ensure!(key.len() == 32, "Invalid host public key");
+        let mut guest = Self {
+            addresses,
+            key,
+            token: String::new(),
+        };
+        let mut wire = guest
+            .connect()
+            .context("Opening an encrypted room socket")?;
+        wire.send(&Request::Join {
+            version: PROTOCOL,
+            code: code.into(),
+            author: author.into(),
+        })
+        .context("Sending the room admission request")?;
+        let Response::Joined(token) = wire
+            .response()
+            .context("Reading the room admission response")?
+        else {
+            bail!("Unexpected room response");
+        };
+        guest.token = token;
+        Ok(guest)
+    }
+
+    fn connect(&self) -> Result<Wire> {
+        let socket = self
+            .addresses
+            .iter()
+            .find_map(|address| TcpStream::connect_timeout(address, Duration::from_secs(3)).ok())
+            .context("Could not reach the Dubline host")?;
+        Wire::connect(socket, &self.key, false)
+    }
+
+    pub fn poll(&self, revision: u64) -> Result<Option<Snapshot>> {
+        let mut wire = self.connect()?;
+        wire.send(&Request::Poll {
+            token: self.token.clone(),
+            revision,
+        })?;
+        let Response::Snapshot(snapshot) = wire.response()? else {
+            bail!("Unexpected room snapshot");
+        };
+        if let Some(mut snapshot) = snapshot {
+            snapshot.scene.media.original_video = None;
+            snapshot.scene.media.original_video_name = None;
+            snapshot.scene.validate()?;
+            ensure!(
+                snapshot
+                    .scene
+                    .asset_refs()
+                    .into_iter()
+                    .all(archive::safe_asset),
+                "Invalid room media references"
+            );
+            Ok(Some(*snapshot))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn edit(&self, edit: Edit) -> Result<()> {
+        let mut wire = self.connect()?;
+        wire.send(&Request::Edit {
+            token: self.token.clone(),
+            edit: Box::new(edit),
+        })?;
+        ensure!(
+            matches!(wire.response()?, Response::Ok),
+            "Room edit did not complete"
+        );
+        Ok(())
+    }
+
+    pub fn sync(&self, store: &Store, scene: &Scene) -> Result<()> {
+        for name in scene.asset_refs() {
+            if store.path(name)?.is_file() {
+                continue;
+            }
+            let mut wire = self.connect()?;
+            wire.send(&Request::Download {
+                token: self.token.clone(),
+                asset: name.into(),
+            })?;
+            let Response::Asset(info) = wire.response()? else {
+                bail!("Unexpected media response");
+            };
+            ensure!(info.path == name, "Unexpected asset");
+            let target = store.path(name)?;
+            let mut file = tempfile::NamedTempFile::new_in(archive::parent(&target))?;
+            wire.receive_file(&mut file, &info)?;
+            match store.commit(name, file) {
+                Ok(()) => {}
+                Err(_)
+                    if store.describe(name).is_ok_and(|local| {
+                        local.sha256 == info.sha256 && local.size == info.size
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upload(
+        &self,
+        store: &Store,
+        line: u64,
+        previous: Option<String>,
+        take: Take,
+    ) -> Result<()> {
+        let asset = store.describe(take.asset.as_deref().context("Take has no recording")?)?;
+        let mut wire = self.connect()?;
+        wire.send(&Request::Record {
+            token: self.token.clone(),
+            line,
+            previous,
+            take: Box::new(take),
+            asset: asset.clone(),
+        })?;
+        ensure!(
+            matches!(wire.response()?, Response::Ready),
+            "Host refused take upload"
+        );
+        wire.send_file(File::open(store.path(&asset.path)?)?, asset.size)?;
+        ensure!(
+            matches!(wire.response()?, Response::Ok),
+            "Take upload did not complete"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_guest_joins_and_claims_a_role() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles.push("Narrator".into());
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let invite = host.invite("127.0.0.1");
+        assert!(Guest::join(&invite, "wrong-code", "Bob").is_err());
+        let guest = Guest::join(&invite, &host.code, "Bob").context("Joining the room")?;
+        let first = guest
+            .poll(0)
+            .context("Polling the room")?
+            .context("Missing snapshot")?;
+        assert_eq!(first.participants, ["Alice", "Bob"]);
+        guest
+            .edit(Edit::ClaimRole {
+                role: "Narrator".into(),
+                release: false,
+            })
+            .context("Claiming a role")?;
+        assert_eq!(host.snapshot().scene.role_claims["Narrator"], "Bob");
+        Ok(())
+    }
+}

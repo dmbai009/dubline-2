@@ -1,0 +1,882 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+pub const MAX_LINES: usize = 2_000;
+pub const MAX_HISTORY: usize = 3;
+pub const MAX_DURATION: f64 = 86_400.0;
+pub const NOISE_MODEL: &str = "0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37";
+
+fn yes() -> bool {
+    true
+}
+fn one() -> f32 {
+    1.0
+}
+fn no_track() -> i32 {
+    -1
+}
+fn custom() -> String {
+    "custom".into()
+}
+fn dub() -> String {
+    "dub".into()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scene {
+    pub title: String,
+    #[serde(default = "custom")]
+    pub kind: String,
+    #[serde(default = "dub")]
+    pub editor_mode: String,
+    #[serde(default)]
+    pub protect_timings: bool,
+    pub roles: Vec<String>,
+    pub lines: Vec<Line>,
+    pub media: Media,
+    #[serde(default)]
+    pub role_claims: BTreeMap<String, String>,
+    #[serde(default)]
+    pub role_effects: BTreeMap<String, Chain>,
+    #[serde(default)]
+    pub voice_presets: BTreeMap<String, Preset>,
+    #[serde(default)]
+    pub audio_metadata: BTreeMap<String, SourceMetadata>,
+    #[serde(default)]
+    pub take_latency: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub mix: Mix,
+    #[serde(default)]
+    pub noise_reduction: Noise,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Line {
+    pub id: u64,
+    pub character: String,
+    pub caption: String,
+    pub start: f64,
+    pub end: f64,
+    pub claimed_by: Option<String>,
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_retake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retake_comment: Option<String>,
+    #[serde(default)]
+    pub take: Take,
+    #[serde(default)]
+    pub take_history: Vec<Take>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Take {
+    pub asset: Option<String>,
+    pub id: Option<String>,
+    pub pinned: bool,
+    pub created_at: Option<u64>,
+    pub archived_at: Option<u64>,
+    pub duration: Option<f64>,
+    pub recorded_by: Option<String>,
+    pub audio_start: Option<f64>,
+    pub recorded_start: Option<f64>,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
+    pub trim_enabled: bool,
+    pub volume: f32,
+    pub pan: f32,
+    pub effect_amount: f32,
+    pub effect: String,
+    pub pitch: f32,
+    pub pitch_mode: PitchMode,
+    pub effects: Option<Vec<Effect>>,
+    pub inherit_role_effects: bool,
+    pub excluded_role_effect_ids: Vec<String>,
+    pub voice_preset_id: Option<String>,
+    pub use_preset_pitch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_modified: Option<bool>,
+    pub quality: Option<Quality>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Quality {
+    pub version: u32,
+    pub duration: f64,
+    pub peak: f32,
+    pub rms: f32,
+    pub silence_ratio: f32,
+    pub clipped_samples: u64,
+    pub warnings: Vec<String>,
+}
+
+impl Default for Take {
+    fn default() -> Self {
+        Self {
+            asset: None,
+            id: None,
+            pinned: false,
+            created_at: None,
+            archived_at: None,
+            duration: None,
+            recorded_by: None,
+            audio_start: None,
+            recorded_start: None,
+            trim_start: None,
+            trim_end: None,
+            trim_enabled: true,
+            volume: 1.0,
+            pan: 0.0,
+            effect_amount: 1.0,
+            effect: "none".into(),
+            pitch: 0.0,
+            pitch_mode: PitchMode::Inherit,
+            effects: None,
+            inherit_role_effects: true,
+            excluded_role_effect_ids: Vec::new(),
+            voice_preset_id: None,
+            use_preset_pitch: false,
+            preset_modified: None,
+            quality: None,
+        }
+    }
+}
+
+impl Take {
+    pub fn legacy_effects(&self) -> Vec<Effect> {
+        legacy_effect(&self.effect)
+            .map(|kind| Effect {
+                id: "legacy".into(),
+                kind,
+                enabled: true,
+                amount: self.effect_amount,
+                parameters: EffectParameters::default(),
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PitchMode {
+    #[default]
+    Inherit,
+    Override,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Media {
+    pub video: Option<String>,
+    pub original: Option<String>,
+    pub backing: Option<String>,
+    pub base_backing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_video: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_video_name: Option<String>,
+    pub original_track: i32,
+    #[serde(default = "no_track")]
+    pub backing_track: i32,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub video_has_audio: Option<bool>,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self {
+            video: None,
+            original: None,
+            backing: None,
+            base_backing: None,
+            original_video: None,
+            original_video_name: None,
+            original_track: 0,
+            backing_track: -1,
+            audio_tracks: Vec::new(),
+            video_has_audio: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub index: usize,
+    pub asset: String,
+    pub label: String,
+    pub language: String,
+    pub codec: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceMetadata {
+    pub name: String,
+    pub duration: f64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Mix {
+    pub original: Channel,
+    pub backing: Channel,
+    pub dub: Channel,
+    pub auto_duck_enabled: bool,
+    pub auto_duck_amount: f32,
+    pub normalize_voices: bool,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Self {
+            original: Channel::default(),
+            backing: Channel::default(),
+            dub: Channel::default(),
+            auto_duck_enabled: true,
+            auto_duck_amount: 0.4,
+            normalize_voices: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default)]
+    pub offset: f64,
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+            solo: false,
+            offset: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Noise {
+    pub schema_version: u32,
+    pub engine: String,
+    pub engine_version: String,
+    pub model_version: String,
+    pub dsp_version: u32,
+    pub actors: BTreeMap<String, NoiseSetting>,
+}
+
+impl Default for Noise {
+    fn default() -> Self {
+        Self {
+            schema_version: 2,
+            engine: "rnnoise".into(),
+            engine_version: "2025.1.5".into(),
+            model_version: NOISE_MODEL.into(),
+            dsp_version: 1,
+            actors: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoiseSetting {
+    pub enabled: bool,
+    pub strength: f32,
+}
+
+impl Default for NoiseSetting {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Chain {
+    pub pitch: f32,
+    pub effects: Vec<Effect>,
+    pub voice_preset_id: Option<String>,
+    pub use_preset_pitch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_modified: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub effects: Vec<Effect>,
+    pub pitch: Option<f32>,
+    pub created_by: String,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: EffectKind,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "one")]
+    pub amount: f32,
+    #[serde(default)]
+    pub parameters: EffectParameters,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffectKind {
+    Pitch,
+    Robot,
+    Radio,
+    Telephone,
+    Monster,
+    Thoughts,
+    Cave,
+    BehindDoor,
+    Megaphone,
+    Echo,
+    Equalizer,
+}
+
+impl EffectKind {
+    pub const ALL: [Self; 11] = [
+        Self::Pitch,
+        Self::Robot,
+        Self::Radio,
+        Self::Telephone,
+        Self::Monster,
+        Self::Thoughts,
+        Self::Cave,
+        Self::BehindDoor,
+        Self::Megaphone,
+        Self::Echo,
+        Self::Equalizer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pitch => "Pitch",
+            Self::Robot => "Robot",
+            Self::Radio => "Radio",
+            Self::Telephone => "Telephone",
+            Self::Monster => "Monster",
+            Self::Thoughts => "Thoughts",
+            Self::Cave => "Cave",
+            Self::BehindDoor => "Behind the Door",
+            Self::Megaphone => "Megaphone",
+            Self::Echo => "Echo",
+            Self::Equalizer => "Equalizer",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectParameters {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semitones: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gains: Option<[f32; 5]>,
+}
+
+impl Effect {
+    pub fn new(kind: EffectKind) -> Self {
+        let mut parameters = EffectParameters::default();
+        match kind {
+            EffectKind::Pitch => parameters.semitones = Some(0.0),
+            EffectKind::Equalizer => parameters.gains = Some([0.0; 5]),
+            _ => {}
+        }
+        Self {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            enabled: true,
+            amount: 1.0,
+            parameters,
+        }
+    }
+}
+
+pub fn text_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+pub fn nickname(name: &str) -> bool {
+    !name.trim().is_empty() && text_len(name) <= 16 && !name.chars().any(char::is_control)
+}
+
+impl Scene {
+    pub fn new(title: String) -> Self {
+        Self {
+            title,
+            kind: custom(),
+            editor_mode: dub(),
+            ..Self::default()
+        }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.lines.iter().map(|line| line.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn asset_refs(&self) -> BTreeSet<&str> {
+        let media = &self.media;
+        let mut refs = BTreeSet::new();
+        refs.extend(
+            [
+                &media.video,
+                &media.original_video,
+                &media.original,
+                &media.backing,
+                &media.base_backing,
+            ]
+            .into_iter()
+            .filter_map(|asset| asset.as_deref()),
+        );
+        refs.extend(media.audio_tracks.iter().map(|track| track.asset.as_str()));
+        for line in &self.lines {
+            refs.extend(line.reference.as_deref());
+            refs.extend(
+                std::iter::once(&line.take)
+                    .chain(&line.take_history)
+                    .filter_map(|take| take.asset.as_deref()),
+            );
+        }
+        refs
+    }
+
+    pub fn original_audio(&self) -> Option<&str> {
+        self.media.original.as_deref().or_else(|| {
+            let media = &self.media;
+            let index = usize::try_from(media.original_track).ok()?;
+            if media.audio_tracks.is_empty() {
+                return (media.video_has_audio != Some(false))
+                    .then_some(media.video.as_deref())
+                    .flatten();
+            }
+            media
+                .audio_tracks
+                .get(index)
+                .map(|track| track.asset.as_str())
+        })
+    }
+
+    pub fn backing_audio(&self) -> Option<&str> {
+        self.media.backing.as_deref().or_else(|| {
+            self.media
+                .audio_tracks
+                .get(usize::try_from(self.media.backing_track).ok()?)
+                .map(|track| track.asset.as_str())
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            text_len(&self.title) <= 2_000
+                && matches!(self.kind.as_str(), "custom" | "pack")
+                && matches!(self.editor_mode.as_str(), "edit" | "dub"),
+            "Invalid scene metadata"
+        );
+        ensure!(
+            self.roles.len() <= MAX_LINES && self.lines.len() <= MAX_LINES,
+            "Too many lines or roles"
+        );
+        let roles: BTreeSet<_> = self.roles.iter().map(String::as_str).collect();
+        ensure!(
+            roles.len() == self.roles.len()
+                && roles
+                    .iter()
+                    .all(|role| !role.is_empty() && text_len(role) <= 500),
+            "Invalid role names"
+        );
+        ensure!(
+            self.role_claims
+                .iter()
+                .all(|(role, owner)| roles.contains(role.as_str()) && nickname(owner)),
+            "Invalid role claim"
+        );
+        ensure!(
+            self.take_latency.len() <= MAX_LINES
+                && self
+                    .take_latency
+                    .iter()
+                    .all(|(owner, delay)| nickname(owner) && (-5_000.0..=5_000.0).contains(delay)),
+            "Invalid take latency"
+        );
+        let media = &self.media;
+        let track_count = media.audio_tracks.len() as i32;
+        ensure!(
+            (-1..track_count.max(1)).contains(&media.original_track)
+                && (-1..track_count).contains(&media.backing_track)
+                && track_count <= 64
+                && media
+                    .audio_tracks
+                    .iter()
+                    .enumerate()
+                    .all(|(i, track)| i == track.index
+                        && text_len(&track.label) <= 500
+                        && text_len(&track.language) <= 40
+                        && text_len(&track.codec) <= 80),
+            "Invalid audio tracks"
+        );
+        ensure!(
+            self.audio_metadata
+                .iter()
+                .all(
+                    |(channel, metadata)| matches!(channel.as_str(), "original" | "backing")
+                        && text_len(&metadata.name) <= 200
+                        && (0.0..=MAX_DURATION).contains(&metadata.duration)
+                ),
+            "Invalid source metadata"
+        );
+        for channel in [&self.mix.original, &self.mix.backing, &self.mix.dub] {
+            ensure!(
+                (0.0..=1.5).contains(&channel.volume)
+                    && (-43_200.0..=43_200.0).contains(&channel.offset),
+                "Invalid mix"
+            );
+        }
+        ensure!(
+            (0.0..=0.8).contains(&self.mix.auto_duck_amount),
+            "Invalid auto ducking"
+        );
+        ensure!(
+            self.noise_reduction.actors.len() <= MAX_LINES
+                && self.noise_reduction.actors.iter().all(
+                    |(name, setting)| nickname(name) && (0.0..=1.0).contains(&setting.strength)
+                ),
+            "Invalid noise settings"
+        );
+        ensure!(self.voice_presets.len() <= 50, "Too many voice presets");
+        for (id, preset) in &self.voice_presets {
+            ensure!(
+                id == &preset.id
+                    && !id.is_empty()
+                    && text_len(id) <= 80
+                    && !preset.name.trim().is_empty()
+                    && text_len(&preset.name) <= 80
+                    && nickname(&preset.created_by)
+                    && preset.revision > 0
+                    && preset
+                        .role
+                        .as_deref()
+                        .is_none_or(|role| roles.contains(role)),
+                "Invalid preset"
+            );
+            ensure!(
+                preset
+                    .pitch
+                    .is_none_or(|pitch| (-12.0..=12.0).contains(&pitch)),
+                "Invalid preset pitch"
+            );
+            validate_effects(&preset.effects)?;
+        }
+        for (role, chain) in &self.role_effects {
+            ensure!(
+                roles.contains(role.as_str()) && (-12.0..=12.0).contains(&chain.pitch),
+                "Invalid role effects"
+            );
+            ensure!(
+                self.valid_preset_ref(chain.voice_preset_id.as_deref(), Some(role)),
+                "Invalid role preset reference"
+            );
+            validate_effects(&chain.effects)?;
+        }
+        let mut line_ids = BTreeSet::new();
+        let mut take_ids = BTreeSet::new();
+        for line in &self.lines {
+            ensure!(
+                (1..9_007_199_254_740_991).contains(&line.id)
+                    && line_ids.insert(line.id)
+                    && roles.contains(line.character.as_str())
+                    && text_len(&line.caption) <= 2_000
+                    && (0.0..line.end).contains(&line.start)
+                    && (0.0..=MAX_DURATION).contains(&line.end)
+                    && line.claimed_by.as_deref().is_none_or(nickname),
+                "Invalid line {}",
+                line.id
+            );
+            ensure!(
+                !line.needs_retake || line.take.asset.is_some(),
+                "Retake requires audio"
+            );
+            ensure!(
+                line.retake_comment
+                    .as_ref()
+                    .is_none_or(|text| line.needs_retake && text_len(text) <= 1_000),
+                "Invalid retake comment"
+            );
+            ensure!(
+                line.take_history.len() <= MAX_HISTORY
+                    && line.take_history.iter().all(|take| take.asset.is_some()),
+                "Invalid take history"
+            );
+            let mut assets = BTreeSet::new();
+            for take in std::iter::once(&line.take).chain(&line.take_history) {
+                if let Some(asset) = &take.asset {
+                    let id = take.id.as_deref().context("Missing take ID")?;
+                    ensure!(
+                        !id.is_empty()
+                            && id.len() <= 64
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                            && take_ids.insert(id)
+                            && assets.insert(asset),
+                        "Duplicate or invalid take"
+                    );
+                } else {
+                    ensure!(
+                        take.id.is_none() && !take.pinned,
+                        "Empty take has an identity"
+                    );
+                }
+                ensure!(
+                    (0.0..=3.0).contains(&take.volume)
+                        && (-1.0..=1.0).contains(&take.pan)
+                        && (0.0..=1.0).contains(&take.effect_amount)
+                        && (-12.0..=12.0).contains(&take.pitch)
+                        && take.recorded_by.as_deref().is_none_or(nickname),
+                    "Invalid clip mix"
+                );
+                ensure!(
+                    take.duration
+                        .is_none_or(|value| (0.0..=MAX_DURATION).contains(&value))
+                        && [take.audio_start, take.recorded_start]
+                            .into_iter()
+                            .flatten()
+                            .all(|value| (-MAX_DURATION..=MAX_DURATION).contains(&value))
+                        && match (take.trim_start, take.trim_end) {
+                            (None, None) => true,
+                            (Some(start), Some(end)) =>
+                                (0.0..end).contains(&start) && end <= MAX_DURATION,
+                            _ => false,
+                        },
+                    "Invalid take alignment"
+                );
+                ensure!(
+                    take.effect == "none" || legacy_effect(&take.effect).is_some(),
+                    "Unknown legacy effect"
+                );
+                ensure!(
+                    self.valid_preset_ref(take.voice_preset_id.as_deref(), None),
+                    "Invalid take preset reference"
+                );
+                if let Some(effects) = &take.effects {
+                    validate_effects(effects)?;
+                }
+                let chain = self.effects_for(line, take);
+                let active: Vec<_> = chain
+                    .iter()
+                    .filter(|effect| effect.enabled && effect.amount > 0.0)
+                    .collect();
+                ensure!(
+                    active.len() <= 8
+                        && active
+                            .iter()
+                            .filter(|effect| matches!(
+                                effect.kind,
+                                EffectKind::Pitch
+                                    | EffectKind::Monster
+                                    | EffectKind::Thoughts
+                                    | EffectKind::Cave
+                            ))
+                            .count()
+                            <= 4,
+                    "Too many active effects on line {}",
+                    line.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn valid_preset_ref(&self, id: Option<&str>, role: Option<&str>) -> bool {
+        id.is_none_or(|id| {
+            self.voice_presets.get(id).is_some_and(|preset| {
+                preset.role.as_deref().is_none() || preset.role.as_deref() == role
+            })
+        })
+    }
+
+    pub fn role_fx(&self, character: &str) -> (f32, Vec<Effect>) {
+        let Some(role) = self.role_effects.get(character) else {
+            return (0.0, Vec::new());
+        };
+        let linked = role
+            .voice_preset_id
+            .as_ref()
+            .and_then(|id| self.voice_presets.get(id))
+            .filter(|_| role.preset_modified != Some(true));
+        let pitch = if role.use_preset_pitch {
+            linked.and_then(|p| p.pitch).unwrap_or(role.pitch)
+        } else {
+            role.pitch
+        };
+        let mut effects = linked
+            .map(|preset| preset.effects.clone())
+            .unwrap_or_default();
+        effects.extend(role.effects.clone());
+        (pitch, effects)
+    }
+
+    pub fn effects_for(&self, line: &Line, take: &Take) -> Vec<Effect> {
+        let (role_pitch, mut effects) = if take.inherit_role_effects {
+            self.role_fx(&line.character)
+        } else {
+            (0.0, Vec::new())
+        };
+        effects.retain(|effect| !take.excluded_role_effect_ids.contains(&effect.id));
+        let linked = take
+            .voice_preset_id
+            .as_ref()
+            .and_then(|id| self.voice_presets.get(id))
+            .filter(|_| take.preset_modified != Some(true));
+        let pitch = if take.use_preset_pitch && linked.and_then(|preset| preset.pitch).is_some() {
+            linked.and_then(|preset| preset.pitch).unwrap_or_default()
+        } else if take.pitch_mode == PitchMode::Override {
+            take.pitch
+        } else {
+            role_pitch
+        };
+        if pitch != 0.0 {
+            effects.insert(
+                0,
+                Effect {
+                    id: "legacy-pitch".into(),
+                    kind: EffectKind::Pitch,
+                    amount: 1.0,
+                    enabled: true,
+                    parameters: EffectParameters {
+                        semitones: Some(pitch),
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        if let Some(preset) = linked {
+            effects.extend(preset.effects.clone());
+        }
+        if let Some(own) = &take.effects {
+            effects.extend(own.clone());
+        } else {
+            effects.extend(take.legacy_effects());
+        }
+        effects
+    }
+}
+
+fn legacy_effect(name: &str) -> Option<EffectKind> {
+    EffectKind::ALL.into_iter().find(|kind| match kind {
+        EffectKind::BehindDoor => matches!(name, "behindDoor" | "behind-door"),
+        _ => kind.label().eq_ignore_ascii_case(name),
+    })
+}
+
+fn validate_effects(effects: &[Effect]) -> Result<()> {
+    ensure!(effects.len() <= 16, "Too many stored effects");
+    let mut ids = BTreeSet::new();
+    for effect in effects {
+        ensure!(
+            !effect.id.is_empty()
+                && effect.id.len() <= 80
+                && ids.insert(&effect.id)
+                && (0.0..=1.0).contains(&effect.amount),
+            "Invalid effect"
+        );
+        let p = &effect.parameters;
+        let fade_ok = p.delay.is_none() && p.feedback.is_none();
+        let valid = match effect.kind {
+            EffectKind::Pitch => {
+                p.semitones.is_some_and(|v| (-12.0..=12.0).contains(&v))
+                    && fade_ok
+                    && p.gains.is_none()
+                    && effect.amount == 1.0
+            }
+            EffectKind::Equalizer => {
+                p.gains
+                    .is_some_and(|gains| gains.into_iter().all(|v| (-12.0..=12.0).contains(&v)))
+                    && fade_ok
+                    && p.semitones.is_none()
+                    && effect.amount == 1.0
+            }
+            EffectKind::Echo => {
+                p.semitones.is_none()
+                    && p.gains.is_none()
+                    && p.delay.is_none_or(|v| (0.03..=0.8).contains(&v))
+                    && p.feedback.is_none_or(|v| (0.0..=0.7).contains(&v))
+            }
+            _ => *p == EffectParameters::default(),
+        };
+        ensure!(valid, "Invalid effect parameters");
+    }
+    Ok(())
+}
+
+pub fn timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+impl Line {
+    pub fn install_take(&mut self, take: Take) -> Result<()> {
+        if self.take.asset.is_some() {
+            if self.take_history.len() == MAX_HISTORY {
+                let index = self
+                    .take_history
+                    .iter()
+                    .rposition(|take| !take.pinned)
+                    .context("Unpin a previous take before replacing the active take")?;
+                self.take_history.remove(index);
+            }
+            let mut old = std::mem::take(&mut self.take);
+            old.archived_at = Some(timestamp_ms());
+            self.take_history.insert(0, old);
+        }
+        self.take = take;
+        self.needs_retake = false;
+        self.retake_comment = None;
+        Ok(())
+    }
+
+    pub fn restore_take(&mut self, index: usize) -> Result<()> {
+        ensure!(
+            index < self.take_history.len(),
+            "Previous take is unavailable"
+        );
+        let mut restored = self.take_history.remove(index);
+        restored.archived_at = None;
+        self.install_take(restored)
+    }
+}

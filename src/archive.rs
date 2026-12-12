@@ -1,0 +1,418 @@
+use crate::model::{Noise, PitchMode, Scene};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+pub const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+const ENTRY_LIMIT: usize = 10_000;
+pub const AUDIO_EXTENSIONS: &[&str] = &["m4a", "aac", "mp3", "wav", "ogg", "oga", "opus", "flac"];
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asset {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    format: String,
+    format_version: u8,
+    project: Scene,
+    assets: Vec<Asset>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Result<Self> {
+        for dir in ["media", "recordings"] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn path(&self, asset: &str) -> Result<PathBuf> {
+        ensure!(safe_asset(asset), "Invalid asset path");
+        Ok(self.root.join(asset))
+    }
+
+    pub fn allocate(&self, ext: &str, recording: bool) -> Result<(String, NamedTempFile)> {
+        let key = format!(
+            "{}/{}.{ext}",
+            if recording { "recordings" } else { "media" },
+            Uuid::new_v4()
+        );
+        let target = self.path(&key)?;
+        Ok((key, NamedTempFile::new_in(parent(&target))?))
+    }
+
+    pub fn add(&self, source: &Path, recording: bool) -> Result<String> {
+        let ext = extension(source).context("File has no supported extension")?;
+        let (key, mut temp) = self.allocate(&ext, recording)?;
+        let bytes = io::copy(&mut File::open(source)?, &mut temp)?;
+        ensure!(bytes > 0, "Empty media");
+        self.commit(&key, temp)?;
+        Ok(key)
+    }
+
+    pub fn commit(&self, name: &str, temp: NamedTempFile) -> Result<()> {
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(self.path(name)?)?;
+        Ok(())
+    }
+
+    pub fn describe(&self, name: &str) -> Result<Asset> {
+        let mut stream =
+            File::open(self.path(name)?).with_context(|| format!("Missing asset {name}"))?;
+        let (size, sha256) = copy_hash(&mut stream, &mut io::sink())?;
+        let asset = Asset {
+            path: name.to_owned(),
+            size,
+            sha256,
+        };
+        ensure!(valid_asset(&asset), "Invalid asset {name}");
+        Ok(asset)
+    }
+}
+
+pub fn extension(path: &Path) -> Option<String> {
+    path.extension()?.to_str().map(str::to_ascii_lowercase)
+}
+
+pub fn safe_asset(name: &str) -> bool {
+    let Some((kind, file)) = name.split_once('/') else {
+        return false;
+    };
+    matches!(kind, "media" | "recordings")
+        && !file.starts_with('.')
+        && file.len() <= 160
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && extension(Path::new(file)).is_some_and(|ext| {
+            AUDIO_EXTENSIONS.contains(&ext.as_str())
+                || (kind == "media" && VIDEO_EXTENSIONS.contains(&ext.as_str()))
+        })
+}
+
+pub fn valid_asset(asset: &Asset) -> bool {
+    safe_asset(&asset.path)
+        && (1..=9_007_199_254_740_991).contains(&asset.size)
+        && asset.sha256.len() == 64
+        && asset
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(parent(path))?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub fn copy_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let bytes = reader.read(&mut buffer)?;
+        if bytes == 0 {
+            break;
+        }
+        hash.update(&buffer[..bytes]);
+        writer.write_all(&buffer[..bytes])?;
+        count += bytes as u64;
+    }
+    Ok((count, hex::encode(hash.finalize())))
+}
+
+pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
+    scene.validate()?;
+    ensure!(
+        scene.media.video.is_some(),
+        "Add scene video before saving a portable project"
+    );
+    let assets = scene
+        .asset_refs()
+        .into_iter()
+        .map(|asset| store.describe(asset))
+        .collect::<Result<Vec<_>>>()?;
+    let mut project = scene.clone();
+    for line in &mut project.lines {
+        for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+            if take.effects.is_none() {
+                take.effects = Some(take.legacy_effects());
+            }
+        }
+    }
+    let manifest = Manifest {
+        format: "dubline-project".into(),
+        format_version: 15,
+        project,
+        assets,
+    };
+    let data = serde_json::to_vec(&manifest)?;
+    ensure!(
+        data.len() as u64 <= MANIFEST_LIMIT,
+        "Project metadata is too large"
+    );
+    atomic_write(path, |file| {
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("project.json", options(true, data.len() as u64))?;
+        zip.write_all(&data)?;
+        for asset in &manifest.assets {
+            zip.start_file(
+                &asset.path,
+                options(asset.path.ends_with(".wav"), asset.size),
+            )?;
+            let mut source = File::open(store.path(&asset.path)?)?;
+            let (size, hash) = copy_hash(&mut source, &mut zip)?;
+            ensure!(
+                size == asset.size && hash == asset.sha256,
+                "Asset changed while saving"
+            );
+        }
+        zip.finish()?;
+        Ok(())
+    })
+}
+
+pub fn options(compress: bool, unpacked_size: u64) -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .large_file(unpacked_size >= u64::from(u32::MAX))
+        .compression_method(if compress {
+            CompressionMethod::Deflated
+        } else {
+            CompressionMethod::Stored
+        })
+}
+
+pub fn open(path: &Path, store: &Store) -> Result<Scene> {
+    let mut zip = ZipArchive::new(File::open(path)?).context("Invalid Dubline ZIP archive")?;
+    ensure!(
+        !zip.is_empty() && zip.len() <= ENTRY_LIMIT,
+        "Invalid project entry count"
+    );
+    let mut entries = BTreeSet::new();
+    for index in 0..zip.len() {
+        let item = zip.by_index(index)?;
+        ensure!(
+            item.is_file()
+                && !item.is_symlink()
+                && (item.name() == "project.json" || safe_asset(item.name()))
+                && entries.insert(item.name().to_owned()),
+            "Unsafe or duplicate project entry"
+        );
+    }
+    let raw: serde_json::Value = {
+        let entry = zip
+            .by_name("project.json")
+            .context("Missing project.json")?;
+        ensure!(
+            entry.size() <= MANIFEST_LIMIT,
+            "Project manifest is too large"
+        );
+        let expected = entry.size() as usize;
+        let mut data = Vec::with_capacity(expected);
+        entry.take(MANIFEST_LIMIT + 1).read_to_end(&mut data)?;
+        ensure!(data.len() == expected, "Invalid project manifest size");
+        serde_json::from_slice(&data)?
+    };
+    let mut manifest: Manifest = serde_json::from_value(raw)?;
+    ensure!(
+        manifest.format == "dubline-project" && (1..=15).contains(&manifest.format_version),
+        "Unsupported project format"
+    );
+    ensure!(
+        manifest
+            .project
+            .media
+            .video
+            .as_deref()
+            .and_then(|path| extension(Path::new(path)))
+            .is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str())),
+        "Missing or invalid scene video"
+    );
+    migrate(&mut manifest.project, manifest.format_version);
+    manifest.project.validate()?;
+    let declared: BTreeSet<_> = manifest
+        .assets
+        .iter()
+        .map(|asset| asset.path.as_str())
+        .collect();
+    ensure!(
+        manifest.assets.iter().all(valid_asset)
+            && declared.len() == manifest.assets.len()
+            && declared == manifest.project.asset_refs()
+            && entries.len() == declared.len() + 1,
+        "Invalid asset declarations"
+    );
+
+    let mut staged = Vec::new();
+    let mut replacements = BTreeMap::new();
+    for asset in &manifest.assets {
+        let entry = zip
+            .by_name(&asset.path)
+            .with_context(|| format!("Missing {}", asset.path))?;
+        ensure!(
+            entry.size() == asset.size,
+            "Invalid size for {}",
+            asset.path
+        );
+        let ext = extension(Path::new(&asset.path)).context("Missing extension")?;
+        let (new, mut temp) = store.allocate(&ext, asset.path.starts_with("recordings/"))?;
+        let (size, hash) = copy_hash(&mut entry.take(asset.size + 1), &mut temp)?;
+        ensure!(
+            size == asset.size && hash == asset.sha256,
+            "Damaged project asset {}",
+            asset.path
+        );
+        replacements.insert(asset.path.clone(), new.clone());
+        staged.push((new, temp));
+    }
+    let mut committed = Vec::new();
+    for (name, temp) in staged {
+        if let Err(error) = store.commit(&name, temp) {
+            for asset in committed {
+                let _ = fs::remove_file(asset);
+            }
+            return Err(error);
+        }
+        committed.push(store.path(&name)?);
+    }
+    let scene = &mut manifest.project;
+    let remap = |asset: &mut Option<String>| {
+        if let Some(path) = asset {
+            *path = replacements[path].clone();
+        }
+    };
+    let media = &mut scene.media;
+    for field in [
+        &mut media.video,
+        &mut media.original_video,
+        &mut media.original,
+        &mut media.backing,
+        &mut media.base_backing,
+    ] {
+        remap(field);
+    }
+    for track in &mut media.audio_tracks {
+        track.asset = replacements[&track.asset].clone();
+    }
+    for line in &mut scene.lines {
+        remap(&mut line.reference);
+        for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+            remap(&mut take.asset);
+        }
+    }
+    Ok(manifest.project)
+}
+
+fn migrate(scene: &mut Scene, version: u8) {
+    if version < 9 {
+        let mut noise = Noise::default();
+        for author in scene.noise_reduction.actors.keys() {
+            noise.actors.insert(author.clone(), Default::default());
+        }
+        scene.noise_reduction = noise;
+    }
+    for line in &mut scene.lines {
+        if version < 6 && line.take.asset.is_some() {
+            line.take.id = Some(Uuid::new_v4().to_string());
+        }
+        if version < 8 {
+            line.take.pitch_mode = PitchMode::Override;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Line, Take};
+
+    #[test]
+    fn roundtrips_unicode_and_assets() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let source = Store::new(sandbox.path().join("source"))?;
+        let target = Store::new(sandbox.path().join("target"))?;
+        let source_video = sandbox.path().join("відео.mp4");
+        let source_audio = sandbox.path().join("дубль.wav");
+        fs::write(&source_video, b"video fixture")?;
+        fs::write(&source_audio, b"audio fixture")?;
+        let mut scene = Scene::new("Сцена".into());
+        scene.roles = vec!["Оповідач".into()];
+        scene.media.video = Some(source.add(&source_video, false)?);
+        scene.lines.push(Line {
+            id: 1,
+            character: "Оповідач".into(),
+            caption: "Перша\nрепліка".into(),
+            start: 1.2,
+            end: 2.4,
+            take: Take {
+                asset: Some(source.add(&source_audio, true)?),
+                id: Some("take_one".into()),
+                pinned: true,
+                recorded_by: Some("Автор".into()),
+                ..Take::default()
+            },
+            ..Line::default()
+        });
+        let file = sandbox.path().join("test.dubline");
+        save(&file, &scene, &source)?;
+        let imported = open(&file, &target)?;
+        assert_eq!(imported.lines[0].caption, scene.lines[0].caption);
+        assert!(imported.lines[0].take.pinned);
+        assert_ne!(imported.media.video, scene.media.video);
+        assert_eq!(
+            fs::read(target.path(imported.media.video.as_deref().unwrap())?)?,
+            b"video fixture"
+        );
+        assert_eq!(
+            fs::read(target.path(imported.lines[0].take.asset.as_deref().unwrap())?)?,
+            b"audio fixture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unsafe_zip_paths() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let store = Store::new(sandbox.path().join("workspace"))?;
+        let file = sandbox.path().join("test.dubline");
+        let mut zip = ZipWriter::new(File::create(&file)?);
+        zip.start_file("media/../../unwanted.wav", options(false, 0))?;
+        zip.write_all(b"fixture")?;
+        zip.finish()?;
+        assert!(open(&file, &store).is_err());
+        assert!(!sandbox.path().join("unwanted.wav").exists());
+        Ok(())
+    }
+}

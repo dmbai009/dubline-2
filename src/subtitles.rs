@@ -1,0 +1,354 @@
+use crate::model::{Line, MAX_DURATION, MAX_LINES, text_len};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Srt,
+    Ass,
+    Vtt,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Ass => "ass",
+            Self::Vtt => "vtt",
+        }
+    }
+
+    pub fn from_extension(extension: &str) -> Result<Self> {
+        match extension {
+            "srt" => Ok(Self::Srt),
+            "ass" | "ssa" => Ok(Self::Ass),
+            "vtt" => Ok(Self::Vtt),
+            _ => anyhow::bail!("Unsupported subtitles"),
+        }
+    }
+}
+
+fn time(text: &str) -> Option<f64> {
+    let mut parts = text.split(':').rev();
+    let secs = parts.next()?.replace(',', ".").parse::<f64>().ok()?;
+    let mins = parts.next()?.parse::<u32>().ok()?;
+    let hours = parts
+        .next()
+        .map(str::parse::<u32>)
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
+    let value = hours as f64 * 3600.0 + mins as f64 * 60.0 + secs;
+    ((0.0..60.0).contains(&secs) && mins < 60 && parts.next().is_none() && value <= MAX_DURATION)
+        .then_some(value)
+}
+
+fn stamp(seconds: f64, format: Format) -> String {
+    let units = if format == Format::Ass { 100 } else { 1000 };
+    let ticks = (seconds * units as f64).round() as u64;
+    let whole = ticks / units;
+    let h = whole / 3600;
+    let m = whole / 60 % 60;
+    let s = whole % 60;
+    let fraction = ticks % units;
+    match format {
+        Format::Srt => format!("{h:02}:{m:02}:{s:02},{fraction:03}"),
+        Format::Vtt => format!("{h:02}:{m:02}:{s:02}.{fraction:03}"),
+        Format::Ass => format!("{h}:{m:02}:{s:02}.{fraction:02}"),
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn unescape(mut text: &str) -> String {
+    let mut output = String::new();
+    while let Some(start) = text.find('&') {
+        output.push_str(&text[..start]);
+        text = &text[start + 1..];
+        let end = text.find(';').filter(|end| *end <= 12);
+        if let Some((len, value)) = end.and_then(|end| {
+            let value = match &text[..end] {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some('\u{a0}'),
+                entity => entity
+                    .strip_prefix("#x")
+                    .and_then(|n| u32::from_str_radix(n, 16).ok())
+                    .or_else(|| entity.strip_prefix('#')?.parse::<u32>().ok())
+                    .and_then(char::from_u32),
+            };
+            value.map(|value| (end + 1, value))
+        }) {
+            if value != '\u{200b}' {
+                output.push(value);
+            }
+            text = &text[len..];
+        } else {
+            output.push('&');
+        }
+    }
+    output.push_str(text);
+    output
+}
+
+fn strip_tags(mut text: &str, start: char, end: char) -> String {
+    let mut result = String::new();
+    while let Some((a, b)) = text
+        .find(start)
+        .and_then(|a| text[a..].find(end).map(|b| (a, a + b)))
+    {
+        result.push_str(&text[..a]);
+        text = &text[b + end.len_utf8()..];
+    }
+    result.push_str(text);
+    result
+}
+
+fn line(id: u64, start: f64, end: f64, character: String, caption: String) -> Result<Line> {
+    ensure!(
+        (0.0..end).contains(&start)
+            && end <= MAX_DURATION
+            && !caption.trim().is_empty()
+            && text_len(&caption) <= 2000
+            && text_len(&character) <= 500,
+        "Invalid subtitle cue {id}"
+    );
+    Ok(Line {
+        id,
+        start,
+        end,
+        character,
+        caption,
+        ..Line::default()
+    })
+}
+
+fn prefixed_speaker(text: &str) -> Option<(&str, &str)> {
+    let (name, caption) = text.strip_prefix('[')?.split_once("]:")?;
+    (!name.is_empty()).then_some((name, caption.trim_start()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct AssCue {
+    hash: String,
+    start: f64,
+    end: f64,
+    character: String,
+    caption: String,
+}
+
+fn digest(line: &str) -> String {
+    hex::encode(Sha256::digest(line.as_bytes()))
+}
+
+pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
+    let text = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut result = Vec::new();
+    if format == Format::Ass {
+        let mut metadata: Option<AssCue> = None;
+        let mut fields = vec![
+            "layer".into(),
+            "start".into(),
+            "end".into(),
+            "style".into(),
+            "name".into(),
+            "marginl".into(),
+            "marginr".into(),
+            "marginv".into(),
+            "effect".into(),
+            "text".into(),
+        ];
+        let mut in_events = false;
+        for row in text.lines().map(str::trim) {
+            if row.starts_with('[') {
+                in_events = row.eq_ignore_ascii_case("[Events]");
+            }
+            if !in_events {
+                continue;
+            }
+            if let Some(raw) = row.strip_prefix("Format:") {
+                fields = raw
+                    .split(',')
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .collect();
+            }
+            if let Some(raw) = row.strip_prefix("; DubLine-Cue: ") {
+                metadata = serde_json::from_str(raw).ok();
+                continue;
+            }
+            if let Some(dialogue) = row.strip_prefix("Dialogue:") {
+                let id = result.len() as u64 + 1;
+                ensure!(result.len() < MAX_LINES, "Too many subtitle cues");
+                if let Some(cue) = metadata.take().filter(|cue| cue.hash == digest(row)) {
+                    result.push(line(id, cue.start, cue.end, cue.character, cue.caption)?);
+                    continue;
+                }
+                let values: Vec<_> = dialogue.splitn(fields.len(), ',').map(str::trim).collect();
+                let field = |names: &[&str]| {
+                    fields
+                        .iter()
+                        .position(|key| names.contains(&key.as_str()))
+                        .and_then(|i| values.get(i).copied())
+                };
+                let start = field(&["start"])
+                    .and_then(time)
+                    .context("Invalid ASS start")?;
+                let end = field(&["end"]).and_then(time).context("Invalid ASS end")?;
+                let character = field(&["name", "actor"])
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Character");
+                let caption = strip_tags(field(&["text"]).unwrap_or(""), '{', '}')
+                    .replace("\\N", "\n")
+                    .replace("\\n", "\n")
+                    .replace("\\h", " ");
+                result.push(line(id, start, end, character.into(), caption)?);
+            }
+        }
+    } else {
+        let rows: Vec<_> = text.lines().collect();
+        let mut cursor = 0;
+        while cursor < rows.len() {
+            let row = rows[cursor];
+            cursor += 1;
+            if row.starts_with("NOTE") || row == "STYLE" || row == "REGION" {
+                while cursor < rows.len() && !rows[cursor].trim().is_empty() {
+                    cursor += 1;
+                }
+                continue;
+            }
+            let Some((from, to)) = row.split_once("-->") else {
+                continue;
+            };
+            let start = time(from.trim()).context("Invalid subtitle start")?;
+            let end = to
+                .split_whitespace()
+                .next()
+                .and_then(time)
+                .context("Invalid subtitle end")?;
+            let first = cursor;
+            while cursor < rows.len()
+                && !rows[cursor].trim().is_empty()
+                && !rows[cursor].contains("-->")
+            {
+                cursor += 1;
+            }
+            let caption = rows[first..cursor].join("\n");
+            let (character, body) = if let Some(rest) = caption.strip_prefix("<v ") {
+                rest.split_once('>').unwrap_or(("Character", &caption))
+            } else {
+                prefixed_speaker(&caption).unwrap_or(("Character", &caption))
+            };
+            ensure!(result.len() < MAX_LINES, "Too many subtitle cues");
+            result.push(line(
+                result.len() as u64 + 1,
+                start,
+                end,
+                unescape(character),
+                unescape(&strip_tags(body, '<', '>')),
+            )?);
+        }
+    }
+    ensure!(!result.is_empty(), "No subtitle cues found");
+    Ok(result)
+}
+
+pub fn serialize(lines: &[Line], format: Format) -> Result<String> {
+    let mut cues: Vec<_> = lines.iter().collect();
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut out = match format {
+        Format::Vtt => "WEBVTT\n\n".to_string(),
+        Format::Srt => String::new(),
+        Format::Ass => "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,30,30,40,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n".into(),
+    };
+    use std::fmt::Write as _;
+    for (index, cue) in cues.into_iter().enumerate() {
+        let character = cue.character.replace(['\r', '\n'], " ");
+        let caption = cue.caption.replace("\r\n", "\n").replace('\r', "\n");
+        let start = (cue.start * 1000.0).round() / 1000.0;
+        let end = (cue.end * 1000.0).round() / 1000.0;
+        ensure!(
+            (0.0..end).contains(&start) && end <= MAX_DURATION && !caption.trim().is_empty(),
+            "Invalid subtitle cue {}",
+            index + 1
+        );
+        if format == Format::Ass {
+            let dialogue = format!(
+                "Dialogue: 0,{},{},Default,{},0,0,0,,{}",
+                stamp(start, format),
+                stamp(end.max(((start * 100.0).round() + 1.0) / 100.0), format),
+                character.replace(',', "，"),
+                caption
+                    .replace('\\', "\\\u{2060}")
+                    .replace('{', "\\{")
+                    .replace('}', "\\}")
+                    .replace('\n', "\\N")
+            );
+            let metadata = AssCue {
+                hash: digest(&dialogue),
+                start,
+                end,
+                character,
+                caption,
+            };
+            writeln!(
+                out,
+                "; DubLine-Cue: {}\n{dialogue}",
+                serde_json::to_string(&metadata)?
+            )?;
+        } else {
+            let role = escape(&character)
+                .replace(']', "&#93;")
+                .replace('[', "&#91;");
+            let body = escape(&caption)
+                .split('\n')
+                .map(|row| if row.is_empty() { "&#8203;" } else { row })
+                .collect::<Vec<_>>()
+                .join("\n");
+            writeln!(
+                out,
+                "{}\n{} --> {}",
+                index + 1,
+                stamp(start, format),
+                stamp(end, format)
+            )?;
+            if format == Format::Vtt {
+                writeln!(out, "<v {role}>{body}</v>\n")?;
+            } else {
+                writeln!(out, "[{role}]: {body}\n")?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_cyrillic_multiline_and_exact_ass_times() -> Result<()> {
+        let source = line(
+            1,
+            1.123,
+            3.456,
+            "Роль [А], Б".into(),
+            "Привіт & <мир>\n\nдруга репліка".into(),
+        )?;
+        for format in [Format::Srt, Format::Vtt, Format::Ass] {
+            let parsed = parse(&serialize(std::slice::from_ref(&source), format)?, format)?;
+            assert_eq!(parsed, [source.clone()]);
+        }
+        Ok(())
+    }
+}

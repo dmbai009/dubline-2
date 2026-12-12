@@ -1,0 +1,806 @@
+use crate::audio::{Mixer, Stereo};
+use anyhow::{Result, bail};
+use crossbeam_channel::{Receiver, bounded};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoInfo {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub has_audio: bool,
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Arc<[u8]>,
+}
+
+#[derive(Default)]
+struct FrameRequest {
+    path: Option<PathBuf>,
+    seconds: f64,
+    source: u64,
+    serial: u64,
+    closed: bool,
+}
+
+pub struct Preview {
+    latest: Arc<(Mutex<FrameRequest>, Condvar)>,
+    frames: Receiver<(u64, Result<Frame>)>,
+    source: u64,
+}
+
+impl Preview {
+    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
+        let latest = Arc::new((Mutex::new(FrameRequest::default()), Condvar::new()));
+        let worker = latest.clone();
+        let (tx, frames) = bounded(1);
+        let discard_old = frames.clone();
+        std::thread::spawn(move || {
+            let (lock, changed) = &*worker;
+            let mut last_serial = 0;
+            let mut last_source = u64::MAX;
+            let mut video = None;
+            loop {
+                let (path, time, source) = {
+                    let work = changed
+                        .wait_while(lock.lock().unwrap(), |work| {
+                            work.serial == last_serial && !work.closed
+                        })
+                        .unwrap();
+                    if work.closed {
+                        break;
+                    }
+                    last_serial = work.serial;
+                    (work.path.clone(), work.seconds, work.source)
+                };
+                if source != last_source {
+                    video = path.as_ref().map(|path| native::Reader::open(path, true));
+                    last_source = source;
+                }
+                let result = match &mut video {
+                    Some(Ok(reader)) => reader.frame(time, Some((1280, 720))),
+                    Some(Err(error)) => Err(anyhow::anyhow!("{error:#}")),
+                    None => continue,
+                };
+                if lock.lock().unwrap().source == source {
+                    let _ = discard_old.try_recv();
+                    let _ = tx.send((source, result));
+                    wake();
+                }
+            }
+        });
+        Self {
+            latest,
+            frames,
+            source: 0,
+        }
+    }
+
+    pub fn load(&mut self, path: Option<PathBuf>) {
+        self.source += 1;
+        let (lock, signal) = &*self.latest;
+        let mut work = lock.lock().unwrap();
+        work.source = self.source;
+        work.path = path;
+        work.seconds = 0.0;
+        work.serial += 1;
+        signal.notify_one();
+    }
+
+    pub fn request(&self, seconds: f64) {
+        let (lock, signal) = &*self.latest;
+        let mut work = lock.lock().unwrap();
+        if (work.seconds - seconds).abs() > 0.01 {
+            work.seconds = seconds;
+            work.serial += 1;
+            signal.notify_one();
+        }
+    }
+
+    pub fn frame(&self) -> Option<Result<Frame>> {
+        self.frames
+            .try_iter()
+            .filter_map(|(source, frame)| (source == self.source).then_some(frame))
+            .last()
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.latest;
+        lock.lock().unwrap().closed = true;
+        changed.notify_one();
+    }
+}
+
+pub fn probe(path: &Path) -> Result<VideoInfo> {
+    native::probe(path)
+}
+
+pub fn decode_audio(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    native::decode_audio(path, consume)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Acceleration {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VideoOptions {
+    pub from: f64,
+    pub to: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub acceleration: Acceleration,
+}
+
+pub fn export(
+    path: &Path,
+    source: &Path,
+    mixer: &mut Mixer,
+    settings: VideoOptions,
+    progress: impl Fn(f32) -> Result<()>,
+) -> Result<()> {
+    if settings.acceleration == Acceleration::Auto {
+        match native::encode(path, source, mixer, settings, &progress) {
+            Ok(()) => return Ok(()),
+            Err(_) => progress(0.0)?,
+        }
+        native::encode(
+            path,
+            source,
+            mixer,
+            VideoOptions {
+                acceleration: Acceleration::Off,
+                ..settings
+            },
+            progress,
+        )
+    } else {
+        native::encode(path, source, mixer, settings, progress)
+    }
+}
+
+#[cfg(not(windows))]
+mod native {
+    use super::*;
+    pub struct Reader;
+    impl Reader {
+        pub fn open(_: &Path, _: bool) -> Result<Self> {
+            bail!("Video requires Windows Media Foundation")
+        }
+        pub fn frame(&mut self, _: f64, _: Option<(usize, usize)>) -> Result<Frame> {
+            bail!("Video requires Windows Media Foundation")
+        }
+    }
+    pub fn probe(_: &Path) -> Result<VideoInfo> {
+        bail!("Video requires Windows Media Foundation")
+    }
+    pub fn decode_audio(_: &Path, _: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+        bail!("Audio codec is unavailable")
+    }
+    pub fn encode(
+        _: &Path,
+        _: &Path,
+        _: &mut Mixer,
+        _: VideoOptions,
+        _: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        bail!("Video requires Windows Media Foundation")
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use crate::audio::{RATE, pcm16};
+    use anyhow::{Context, ensure};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows::{
+        Win32::{
+            Media::MediaFoundation::*,
+            System::Com::{
+                COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                StructuredStorage::{PROPVARIANT, PropVariantToUInt64},
+            },
+        },
+        core::{GUID, PCWSTR},
+    };
+
+    const TICKS: f64 = 10_000_000.0;
+    const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+
+    struct Mf;
+    impl Mf {
+        fn new() -> Result<Self> {
+            // Each reader and writer stays on the thread that initialized COM.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                    CoUninitialize();
+                    return Err(error.into());
+                }
+            }
+            Ok(Self)
+        }
+    }
+    impl Drop for Mf {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                CoUninitialize();
+            }
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+    fn pair(a: u32, b: u32) -> u64 {
+        u64::from(a) << 32 | u64::from(b)
+    }
+    fn split(pair: u64) -> (u32, u32) {
+        ((pair >> 32) as u32, pair as u32)
+    }
+    fn ticks(seconds: f64) -> i64 {
+        (seconds * TICKS).round() as i64
+    }
+    fn audio_ticks(frames: u64) -> i64 {
+        (frames * 10_000_000 / u64::from(RATE)) as i64
+    }
+
+    fn attrs() -> Result<IMFAttributes> {
+        let mut result = None;
+        unsafe {
+            MFCreateAttributes(&mut result, 5)?;
+        }
+        result.context("Media Foundation attributes unavailable")
+    }
+
+    fn source(path: &Path, processing: bool, hardware: bool) -> Result<IMFSourceReader> {
+        ensure!(path.is_file(), "Media file is unavailable");
+        let path = wide(path);
+        let options = attrs()?;
+        unsafe {
+            options.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                u32::from(hardware),
+            )?;
+            if processing {
+                options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            }
+            Ok(MFCreateSourceReaderFromURL(
+                PCWSTR(path.as_ptr()),
+                &options,
+            )?)
+        }
+    }
+
+    fn media_type(major: GUID, subtype: GUID) -> Result<IMFMediaType> {
+        unsafe {
+            let format = MFCreateMediaType()?;
+            format.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+            format.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            Ok(format)
+        }
+    }
+
+    fn info(reader: &IMFSourceReader) -> Result<VideoInfo> {
+        unsafe {
+            let native = reader
+                .GetNativeMediaType(VIDEO, 0)
+                .context("File has no supported video track")?;
+            let (width, height) = split(native.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            let (fps, den) = split(native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pair(30, 1)));
+            let variant = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
+            let duration = PropVariantToUInt64(&variant)? as f64 / TICKS;
+            ensure!(
+                duration > 0.0
+                    && duration <= crate::model::MAX_DURATION
+                    && width > 0
+                    && height > 0
+                    && width <= 8192
+                    && height <= 8192,
+                "Unsupported video dimensions or duration"
+            );
+            Ok(VideoInfo {
+                duration,
+                width,
+                height,
+                fps: fps as f32 / den.max(1) as f32,
+                has_audio: reader.GetNativeMediaType(AUDIO, 0).is_ok(),
+            })
+        }
+    }
+
+    pub fn probe(path: &Path) -> Result<VideoInfo> {
+        let _mf = Mf::new()?;
+        info(&source(path, false, false)?)
+    }
+
+    pub struct Reader {
+        source: IMFSourceReader,
+        info: VideoInfo,
+        last: Option<(f64, Frame)>,
+        stride: i32,
+        _mf: Mf,
+    }
+
+    impl Reader {
+        pub fn open(path: &Path, hardware: bool) -> Result<Self> {
+            let mf = Mf::new()?;
+            let source = source(path, true, hardware)?;
+            let info = info(&source)?;
+            let stride = unsafe {
+                source.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+                source.SetStreamSelection(VIDEO, true)?;
+                let format = media_type(MFMediaType_Video, MFVideoFormat_RGB32)?;
+                source
+                    .SetCurrentMediaType(VIDEO, None, &format)
+                    .context("Video codec cannot produce RGB frames")?;
+                let actual = source.GetCurrentMediaType(VIDEO)?;
+                actual
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|v| v as i32)
+                    .unwrap_or(-(info.width as i32 * 4))
+            };
+            Ok(Self {
+                source,
+                info,
+                last: None,
+                stride,
+                _mf: mf,
+            })
+        }
+
+        pub fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
+            let target = time.clamp(
+                0.0,
+                (self.info.duration - 1.0 / f64::from(self.info.fps.max(1.0))).max(0.0),
+            );
+            let tolerance = 0.48 / f64::from(self.info.fps.max(1.0));
+            if let Some((when, frame)) = &self.last
+                && (target - when).abs() < tolerance
+            {
+                return Ok(frame.clone());
+            }
+            if self
+                .last
+                .as_ref()
+                .is_none_or(|(when, _)| target < *when || target - *when > 0.5)
+            {
+                let position = PROPVARIANT::from(ticks(target));
+                unsafe {
+                    self.source.SetCurrentPosition(&GUID::zeroed(), &position)?;
+                }
+                self.last = None;
+            }
+            while let Some((sample, stamp)) = read(&self.source, VIDEO)? {
+                let position = stamp as f64 / TICKS;
+                if position + tolerance < target {
+                    continue;
+                }
+                let source_width = self.info.width as usize;
+                let source_height = self.info.height as usize;
+                let (width, height) =
+                    limit.map_or((source_width, source_height), |(max_width, max_height)| {
+                        let scale = (max_width as f64 / source_width as f64)
+                            .min(max_height as f64 / source_height as f64)
+                            .min(1.0);
+                        (
+                            (scale * source_width as f64).round().max(1.0) as usize,
+                            (scale * source_height as f64).round().max(1.0) as usize,
+                        )
+                    });
+                let frame = with_sample(&sample, |bytes| {
+                    let stride = self.stride.unsigned_abs() as usize;
+                    ensure!(
+                        stride >= source_width * 4 && bytes.len() >= stride * source_height,
+                        "Truncated video frame"
+                    );
+                    let mut rgba = vec![0; width * height * 4];
+                    for y in 0..height {
+                        let row = y * source_height / height;
+                        let row = if self.stride < 0 {
+                            source_height - row - 1
+                        } else {
+                            row
+                        };
+                        let from = &bytes[row * stride..row * stride + source_width * 4];
+                        let to = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                        if source_width == width {
+                            for (input, output) in from.chunks_exact(4).zip(to.chunks_exact_mut(4))
+                            {
+                                output.copy_from_slice(&[input[2], input[1], input[0], 255]);
+                            }
+                        } else {
+                            for (x, output) in to.chunks_exact_mut(4).enumerate() {
+                                let offset = (x * source_width / width) * 4;
+                                output.copy_from_slice(&[
+                                    from[offset + 2],
+                                    from[offset + 1],
+                                    from[offset],
+                                    255,
+                                ]);
+                            }
+                        }
+                    }
+                    Ok(Frame {
+                        width,
+                        height,
+                        rgba: rgba.into(),
+                    })
+                })?;
+                self.last = Some((position, frame.clone()));
+                return Ok(frame);
+            }
+            if let Some((_, frame)) = &self.last {
+                return Ok(frame.clone());
+            }
+            bail!("Video reached its end")
+        }
+    }
+
+    fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
+        loop {
+            let mut sample = None;
+            let mut flags = 0;
+            let mut stamp = 0;
+            unsafe {
+                reader.ReadSample(
+                    stream,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut stamp),
+                    Some(&mut sample),
+                )?;
+            }
+            if let Some(sample) = sample {
+                return Ok(Some((sample, stamp)));
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Ok(None);
+            }
+            ensure!(
+                flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0,
+                "Media decoder failed"
+            );
+        }
+    }
+
+    fn with_sample<T>(sample: &IMFSample, consume: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let mut address = ptr::null_mut();
+            let mut len = 0;
+            buffer.Lock(&mut address, None, Some(&mut len))?;
+            let data = if address.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(address, len as usize)
+            };
+            let result = consume(data);
+            buffer.Unlock()?;
+            result
+        }
+    }
+
+    fn set_pcm(format: &IMFMediaType, bytes: u32, rate: u32) -> Result<()> {
+        unsafe {
+            format.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            format.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+            format.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, bytes * 2)?;
+            format.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * bytes * 2)?;
+            format.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bytes * 8)?;
+            format.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_audio(path: &Path, mut consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+        let _mf = Mf::new()?;
+        let reader = source(path, false, false)?;
+        let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
+        set_pcm(&pcm, 2, RATE)?;
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(AUDIO, true)?;
+            if reader.SetCurrentMediaType(AUDIO, None, &pcm).is_err() {
+                let fallback = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
+                reader.SetCurrentMediaType(AUDIO, None, &fallback)?;
+            }
+        }
+        let actual = unsafe { reader.GetCurrentMediaType(AUDIO)? };
+        let (rate, channels, bits) = unsafe {
+            (
+                actual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                actual.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+                actual.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?,
+            )
+        };
+        ensure!(
+            rate > 0 && (1..=32).contains(&channels) && bits == 16,
+            "Unsupported PCM layout"
+        );
+        let mut written = 0;
+        let mut phase = 0;
+        while let Some((sample, _)) = read(&reader, AUDIO)? {
+            with_sample(&sample, |bytes| {
+                for frame in bytes.chunks_exact(channels as usize * 2) {
+                    let a = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                    let b = if channels == 1 {
+                        a
+                    } else {
+                        i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
+                    };
+                    phase += RATE;
+                    while phase >= rate {
+                        phase -= rate;
+                        consume([a, b])?;
+                        written += 1;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(written)
+    }
+
+    fn sink_sample(bytes: &[u8], at: i64, duration: i64) -> Result<IMFSample> {
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(bytes.len().try_into()?)?;
+            let mut address = ptr::null_mut();
+            buffer.Lock(&mut address, None, None)?;
+            ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes.len().try_into()?)?;
+            let sample = MFCreateSample()?;
+            sample.SetSampleTime(at)?;
+            sample.SetSampleDuration(duration)?;
+            sample.AddBuffer(&buffer)?;
+            Ok(sample)
+        }
+    }
+
+    fn video_type(subtype: GUID, settings: VideoOptions) -> Result<IMFMediaType> {
+        let format = media_type(MFMediaType_Video, subtype)?;
+        unsafe {
+            format.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            format.SetUINT64(&MF_MT_FRAME_SIZE, pair(settings.width, settings.height))?;
+            format.SetUINT64(&MF_MT_FRAME_RATE, pair(settings.fps, 1))?;
+            format.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+        }
+        Ok(format)
+    }
+
+    pub fn encode(
+        path: &Path,
+        source: &Path,
+        mixer: &mut Mixer,
+        settings: VideoOptions,
+        progress: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        let VideoOptions {
+            from,
+            to,
+            width,
+            height,
+            fps,
+            bitrate,
+            acceleration,
+        } = settings;
+        ensure!(
+            (2..=3840).contains(&width)
+                && (2..=2160).contains(&height)
+                && width % 2 == 0
+                && height % 2 == 0
+                && (1..=120).contains(&fps)
+                && (100_000..=100_000_000).contains(&bitrate)
+                && 0.0 <= from
+                && from < to,
+            "Invalid MP4 settings"
+        );
+        let hardware = acceleration != Acceleration::Off;
+        let mut reader = Reader::open(source, hardware)?;
+        ensure!(
+            to <= reader.info.duration + 0.05,
+            "Export extends past the source"
+        );
+        let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
+        let temp = dir.path().join("export.mp4");
+        let url = wide(&temp);
+        let options = attrs()?;
+        let writer = unsafe {
+            options.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                u32::from(hardware),
+            )?;
+            options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?
+        };
+        let h264 = video_type(MFVideoFormat_H264, settings)?;
+        let nv12 = video_type(MFVideoFormat_NV12, settings)?;
+        let aac = media_type(MFMediaType_Audio, MFAudioFormat_AAC)?;
+        let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
+        set_pcm(&pcm, 2, RATE)?;
+        let (video_stream, audio_stream) = unsafe {
+            h264.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            let video = writer.AddStream(&h264)?;
+            let audio = writer.AddStream(&aac)?;
+            writer.SetInputMediaType(video, &nv12, None)?;
+            writer.SetInputMediaType(audio, &pcm, None)?;
+            writer.BeginWriting()?;
+            (video, audio)
+        };
+        let count = ((to - from) * f64::from(fps)).ceil() as u64;
+        let mut mixed = Vec::new();
+        let mut pcm_data = Vec::new();
+        let mut pixels = vec![0; (width * height * 3 / 2) as usize];
+        let first_audio = (from * f64::from(RATE)).round() as u64;
+        let last_audio = ((to - from) * f64::from(RATE)).round() as u64;
+        for i in 0..count {
+            let at = i as f64 / f64::from(fps);
+            let next = ((i + 1) as f64 / f64::from(fps)).min(to - from);
+            let frame = reader.frame(from + at, None)?;
+            nv12_pixels(&frame, width as usize, height as usize, &mut pixels);
+            let sample = sink_sample(&pixels, ticks(at), ticks(next) - ticks(at))?;
+            unsafe {
+                writer.WriteSample(video_stream, &sample)?;
+            }
+            let a = i * u64::from(RATE) / u64::from(fps);
+            let b = ((i + 1) * u64::from(RATE) / u64::from(fps)).min(last_audio);
+            if a < b {
+                mixed.resize((b - a) as usize, [0.0; 2]);
+                mixer.render(first_audio + a, &mut mixed)?;
+                pcm_data.clear();
+                for sample in mixed.iter().flatten() {
+                    pcm_data.extend(pcm16(*sample).to_le_bytes());
+                }
+                let sample =
+                    sink_sample(&pcm_data, audio_ticks(a), audio_ticks(b) - audio_ticks(a))?;
+                unsafe {
+                    writer.WriteSample(audio_stream, &sample)?;
+                }
+            }
+            progress((i + 1) as f32 / count as f32)?;
+        }
+        unsafe {
+            writer.Finalize()?;
+        }
+        drop(writer);
+        crate::archive::atomic_write(path, |target| {
+            std::io::copy(&mut std::fs::File::open(temp)?, target)?;
+            Ok(())
+        })
+    }
+
+    fn nv12_pixels(frame: &Frame, width: usize, height: usize, bytes: &mut [u8]) {
+        let pixel = |x: usize, y: usize| {
+            let x = x * frame.width / width;
+            let y = y * frame.height / height;
+            let p = (y * frame.width + x) * 4;
+            [
+                frame.rgba[p] as f32,
+                frame.rgba[p + 1] as f32,
+                frame.rgba[p + 2] as f32,
+            ]
+        };
+        let (luma, chroma) = bytes.split_at_mut(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let [r, g, b] = pixel(x, y);
+                luma[y * width + x] = (16.0 + 0.183 * r + 0.614 * g + 0.062 * b).round() as u8;
+                if x % 2 == 0 && y % 2 == 0 {
+                    let offset = y / 2 * width + x;
+                    let mut u = 0.0;
+                    let mut v = 0.0;
+                    for [r, g, b] in [
+                        pixel(x, y),
+                        pixel(x + 1, y),
+                        pixel(x, y + 1),
+                        pixel(x + 1, y + 1),
+                    ] {
+                        u += -0.101 * r - 0.339 * g + 0.439 * b;
+                        v += 0.439 * r - 0.399 * g - 0.040 * b;
+                    }
+                    chroma[offset] = (128.0 + u * 0.25).round() as u8;
+                    chroma[offset + 1] = (128.0 + v * 0.25).round() as u8;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn decodes_and_exports_a_synthetic_clip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.mp4");
+        let output = dir.path().join("export.mp4");
+        let _mf = Mf::new()?;
+        let path = wide(&input);
+        let settings = VideoOptions {
+            from: 0.0,
+            to: 1.0,
+            width: 320,
+            height: 240,
+            fps: 24,
+            bitrate: 1_000_000,
+            acceleration: Acceleration::Off,
+        };
+        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(path.as_ptr()), None, None)? };
+        let h264 = video_type(MFVideoFormat_H264, settings)?;
+        let nv12 = video_type(MFVideoFormat_NV12, settings)?;
+        let stream = unsafe {
+            h264.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
+            let stream = writer.AddStream(&h264)?;
+            writer.SetInputMediaType(stream, &nv12, None)?;
+            writer.BeginWriting()?;
+            stream
+        };
+        let mut image = vec![128; 320 * 240 * 3 / 2];
+        image[..320 * 120].fill(196);
+        image[320 * 120..320 * 240].fill(40);
+        for i in 0..24 {
+            let at = ticks(f64::from(i) / 24.0);
+            let end = ticks(f64::from(i + 1) / 24.0);
+            unsafe {
+                writer.WriteSample(stream, &sink_sample(&image, at, end - at)?)?;
+            }
+        }
+        unsafe {
+            writer.Finalize()?;
+        }
+        drop(writer);
+        let mut reader = Reader::open(&input, false)?;
+        let frame = reader.frame(0.3, None)?;
+        assert_eq!((frame.width, frame.height), (320, 240));
+        assert!(
+            frame.rgba[12 * 320 * 4] > frame.rgba[220 * 320 * 4],
+            "Frame is upside down"
+        );
+        let store = crate::archive::Store::new(dir.path().join("workspace"))?;
+        let mut scene = crate::model::Scene::new("Synthetic video".into());
+        scene.media.video = Some(store.add(&input, false)?);
+        scene.media.video_has_audio = Some(false);
+        let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+        encode(
+            &output,
+            &input,
+            &mut mixer,
+            VideoOptions {
+                from: 0.25,
+                to: 0.8,
+                ..settings
+            },
+            |_| Ok(()),
+        )?;
+        let exported = probe(&output)?;
+        assert!(exported.has_audio);
+        assert!(
+            (exported.duration - 0.55).abs() < 0.10,
+            "Duration {}",
+            exported.duration
+        );
+        Ok(())
+    }
+}
