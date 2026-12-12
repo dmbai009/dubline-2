@@ -5,6 +5,7 @@ pub mod media;
 pub mod model;
 pub mod relay;
 pub mod room;
+pub mod studio;
 pub mod subtitles;
 pub mod voxalike;
 pub mod workspace;

@@ -338,7 +338,7 @@ impl Studio {
             section(right, lang.choose(("Panel layout", "Раскладка панелей", "Розкладка панелей")), |ui| {
                 muted(ui, lang.choose(("Drag dividers to resize panels. Double-click a divider to reset it.", "Перетаскивайте разделители. Двойной щелчок сбрасывает размер панели.", "Перетягуйте роздільники. Подвійне натискання скидає розмір панелі.")));
                 if ui.button(lang.choose(RESET)).clicked() {
-                    self.prefs.layout = StudioLayout::default();
+                    self.prefs.layout = StudioLayout::new();
                     self.persist_settings();
                 }
             });

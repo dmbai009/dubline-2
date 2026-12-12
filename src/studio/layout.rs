@@ -1,5 +1,5 @@
 use super::*;
-use egui::{Align, Button, CornerRadius, CursorIcon, Frame, Layout, Margin, StrokeKind, UiBuilder};
+use egui::{Align, Button, CornerRadius, Layout};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,7 +57,7 @@ impl Locale {
             "Needs recording" => ("Требуется запись", "Потрібен запис"),
             "Dub" => ("Озвучка", "Озвучення"),
             "Edit" => ("Редактор", "Редактор"),
-            "Add line" => ("＋ Реплика", "＋ Репліка"),
+            "Add line" => ("+ Реплика", "+ Репліка"),
             "Timings protected" => ("Тайминги защищены", "Таймінги захищено"),
             "Protect timings" => ("Защитить тайминги", "Захистити таймінги"),
             "Undo" => ("Отменить", "Скасувати"),
@@ -256,39 +256,6 @@ impl Locale {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct StudioLayout {
-    pub chat: bool,
-    participants: f32,
-    chat_width: f32,
-    viewer: f32,
-    upper: f32,
-    role_column: f32,
-}
-
-impl Default for StudioLayout {
-    fn default() -> Self {
-        Self {
-            chat: true,
-            participants: 0.117,
-            chat_width: 0.225,
-            viewer: 0.50,
-            upper: 0.46,
-            role_column: 156.,
-        }
-    }
-}
-
-impl StudioLayout {
-    pub(super) fn role_column(&self, width: f32) -> f32 {
-        self.role_column.clamp(102., (width * 0.31).max(102.))
-    }
-    pub(super) fn resize_role_column(&mut self, width: f32, dx: f32) {
-        self.role_column = (self.role_column(width) + dx).clamp(102., (width * 0.31).max(102.));
-    }
-}
-
 pub(super) fn apply_style(ctx: &Context, theme: Theme) {
     use egui::FontFamily::Proportional;
     use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
@@ -316,20 +283,60 @@ pub(super) fn apply_style(ctx: &Context, theme: Theme) {
         std::env::var_os("WINDIR").map(|root| PathBuf::from(root).join("Fonts"))
     {
         let mut fonts = egui::FontDefinitions::default();
-        let proportional = fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default();
-        for (index, file) in ["segoeui.ttf", "seguisym.ttf"].into_iter().enumerate() {
-            if let Ok(data) = fs::read(directory.join(file)) {
-                fonts
-                    .font_data
-                    .insert(file.into(), Arc::new(egui::FontData::from_owned(data)));
-                proportional.insert(index.min(proportional.len()), file.into());
-            }
+        let mut load = |file: &str| {
+            let data = fs::read(directory.join(file)).ok()?;
+            fonts
+                .font_data
+                .insert(file.into(), Arc::new(egui::FontData::from_owned(data)));
+            Some(file.to_owned())
+        };
+        let regular = load("segoeui.ttf");
+        let semibold = load("seguisb.ttf");
+        let bold = load("segoeuib.ttf");
+        let mut fallbacks: Vec<String> = Vec::new();
+        let emoji = load("seguiemj.ttf");
+        if let Some(symbols) = fs::read(directory.join("seguisym.ttf"))
+            .ok()
+            .and_then(|data| super::fonts::without_emoji(&data))
+        {
+            fonts.font_data.insert(
+                "seguisym.ttf".into(),
+                Arc::new(egui::FontData::from_owned(symbols)),
+            );
+            fallbacks.push("seguisym.ttf".into());
         }
+        fallbacks.extend(emoji);
+        let defaults = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for (family, face) in [
+            (egui::FontFamily::Proportional, regular.clone()),
+            (egui::FontFamily::Name(SEMIBOLD.into()), semibold.or(regular.clone())),
+            (egui::FontFamily::Name(BOLD.into()), bold.or(regular)),
+        ] {
+            let mut chain: Vec<String> = face.into_iter().collect();
+            chain.extend(fallbacks.iter().cloned());
+            chain.extend(defaults.iter().cloned());
+            fonts.families.insert(family, chain);
+        }
+        let monospace = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+        monospace.extend(fallbacks.iter().cloned());
         ctx.set_fonts(fonts);
     }
+}
+
+/// Family names for the Segoe UI weights that match the original CSS font weights.
+pub(super) const SEMIBOLD: &str = "semibold";
+pub(super) const BOLD: &str = "bold";
+
+pub(super) fn semibold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(SEMIBOLD.into()))
+}
+
+pub(super) fn bold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(BOLD.into()))
 }
 
 pub(super) fn set_palette(ctx: &Context, theme: Theme) {
@@ -574,402 +581,4 @@ impl Studio {
         }
         self.draft = Some(draft);
     }
-
-    pub(super) fn workspace(&mut self, ui: &mut Ui) {
-        let palette = self.prefs.theme.palette();
-        let rect = ui.max_rect();
-        let p = ui.painter();
-        p.rect_filled(rect, 0, palette.bg);
-        let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 43.0));
-        let status = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 25.0), rect.max);
-        p.rect_filled(head, 0, Color32::from_rgb(22, 22, 27));
-        p.hline(
-            head.x_range(),
-            head.bottom(),
-            Stroke::new(1., palette.border),
-        );
-        p.rect_filled(status, 0, palette.panel);
-        let bounds = Rect::from_min_max(
-            Pos2::new(rect.left() + 6., head.bottom() + 6.),
-            Pos2::new(rect.right() - 6., status.top() - 5.),
-        );
-        let part_w = (bounds.width() * self.prefs.layout.participants).clamp(153., 295.);
-        let participants = Rect::from_min_size(bounds.min, Vec2::new(part_w, bounds.height()));
-        let area = Rect::from_min_max(
-            Pos2::new(participants.right() + 6., bounds.top()),
-            bounds.max,
-        );
-        let top = Rect::from_min_size(
-            area.min,
-            Vec2::new(
-                area.width(),
-                area.height() * self.prefs.layout.upper.clamp(0.33, 0.68),
-            ),
-        );
-        let bottom = Rect::from_min_max(Pos2::new(area.left(), top.bottom() + 6.), area.max);
-        let chat_w = if self.prefs.layout.chat {
-            (top.width() * self.prefs.layout.chat_width).clamp(174., (top.width() - 515.).max(174.))
-        } else {
-            0.
-        };
-        let chat = Rect::from_min_size(
-            Pos2::new(top.right() - chat_w, top.top()),
-            Vec2::new(chat_w, top.height()),
-        );
-        let work_w = top.width() - if chat_w > 0. { chat_w + 6. } else { 0. };
-        let video_w = (work_w * self.prefs.layout.viewer).clamp(231., (work_w - 237.).max(231.));
-        let viewer = Rect::from_min_size(top.min, Vec2::new(video_w, top.height()));
-        let inspector = Rect::from_min_max(
-            Pos2::new(viewer.right() + 6., top.top()),
-            Pos2::new(top.left() + work_w, top.bottom()),
-        );
-        self.header(&mut child(ui, "header", head, Vec2::new(10., 7.)));
-        self.status_bar(&mut child(ui, "status", status, Vec2::new(10., 2.)));
-        self.participants_panel(&mut card(ui, "participants", participants, Vec2::splat(9.)));
-        self.viewer(&mut card(ui, "viewer", viewer, Vec2::new(5., 4.)));
-        self.inspector(&mut card(ui, "inspector", inspector, Vec2::splat(10.)));
-        if chat_w > 0. {
-            self.chat_panel(&mut card(ui, "chat", chat, Vec2::splat(8.)));
-        }
-        self.timeline(&mut card(ui, "timeline", bottom, Vec2::new(7., 6.)));
-
-        let widths = ["participants-split", "viewer-split", "chat-split"];
-        let mut moved = false;
-        for (name, section, width, increase) in [
-            (widths[0], participants, bounds.width(), 1.0),
-            (widths[1], viewer, work_w, 1.0),
-            (widths[2], inspector, top.width(), -1.0),
-        ]
-        .into_iter()
-        .take(if chat_w > 0. { 3 } else { 2 })
-        {
-            let handle = Rect::from_min_size(section.right_top(), Vec2::new(6., section.height()));
-            let response = splitter(ui, name, handle, false);
-            if response.dragged() {
-                let delta = ui.input(|input| input.pointer.delta().x) / width * increase;
-                match name {
-                    "participants-split" => {
-                        self.prefs.layout.participants = (part_w / width + delta).clamp(0.08, 0.24)
-                    }
-                    "viewer-split" => {
-                        self.prefs.layout.viewer = (video_w / width + delta).clamp(0.30, 0.70)
-                    }
-                    _ => self.prefs.layout.chat_width = (chat_w / width + delta).clamp(0.14, 0.37),
-                };
-                ui.ctx().request_repaint();
-            }
-            moved |= response.drag_stopped();
-        }
-        let handle = Rect::from_min_size(top.left_bottom(), Vec2::new(top.width(), 6.));
-        let response = splitter(ui, "timeline-split", handle, true);
-        if response.dragged() {
-            let delta = ui.input(|input| input.pointer.delta().y) / area.height();
-            self.prefs.layout.upper = (self.prefs.layout.upper + delta).clamp(0.33, 0.68);
-            ui.ctx().request_repaint();
-        }
-        if moved || response.drag_stopped() {
-            let _ = self.save_prefs();
-        }
-    }
-
-    fn participants_panel(&mut self, ui: &mut Ui) {
-        let palette = self.prefs.theme.palette();
-        let lang = self.prefs.locale;
-        let mut moderation = None;
-        ui.horizontal(|ui| {
-            section_title(ui, lang.t("Participants"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("☰").on_hover_text(lang.t("Room")).clicked() {
-                    self.window = Window::Room;
-                }
-            });
-        });
-        ui.separator();
-        let names = if self.local() {
-            vec![self.prefs.name.clone()]
-        } else {
-            self.participants.clone()
-        };
-        let offline: BTreeSet<_> = self
-            .scene
-            .role_claims
-            .values()
-            .chain(
-                self.scene
-                    .lines
-                    .iter()
-                    .filter_map(|line| line.take.recorded_by.as_ref()),
-            )
-            .filter(|name| !names.contains(name))
-            .cloned()
-            .collect();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                for (group, active) in [(names, true), (offline.into_iter().collect(), false)] {
-                    if group.is_empty() {
-                        continue;
-                    }
-                    ui.add_space(4.);
-                    section_title(
-                        ui,
-                        &format!(
-                            "{} · {}",
-                            lang.t(if active { "Online" } else { "Offline" }),
-                            group.len()
-                        ),
-                    );
-                    for (index, name) in group.iter().enumerate() {
-                        let me = name == &self.prefs.name;
-                        let moderator = self.moderators.contains(name);
-                        let color = participant_color(name);
-                        let recorded = self
-                            .scene
-                            .lines
-                            .iter()
-                            .filter(|line| line.take.recorded_by.as_ref() == Some(name))
-                            .count();
-                        let claimed = self
-                            .scene
-                            .role_claims
-                            .values()
-                            .filter(|owner| *owner == name)
-                            .count();
-                        let card = Frame::new()
-                            .inner_margin(Margin::same(7))
-                            .corner_radius(6)
-                            .fill(if me {
-                                Color32::from_rgb(37, 31, 30)
-                            } else {
-                                palette.raised
-                            })
-                            .stroke(Stroke::new(
-                                1.,
-                                if me {
-                                    Color32::from_rgb(107, 71, 46)
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let (badge, _) =
-                                        ui.allocate_exact_size(Vec2::splat(27.), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        badge.center(),
-                                        13.,
-                                        if active {
-                                            color
-                                        } else {
-                                            color.gamma_multiply(0.6)
-                                        },
-                                    );
-                                    let initials: String = name
-                                        .chars()
-                                        .take(2)
-                                        .flat_map(char::to_uppercase)
-                                        .take(2)
-                                        .collect();
-                                    ui.painter().text(
-                                        badge.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        initials,
-                                        FontId::proportional(11.),
-                                        Color32::WHITE,
-                                    );
-                                    if active {
-                                        ui.painter().circle_filled(
-                                            badge.right_bottom() - Vec2::splat(4.),
-                                            3.,
-                                            MINT,
-                                        );
-                                    }
-                                    ui.add(
-                                        egui::Label::new(RichText::new(name).strong()).truncate(),
-                                    );
-                                    if active && (me || moderator || index == 0 && !self.local()) {
-                                        ui.label(
-                                            RichText::new(if me {
-                                                lang.t("You")
-                                            } else if moderator {
-                                                lang.t("Moderator")
-                                            } else {
-                                                lang.t("Host")
-                                            })
-                                            .small()
-                                            .color(palette.accent_text),
-                                        );
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {recorded}    {} {claimed}",
-                                        lang.t("recorded"),
-                                        lang.t("claimed")
-                                    ))
-                                    .small()
-                                    .color(palette.secondary),
-                                );
-                            });
-                        if active && !me && self.host.is_some() {
-                            card.response.context_menu(|ui| {
-                                if ui
-                                    .button(lang.t(if moderator {
-                                        "Remove moderator"
-                                    } else {
-                                        "Make moderator"
-                                    }))
-                                    .clicked()
-                                {
-                                    moderation = Some(Edit::SetModerator {
-                                        participant: name.clone(),
-                                        enabled: !moderator,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button(lang.t("Disconnect")).clicked() {
-                                    moderation = Some(Edit::DisconnectParticipant(name.clone()));
-                                    ui.close();
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-        if let Some(command) = moderation {
-            self.edit_room(command);
-        }
-    }
-
-    fn chat_panel(&mut self, ui: &mut Ui) {
-        let palette = self.prefs.theme.palette();
-        let lang = self.prefs.locale;
-        section_title(ui, lang.t("Room chat"));
-        ui.separator();
-        let height = (ui.available_height() - 32.).max(30.);
-        egui::ScrollArea::vertical()
-            .id_salt("studio-chat")
-            .max_height(height)
-            .stick_to_bottom(true)
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                ui.set_min_height(height);
-                if self.local() {
-                    ui.label(
-                        RichText::new(lang.t("Room chat is available in multiplayer."))
-                            .color(palette.secondary),
-                    );
-                    if ui.button(lang.t("Room")).clicked() {
-                        self.window = Window::Room;
-                    }
-                }
-                for message in &self.messages {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&message.author)
-                                .strong()
-                                .color(participant_color(&message.author)),
-                        );
-                        ui.label(&message.text);
-                    });
-                }
-            });
-        let enabled = !self.local();
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 32.).max(50.);
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.message)
-                        .hint_text(lang.t("Message… (Enter)"))
-                        .char_limit(1000)
-                        .desired_width(width),
-                );
-                let enter =
-                    input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if (ui
-                    .add(Button::new("➤").fill(Color32::from_rgb(109, 53, 187)))
-                    .on_hover_text(lang.t("Send"))
-                    .clicked()
-                    || enter)
-                    && !self.message.trim().is_empty()
-                {
-                    let message = std::mem::take(&mut self.message);
-                    self.edit_room(Edit::Chat(message));
-                    input.request_focus();
-                }
-            });
-        });
-    }
-}
-
-pub(super) fn section_title(ui: &mut Ui, title: &str) {
-    let palette = Palette::of(ui.ctx());
-    ui.label(
-        RichText::new(title.to_uppercase())
-            .size(10.7)
-            .strong()
-            .color(palette.secondary),
-    );
-}
-
-fn participant_color(name: &str) -> Color32 {
-    let index = name.bytes().fold(0usize, |acc, byte| {
-        acc.wrapping_mul(31).wrapping_add(usize::from(byte))
-    });
-    [
-        Color32::from_rgb(191, 52, 132),
-        Color32::from_rgb(102, 77, 170),
-        Color32::from_rgb(37, 135, 154),
-        Color32::from_rgb(52, 137, 79),
-        Color32::from_rgb(174, 94, 37),
-    ][index % 5]
-}
-
-fn child(ui: &mut Ui, id: &str, rect: Rect, inset: Vec2) -> Ui {
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .id_salt(id)
-            .max_rect(rect.shrink2(inset))
-            .layout(Layout::top_down(Align::Min)),
-    );
-    child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    child
-}
-
-fn card(ui: &mut Ui, id: &str, rect: Rect, inset: Vec2) -> Ui {
-    let palette = Palette::of(ui.ctx());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(8),
-        palette.panel,
-        Stroke::new(1., palette.border),
-        StrokeKind::Inside,
-    );
-    child(ui, id, rect, inset)
-}
-
-fn splitter(ui: &mut Ui, name: &str, handle: Rect, horizontal: bool) -> egui::Response {
-    let palette = Palette::of(ui.ctx());
-    let direction = if horizontal {
-        CursorIcon::ResizeVertical
-    } else {
-        CursorIcon::ResizeHorizontal
-    };
-    let response = ui
-        .interact(handle, ui.scope_id().with(name), Sense::drag())
-        .on_hover_and_drag_cursor(direction);
-    if response.hovered() || response.dragged() {
-        let fill = if horizontal {
-            Vec2::new(handle.width() - 10., 2.)
-        } else {
-            Vec2::new(2., handle.height() - 10.)
-        };
-        ui.painter().rect_filled(
-            Rect::from_center_size(handle.center(), fill),
-            2,
-            palette.accent,
-        );
-    }
-    response
 }

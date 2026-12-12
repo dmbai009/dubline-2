@@ -4,12 +4,13 @@ use super::*;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Theme {
     #[default]
+    #[serde(rename = "midnight", alias = "dark")]
+    Dark,
     Graphite,
+    Light,
     Ocean,
     Forest,
     Sunset,
-    Dark,
-    Light,
 }
 
 #[derive(Clone, Copy)]
@@ -25,28 +26,38 @@ pub(super) struct Palette {
     pub muted: Color32,
     pub accent: Color32,
     pub accent_text: Color32,
+    pub accent_soft: Color32,
+    pub glow: Color32,
+    pub success: Color32,
+    pub success_soft: Color32,
+    pub warning: Color32,
+    pub warning_text: Color32,
+    pub warning_soft: Color32,
+    pub danger: Color32,
+    pub header: Color32,
+    pub track_even: Color32,
+    pub light: bool,
 }
 
 impl Theme {
     pub(super) const ALL: [Self; 6] = [
+        Self::Dark,
         Self::Graphite,
+        Self::Light,
         Self::Ocean,
         Self::Forest,
         Self::Sunset,
-        Self::Dark,
-        Self::Light,
     ];
 
     pub(super) fn label(self, lang: Locale) -> &'static str {
-        let labels = match self {
-            Self::Graphite => ("Graphite", "Графит", "Графіт"),
-            Self::Ocean => ("Ocean", "Океан", "Океан"),
-            Self::Forest => ("Forest", "Лес", "Ліс"),
-            Self::Sunset => ("Sunset", "Закат", "Захід сонця"),
-            Self::Dark => ("Dark", "Тёмная", "Темна"),
-            Self::Light => ("Light", "Светлая", "Світла"),
-        };
-        lang.choose(labels)
+        lang.tr(match self {
+            Self::Dark => "theme.midnight",
+            Self::Graphite => "theme.graphite",
+            Self::Light => "theme.light",
+            Self::Ocean => "theme.ocean",
+            Self::Forest => "theme.forest",
+            Self::Sunset => "theme.sunset",
+        })
     }
 
     pub(super) fn palette(self) -> Palette {
@@ -89,6 +100,18 @@ impl Theme {
             accent,
             accent_text,
         ] = colors.map(|rgb| Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+        let light = self == Self::Light;
+        let glow = match self {
+            Self::Dark => 0x1b1430,
+            Self::Graphite => 0x352016,
+            Self::Light => 0xdcd4ff,
+            Self::Ocean => 0x0a3947,
+            Self::Forest => 0x164126,
+            Self::Sunset => 0x57203c,
+        };
+        let soft = |alpha: f32| {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (alpha * 255.0) as u8)
+        };
         Palette {
             bg,
             panel,
@@ -101,6 +124,37 @@ impl Theme {
             muted,
             accent,
             accent_text,
+            accent_soft: soft(match self {
+                Self::Light => 0.12,
+                Self::Sunset => 0.17,
+                _ => 0.16,
+            }),
+            glow: Color32::from_rgb((glow >> 16) as u8, (glow >> 8) as u8, glow as u8),
+            success: Color32::from_rgb(0x10, 0xb9, 0x81),
+            success_soft: if light {
+                Color32::from_rgba_unmultiplied(5, 150, 105, 31)
+            } else {
+                Color32::from_rgba_unmultiplied(16, 185, 129, 41)
+            },
+            warning: Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            warning_text: if light {
+                Color32::from_rgb(0x85, 0x4d, 0x0e)
+            } else {
+                Color32::from_rgb(0xfc, 0xd3, 0x4d)
+            },
+            warning_soft: if light {
+                Color32::from_rgba_unmultiplied(217, 119, 6, 31)
+            } else {
+                Color32::from_rgba_unmultiplied(245, 158, 11, 41)
+            },
+            danger: Color32::from_rgb(0xef, 0x44, 0x44),
+            header: if light {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 238)
+            } else {
+                Color32::from_rgba_unmultiplied(20, 20, 27, 217)
+            },
+            track_even: if light { raised } else { Color32::from_rgb(0x16, 0x16, 0x1e) },
+            light,
         }
     }
 }

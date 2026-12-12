@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use dubline::{
+use crate::{
     archive::{self, Store},
     audio::{self, Capture, Mixer, Output},
     editor,
@@ -16,7 +16,7 @@ use eframe::egui::{
     self, Color32, Context, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, Vec2,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,21 +28,26 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod dialogs;
+mod fonts;
+mod header;
+mod i18n;
 mod layout;
+mod overlays;
+mod panels;
+mod prompt;
+mod viewer;
 mod theme;
 mod timeline;
-pub(crate) use dialogs::UiCapture;
+mod widgets;
 use dialogs::{DialogState, VideoExport, VideoQuality};
-use layout::{Locale, StudioLayout};
+use layout::Locale;
+use panels::StudioLayout;
 use theme::{Palette, Theme};
 use timeline::Drag;
 
 const MINT: Color32 = Color32::from_rgb(113, 236, 199);
 const LAVENDER: Color32 = Color32::from_rgb(170, 164, 252);
-const CONTROL: Color32 = Color32::from_rgb(41, 46, 51);
-const BORDER: Color32 = Color32::from_rgb(51, 57, 64);
 const SECONDARY: Color32 = Color32::from_rgb(162, 169, 176);
-const ACCENT: Color32 = Color32::from_rgb(232, 121, 36);
 const ACCENT_TEXT: Color32 = Color32::from_rgb(251, 154, 74);
 const RECORD: Color32 = Color32::from_rgb(239, 68, 68);
 
@@ -86,10 +91,10 @@ impl Default for Preferences {
             workspace: None,
             active_scene: None,
             locale: Locale::Russian,
-            layout: StudioLayout::default(),
+            layout: StudioLayout::new(),
             captions: true,
             caption_size: 20.0,
-            theme: Theme::Graphite,
+            theme: Theme::Dark,
             acceleration: Acceleration::Auto,
             visual_countdown: true,
             adr_cues: true,
@@ -170,9 +175,6 @@ type Job = Box<dyn FnOnce() -> Event + Send>;
 pub struct Studio {
     ctx: Context,
     gpu: String,
-    gpu_smoke: Option<PathBuf>,
-    ui_capture: Option<UiCapture>,
-    frame_count: u8,
     settings_path: PathBuf,
     store: Store,
     library: Library,
@@ -191,7 +193,7 @@ pub struct Studio {
     last_poll: Instant,
     participants: Vec<String>,
     moderators: BTreeSet<String>,
-    messages: Vec<dubline::room::Message>,
+    messages: Vec<crate::room::Message>,
     message: String,
     invite_address: String,
     invite_input: String,
@@ -239,39 +241,48 @@ pub struct Studio {
     status: String,
     error: bool,
     task: Option<RenderTask>,
+    overlays: overlays::Overlays,
+    prompt: Option<prompt::Prompt>,
+    operation: Option<u64>,
+    expanded: bool,
+    rate: f64,
+    muted: bool,
+    pause_serial: Option<u64>,
+    watch: Option<crate::room::Watch>,
+    watch_left: bool,
+    watch_started: Option<u64>,
     events: Sender<Event>,
     queue: Receiver<Event>,
 }
 
+/// Describes the GPU adapter and backend that render the interface.
+pub fn adapter_description(cc: &eframe::CreationContext<'_>) -> String {
+    cc.wgpu_render_state
+        .as_ref()
+        .map(|state| {
+            let info = state.adapter.get_info();
+            format!("{} · {:?} · {:?}", info.name, info.backend, info.device_type)
+        })
+        .unwrap_or_else(|| "GPU adapter unavailable".into())
+}
+
 impl Studio {
-    pub fn new(
-        ctx: Context,
-        gpu: String,
-        open: Option<PathBuf>,
-        gpu_smoke: Option<PathBuf>,
-        ui_capture: Option<UiCapture>,
-    ) -> Result<Self> {
-        let data = if let Some(capture) = &ui_capture {
-            capture.data()
-        } else {
-            match std::env::var_os("DUBLINE_DATA_DIR") {
-                Some(path) => PathBuf::from(path),
-                None => std::env::var_os("LOCALAPPDATA")
-                    .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-                    .map(PathBuf::from)
-                    .unwrap_or(std::env::current_dir()?)
-                    .join("Dubline 2"),
-            }
+    pub fn new(ctx: Context, gpu: String, open: Option<PathBuf>) -> Result<Self> {
+        let data = match std::env::var_os("DUBLINE_DATA_DIR") {
+            Some(path) => PathBuf::from(path),
+            None => std::env::var_os("LOCALAPPDATA")
+                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+                .map(PathBuf::from)
+                .unwrap_or(std::env::current_dir()?)
+                .join("Dubline 2"),
         };
-        Self::new_at(ctx, gpu, open, gpu_smoke, ui_capture, data)
+        Self::new_at(ctx, gpu, open, data)
     }
 
     fn new_at(
         ctx: Context,
         gpu: String,
         open: Option<PathBuf>,
-        gpu_smoke: Option<PathBuf>,
-        ui_capture: Option<UiCapture>,
         data: PathBuf,
     ) -> Result<Self> {
         fs::create_dir_all(&data)?;
@@ -305,7 +316,7 @@ impl Studio {
         let preview = Preview::new(move || context.request_repaint());
         let (events, queue) = unbounded();
         layout::apply_style(&ctx, prefs.theme);
-        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/dubline.png"))
+        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
             .ok()
             .map(|icon| {
                 ctx.load_texture(
@@ -320,9 +331,6 @@ impl Studio {
         let mut app = Self {
             ctx,
             gpu,
-            gpu_smoke,
-            ui_capture,
-            frame_count: 0,
             settings_path,
             store,
             library,
@@ -389,14 +397,19 @@ impl Studio {
             status: "Ready".into(),
             error: false,
             task: None,
+            overlays: overlays::Overlays::default(),
+            prompt: None,
+            operation: None,
+            expanded: false,
+            rate: 1.0,
+            muted: false,
+            pause_serial: None,
+            watch: None,
+            watch_left: false,
+            watch_started: None,
             events,
             queue,
         };
-        if let Some(capture) = &app.ui_capture {
-            let screen = capture.screen;
-            let theme = capture.theme;
-            app.configure_capture(screen, theme);
-        }
         if let Some(path) = open {
             app.open_path(path);
         } else {
@@ -425,12 +438,22 @@ impl Studio {
         })
     }
     fn status(&mut self, message: impl Into<String>) {
+        let message = message.into();
         self.error = false;
-        self.status = self.prefs.locale.t(&message.into()).to_owned();
+        self.status = self.prefs.locale.t(&message).to_owned();
+        if !matches!(message.as_str(), "Room updated" | "Ready" | "Recording")
+            && self.task.is_none()
+            && self.operation.is_none()
+        {
+            self.overlays.toast(self.status.clone());
+        }
     }
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
         self.status = format!("{error:#}");
+        if self.task.is_none() && self.operation.is_none() {
+            self.overlays.toast(self.status.clone());
+        }
     }
 
     fn job(&self, run: impl FnOnce() -> Event + Send + 'static) {
@@ -571,6 +594,7 @@ impl Studio {
         self.participants = snapshot.participants;
         self.moderators = snapshot.moderators;
         self.messages = snapshot.chat;
+        self.apply_signals(snapshot.signals);
         if untouched {
             self.draft = current_line
                 .and_then(|id| self.scene.lines.iter().find(|line| line.id == id).cloned());
@@ -656,7 +680,41 @@ impl Studio {
                     Ok(())
                 });
             }
-            Edit::SetModerator { .. } | Edit::DisconnectParticipant(_) => {}
+            Edit::SetModerator { .. }
+            | Edit::DisconnectParticipant(_)
+            | Edit::RandomCast
+            | Edit::ResetClaims
+            | Edit::ForcePause
+            | Edit::WatchStart { .. }
+            | Edit::WatchSync { .. }
+            | Edit::WatchStop => {}
+        }
+    }
+
+    fn watching(&self) -> bool {
+        self.watch.is_some() && !self.watch_left
+    }
+
+    fn host_command(&mut self, command: header::HostCommand) {
+        use header::HostCommand;
+        use prompt::{Prompt, PromptAction};
+        let lang = self.prefs.locale;
+        match command {
+            HostCommand::WatchStart => {
+                if self.info.is_none() {
+                    self.overlays.toast(lang.tr("error.noScene"));
+                } else {
+                    self.ask(Prompt::confirm(lang.tr("host.watchConfirm").into(), PromptAction::WatchStart));
+                }
+            }
+            HostCommand::WatchStop => self.edit_room(Edit::WatchStop),
+            HostCommand::RandomCast => {
+                self.ask(Prompt::confirm(lang.tr("randomCast.confirm").into(), PromptAction::RandomCast))
+            }
+            HostCommand::PauseEveryone => self.edit_room(Edit::ForcePause),
+            HostCommand::ResetRoles => {
+                self.ask(Prompt::confirm(lang.tr("confirm.reset").into(), PromptAction::ResetRoles))
+            }
         }
     }
 
@@ -695,6 +753,10 @@ impl Studio {
         }
         let store = self.store.clone();
         let ext = archive::extension(&path).unwrap_or_default();
+        if matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") {
+            self.import_subtitles(&path);
+            return;
+        }
         self.begin("Importing scene");
         self.job(move || {
             Event::NewScene((|| {
@@ -741,12 +803,19 @@ impl Studio {
         else {
             return;
         };
-        let result = read_subtitles(&path);
+        self.import_subtitles(&path);
+    }
+
+    fn import_subtitles(&mut self, path: &Path) {
+        let result = read_subtitles(path);
         match result {
             Ok(lines) => {
                 let duration = self.info.map(|info| info.duration);
                 self.edit_scene(|scene| {
                     let mut next_id = scene.next_id();
+                    if scene.lines.is_empty() && scene.roles == ["Character"] {
+                        scene.roles.clear();
+                    }
                     for mut line in lines {
                         ensure!(
                             duration.is_none_or(|duration| line.end <= duration + 0.25),
@@ -959,9 +1028,9 @@ impl Studio {
             ));
         if let Some(mixer) = self.prepared.clone() {
             self.stop();
-            match Output::start(mixer, from, until, &self.prefs.output) {
+            match Output::start_at(mixer, from, until, &self.prefs.output, self.rate) {
                 Ok(output) => {
-                    output.set_volume(self.prefs.monitor_volume);
+                    output.set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
                     self.playback = Some(Playback {
                         output,
                         start: from,
@@ -1052,6 +1121,9 @@ impl Studio {
     }
 
     fn toggle_play(&mut self) {
+        if self.watching() && self.host.is_none() {
+            return;
+        }
         if self.recording.is_some() {
             self.stop_recording();
             return;
@@ -1077,13 +1149,92 @@ impl Studio {
         }
     }
 
+    /// Moves the playhead; playback continues from the new position, as in the original.
     fn seek(&mut self, time: f64) {
         if self.recording.is_some() {
             return;
         }
+        let resume = self.playback.as_ref().is_some_and(|playback| playback.update_position)
+            || self.playback_pending;
         self.stop();
         self.position = time.clamp(0.0, self.duration());
         self.preview.request(self.position);
+        if resume {
+            self.play();
+        }
+    }
+
+    /// Applies the room-wide pause and watch-together signals of a snapshot.
+    fn apply_signals(&mut self, signals: crate::room::Signals) {
+        if self.pause_serial.is_some_and(|serial| serial != signals.pause) {
+            self.recording = None;
+            self.stop();
+        }
+        self.pause_serial = Some(signals.pause);
+        let previous = self.watch.as_ref().map(|watch| watch.serial);
+        match &signals.watch {
+            Some(watch) if previous != Some(watch.serial) => {
+                self.watch_left = false;
+                self.watch_started = None;
+                self.recording = None;
+                self.stop();
+                self.position = watch.position.clamp(0.0, self.duration());
+                self.preview.request(self.position);
+            }
+            None if previous.is_some() => {
+                if !self.watch_left {
+                    self.stop();
+                }
+                self.watch_left = false;
+                self.watch_started = None;
+            }
+            _ => {}
+        }
+        self.watch = signals.watch;
+    }
+
+    /// Follows the host's screening: countdown, synchronized start and drift correction.
+    fn follow_watch(&mut self, ctx: &Context) {
+        let Some(watch) = self.watch.clone() else {
+            return;
+        };
+        if self.watch_left {
+            return;
+        }
+        let now = crate::model::timestamp_ms();
+        if now < watch.at {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let host = self.host.is_some();
+        if host && self.watch_started == Some(watch.serial) {
+            return;
+        }
+        let expected = (watch.position
+            + if watch.playing {
+                (now - watch.at) as f64 / 1000.0 * watch.rate
+            } else {
+                0.0
+            })
+        .min(self.duration());
+        if self.rate != watch.rate {
+            self.rate = watch.rate;
+            self.stop();
+        }
+        let playing = self.playback.is_some() || self.playback_pending;
+        if watch.playing {
+            if !playing {
+                self.position = expected;
+                self.play();
+            } else if !self.playback_pending && (self.position - expected).abs() > 0.75 {
+                self.seek(expected);
+            }
+        } else if playing {
+            self.stop();
+            self.position = expected;
+            self.preview.request(expected);
+        }
+        self.watch_started = Some(watch.serial);
     }
 
     fn next_line(&mut self) {
@@ -1325,11 +1476,11 @@ impl Studio {
                         if update {
                             self.prepared = Some(mixer.clone());
                         }
-                        Output::start(mixer, from, until, &self.prefs.output)
+                        Output::start_at(mixer, from, until, &self.prefs.output, if update { self.rate } else { 1.0 })
                     });
                     match output {
                         Ok(output) => {
-                            output.set_volume(self.prefs.monitor_volume);
+                            output.set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
                             self.playback = Some(Playback {
                                 output,
                                 start: from,
@@ -1551,6 +1702,7 @@ impl eframe::App for Studio {
         if let Some(path) = dropped {
             self.open_path(path);
         }
+        self.follow_watch(ctx);
         if self.host.is_some() || self.guest() {
             self.poll();
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -1602,23 +1754,13 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.capture_ui(&ctx);
-        if self.gpu_smoke.is_some() {
-            self.frame_count = self.frame_count.saturating_add(1);
-            if self.frame_count == 3
-                && let Some(path) = self.gpu_smoke.take()
-            {
-                let _ = fs::write(path, &self.gpu);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            ctx.request_repaint();
-        }
         if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
         {
             self.hotkeys(&ctx);
         }
         if self.fullscreen {
-            egui::CentralPanel::default().show(ui, |ui| self.video(ui));
+            let rect = ui.max_rect();
+            self.video(ui, rect);
             return;
         }
         if self.workspace_moving {
@@ -1626,86 +1768,13 @@ impl eframe::App for Studio {
         } else {
             self.workspace(ui);
             self.dialogs(&ctx);
+            self.prompt_dialog(&ctx);
         }
+        self.overlays(&ctx);
     }
 }
 
 impl Studio {
-    fn header(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        ui.horizontal_centered(|ui| {
-            if let Some(logo) = &self.logo {
-                ui.image((logo.id(), Vec2::splat(24.0)));
-            }
-            ui.label(RichText::new("Dubline").size(19.0).strong());
-            ui.label(
-                RichText::new("STUDIO")
-                    .size(10.0)
-                    .strong()
-                    .color(ACCENT_TEXT),
-            );
-            ui.add_space(5.0);
-            let invite = if self.local() {
-                lang.t("Room")
-            } else {
-                lang.t("Invitation")
-            };
-            if self.host.is_some() {
-                ui.menu_button(invite, |ui| self.invitation_popup(ui));
-            } else if ui.button(invite).clicked() {
-                self.window = Window::Room;
-            }
-            let mode = if self.guest() {
-                "Guest"
-            } else if self.host.is_some() {
-                "Host"
-            } else {
-                "Single player"
-            };
-            ui.label(RichText::new(lang.t(mode)).color(if self.local() {
-                SECONDARY
-            } else {
-                ACCENT_TEXT
-            }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::selectable(
-                        self.prefs.layout.chat,
-                        lang.t("Chat"),
-                    ))
-                    .clicked()
-                {
-                    self.prefs.layout.chat = !self.prefs.layout.chat;
-                    let _ = self.save_prefs();
-                }
-                if ui.button(lang.t("Settings")).clicked() {
-                    self.refresh_devices();
-                    self.dialogs.nickname = self.prefs.name.clone();
-                    self.window = Window::Settings;
-                }
-                if ui.button(lang.t("Files")).clicked() {
-                    self.window = Window::Files;
-                }
-                if ui.button("?").on_hover_text(lang.t("Help")).clicked() {
-                    self.window = Window::Help;
-                }
-                let title = egui::Button::new(RichText::new(&self.scene.title).strong()).truncate();
-                if ui
-                    .add_sized([ui.available_width().min(210.0), 25.0], title)
-                    .on_hover_text(lang.t("Scene library"))
-                    .clicked()
-                {
-                    match self.library.list() {
-                        Ok(entries) => self.library_entries = entries,
-                        Err(error) => self.failure(error),
-                    }
-                    self.scene_title = self.scene.title.clone();
-                    self.window = Window::Scenes;
-                }
-            });
-        });
-    }
-
     fn open_scene_dialog(&mut self) {
         if self.task.is_none()
             && self.recording.is_none()
@@ -1718,47 +1787,6 @@ impl Studio {
         {
             self.open_path(path);
         }
-    }
-
-    fn status_bar(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        ui.horizontal_centered(|ui| {
-            let color = if self.error || self.recording.is_some() {
-                RECORD
-            } else {
-                SECONDARY
-            };
-            ui.add(egui::Label::new(RichText::new(&self.status).color(color)).truncate());
-            if let Some(task) = &self.task {
-                ui.add(
-                    egui::ProgressBar::new(task.progress)
-                        .desired_width(185.0)
-                        .text(lang.t(&task.description)),
-                );
-                if task.description.starts_with("Exporting")
-                    && ui.button(lang.t("Cancel")).clicked()
-                {
-                    task.cancel.store(true, Ordering::Relaxed);
-                }
-            }
-            if self.pending_take.is_some() && ui.button(lang.t("Retry take upload")).clicked() {
-                if let (Some(guest), Some((id, previous, take))) =
-                    (self.guest.clone(), self.pending_take.clone())
-                {
-                    let store = self.store.clone();
-                    self.job(move || {
-                        Event::Operation(
-                            guest
-                                .upload(&store, id, previous, take)
-                                .map(|()| "Take uploaded".into()),
-                        )
-                    });
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(&self.gpu).small().color(SECONDARY));
-            });
-        });
     }
 
     fn roles(&mut self, ui: &mut Ui) {
@@ -1915,225 +1943,6 @@ impl Studio {
                     });
                 }
             });
-    }
-
-    fn viewer(&mut self, ui: &mut Ui) {
-        self.video(ui);
-        let duration = self.duration();
-        let lang = self.prefs.locale;
-        let (timeline, scrub) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width().max(10.), 16.),
-            Sense::click_and_drag(),
-        );
-        let bar = timeline.shrink2(Vec2::new(6., 5.));
-        let progress = (self.position / duration.max(0.001)).clamp(0.0, 1.0) as f32;
-        let x = egui::lerp(bar.x_range(), progress);
-        ui.painter().rect_filled(bar, 4, CONTROL);
-        ui.painter().rect_filled(
-            Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())),
-            4,
-            ACCENT,
-        );
-        ui.painter()
-            .circle_filled(Pos2::new(x, bar.center().y), 6., ACCENT);
-        if (scrub.clicked() || scrub.dragged())
-            && let Some(pointer) = scrub.interact_pointer_pos()
-        {
-            self.seek(f64::from(((pointer.x - bar.left()) / bar.width()).clamp(0., 1.)) * duration);
-        }
-        ui.horizontal(|ui| {
-            let active = self.playback.is_some() || self.playback_pending;
-            if ui.button("−3").clicked() {
-                self.seek(self.position - 3.0);
-            }
-            if ui
-                .add(
-                    egui::Button::new(if active { "Ⅱ" } else { "▶" })
-                        .fill(Color32::from_rgb(12, 150, 108)),
-                )
-                .on_hover_text(lang.t(if active { "Pause" } else { "Play" }))
-                .clicked()
-            {
-                self.toggle_play();
-            }
-            if ui.button("+3").clicked() {
-                self.seek(self.position + 3.0);
-            }
-            ui.monospace(format!(
-                "{} / {}",
-                transport_clock(self.position),
-                transport_clock(duration)
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("⛶")
-                    .on_hover_text(lang.t("Fullscreen"))
-                    .clicked()
-                {
-                    self.toggle_fullscreen();
-                }
-                if ui
-                    .add(egui::Button::selectable(self.prefs.captions, "CC"))
-                    .on_hover_text(lang.t("Subtitles"))
-                    .clicked()
-                {
-                    self.prefs.captions = !self.prefs.captions;
-                    let _ = self.save_prefs();
-                }
-                if ui.available_width() > 63. {
-                    ui.spacing_mut().slider_width = (ui.available_width() - 30.).clamp(32., 65.);
-                    let control = ui
-                        .add(
-                            egui::Slider::new(&mut self.prefs.monitor_volume, 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        )
-                        .on_hover_text(lang.t("Monitoring volume"));
-                    if control.changed()
-                        && let Some(playback) = &self.playback
-                    {
-                        playback.output.set_volume(self.prefs.monitor_volume);
-                    }
-                    if control.drag_stopped() {
-                        let _ = self.save_prefs();
-                    }
-                }
-            });
-        });
-    }
-
-    fn video(&mut self, ui: &mut Ui) {
-        let remaining = ui.available_size();
-        let size = Vec2::new(
-            remaining.x,
-            (remaining.y - if self.fullscreen { 0.0 } else { 55.0 }).max(55.0),
-        );
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, 6, Color32::from_rgb(10, 11, 13));
-        if let Some(texture) = &self.texture {
-            let ts = texture.resolution_vec2();
-            let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
-            let image = Rect::from_center_size(rect.center(), ts * scale);
-            p.image(
-                texture.id(),
-                image,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            let active: Vec<_> = self
-                .scene
-                .lines
-                .iter()
-                .filter(|line| {
-                    self.prefs.captions
-                        && self.position >= line.start
-                        && self.position < line.end
-                        && !line.caption.is_empty()
-                })
-                .take(3)
-                .collect();
-            if let Some(main) = active.first() {
-                let mut caption = egui::text::LayoutJob::default();
-                caption.halign = egui::Align::Center;
-                caption.wrap.max_width = image.width() * 0.79;
-                let font = FontId::proportional(self.prefs.caption_size.min(image.height() * 0.12));
-                for (index, line) in active.iter().enumerate() {
-                    caption.append(
-                        &format!("{}{}: ", if index > 0 { "\n" } else { "" }, line.character),
-                        0.0,
-                        egui::TextFormat {
-                            color: ACCENT_TEXT,
-                            font_id: font.clone(),
-                            ..Default::default()
-                        },
-                    );
-                    caption.append(
-                        &line.caption,
-                        0.0,
-                        egui::TextFormat {
-                            color: Color32::WHITE,
-                            font_id: font.clone(),
-                            ..Default::default()
-                        },
-                    );
-                }
-                let galley = p.layout_job(caption);
-                let pos = Pos2::new(
-                    image.center().x - galley.rect.center().x,
-                    image.bottom() - galley.rect.max.y - 23.0,
-                );
-                let caption_box = galley
-                    .rect
-                    .translate(pos.to_vec2())
-                    .expand2(Vec2::new(11.0, 8.0));
-                p.rect(
-                    caption_box,
-                    8,
-                    Color32::from_black_alpha(216),
-                    Stroke::new(1.0, BORDER),
-                    egui::StrokeKind::Inside,
-                );
-                p.galley(pos, galley, Color32::WHITE);
-                let width = caption_box.width() - 20.;
-                let amount =
-                    ((self.position - main.start) / (main.end - main.start)).clamp(0., 1.) as f32;
-                let start = caption_box.left_bottom() + Vec2::new(10., -5.);
-                p.line_segment(
-                    [start, start + Vec2::new(width * amount, 0.)],
-                    Stroke::new(2., ACCENT),
-                );
-            }
-        } else {
-            p.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                self.prefs.locale.t(if self.scene.media.video.is_some() {
-                    "Preparing video"
-                } else {
-                    "Open a video, .dubline project or Voxalike pack"
-                }),
-                FontId::proportional(15.0),
-                SECONDARY,
-            );
-        }
-        if self.prefs.visual_countdown
-            && let Some(recording) = &self.recording
-            && let Some(line) = self
-                .scene
-                .lines
-                .iter()
-                .find(|line| line.id == recording.line)
-            && self.position < line.start
-        {
-            let remaining = (line.start - self.position).max(0.0);
-            let progress =
-                (1.0 - remaining / (line.start - recording.start).max(0.01)).clamp(0.0, 1.0);
-            let pos = Pos2::new(rect.center().x, rect.top() + 34.0);
-            let badge = Rect::from_center_size(pos, Vec2::new(128.0, 37.0));
-            let accent = self.prefs.theme.palette().accent;
-            p.rect_filled(badge, 7, Color32::from_black_alpha(215));
-            p.text(
-                pos,
-                egui::Align2::CENTER_CENTER,
-                format!("{remaining:.1}"),
-                FontId::monospace(19.0),
-                Color32::WHITE,
-            );
-            let left = badge.left_bottom() + Vec2::new(7.0, -4.0);
-            p.line_segment(
-                [
-                    left,
-                    left + Vec2::new((badge.width() - 14.0) * progress as f32, 0.0),
-                ],
-                Stroke::new(3.0, accent),
-            );
-        }
-        if response.clicked() && self.scene.media.video.is_none() && !self.guest() {
-            self.open_scene_dialog();
-        } else if response.double_clicked() {
-            self.toggle_fullscreen();
-        }
     }
 
     fn select_range(&mut self, id: u64) {

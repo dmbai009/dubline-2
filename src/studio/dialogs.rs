@@ -2,11 +2,9 @@ use super::*;
 use egui::{Align, Button, CornerRadius, Frame, Layout, Shadow};
 
 mod files;
-mod qa;
 mod settings;
 mod workshop;
 
-pub(crate) use qa::UiCapture;
 
 type Label = (&'static str, &'static str, &'static str);
 const CLOSE: Label = ("Close", "Закрыть", "Закрити");

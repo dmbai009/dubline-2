@@ -33,6 +33,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub moderators: BTreeSet<String>,
     pub chat: Vec<Message>,
+    #[serde(default)]
+    pub signals: Signals,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,7 +42,35 @@ pub struct Message {
     pub author: String,
     pub text: String,
     pub stamp: u64,
+    /// Localization key of a room event; `text` keeps the English form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
+
+/// Room-wide playback signals: host pauses and watch-together screenings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Signals {
+    pub pause: u64,
+    pub pause_by: String,
+    pub watch: Option<Watch>,
+}
+
+/// A watch-together screening. Clients start `position` at `at` (epoch milliseconds).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Watch {
+    pub serial: u64,
+    pub playing: bool,
+    pub position: f64,
+    pub rate: f64,
+    pub at: u64,
+    pub by: String,
+}
+
+/// Countdown before a watch-together screening starts, as in the original.
+pub const WATCH_COUNTDOWN_MS: u64 = 3_000;
+const WATCH_RATES: [f64; 6] = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Edit {
@@ -55,6 +85,12 @@ pub enum Edit {
     SetModerator { participant: String, enabled: bool },
     DisconnectParticipant(String),
     Chat(String),
+    RandomCast,
+    ResetClaims,
+    ForcePause,
+    WatchStart { position: f64, rate: f64 },
+    WatchSync { playing: bool, position: f64, rate: f64 },
+    WatchStop,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -262,9 +298,44 @@ struct State {
     chat: VecDeque<Message>,
     caption_history: BTreeMap<String, Vec<Vec<Patch>>>,
     moderators: BTreeSet<String>,
+    signals: Signals,
+}
+
+/// Fisher-Yates shuffle seeded from the operating system's UUID generator.
+fn shuffle<T>(items: &mut [T]) {
+    for index in (1..items.len()).rev() {
+        let other = (Uuid::new_v4().as_u128() % (index as u128 + 1)) as usize;
+        items.swap(index, other);
+    }
 }
 
 impl State {
+    fn system(&mut self, key: &str, params: &[(&str, &str)], text: String) {
+        if self.chat.len() == 100 {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(Message {
+            author: String::new(),
+            text,
+            stamp: timestamp_ms(),
+            system: Some(key.into()),
+            params: params
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        });
+    }
+
+    fn online(&self) -> Vec<String> {
+        let mut players = vec![self.host.clone()];
+        for peer in self.clients.values() {
+            if !players.contains(&peer.author) {
+                players.push(peer.author.clone());
+            }
+        }
+        players
+    }
+
     fn refresh_presence(&mut self) {
         let count = self.clients.len();
         self.clients
@@ -296,11 +367,118 @@ impl State {
             participants,
             moderators: self.moderators.clone(),
             chat: self.chat.iter().cloned().collect(),
+            signals: self.signals.clone(),
         }
     }
 
     fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
+        let moderator = host || self.moderators.contains(author);
         match edit {
+            Edit::RandomCast => {
+                ensure!(moderator, "Only a moderator can cast roles");
+                ensure!(self.scene.editor_mode == "dub", "Switch to Dub mode first");
+                let mut players = self.online();
+                let mut roles: Vec<String> = Vec::new();
+                for line in &self.scene.lines {
+                    if !line.character.is_empty() && !roles.contains(&line.character) {
+                        roles.push(line.character.clone());
+                    }
+                }
+                ensure!(!roles.is_empty(), "The scene has no roles to cast");
+                shuffle(&mut roles);
+                shuffle(&mut players);
+                self.scene.role_claims.clear();
+                for (index, role) in roles.into_iter().enumerate() {
+                    self.scene
+                        .role_claims
+                        .insert(role, players[index % players.len()].clone());
+                }
+                for line in &mut self.scene.lines {
+                    line.claimed_by = self.scene.role_claims.get(&line.character).cloned();
+                }
+                self.system(
+                    "system.randomCast",
+                    &[("nick", author)],
+                    format!("🎲 {author} randomized the cast"),
+                );
+            }
+            Edit::ResetClaims => {
+                ensure!(moderator, "Only a moderator can reset roles");
+                self.scene.role_claims.clear();
+                for line in &mut self.scene.lines {
+                    line.claimed_by = None;
+                }
+                self.system(
+                    "system.claimsResetBy",
+                    &[("by", author)],
+                    format!("♻️ {author} released all roles and lines (recorded takes are kept)"),
+                );
+            }
+            Edit::ForcePause => {
+                ensure!(moderator, "Only a moderator can pause everyone");
+                self.signals.pause += 1;
+                self.signals.pause_by = author.into();
+                self.system(
+                    "system.forcePause",
+                    &[("nick", author)],
+                    format!("⏸ {author} paused the video for everyone"),
+                );
+            }
+            Edit::WatchStart { position, rate } => {
+                ensure!(host, "Only the host can start watching together");
+                ensure!(
+                    position.is_finite()
+                        && (0.0..=43_200.0).contains(&position)
+                        && WATCH_RATES.contains(&rate),
+                    "Invalid watch-together position"
+                );
+                let serial = self.signals.watch.as_ref().map_or(0, |watch| watch.serial) + 1;
+                self.signals.watch = Some(Watch {
+                    serial,
+                    playing: true,
+                    position,
+                    rate,
+                    at: timestamp_ms() + WATCH_COUNTDOWN_MS,
+                    by: author.into(),
+                });
+                self.system(
+                    "system.watchStart",
+                    &[("nick", author)],
+                    format!("🎬 {author} started watch-together"),
+                );
+            }
+            Edit::WatchSync {
+                playing,
+                position,
+                rate,
+            } => {
+                ensure!(host, "Only the host controls watching together");
+                ensure!(
+                    position.is_finite()
+                        && (0.0..=43_200.0).contains(&position)
+                        && WATCH_RATES.contains(&rate),
+                    "Invalid watch-together position"
+                );
+                let watch = self
+                    .signals
+                    .watch
+                    .as_mut()
+                    .context("Watching together has ended")?;
+                watch.playing = playing;
+                watch.position = position;
+                watch.rate = rate;
+                watch.at = timestamp_ms();
+            }
+            Edit::WatchStop => {
+                ensure!(host, "Only the host can stop watching together");
+                if self.signals.watch.take().is_some() {
+                    self.system(
+                        "system.watchStop",
+                        &[("nick", author)],
+                        format!("⏹ {author} stopped watch-together"),
+                    );
+                }
+            }
             Edit::SetEditMode(edit) => {
                 ensure!(
                     host || self.moderators.contains(author),
@@ -378,6 +556,8 @@ impl State {
                     author: author.into(),
                     text,
                     stamp: timestamp_ms(),
+                    system: None,
+                    params: BTreeMap::new(),
                 });
                 self.revision += 1;
                 return Ok(());
@@ -529,6 +709,7 @@ impl Host {
             chat: VecDeque::new(),
             caption_history: BTreeMap::new(),
             moderators: BTreeSet::new(),
+            signals: Signals::default(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -959,6 +1140,58 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_controls_cast_pause_and_watch_for_the_room() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Friend"), (3, "Hero")] {
+            scene.lines.push(Line {
+                id,
+                character: role.into(),
+                caption: "Line".into(),
+                start: id as f64,
+                end: id as f64 + 0.5,
+                ..Line::default()
+            });
+        }
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        assert!(guest.edit(Edit::RandomCast).is_err());
+        assert!(guest.edit(Edit::WatchStart { position: 0.0, rate: 1.0 }).is_err());
+
+        host.apply(Edit::RandomCast)?;
+        let cast = host.snapshot();
+        assert_eq!(cast.scene.role_claims.len(), 2);
+        let owners: BTreeSet<_> = cast.scene.role_claims.values().cloned().collect();
+        assert_eq!(owners, BTreeSet::from(["Alice".to_owned(), "Bob".to_owned()]));
+        assert!(cast.scene.lines.iter().all(|line| line.claimed_by.is_some()));
+        assert_eq!(cast.chat.last().unwrap().system.as_deref(), Some("system.randomCast"));
+
+        host.apply(Edit::ResetClaims)?;
+        let reset = host.snapshot();
+        assert!(reset.scene.role_claims.is_empty());
+        assert!(reset.scene.lines.iter().all(|line| line.claimed_by.is_none()));
+
+        host.apply(Edit::SetModerator { participant: "Bob".into(), enabled: true })?;
+        guest.edit(Edit::ForcePause)?;
+        let paused = guest.poll(0)?.context("snapshot")?;
+        assert_eq!((paused.signals.pause, paused.signals.pause_by.as_str()), (1, "Bob"));
+
+        host.apply(Edit::WatchStart { position: 2.0, rate: 1.5 })?;
+        let watch = guest.poll(0)?.context("snapshot")?.signals.watch.context("watch")?;
+        assert!(watch.playing && watch.position == 2.0 && watch.rate == 1.5);
+        assert!(watch.at >= timestamp_ms() + WATCH_COUNTDOWN_MS - 1_000);
+        assert!(host.apply(Edit::WatchStart { position: 0.0, rate: 0.5 }).is_err());
+        host.apply(Edit::WatchSync { playing: false, position: 4.0, rate: 1.0 })?;
+        let synced = host.snapshot().signals.watch.context("watch")?;
+        assert!(!synced.playing && synced.position == 4.0 && synced.serial == watch.serial);
+        host.apply(Edit::WatchStop)?;
+        assert!(guest.poll(0)?.context("snapshot")?.signals.watch.is_none());
+        Ok(())
+    }
 
     #[test]
     fn native_guest_joins_and_claims_a_role() -> Result<()> {

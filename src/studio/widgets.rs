@@ -1,0 +1,688 @@
+//! Widgets that reproduce the original Dubline stylesheet (base.css, studio.css,
+//! dropdown.css) on top of egui's GPU renderer.
+use super::layout::{bold, semibold};
+use super::theme::Palette;
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    Ui, Vec2, Widget, WidgetInfo,
+    epaint::{Mesh, RectShape, TessellationOptions, Tessellator},
+};
+
+/// Background of a CSS-like control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Fill {
+    None,
+    Solid(Color32),
+    /// `linear-gradient(135deg, from, to)`.
+    Diagonal(Color32, Color32),
+    /// `linear-gradient(180deg, from, to)`.
+    Vertical(Color32, Color32),
+    /// `linear-gradient(90deg, from, to)`.
+    Horizontal(Color32, Color32),
+}
+
+pub(super) fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+pub(super) fn rgba(hex: u32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (hex >> 16) as u8,
+        (hex >> 8) as u8,
+        hex as u8,
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+/// Paints a rounded rectangle with a solid or gradient fill.
+pub(super) fn paint_fill(ui: &Ui, rect: Rect, radius: impl Into<CornerRadius>, fill: Fill) {
+    let radius = radius.into();
+    let painter = ui.painter();
+    let (from, to, direction) = match fill {
+        Fill::None => return,
+        Fill::Solid(color) => {
+            painter.rect_filled(rect, radius, color);
+            return;
+        }
+        Fill::Diagonal(a, b) => (a, b, Vec2::new(1.0, 1.0).normalized()),
+        Fill::Vertical(a, b) => (a, b, Vec2::new(0.0, 1.0)),
+        Fill::Horizontal(a, b) => (a, b, Vec2::new(1.0, 0.0)),
+    };
+    let mut mesh = Mesh::default();
+    let ppp = ui.ctx().pixels_per_point();
+    let mut tessellator = Tessellator::new(
+        ppp,
+        TessellationOptions::default(),
+        ui.ctx().fonts(|fonts| fonts.font_image_resolution()),
+        Vec::new(),
+    );
+    tessellator.tessellate_rect(&RectShape::filled(rect, radius, Color32::WHITE), &mut mesh);
+    let half = (rect.width() * direction.x.abs() + rect.height() * direction.y.abs()) / 2.0;
+    for vertex in &mut mesh.vertices {
+        let t = ((vertex.pos - rect.center()).dot(direction) / half.max(1.0) * 0.5 + 0.5)
+            .clamp(0.0, 1.0);
+        let color = lerp_color(from, to, t);
+        let coverage = vertex.color.a() as f32 / 255.0;
+        vertex.color = color.gamma_multiply(coverage);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+pub(super) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+/// `filter: brightness(1.12)` used by every hovered button.
+fn brighten(color: Color32) -> Color32 {
+    let scale = |c: u8| ((f32::from(c) * 1.12).min(255.0)) as u8;
+    Color32::from_rgba_premultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
+        color.a(),
+    )
+}
+
+fn brighten_fill(fill: Fill) -> Fill {
+    match fill {
+        Fill::None => Fill::None,
+        Fill::Solid(c) => Fill::Solid(brighten(c)),
+        Fill::Diagonal(a, b) => Fill::Diagonal(brighten(a), brighten(b)),
+        Fill::Vertical(a, b) => Fill::Vertical(brighten(a), brighten(b)),
+        Fill::Horizontal(a, b) => Fill::Horizontal(brighten(a), brighten(b)),
+    }
+}
+
+/// The button classes of the original stylesheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// `.btn-record`: violet gradient.
+    Record,
+    /// `.btn-play`: green gradient.
+    Play,
+    /// `.btn-claim`: blue gradient.
+    Claim,
+    /// `.btn-delete`: red gradient.
+    Delete,
+    /// `.btn-prep`: amber gradient.
+    Prep,
+    /// `.btn-stop`.
+    Stop,
+    /// `.btn-outline`.
+    Outline,
+    /// `.btn-icon`.
+    Icon,
+    /// `.btn-header-action` / `.btn-chat-toggle`.
+    Header,
+    /// `.btn-share`.
+    Share,
+    /// `.btn-host`.
+    Host,
+    HostCast,
+    HostReveal,
+    HostPause,
+    HostReset,
+    /// Solid accent button (e.g. `.desktop-copy-btn`, primary dialog actions).
+    Accent,
+    /// Solid green success button (e.g. Open pack, Launch).
+    Success,
+    /// Transparent close icon of modals.
+    Close,
+    /// Plain text without a frame.
+    Plain,
+}
+
+/// A button styled after the original CSS classes.
+pub(super) struct CssButton {
+    text: String,
+    kind: Kind,
+    font: Option<FontId>,
+    padding: Option<Vec2>,
+    radius: Option<f32>,
+    selected: bool,
+    min_size: Vec2,
+    color: Option<Color32>,
+    fill: Option<Fill>,
+    stroke: Option<Color32>,
+    hint: Option<String>,
+    full_width: bool,
+}
+
+impl CssButton {
+    pub(super) fn new(kind: Kind, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+            font: None,
+            padding: None,
+            radius: None,
+            selected: false,
+            min_size: Vec2::ZERO,
+            color: None,
+            fill: None,
+            stroke: None,
+            hint: None,
+            full_width: false,
+        }
+    }
+    pub(super) fn font(mut self, font: FontId) -> Self {
+        self.font = Some(font);
+        self
+    }
+    pub(super) fn size(mut self, size: f32) -> Self {
+        self.font = Some(semibold(size));
+        self
+    }
+    pub(super) fn padding(mut self, x: f32, y: f32) -> Self {
+        self.padding = Some(Vec2::new(x, y));
+        self
+    }
+    pub(super) fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+    pub(super) fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+    pub(super) fn min_size(mut self, size: Vec2) -> Self {
+        self.min_size = size;
+        self
+    }
+    pub(super) fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+    pub(super) fn fill(mut self, fill: Fill) -> Self {
+        self.fill = Some(fill);
+        self
+    }
+    pub(super) fn stroke(mut self, color: Color32) -> Self {
+        self.stroke = Some(color);
+        self
+    }
+    /// Tooltip, shown like the original `title` attribute.
+    pub(super) fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+    pub(super) fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    fn style(&self, palette: &Palette) -> (Fill, Option<Color32>, Color32, Vec2, f32, FontId) {
+        let white = Color32::WHITE;
+        let pill = 999.0;
+        let sm = 6.0;
+        let base = semibold(12.0);
+        let (fill, stroke, color, padding, radius, font) = match self.kind {
+            Kind::Record => (
+                Fill::Diagonal(rgb(0x8b5cf6), rgb(0x6d28d9)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Play => (
+                Fill::Diagonal(rgb(0x10b981), rgb(0x059669)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Claim => (
+                Fill::Diagonal(rgb(0x3b82f6), rgb(0x2563eb)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Delete => (
+                Fill::Diagonal(rgb(0xef4444), rgb(0xb91c1c)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Prep => (
+                Fill::Diagonal(rgb(0xf59e0b), rgb(0xd97706)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Stop => (
+                Fill::Solid(rgb(0x52525b)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Outline => (
+                Fill::None,
+                Some(palette.border_strong),
+                palette.text,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Icon => (
+                Fill::Solid(palette.control),
+                Some(palette.border),
+                palette.text,
+                Vec2::new(9.0, 4.0),
+                sm,
+                base,
+            ),
+            Kind::Header => (
+                Fill::Solid(palette.raised),
+                Some(palette.border),
+                palette.text,
+                Vec2::new(12.0, 7.0),
+                pill,
+                base,
+            ),
+            Kind::Share => (
+                Fill::Solid(palette.accent_soft),
+                None,
+                palette.accent_text,
+                Vec2::new(10.0, 4.0),
+                pill,
+                semibold(11.0),
+            ),
+            Kind::Host => (
+                Fill::Solid(rgba(0xf59e0b, 0.18)),
+                Some(rgba(0xf59e0b, 0.35)),
+                palette.warning_text,
+                Vec2::new(10.0, 4.0),
+                sm,
+                semibold(11.0),
+            ),
+            Kind::HostCast => (
+                Fill::Solid(rgba(0x8b5cf6, 0.2)),
+                Some(rgba(0x8b5cf6, 0.45)),
+                if palette.light { rgb(0x5b21b6) } else { rgb(0xc4b5fd) },
+                Vec2::new(10.0, 4.0),
+                sm,
+                semibold(11.0),
+            ),
+            Kind::HostReveal => (
+                Fill::Solid(rgba(0x14b8a6, 0.18)),
+                Some(rgba(0x14b8a6, 0.42)),
+                if palette.light { rgb(0x0f766e) } else { rgb(0x5eead4) },
+                Vec2::new(10.0, 4.0),
+                sm,
+                semibold(11.0),
+            ),
+            Kind::HostPause => (
+                Fill::Solid(rgba(0x3b82f6, 0.2)),
+                Some(rgba(0x3b82f6, 0.45)),
+                if palette.light { rgb(0x1d4ed8) } else { rgb(0x93c5fd) },
+                Vec2::new(10.0, 4.0),
+                sm,
+                semibold(11.0),
+            ),
+            Kind::HostReset => (
+                Fill::Solid(rgba(0xef4444, 0.18)),
+                Some(rgba(0xef4444, 0.45)),
+                if palette.light { rgb(0xb91c1c) } else { rgb(0xfca5a5) },
+                Vec2::new(10.0, 4.0),
+                sm,
+                semibold(11.0),
+            ),
+            Kind::Accent => (
+                Fill::Solid(palette.accent),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Success => (
+                Fill::Solid(rgb(0x10b981)),
+                None,
+                white,
+                Vec2::new(12.0, 7.0),
+                sm,
+                base,
+            ),
+            Kind::Close => (
+                Fill::None,
+                None,
+                palette.secondary,
+                Vec2::new(8.0, 2.0),
+                sm,
+                FontId::proportional(18.0),
+            ),
+            Kind::Plain => (
+                Fill::None,
+                None,
+                palette.text,
+                Vec2::new(0.0, 0.0),
+                0.0,
+                base,
+            ),
+        };
+        (
+            self.fill.unwrap_or(fill),
+            self.stroke.or(stroke),
+            self.color.unwrap_or(color),
+            self.padding.unwrap_or(padding),
+            self.radius.unwrap_or(radius),
+            self.font.clone().unwrap_or(font),
+        )
+    }
+}
+
+impl Widget for CssButton {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let palette = Palette::of(ui.ctx());
+        let (fill, stroke, color, padding, radius, font) = self.style(&palette);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.text.clone(), font, color);
+        let mut size = galley.size() + padding * 2.0;
+        if self.full_width {
+            size.x = size.x.max(ui.available_width());
+        }
+        size = size.max(self.min_size);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let enabled = ui.is_enabled();
+        let selected = self.selected;
+        response.widget_info(|| {
+            WidgetInfo::selected(egui::Role::Button, enabled, selected, &self.text)
+        });
+        if ui.is_rect_visible(rect) {
+            let hovered = enabled && response.hovered();
+            let pressed = enabled && response.is_pointer_button_down_on();
+            let rect = if pressed {
+                rect.translate(Vec2::new(0.0, 1.0))
+            } else {
+                rect
+            };
+            let radius = radius.min(rect.height() / 2.0);
+            let mut fill = if hovered { brighten_fill(fill) } else { fill };
+            let mut stroke = stroke;
+            let mut text_color = color;
+            if hovered {
+                match self.kind {
+                    Kind::Outline => fill = Fill::Solid(palette.control),
+                    Kind::Icon => stroke = Some(palette.border_strong),
+                    Kind::Header => {
+                        fill = Fill::Solid(palette.control);
+                        stroke = Some(palette.border_strong);
+                    }
+                    Kind::Close => {
+                        fill = Fill::Solid(palette.control);
+                        text_color = palette.text;
+                    }
+                    _ => {}
+                }
+            }
+            let opacity = if enabled { 1.0 } else { 0.45 };
+            let fade = |fill: Fill| match fill {
+                Fill::None => Fill::None,
+                Fill::Solid(c) => Fill::Solid(c.gamma_multiply(opacity)),
+                Fill::Diagonal(a, b) => Fill::Diagonal(a.gamma_multiply(opacity), b.gamma_multiply(opacity)),
+                Fill::Vertical(a, b) => Fill::Vertical(a.gamma_multiply(opacity), b.gamma_multiply(opacity)),
+                Fill::Horizontal(a, b) => Fill::Horizontal(a.gamma_multiply(opacity), b.gamma_multiply(opacity)),
+            };
+            paint_fill(ui, rect, CornerRadius::same(radius.round() as u8), fade(fill));
+            if let Some(stroke) = stroke {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(radius.round() as u8),
+                    Stroke::new(1.0, stroke.gamma_multiply(opacity)),
+                    StrokeKind::Inside,
+                );
+            }
+            let text_pos = Pos2::new(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            ui.painter()
+                .galley(text_pos, galley, text_color.gamma_multiply(opacity));
+            if enabled && (hovered || pressed) && self.kind != Kind::Plain {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        match self.hint {
+            Some(hint) => response.on_hover_text(hint),
+            None => response,
+        }
+    }
+}
+
+/// `.tag` pill with optional custom colors.
+pub(super) fn tag(ui: &mut Ui, text: &str, fill: Color32, color: Color32) -> Response {
+    let font = bold(10.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let size = galley.size() + Vec2::new(12.0, 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(99), fill);
+    ui.painter().galley(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        color,
+    );
+    response
+}
+
+/// `.progress` bar: 6 px track with a violet-to-green gradient.
+pub(super) fn progress(ui: &mut Ui, width: f32, fraction: f32, fill: Option<Fill>) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(99), palette.control);
+    let width = rect.width() * fraction.clamp(0.0, 1.0);
+    if width > 0.5 {
+        paint_fill(
+            ui,
+            Rect::from_min_size(rect.min, Vec2::new(width.max(6.0), rect.height())),
+            CornerRadius::same(99),
+            fill.unwrap_or(Fill::Horizontal(rgb(0x8b5cf6), rgb(0x10b981))),
+        );
+    }
+    response
+}
+
+/// Paints the soft radial glow behind the studio (`--body-glow`).
+pub(super) fn body_glow(ui: &Ui, rect: Rect, glow: Color32) {
+    let center = Pos2::new(rect.left() + rect.width() * 0.2, rect.top() - rect.height() * 0.1);
+    let radii = Vec2::new(720.0, 360.0);
+    let mut mesh = Mesh::default();
+    let rings = 24;
+    let segments = 64;
+    mesh.colored_vertex(center, glow);
+    for ring in 1..=rings {
+        let t = ring as f32 / rings as f32;
+        // Smoothstep keeps the falloff close to the CSS radial gradient.
+        let alpha = 1.0 - t * t * (3.0 - 2.0 * t);
+        let color = glow.gamma_multiply(alpha);
+        for segment in 0..segments {
+            let angle = segment as f32 / segments as f32 * std::f32::consts::TAU;
+            mesh.colored_vertex(
+                center + Vec2::new(angle.cos() * radii.x, angle.sin() * radii.y) * t,
+                color,
+            );
+        }
+    }
+    for segment in 0..segments {
+        let next = (segment + 1) % segments;
+        mesh.add_triangle(0, 1 + segment, 1 + next);
+    }
+    for ring in 1..rings {
+        let inner = 1 + (ring - 1) * segments;
+        let outer = 1 + ring * segments;
+        for segment in 0..segments {
+            let next = (segment + 1) % segments;
+            mesh.add_triangle(inner + segment, outer + segment, outer + next);
+            mesh.add_triangle(inner + segment, outer + next, inner + next);
+        }
+    }
+    ui.painter().with_clip_rect(rect).add(Shape::mesh(mesh));
+}
+
+/// `input[type=range]` with `accent-color`, as Chromium draws it.
+pub(super) fn range(
+    ui: &mut Ui,
+    value: &mut f64,
+    span: std::ops::RangeInclusive<f64>,
+    width: f32,
+    label: &str,
+) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+    let enabled = ui.is_enabled();
+    let (min, max) = (*span.start(), *span.end());
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 16.0, 6.0));
+    if enabled
+        && (response.dragged() || response.clicked())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let t = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+        let next = min + (max - min) * f64::from(t);
+        if (next - *value).abs() > f64::EPSILON {
+            *value = next;
+            response.mark_changed();
+        }
+    }
+    if response.double_clicked() {
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        let mut info = WidgetInfo::slider(enabled, *value, label);
+        info.label = Some(label.to_owned());
+        info
+    });
+    let t = if max > min { ((*value - min) / (max - min)).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let x = egui::lerp(track.x_range(), t);
+    let opacity = if enabled { 1.0 } else { 0.45 };
+    let rest = if palette.light { rgb(0xd7dbe5) } else { rgb(0xefefef) };
+    let painter = ui.painter();
+    painter.rect_filled(track, CornerRadius::same(3), rest.gamma_multiply(opacity));
+    painter.rect_filled(
+        Rect::from_min_max(track.min, Pos2::new(x, track.max.y)),
+        CornerRadius::same(3),
+        palette.accent.gamma_multiply(opacity),
+    );
+    let hovered = response.hovered() || response.dragged();
+    painter.circle_filled(
+        Pos2::new(x, track.center().y),
+        8.0,
+        if hovered { brighten(palette.accent) } else { palette.accent }.gamma_multiply(opacity),
+    );
+    response
+}
+
+/// The `dub-select-button` dropdown with its listbox popup.
+pub(super) fn select(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    current: usize,
+    options: &[String],
+    width: Option<f32>,
+) -> Option<usize> {
+    let palette = Palette::of(ui.ctx());
+    let text = options.get(current).cloned().unwrap_or_default();
+    let font = FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), palette.text);
+    let arrow = ui.painter().layout_no_wrap("⌄".into(), font.clone(), palette.text);
+    let natural = galley.size().x + arrow.size().x + 12.0 + 20.0;
+    let size = Vec2::new(width.unwrap_or(natural).max(40.0), 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+    let opacity = if enabled { 1.0 } else { 0.5 };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(7),
+        palette.panel.gamma_multiply(opacity),
+        Stroke::new(1.0, if response.hovered() { palette.border_strong } else { palette.border }),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
+    let clip = Rect::from_min_max(inner.min, Pos2::new(inner.right() - arrow.size().x - 8.0, inner.max.y));
+    painter.with_clip_rect(clip).galley(
+        Pos2::new(inner.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        palette.text.gamma_multiply(opacity),
+    );
+    painter.galley(
+        Pos2::new(inner.right() - arrow.size().x, rect.center().y - arrow.size().y / 2.0 - 3.0),
+        arrow,
+        palette.text.gamma_multiply(opacity),
+    );
+    let mut chosen = None;
+    egui::Popup::from_toggle_button_response(&response)
+        .id(egui::Id::unique(("dub-select", ui.scope_id(), id)))
+        .width(rect.width().max(180.0))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.0, palette.border_strong))
+                .corner_radius(8)
+                .inner_margin(5)
+                .shadow(egui::Shadow {
+                    offset: [0, 5],
+                    blur: 20,
+                    spread: 0,
+                    color: Color32::from_black_alpha(51),
+                }),
+        )
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, option) in options.iter().enumerate() {
+                let selected = index == current;
+                let galley = ui.painter().layout(
+                    option.clone(),
+                    if selected { semibold(12.0) } else { FontId::proportional(12.0) },
+                    palette.text,
+                    ui.available_width() - 18.0,
+                );
+                let height = (galley.size().y + 14.0).max(30.0);
+                let (row, item) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+                item.widget_info(|| WidgetInfo::selected(egui::Role::ListItem, true, selected, option));
+                if item.hovered() {
+                    ui.painter().rect(
+                        row,
+                        CornerRadius::same(5),
+                        palette.bg,
+                        Stroke::new(1.0, palette.accent),
+                        StrokeKind::Inside,
+                    );
+                }
+                if selected {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(row.min, Vec2::new(3.0, row.height())),
+                        CornerRadius::same(2),
+                        palette.accent,
+                    );
+                }
+                ui.painter().galley(
+                    Pos2::new(row.left() + 9.0, row.center().y - galley.size().y / 2.0),
+                    galley,
+                    palette.text,
+                );
+                if item.clicked() {
+                    chosen = Some(index);
+                    ui.close();
+                }
+            }
+        });
+    chosen
+}

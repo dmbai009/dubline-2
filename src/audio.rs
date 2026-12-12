@@ -551,6 +551,31 @@ impl Mixer {
     }
 }
 
+#[cfg(test)]
+mod stretch_tests {
+    use super::*;
+
+    #[test]
+    fn wsola_shortens_audio_by_the_speed() {
+        let input: Vec<Stereo> = (0..48_000)
+            .map(|i| {
+                let v = (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+                [v, v]
+            })
+            .collect();
+        let mut wsola = Wsola::new(2.0);
+        wsola.input = input;
+        let mut output = Vec::new();
+        while let Some(hop) = wsola.hop(true) {
+            output.extend(hop);
+        }
+        let expected = 24_000.0;
+        assert!((output.len() as f64 - expected).abs() < 4096.0, "{}", output.len());
+        let peak = output[4096..20_000].iter().map(|s| s[0].abs()).fold(0.0, f32::max);
+        assert!(peak > 0.3 && peak < 0.8, "{peak}");
+    }
+}
+
 pub fn pcm16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
@@ -870,6 +895,110 @@ fn pitch(audio: &mut Vec<Stereo>, semitones: f32) {
     *audio = wet;
 }
 
+/// Pitch-preserving time stretch (WSOLA) for preview speeds above 1×.
+struct Wsola {
+    speed: f64,
+    input: Vec<Stereo>,
+    /// Absolute input position of `input[0]`.
+    base: f64,
+    /// Ideal analysis position of the next frame.
+    analysis: f64,
+    /// Start of the previous chosen frame, if any.
+    previous: Option<usize>,
+    tail: Vec<Stereo>,
+    window: Vec<f32>,
+    /// Absolute end of the real input once the source is exhausted.
+    end: Option<f64>,
+}
+
+const WSOLA_FRAME: usize = 2048;
+const WSOLA_HOP: usize = WSOLA_FRAME / 2;
+const WSOLA_SEEK: usize = 384;
+
+impl Wsola {
+    fn new(speed: f64) -> Self {
+        let window = (0..WSOLA_FRAME)
+            .map(|i| {
+                (std::f32::consts::PI * i as f32 / WSOLA_FRAME as f32)
+                    .sin()
+                    .powi(2)
+            })
+            .collect();
+        Self {
+            speed,
+            input: Vec::new(),
+            base: 0.0,
+            analysis: 0.0,
+            previous: None,
+            tail: vec![[0.0; 2]; WSOLA_HOP],
+            window,
+            end: None,
+        }
+    }
+
+    /// Input samples still required before the next hop can be produced.
+    fn needs(&self) -> usize {
+        let start = (self.analysis - self.base).max(0.0) as usize;
+        (start + WSOLA_SEEK + WSOLA_FRAME + WSOLA_HOP).saturating_sub(self.input.len())
+    }
+
+    /// Produces one synthesis hop, or `None` when more input is required.
+    fn hop(&mut self, finished: bool) -> Option<Vec<Stereo>> {
+        let ideal = (self.analysis - self.base).max(0.0) as usize;
+        let lowest = ideal.saturating_sub(WSOLA_SEEK);
+        let highest = ideal + WSOLA_SEEK;
+        if highest + WSOLA_FRAME > self.input.len() {
+            let end = self.end.get_or_insert(self.base + self.input.len() as f64);
+            if !finished || self.analysis >= *end {
+                return None;
+            }
+            self.input.resize(highest + WSOLA_FRAME, [0.0; 2]);
+        }
+        let chosen = match self.previous {
+            Some(previous) if previous + WSOLA_HOP + WSOLA_FRAME <= self.input.len() => {
+                let target = previous + WSOLA_HOP;
+                let mono = |i: usize| self.input[i][0] + self.input[i][1];
+                let mut best = ideal;
+                let mut score = f32::MIN;
+                for candidate in (lowest..=highest).step_by(2) {
+                    let mut sum = 0.0;
+                    for i in (0..WSOLA_HOP).step_by(4) {
+                        sum += mono(target + i) * mono(candidate + i);
+                    }
+                    if sum > score {
+                        score = sum;
+                        best = candidate;
+                    }
+                }
+                best
+            }
+            _ => ideal,
+        };
+        let mut frame: Vec<Stereo> = (0..WSOLA_FRAME)
+            .map(|i| {
+                let w = self.window[i];
+                let [l, r] = self.input[chosen + i];
+                [l * w, r * w]
+            })
+            .collect();
+        for (out, tail) in frame.iter_mut().zip(&self.tail) {
+            out[0] += tail[0];
+            out[1] += tail[1];
+        }
+        self.tail = frame.split_off(WSOLA_HOP);
+        self.previous = Some(chosen);
+        self.analysis += WSOLA_HOP as f64 * self.speed;
+        // Drop consumed input while keeping room for the search window.
+        let keep_from = chosen.min((self.analysis - self.base) as usize).saturating_sub(WSOLA_SEEK);
+        if keep_from > 0 {
+            self.input.drain(..keep_from);
+            self.base += keep_from as f64;
+            self.previous = Some(chosen - keep_from);
+        }
+        Some(frame)
+    }
+}
+
 pub struct Output {
     _stream: cpal::Stream,
     frames: Arc<AtomicU64>,
@@ -877,10 +1006,23 @@ pub struct Output {
     rx_error: Receiver<String>,
     rate: u32,
     volume: Arc<AtomicU32>,
+    speed: f64,
 }
 
 impl Output {
-    pub fn start(mut mixer: Mixer, from: f64, to: f64, destination: &str) -> Result<Self> {
+    pub fn start(mixer: Mixer, from: f64, to: f64, destination: &str) -> Result<Self> {
+        Self::start_at(mixer, from, to, destination, 1.0)
+    }
+
+    /// Plays `from..to` at `speed` times real time, keeping the pitch.
+    pub fn start_at(
+        mut mixer: Mixer,
+        from: f64,
+        to: f64,
+        destination: &str,
+        speed: f64,
+    ) -> Result<Self> {
+        let speed = speed.clamp(0.25, 4.0);
         let device = device(false, destination)?;
         let supported = device.default_output_config()?;
         let config = supported.config();
@@ -955,22 +1097,46 @@ impl Output {
             let mut position = start;
             let mut phase = 0;
             let mut buffer = vec![[0.0, 0.0]; BLOCK];
-            while position < stop {
-                let count = (stop - position).min(BLOCK as u64) as usize;
-                mixer.render(position, &mut buffer[..count])?;
+            let mut stretch = (speed != 1.0).then(|| Wsola::new(speed));
+            let mut emit = |samples: &[Stereo]| -> bool {
                 let mut output =
-                    Vec::with_capacity(count * rate.max(RATE) as usize / RATE as usize + 1);
-                for &sample in &buffer[..count] {
+                    Vec::with_capacity(samples.len() * rate.max(RATE) as usize / RATE as usize + 1);
+                for &sample in samples {
                     phase += rate;
                     while phase >= RATE {
                         phase -= RATE;
                         output.push(sample);
                     }
                 }
-                if !output.is_empty() && tx.send(output).is_err() {
-                    break;
+                output.is_empty() || tx.send(output).is_ok()
+            };
+            loop {
+                if let Some(wsola) = &mut stretch {
+                    while wsola.needs() > 0 && position < stop {
+                        let count = (stop - position).min(BLOCK as u64) as usize;
+                        mixer.render(position, &mut buffer[..count])?;
+                        wsola.input.extend_from_slice(&buffer[..count]);
+                        position += count as u64;
+                    }
+                    match wsola.hop(position >= stop) {
+                        Some(hop) => {
+                            if !emit(&hop) {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                } else {
+                    if position >= stop {
+                        break;
+                    }
+                    let count = (stop - position).min(BLOCK as u64) as usize;
+                    mixer.render(position, &mut buffer[..count])?;
+                    if !emit(&buffer[..count]) {
+                        break;
+                    }
+                    position += count as u64;
                 }
-                position += count as u64;
             }
             Ok(())
         };
@@ -987,14 +1153,18 @@ impl Output {
             rx_error,
             rate,
             volume,
+            speed,
         })
     }
     pub fn set_volume(&self, gain: f32) {
         self.volume
             .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+    /// Media time played so far, scaled by the playback speed.
     pub fn elapsed(&self) -> Duration {
-        Duration::from_secs_f64(self.frames.load(Ordering::Relaxed) as f64 / f64::from(self.rate))
+        Duration::from_secs_f64(
+            self.frames.load(Ordering::Relaxed) as f64 / f64::from(self.rate) * self.speed,
+        )
     }
     pub fn done(&self) -> bool {
         self.done.load(Ordering::Relaxed)

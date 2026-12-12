@@ -131,9 +131,24 @@ fn line(id: u64, start: f64, end: f64, character: String, caption: String) -> Re
     })
 }
 
+/// Speaker prefixes recognised by the original parser: `[Name]:`, `(Name):` and
+/// `Name:` with 2-30 letters, digits, spaces, `_`, `.`, `'` or `-`.
 fn prefixed_speaker(text: &str) -> Option<(&str, &str)> {
-    let (name, caption) = text.strip_prefix('[')?.split_once("]:")?;
-    (!name.is_empty()).then_some((name, caption.trim_start()))
+    for (open, close) in [('[', "]:"), ('(', "):")] {
+        if let Some((name, caption)) = text.strip_prefix(open).and_then(|rest| rest.split_once(close))
+            && !name.is_empty()
+            && !name.contains(['\n', ']', ')'])
+        {
+            return Some((name.trim(), caption.trim_start()));
+        }
+    }
+    let (name, caption) = text.split_once(':')?;
+    let count = name.chars().count();
+    ((2..=30).contains(&count)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '\'' | '-')))
+    .then(|| (name.trim(), caption.trim_start()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,15 +262,24 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             let (character, body) = if let Some(rest) = caption.strip_prefix("<v ") {
                 rest.split_once('>').unwrap_or(("Character", &caption))
             } else {
-                prefixed_speaker(&caption).unwrap_or(("Character", &caption))
+                ("", caption.as_str())
+            };
+            let stripped = strip_tags(body, '<', '>');
+            let (character, body) = if character.is_empty() {
+                match prefixed_speaker(stripped.trim()) {
+                    Some((name, rest)) => (name.to_owned(), rest.to_owned()),
+                    None => ("Character".to_owned(), stripped.trim().to_owned()),
+                }
+            } else {
+                (character.to_owned(), stripped)
             };
             ensure!(result.len() < MAX_LINES, "Too many subtitle cues");
             result.push(line(
                 result.len() as u64 + 1,
                 start,
                 end,
-                unescape(character),
-                unescape(&strip_tags(body, '<', '>')),
+                unescape(&character),
+                unescape(&body),
             )?);
         }
     }
@@ -335,6 +359,16 @@ pub fn serialize(lines: &[Line], format: Format) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_speaker_prefixes_like_the_original() -> Result<()> {
+        let text = "1\n00:00:01,000 --> 00:00:02,000\nНагито: У меня есть идея.\n\n2\n00:00:03,000 --> 00:00:04,000\n(Sam): Hi\n\n3\n00:00:05,000 --> 00:00:06,000\nTime 10:30 is late, really very late indeed today\n";
+        let lines = parse(text, Format::Srt)?;
+        assert_eq!((lines[0].character.as_str(), lines[0].caption.as_str()), ("Нагито", "У меня есть идея."));
+        assert_eq!((lines[1].character.as_str(), lines[1].caption.as_str()), ("Sam", "Hi"));
+        assert_eq!(lines[2].character, "Time 10");
+        Ok(())
+    }
 
     #[test]
     fn preserves_cyrillic_multiline_and_exact_ass_times() -> Result<()> {

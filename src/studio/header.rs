@@ -1,0 +1,303 @@
+//! The studio header, after the original `<header>` (base.css, ui-cleanup.css).
+use super::layout::{bold, semibold};
+use super::widgets::{CssButton, Kind, rgba};
+use super::*;
+use egui::{Align, CornerRadius, Layout, UiBuilder};
+
+impl Studio {
+    pub(super) fn header(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let rect = ui.max_rect();
+        let single = self.local();
+        let host = self.host.is_some();
+        ui.spacing_mut().item_spacing.x = 10.0;
+
+        // Left group: brand, invitation, connection settings and the room badge.
+        let mut left = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        left.spacing_mut().item_spacing.x = 10.0;
+        self.brand(&mut left);
+        if host {
+            let toggle = CssButton::new(Kind::Plain, format!("🔗  {}   ▸", lang.tr("desktop.invite")))
+                .padding(7.0, 4.0)
+                .stroke(palette.border)
+                .radius(10.0)
+                .hint(lang.tr("desktop.toggle"));
+            let response = left.add(toggle);
+            egui::Popup::menu(&response)
+                .id(egui::Id::unique("desktop-invite-popover"))
+                .width(326.0)
+                .show(|ui| self.invitation_popup(ui));
+        }
+        if left
+            .add(
+                CssButton::new(Kind::Header, "⚙")
+                    .padding(11.0, 7.0)
+                    .hint(lang.tr("desktop.connectionSettings")),
+            )
+            .clicked()
+        {
+            self.window = Window::Connection;
+        }
+        self.room_badge(&mut left, single);
+        if self.guest() {
+            let online = self.participants.len().max(1);
+            pill_label(
+                &mut left,
+                &format!("{} {online}", lang.tr("online")),
+                palette.success_soft,
+                palette.success,
+                Vec2::new(10.0, 5.0),
+                semibold(11.0),
+            );
+        }
+        let left_end = left.min_rect().right();
+
+        // Right group, laid out from the window edge.
+        let mut right = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right.spacing_mut().item_spacing.x = 6.0;
+        if !single {
+            let chat = self.prefs.layout.chat;
+            let mut toggle = CssButton::new(Kind::Header, lang.tr("chat"));
+            if chat {
+                toggle = toggle
+                    .fill(widgets::Fill::Solid(palette.accent_soft))
+                    .stroke(palette.accent.gamma_multiply(0.5))
+                    .color(palette.accent_text);
+            }
+            if right.add(toggle.selected(chat)).clicked() {
+                self.prefs.layout.chat = !chat;
+                let _ = self.save_prefs();
+            }
+        }
+        if right.add(CssButton::new(Kind::Header, lang.tr("settings"))).clicked() {
+            self.refresh_devices();
+            self.dialogs.nickname = self.prefs.name.clone();
+            self.window = Window::Settings;
+        }
+        if right.add(CssButton::new(Kind::Header, lang.tr("files"))).clicked() {
+            self.window = Window::Files;
+        }
+        let title = truncate_chars(&self.scene.title, 22);
+        if right
+            .add(
+                CssButton::new(Kind::Header, format!("🎬  {title}  ▾"))
+                    .hint(lang.tr("sessions.title")),
+            )
+            .clicked()
+        {
+            match self.library.list() {
+                Ok(entries) => self.library_entries = entries,
+                Err(error) => self.failure(error),
+            }
+            self.scene_title = self.scene.title.clone();
+            self.window = Window::Scenes;
+        }
+        if right
+            .add(
+                CssButton::new(Kind::Header, "❓")
+                    .padding(11.0, 7.0)
+                    .hint(lang.tr("help.title")),
+            )
+            .clicked()
+        {
+            self.window = Window::Help;
+        }
+        let right_start = right.min_rect().left();
+
+        // Center: the host panel fills the space between both groups.
+        if !single {
+            let center = Rect::from_min_max(
+                Pos2::new(left_end + 12.0, rect.top()),
+                Pos2::new(right_start - 12.0, rect.bottom()),
+            );
+            if center.width() > 120.0 {
+                let mut middle = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(center)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                middle.set_clip_rect(center);
+                self.host_panel(&mut middle);
+            }
+        }
+    }
+
+    fn brand(&self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(logo) = &self.logo {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            ui.painter().add(egui::Shape::Rect(
+                egui::epaint::RectShape::filled(
+                    rect.translate(Vec2::new(0.0, 4.0)),
+                    8,
+                    rgba(0xf59e0b, 0.25),
+                )
+                .with_blur_width(14.0),
+            ));
+            egui::Image::new((logo.id(), Vec2::splat(28.0)))
+                .corner_radius(8)
+                .paint_at(ui, rect);
+        }
+        ui.label(RichText::new("Dubline").font(bold(17.0)).color(palette.text));
+        ui.label(
+            RichText::new("STUDIO")
+                .font(semibold(10.0))
+                .extra_letter_spacing(1.0)
+                .color(palette.accent_text),
+        );
+        ui.spacing_mut().item_spacing.x = 10.0;
+    }
+
+    fn room_badge(&mut self, ui: &mut Ui, single: bool) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let frame = egui::Frame::new()
+            .fill(palette.raised)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(99))
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 6,
+                top: 4,
+                bottom: 4,
+            });
+        let mut open_room = false;
+        frame.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if single {
+                ui.label(
+                    RichText::new(lang.tr("single.title"))
+                        .font(semibold(12.0))
+                        .color(palette.text),
+                );
+                open_room = ui
+                    .add(CssButton::new(Kind::Share, lang.tr("single.host")))
+                    .clicked();
+            } else {
+                ui.label(RichText::new(lang.tr("room")).font(semibold(12.0)).color(palette.text));
+                ui.label(RichText::new("main").font(semibold(12.0)).color(palette.accent_text));
+                if self.host.is_some() {
+                    ui.label(RichText::new("🔒").size(12.0))
+                        .on_hover_text(lang.tr("pw.statusOn"));
+                } else if ui
+                    .add(CssButton::new(Kind::Share, lang.tr("share")).hint(lang.tr("share.title")))
+                    .clicked()
+                {
+                    if let Some(guest) = &self.guest {
+                        let _ = guest;
+                        ui.ctx().copy_text(self.invite_input.clone());
+                    }
+                }
+            }
+        });
+        if open_room {
+            self.window = Window::Room;
+        }
+    }
+
+    fn host_panel(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let editing = self.scene.editor_mode == "edit";
+        let moderator = self.can_moderate() && self.host.is_none();
+        let host = self.host.is_some();
+        let (fill, stroke, color) = (
+            rgba(0xf59e0b, 0.08),
+            rgba(0xf59e0b, 0.25),
+            palette.warning_text,
+        );
+        let mut command = None;
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(99))
+            .inner_margin(egui::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let text = if host {
+                    lang.tr("host.you").to_owned()
+                } else if moderator {
+                    lang.tr("moderator.title").to_owned()
+                } else {
+                    lang.tf("host.name", &[("name", &self.host_name())])
+                };
+                ui.label(RichText::new(text).font(semibold(12.0)).color(color));
+                if !(host || moderator) {
+                    return;
+                }
+                if host && !editing {
+                    let watching = self.watching();
+                    let label = lang.tr(if watching { "host.watchStop" } else { "host.watch" });
+                    if ui.add(CssButton::new(Kind::Host, label)).clicked() {
+                        command = Some(if watching { HostCommand::WatchStop } else { HostCommand::WatchStart });
+                    }
+                }
+                if !editing
+                    && ui.add(CssButton::new(Kind::HostCast, lang.tr("randomCast"))).clicked()
+                {
+                    command = Some(HostCommand::RandomCast);
+                }
+                if ui.add(CssButton::new(Kind::HostPause, lang.tr("host.pause"))).clicked() {
+                    command = Some(HostCommand::PauseEveryone);
+                }
+                if !editing
+                    && ui.add(CssButton::new(Kind::HostReset, lang.tr("host.reset"))).clicked()
+                {
+                    command = Some(HostCommand::ResetRoles);
+                }
+            });
+        if let Some(command) = command {
+            self.host_command(command);
+        }
+    }
+
+    fn host_name(&self) -> String {
+        self.participants.first().cloned().unwrap_or_default()
+    }
+}
+
+/// Moderation actions of the original host panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostCommand {
+    WatchStart,
+    WatchStop,
+    RandomCast,
+    PauseEveryone,
+    ResetRoles,
+}
+
+pub(super) fn pill_label(
+    ui: &mut Ui,
+    text: &str,
+    fill: Color32,
+    color: Color32,
+    padding: Vec2,
+    font: FontId,
+) -> egui::Response {
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(egui::Margin::symmetric(padding.x as i8, padding.y as i8))
+        .show(ui, |ui| ui.label(RichText::new(text).font(font).color(color)))
+        .response
+}
+
+pub(super) fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        text.to_owned()
+    } else {
+        let mut short: String = text.chars().take(limit.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    }
+}
