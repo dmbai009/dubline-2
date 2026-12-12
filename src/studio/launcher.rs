@@ -273,6 +273,9 @@ impl Studio {
                 ui.label(RichText::new(lang.tr("storage.title")).font(bold(18.0)).color(palette.text));
                 ui.add(egui::Label::new(RichText::new(lang.tr("storage.help")).size(13.0).color(palette.secondary)).wrap());
                 ui.add(egui::Label::new(RichText::new(self.store.root().display().to_string()).size(13.0).color(palette.text)).wrap());
+                if let Some(problem) = &self.storage_problem {
+                    ui.add(egui::Label::new(RichText::new(lang.tf("storage.error.unavailable", &[("message", problem)])).size(13.0).color(palette.danger)).wrap());
+                }
                 if ui
                     .add_enabled(!self.workspace_moving, CssButton::new(Kind::Outline, lang.tr("storage.change")).padding(15.0, 9.0).size(13.0))
                     .clicked()

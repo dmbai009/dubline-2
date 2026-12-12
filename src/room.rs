@@ -1174,6 +1174,8 @@ impl State {
 
 pub struct Host {
     state: Arc<Mutex<State>>,
+    /// Where room media lives; replaced when the project storage folder moves.
+    store: Arc<Mutex<Store>>,
     closed: Arc<AtomicBool>,
     pub port: u16,
     pub public_key: String,
@@ -1192,8 +1194,13 @@ impl Host {
             "Enter a nickname from 1 to 16 characters"
         );
         scene.validate()?;
-        let server = TcpListener::bind(("0.0.0.0", port))
-            .context("Could not listen on the requested port")?;
+        // Another program (or a second Dubline) may hold the usual port: any free one works for
+        // Cloudflare and relays, and invitations always carry the actual port.
+        let server = match TcpListener::bind(("0.0.0.0", port)) {
+            Err(error) if port != 0 && error.kind() == std::io::ErrorKind::AddrInUse => TcpListener::bind(("0.0.0.0", 0)),
+            result => result,
+        }
+        .context("Could not listen on the requested port")?;
         server.set_nonblocking(true)?;
         let port = server.local_addr()?.port();
         let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
@@ -1222,6 +1229,8 @@ impl Host {
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
+        let stores = Arc::new(Mutex::new(store));
+        let current_store = stores.clone();
         let shared = state.clone();
         let shutdown = closed.clone();
         let secret = code.clone();
@@ -1232,7 +1241,7 @@ impl Host {
                         active.fetch_add(1, Ordering::Relaxed);
                         let (shared, store, key, secret, active, shutdown) = (
                             shared.clone(),
-                            store.clone(),
+                            current_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
                             keys.private.clone(),
                             secret.clone(),
                             active.clone(),
@@ -1267,11 +1276,17 @@ impl Host {
         });
         Ok(Self {
             state,
+            store: stores,
             closed,
             port,
             public_key,
             code,
         })
+    }
+
+    /// Serves room media from a new storage folder from the next request on.
+    pub fn set_store(&self, store: Store) {
+        *self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = store;
     }
 
     pub fn invite(&self, address: &str) -> String {

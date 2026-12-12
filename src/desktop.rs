@@ -69,9 +69,7 @@ pub fn incoming() -> Option<Option<PathBuf>> {
 #[cfg(windows)]
 pub fn association_registered() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let output = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve"])
-        .output();
+    let output = reg(&["query", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve"]);
     output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&*exe.to_string_lossy()))
 }
 

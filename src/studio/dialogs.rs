@@ -138,6 +138,8 @@ struct SceneForm {
 
 #[derive(Default)]
 pub(super) struct DialogState {
+    /// Whether `.dubline` files open with this copy, read once per visit to Settings.
+    pub(super) association: Option<bool>,
     files: FilesTab,
     scope: SettingsScope,
     settings: SettingsTab,
@@ -477,16 +479,39 @@ impl Studio {
     }
 
     pub(super) fn invitation_popup(&mut self, ui: &mut Ui) {
-        ui.set_width(340.0);
+        let lang = self.prefs.locale;
+        let palette = Palette::of(ui.ctx());
+        ui.set_width(420.0);
+        ui.label(
+            RichText::new(lang.choose(("Invite participants", "Пригласить участников", "Запросити учасників")))
+                .strong()
+                .size(15.0),
+        );
+        muted(
+            ui,
+            lang.choose((
+                "Choose how guests reach this room, then send them the invitation and the PIN.",
+                "Выберите, как гости подключатся к комнате, и отправьте им приглашение и PIN.",
+                "Оберіть, як гості підключаться до кімнати, і надішліть їм запрошення та PIN.",
+            )),
+        );
+        ui.add_space(8.0);
         self.connection_tabs(ui);
-        self.connection_details(ui);
-        ui.separator();
+        Frame::new()
+            .fill(palette.raised)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.connection_details(ui);
+            });
+        ui.add_space(8.0);
         if ui
-            .button(self.prefs.locale.choose((
-                "Connection settings",
-                "Способ подключения",
-                "Спосіб підключення",
-            )))
+            .add(super::widgets::CssButton::new(
+                super::widgets::Kind::Outline,
+                format!("⚙  {}", lang.tr("desktop.connectionSettings")),
+            ))
             .clicked()
         {
             self.window = Window::Connection;
@@ -494,29 +519,98 @@ impl Studio {
         }
     }
 
+    /// The ways guests can reach the room, as a list that never truncates its names.
     pub(super) fn connection_tabs(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        tabs(
-            ui,
-            "connection-tabs",
-            &mut self.dialogs.connection,
-            &[
-                (ConnectionTab::Cloudflare, "Cloudflare"),
-                (
-                    ConnectionTab::Direct,
-                    lang.choose(("Direct", "Напрямую", "Напряму")),
-                ),
-                (
-                    ConnectionTab::Relay,
-                    lang.choose(("Relay", "Ретранслятор", "Ретранслятор")),
-                ),
-                (ConnectionTab::Vpn, "VPN"),
-                (
-                    ConnectionTab::Tunnel,
-                    lang.choose(("Custom tunnel", "Свой туннель", "Власний тунель")),
-                ),
-            ],
-        );
+        let palette = Palette::of(ui.ctx());
+        let cloudflare_help = lang.tr("desktop.mode.cloudflare.help");
+        let vpn_help = lang.tr("desktop.mode.vpn.help");
+        let methods: [(ConnectionTab, &str, &str); 5] = [
+            (ConnectionTab::Cloudflare, "Cloudflare", &cloudflare_help),
+            (
+                ConnectionTab::Direct,
+                lang.choose(("Direct", "Напрямую", "Напряму")),
+                lang.choose((
+                    "Local network or an open port",
+                    "Локальная сеть или открытый порт",
+                    "Локальна мережа або відкритий порт",
+                )),
+            ),
+            (
+                ConnectionTab::Relay,
+                lang.choose(("Relay", "Ретранслятор", "Ретранслятор")),
+                lang.choose(("Through your relay server", "Через ваш сервер-ретранслятор", "Через ваш сервер-ретранслятор")),
+            ),
+            (ConnectionTab::Vpn, "VPN", &vpn_help),
+            (
+                ConnectionTab::Tunnel,
+                lang.choose(("Custom tunnel", "Свой туннель", "Власний тунель")),
+                lang.choose(("Porthole or your own TCP tunnel", "Porthole или свой TCP-туннель", "Porthole або власний TCP-тунель")),
+            ),
+        ];
+        let recommended = lang.choose(("Recommended", "Рекомендуется", "Рекомендовано"));
+        ui.push_id("connection-methods", |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (method, name, help) in methods {
+                let selected = self.dialogs.connection == method;
+                let width = ui.available_width();
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+                let fill = if selected {
+                    palette.accent_soft
+                } else if response.hovered() {
+                    palette.raised
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    rect,
+                    8.0,
+                    fill,
+                    if selected { Stroke::new(1.0, palette.accent) } else { Stroke::NONE },
+                    egui::StrokeKind::Inside,
+                );
+                let dot = egui::pos2(rect.left() + 16.0, rect.center().y);
+                painter.circle_stroke(dot, 6.0, Stroke::new(1.5, if selected { palette.accent } else { palette.muted }));
+                if selected {
+                    painter.circle_filled(dot, 3.0, palette.accent);
+                }
+                let text_left = rect.left() + 32.0;
+                let name_galley = painter.layout_no_wrap(
+                    name.to_owned(),
+                    egui::FontId::proportional(13.5),
+                    palette.text,
+                );
+                let name_pos = egui::pos2(text_left, rect.top() + 4.0);
+                if method == ConnectionTab::Cloudflare {
+                    let tag = painter.layout_no_wrap(
+                        recommended.to_owned(),
+                        egui::FontId::proportional(10.5),
+                        palette.success,
+                    );
+                    let tag_rect = egui::Rect::from_min_size(
+                        egui::pos2(name_pos.x + name_galley.size().x + 8.0, name_pos.y + 1.0),
+                        tag.size() + Vec2::new(10.0, 2.0),
+                    );
+                    painter.rect_filled(tag_rect, 6.0, palette.success_soft);
+                    painter.galley(tag_rect.min + Vec2::new(5.0, 1.0), tag, palette.success);
+                }
+                painter.galley(name_pos, name_galley, palette.text);
+                let help_galley = painter.layout(
+                    help.to_owned(),
+                    egui::FontId::proportional(11.5),
+                    palette.secondary,
+                    rect.right() - text_left - 8.0,
+                );
+                painter.galley(egui::pos2(text_left, rect.top() + 22.0), help_galley, palette.secondary);
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, name));
+                if response.clicked() {
+                    self.dialogs.connection = method;
+                }
+            }
+        });
+        ui.add_space(8.0);
     }
 
     fn connection_dialog(&mut self, ui: &mut Ui) {
@@ -560,13 +654,14 @@ impl Studio {
                 if method == ConnectionTab::Tunnel {
                     muted(ui, lang.choose(("Forward the local port through your TCP tunnel. Enter its public endpoint below.", "Пробросьте локальный порт через свой TCP-туннель. Ниже укажите его внешний адрес.", "Прокиньте локальний порт через власний TCP-тунель. Нижче вкажіть його зовнішню адресу.")));
                     if ui
-                        .button(format!(
-                            "127.0.0.1:{port}  ·  {}",
-                            lang.choose(("Copy port", "Копировать порт", "Копіювати порт"))
+                        .add(super::widgets::CssButton::new(
+                            super::widgets::Kind::Outline,
+                            format!("127.0.0.1:{port}  ·  {}", lang.tr("desktop.copyPort")),
                         ))
                         .clicked()
                     {
                         ui.ctx().copy_text(port.to_string());
+                        self.overlays.toast(lang.tr("desktop.portCopied"));
                     }
                 } else if method == ConnectionTab::Vpn {
                     muted(ui, lang.choose(("Enter the host address on the shared VPN (Radmin, Hamachi, or another VPN).", "Укажите адрес хоста в общей VPN-сети (Radmin, Hamachi или другой VPN).", "Вкажіть адресу хоста в спільній VPN-мережі (Radmin, Hamachi або інша VPN).")));
@@ -596,37 +691,56 @@ impl Studio {
                 } else {
                     !address.is_empty()
                 };
-                if ui
-                    .add_enabled(valid, super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Copy invitation")))
-                    .clicked()
-                {
-                    let invitation = if method == ConnectionTab::Tunnel {
+                let invitation = valid.then(|| {
+                    if method == ConnectionTab::Tunnel {
                         format!("{address}#{}", host.public_key)
                     } else {
                         host.invite(address)
-                    };
-                    ui.ctx().copy_text(invitation);
-                }
+                    }
+                });
+                self.share_buttons(ui, invitation);
             }
         }
         let code = self.host.as_ref().expect("room is hosting").code.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("PIN");
-            ui.monospace(if self.dialogs.show_code {
-                &code
-            } else {
-                "••••••"
-            });
-            let label = if self.dialogs.show_code {
-                ("Hide", "Скрыть", "Сховати")
-            } else {
-                ("Show", "Показать", "Показати")
-            };
-            if ui.small_button(lang.choose(label)).clicked() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(lang.tr("desktop.pin")).strong());
+            ui.label(
+                RichText::new(if self.dialogs.show_code { code.as_str() } else { "••••••" })
+                    .monospace()
+                    .size(14.0),
+            );
+            let label = if self.dialogs.show_code { "desktop.hidePin" } else { "desktop.showPin" };
+            if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr(label))).clicked() {
                 self.dialogs.show_code = !self.dialogs.show_code;
             }
-            if ui.small_button(lang.t("Copy code")).clicked() {
+            if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr("desktop.copyPin"))).clicked() {
                 ui.ctx().copy_text(code);
+                self.overlays.toast(lang.tr("desktop.pinCopied"));
+            }
+        });
+    }
+
+    /// "Copy link and PIN" (what guests need to join) and "Copy link" for an invitation that is ready.
+    pub(super) fn share_buttons(&mut self, ui: &mut Ui, invitation: Option<String>) {
+        let lang = self.prefs.locale;
+        let ready = invitation.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(ready, super::widgets::CssButton::new(super::widgets::Kind::Play, lang.tr("desktop.copyAll")))
+                .clicked()
+                && let (Some(invitation), Some(host)) = (&invitation, &self.host)
+            {
+                ui.ctx().copy_text(lang.tf("desktop.shareText", &[("url", invitation), ("pin", &host.code)]));
+                self.overlays.toast(lang.tr("desktop.copiedAll"));
+            }
+            if ui
+                .add_enabled(ready, super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr("desktop.copy")))
+                .clicked()
+                && let Some(invitation) = &invitation
+            {
+                ui.ctx().copy_text(invitation.clone());
+                self.overlays.toast(lang.tr("invite.copied"));
             }
         });
     }

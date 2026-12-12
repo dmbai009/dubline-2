@@ -733,3 +733,88 @@ pub(super) fn toggle(ui: &mut Ui, value: &mut bool, label: &str, small: bool) ->
     );
     response
 }
+
+/// A slider drawn in the theme: an accent fill up to a solid handle, then an editable value.
+/// egui's own slider paints its handle with the control fill, which nearly vanishes on the
+/// dark themes.
+pub(super) fn slider<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    decimals: usize,
+    suffix: &str,
+) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let (low, high) = (range.start().to_f64(), range.end().to_f64());
+    let width = ui.spacing().slider_width.max(48.0);
+    let height = ui.spacing().interact_size.y.max(22.0);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let radius = 8.0;
+    let rail = Rect::from_min_max(
+        Pos2::new(rect.left() + radius, rect.center().y - 2.0),
+        Pos2::new(rect.right() - radius, rect.center().y + 2.0),
+    );
+    let step = if N::INTEGRAL { 1.0 } else { ((high - low) / 100.0).max(f64::EPSILON) };
+    let mut current = value.to_f64().clamp(low, high);
+    let set = |current: &mut f64, target: f64| {
+        let target = if N::INTEGRAL { target.round() } else { (target * 10f64.powi(decimals as i32)).round() / 10f64.powi(decimals as i32) };
+        let target = target.clamp(low, high);
+        let changed = target != *current;
+        *current = target;
+        changed
+    };
+    let mut changed = false;
+    if ui.is_enabled() {
+        if let Some(pointer) = response.interact_pointer_pos()
+            && (response.dragged() || response.clicked())
+        {
+            let t = ((pointer.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            changed |= set(&mut current, low + t * (high - low));
+        }
+        if response.has_focus() {
+            let (left, right) = ui.input(|input| (input.key_pressed(egui::Key::ArrowLeft), input.key_pressed(egui::Key::ArrowRight)));
+            if left {
+                let target = current - step;
+                changed |= set(&mut current, target);
+            }
+            if right {
+                let target = current + step;
+                changed |= set(&mut current, target);
+            }
+        }
+    }
+    if changed {
+        *value = N::from_f64(current);
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let fade = |color: Color32| if enabled { color } else { color.gamma_multiply(0.45) };
+        let t = if high > low { ((current - low) / (high - low)) as f32 } else { 0.0 };
+        let x = egui::lerp(rail.left()..=rail.right(), t);
+        let painter = ui.painter();
+        painter.rect_filled(rail, 2.0, fade(palette.border_strong));
+        painter.rect_filled(Rect::from_min_max(rail.min, Pos2::new(x, rail.max.y)), 2.0, fade(palette.accent));
+        let active = response.hovered() || response.dragged() || response.has_focus();
+        let center = Pos2::new(x, rect.center().y);
+        if active && enabled {
+            painter.circle_filled(center, radius + 4.0, palette.accent.gamma_multiply(0.25));
+        }
+        let handle = if palette.light { Color32::WHITE } else { Color32::from_rgb(244, 244, 248) };
+        painter.circle(center, radius, fade(handle), Stroke::new(2.0, fade(palette.accent)));
+    }
+    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current, ""));
+    let mut edited = *value;
+    let field = ui.add(
+        egui::DragValue::new(&mut edited)
+            .range(range)
+            .fixed_decimals(if N::INTEGRAL { 0 } else { decimals })
+            .suffix(suffix)
+            .speed(step),
+    );
+    if field.changed() {
+        *value = edited;
+        response.mark_changed();
+    }
+    response | field
+}

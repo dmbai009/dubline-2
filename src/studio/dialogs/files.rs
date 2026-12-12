@@ -256,14 +256,23 @@ impl Studio {
     }
 
     fn import_workshop(&mut self) {
+        let lang = self.prefs.locale;
+        if let Some(problem) = &self.storage_problem {
+            let message = lang.tf("storage.error.unavailable", &[("message", problem)]);
+            self.failure(anyhow::anyhow!(message));
+            return;
+        }
         let input = self.dialogs.workshop.clone();
         let store = self.store.clone();
+        let unwritable = lang.tr("storage.error.unwritable");
         let cancel = self.begin("Downloading Voxalike pack");
         self.job(move || {
             Event::NewScene((|| {
                 let pack = workshop::Pack::parse(&input)?;
                 let dir = store.root().join("packs");
-                fs::create_dir_all(&dir)?;
+                // Name the storage folder when it is the problem, not just the system error.
+                crate::workspace::check_writable(&dir)
+                    .map_err(|error| anyhow::anyhow!(unwritable.replace("{message}", &format!("{error:#}"))))?;
                 let mut file = tempfile::NamedTempFile::new_in(&dir)?;
                 workshop::download(&pack, file.as_file_mut(), &cancel)?;
                 let scene = voxalike::import(file.path(), &store)?;

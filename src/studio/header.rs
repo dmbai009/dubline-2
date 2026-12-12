@@ -28,9 +28,24 @@ impl Studio {
                 .radius(10.0)
                 .hint(lang.tr("desktop.toggle"));
             let response = left.add(toggle);
-            egui::Popup::menu(&response)
+            // Stays open while its buttons and fields are used; a click outside closes it.
+            egui::Popup::from_toggle_button_response(&response)
                 .id(egui::Id::unique("desktop-invite-popover"))
-                .width(326.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(420.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(egui::Stroke::new(1.0, palette.border_strong))
+                        .corner_radius(12)
+                        .inner_margin(14)
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 28,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(110),
+                        }),
+                )
                 .show(|ui| self.invitation_popup(ui));
         }
         if left

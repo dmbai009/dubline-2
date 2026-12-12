@@ -178,6 +178,8 @@ enum Event {
     GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32, Vec<(String, crate::room::Presence)>)>),
     Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
+    /// Whether the project storage folder still accepts files: `Some(reason)` when not.
+    Storage(Option<String>),
     MoveProgress(u64, u64),
     Operation(Result<String>),
     Progress(f32),
@@ -205,6 +207,9 @@ pub struct Studio {
     library_entries: Vec<SceneEntry>,
     scene_title: String,
     workspace_moving: bool,
+    /// Why the chosen project storage folder cannot be used right now.
+    storage_problem: Option<String>,
+    storage_checked: Instant,
     host: Option<Host>,
     published: Option<Published>,
     /// The Cloudflare quick tunnel of a hosted room.
@@ -353,12 +358,22 @@ impl Studio {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let store = Store::new(
-            prefs
-                .workspace
-                .clone()
-                .unwrap_or_else(|| data.join("workspace")),
-        )?;
+        // A chosen folder that is gone (disconnected drive, offline share) must not stop the
+        // app: work from the default folder and say so.
+        let mut storage_problem = None;
+        let store = match &prefs.workspace {
+            Some(chosen) => match Store::new(chosen.clone()).and_then(|store| {
+                workspace::check_writable(store.root())?;
+                Ok(store)
+            }) {
+                Ok(store) => store,
+                Err(error) => {
+                    storage_problem = Some(format!("{error:#}"));
+                    Store::new(data.join("workspace"))?
+                }
+            },
+            None => Store::new(data.join("workspace"))?,
+        };
         let library = Library::open(&store)?;
         let record = prefs
             .active_scene
@@ -402,6 +417,8 @@ impl Studio {
             library_entries: Vec::new(),
             scene_title: String::new(),
             workspace_moving: false,
+            storage_problem,
+            storage_checked: Instant::now(),
             host: None,
             published: None,
             tunnel: None,
@@ -521,6 +538,10 @@ impl Studio {
         }
         if app.prefs.check_updates {
             app.job(|| Event::Release(crate::desktop::newer_release().ok().flatten()));
+        }
+        if let Some(problem) = app.storage_problem.clone() {
+            let lang = app.prefs.locale;
+            app.failure(anyhow::anyhow!(lang.tf("storage.error.unavailable", &[("message", &problem)])));
         }
         Ok(app)
     }
@@ -1785,6 +1806,14 @@ impl Studio {
     }
 
     fn poll(&mut self) {
+        // Notice a storage folder that went away (unplugged drive, offline share) before an
+        // import or a recording runs into it.
+        let chosen = self.prefs.workspace.as_deref().is_none_or(|path| path == self.store.root());
+        if chosen && !self.workspace_moving && self.storage_checked.elapsed() > Duration::from_secs(10) {
+            self.storage_checked = Instant::now();
+            let root = self.store.root().to_path_buf();
+            self.job(move || Event::Storage(workspace::check_writable(&root).err().map(|error| format!("{error:#}"))));
+        }
         // Edit mode holds a finished take locally until the room is back in Dub mode.
         let held = self.scene.editor_mode == "edit";
         if held && self.pending_take.is_some() && self.upload_failures == 0 {
@@ -2032,6 +2061,17 @@ impl Studio {
                         task.description = format!("storage.moving|{}|{}", done >> 20, total >> 20);
                     }
                 }
+                Event::Storage(problem) => {
+                    if problem.is_some() && self.storage_problem.is_none() {
+                        let lang = self.prefs.locale;
+                        let message = problem.clone().unwrap_or_default();
+                        self.overlays.toast(lang.tf("storage.error.unavailable", &[("message", &message)]));
+                    }
+                    let chosen = self.prefs.workspace.as_deref().is_none_or(|path| path == self.store.root());
+                    if chosen {
+                        self.storage_problem = problem;
+                    }
+                }
                 Event::WorkspaceCopied(result) => {
                     self.workspace_moving = false;
                     self.task = None;
@@ -2046,14 +2086,22 @@ impl Studio {
                             self.prefs.workspace = previous;
                             return Err(error);
                         }
+                        // Takes that reached the old folder during the copy move along too.
+                        let leftovers = workspace::finish_move(&old_root, store.root());
+                        if let Some(host) = &self.host {
+                            host.set_store(store.clone());
+                        }
+                        if self.peer_server.is_some() {
+                            self.peer_server = crate::room::PeerServer::start(store.clone()).ok();
+                        }
                         self.store = store;
                         self.library = library;
+                        self.storage_problem = None;
                         self.invalidate_mix();
                         self.reload_video();
-                        Ok(())
+                        Ok(leftovers)
                     }) {
-                        Ok(()) => {
-                            let leftovers = workspace::remove_workspace_files(&old_root);
+                        Ok(leftovers) => {
                             if leftovers.is_empty() {
                                 self.status(lang.t("Workspace moved"));
                             } else {
@@ -3135,11 +3183,9 @@ impl Studio {
         let Some(path) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
-        // In a room the move waits for the next launch (`storage.hostHelp`).
-        if !self.local() {
-            self.prefs.pending_workspace = Some(path);
-            let _ = self.save_prefs();
-            self.overlays.toast(lang.tr("storage.hostHelp"));
+        // Say at once when the folder cannot hold projects (offline network share, read-only).
+        if let Err(error) = workspace::check_writable(&workspace::destination_for(&path)) {
+            self.failure(anyhow::anyhow!(lang.tf("storage.error.unwritable", &[("message", &format!("{error:#}"))])));
             return;
         }
         self.move_workspace(path);
@@ -3247,6 +3293,7 @@ impl Studio {
             }
             return;
         }
+        let mut ready = None;
         ui.horizontal_wrapped(|ui| match self.tunnel.as_ref().map(|tunnel| (tunnel.status(), tunnel.invitation(&public_key))) {
             None => {
                 if ui.add(CssButton::new(Kind::Play, lang.choose(("Create public link", "Создать публичную ссылку", "Створити публічне посилання")))).clicked() {
@@ -3259,16 +3306,7 @@ impl Studio {
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
             Some((Status::Ready(url), invitation)) => {
-                ui.label(RichText::new(format!("✓ {url}")).color(palette.success));
-                if ui.add(CssButton::new(Kind::Play, lang.t("Copy invitation"))).clicked()
-                    && let Some(invitation) = invitation
-                {
-                    ui.ctx().copy_text(invitation);
-                    self.overlays.toast(lang.tr("invite.copied"));
-                }
-                if ui.add(CssButton::new(Kind::Outline, lang.choose(("Stop", "Остановить", "Зупинити")))).clicked() {
-                    self.tunnel = None;
-                }
+                ready = Some((url, invitation));
             }
             Some((Status::Failed(error), _)) => {
                 ui.label(RichText::new(error).color(palette.danger));
@@ -3278,6 +3316,15 @@ impl Studio {
                 }
             }
         });
+        if let Some((url, invitation)) = ready {
+            ui.label(RichText::new(lang.tr("desktop.status.ready")).color(palette.success).strong());
+            ui.add(egui::Label::new(RichText::new(url).monospace().size(11.5).color(palette.secondary)).wrap());
+            ui.add_space(4.0);
+            self.share_buttons(ui, invitation);
+            if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.cloudflareOff"))).clicked() {
+                self.tunnel = None;
+            }
+        }
     }
 
     fn relay_controls(&mut self, ui: &mut Ui) {
@@ -3285,36 +3332,46 @@ impl Studio {
             return;
         };
         let lang = self.prefs.locale;
-        ui.label(RichText::new(lang.t("Internet relay")).strong());
+        let secondary = self.prefs.theme.palette().secondary;
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(lang.choose((
+                        "Guests connect through your Dubline relay server. Enter its address and connect.",
+                        "Гости подключаются через ваш сервер-ретранслятор Dubline. Укажите его адрес и подключитесь.",
+                        "Гості підключаються через ваш сервер-ретранслятор Dubline. Вкажіть його адресу й підключіться.",
+                    )))
+                    .color(secondary),
+                )
+                .wrap(),
+            );
+        });
         let public_key = host.public_key.clone();
         let port = host.port;
+        let mut relay_invitation = None;
+        ui.add_enabled(
+            self.published.is_none(),
+            egui::TextEdit::singleline(&mut self.prefs.relay_address)
+                .hint_text(lang.t("Relay host:port"))
+                .desired_width(f32::INFINITY),
+        );
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled(
-                self.published.is_none(),
-                egui::TextEdit::singleline(&mut self.prefs.relay_address)
-                    .hint_text(lang.t("Relay host:port"))
-                    .desired_width(180.0),
-            );
             if let Some(published) = &self.published {
                 let ready = published.ready();
-                let invitation = published.invitation(&public_key);
-                if ui
-                    .add_enabled(ready, egui::Button::new(lang.t("Copy relay invitation")))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(invitation);
+                if ready {
+                    relay_invitation = Some(published.invitation(&public_key));
                 }
                 if !ready {
                     ui.label(lang.t("Waiting for relay"));
                     ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
-                if ui.small_button(lang.t("Stop relay")).clicked() {
+                if ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Stop relay"))).clicked() {
                     self.published = None;
                 }
             } else if ui
                 .add_enabled(
                     !self.prefs.relay_address.trim().is_empty(),
-                    egui::Button::new(lang.t("Enable relay")),
+                    widgets::CssButton::new(widgets::Kind::Play, lang.t("Enable relay")),
                 )
                 .clicked()
             {
@@ -3327,6 +3384,9 @@ impl Studio {
                 }
             }
         });
+        if self.published.is_some() {
+            self.share_buttons(ui, relay_invitation);
+        }
     }
 
     fn room_dialog(&mut self, ui: &mut Ui) {

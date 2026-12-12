@@ -283,7 +283,8 @@ pub fn free_space(path: &Path) -> Option<u64> {
 /// The project files of a workspace: media, recordings and the scene library.
 fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
     let mut files = Vec::new();
-    for subdir in ["media", "recordings", LIBRARY] {
+    // Saved Voxalike packs travel with the projects too.
+    for subdir in ["media", "recordings", LIBRARY, "packs"] {
         let from = root.join(subdir);
         if !from.is_dir() {
             continue;
@@ -304,7 +305,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
     let source_root = fs::canonicalize(source.root()).map_err(|_| anyhow::anyhow!("storage.error.missing"))?;
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
-    let destination = if parent.file_name().is_some_and(|name| name == "Dubline") { parent.clone() } else { parent.join("Dubline") };
+    let destination = destination_for(&parent);
     ensure!(
         !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
         "storage.error.overlap"
@@ -334,6 +335,52 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
         fs::create_dir_all(destination.join(subdir))?;
     }
     Ok(destination)
+}
+
+/// Checks that a folder can hold project data: it exists or can be created, and accepts a
+/// file written to disk. The error names the folder and the system's reason.
+pub fn check_writable(dir: &Path) -> Result<()> {
+    use std::io::Write as _;
+    (|| -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut probe = tempfile::NamedTempFile::new_in(dir)?;
+        probe.write_all(b"dubline")?;
+        probe.as_file().sync_all()?;
+        Ok(())
+    })()
+    .with_context(|| dir.display().to_string())
+}
+
+/// The `Dubline` folder that a move into `parent` creates.
+pub fn destination_for(parent: &Path) -> PathBuf {
+    if parent.file_name().is_some_and(|name| name == "Dubline") { parent.to_path_buf() } else { parent.join("Dubline") }
+}
+
+/// Completes a move after the copy: files that appeared in `old` meanwhile (a take that arrived
+/// during the copy) are copied too, then each old file is removed once its copy is in place.
+/// Returns the files that stay in the old folder.
+pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
+    let mut leftovers = Vec::new();
+    for (path, subdir, size) in workspace_files(old).unwrap_or_default() {
+        let Some(name) = path.file_name() else { continue };
+        let target = new.join(&subdir).join(name);
+        let copied = match fs::metadata(&target) {
+            Ok(meta) => meta.len() == size,
+            Err(_) => (|| -> Result<()> {
+                fs::create_dir_all(new.join(&subdir))?;
+                let mut file = tempfile::NamedTempFile::new_in(new.join(&subdir))?;
+                std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
+                file.as_file().sync_all()?;
+                file.persist_noclobber(&target)?;
+                Ok(())
+            })()
+            .is_ok(),
+        };
+        if !copied || fs::remove_file(&path).is_err() {
+            leftovers.push(path);
+        }
+    }
+    leftovers
 }
 
 /// Removes the project files of a workspace that moved; returns what could not be removed.
@@ -387,6 +434,28 @@ mod gc_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_move_takes_late_files_along() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for dir in ["recordings", "packs"] {
+            fs::create_dir_all(old.path().join(dir)).unwrap();
+            fs::create_dir_all(new.path().join(dir)).unwrap();
+        }
+        // Copied before the switch, and a take that arrived during the copy.
+        fs::write(old.path().join("recordings").join("a.wav"), b"aaaa").unwrap();
+        fs::write(new.path().join("recordings").join("a.wav"), b"aaaa").unwrap();
+        fs::write(old.path().join("recordings").join("late.wav"), b"late").unwrap();
+        fs::write(old.path().join("packs").join("pack.zip"), b"zip").unwrap();
+        assert!(finish_move(old.path(), new.path()).is_empty());
+        assert_eq!(fs::read(new.path().join("recordings").join("late.wav")).unwrap(), b"late");
+        assert_eq!(fs::read(new.path().join("packs").join("pack.zip")).unwrap(), b"zip");
+        assert!(!old.path().join("recordings").join("late.wav").exists());
+        check_writable(new.path()).unwrap();
+        // A file that is not a directory cannot become the storage folder.
+        assert!(check_writable(&new.path().join("packs").join("pack.zip")).is_err());
+    }
 
     #[test]
     fn stores_multiple_scenes_and_moves_a_copy() -> Result<()> {

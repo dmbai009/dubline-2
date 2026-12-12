@@ -170,7 +170,11 @@ impl Studio {
             section(left, "", |ui| {
                 ui.horizontal(|ui| { switch(ui, &mut self.prefs.visual_countdown, lang.choose(("Visual countdown", "Визуальный отсчёт перед записью", "Візуальний відлік перед записом"))); });
                 muted(ui, lang.choose(("The indicator over the video shows when to start speaking.", "Полоска над видео показывает, когда начинать говорить.", "Смужка над відео показує, коли починати говорити.")));
-                ui.add(egui::Slider::new(&mut self.prefs.preroll, 0.0..=5.0).fixed_decimals(1).suffix(" s").text(lang.choose(("Pre-roll", "Время подготовки", "Час підготовки"))));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 200.0).max(64.0);
+                    super::super::widgets::slider(ui, &mut self.prefs.preroll, 0.0..=5.0, 1, " s");
+                    ui.label(lang.choose(("Pre-roll", "Время подготовки", "Час підготовки")));
+                });
             });
             section(left, "", |ui| {
                 ui.horizontal(|ui| { switch(ui, &mut self.prefs.adr_cues, lang.choose(("ADR cues", "ADR-сигналы", "Сигнали ADR"))); });
@@ -344,7 +348,10 @@ impl Studio {
                 ui.horizontal(|ui| { switch(ui, &mut self.prefs.captions, lang.choose(("Video prompter", "Суфлёр на видео", "Суфлер на відео"))); });
                 muted(ui, lang.choose(("Shows the active line and its character over the video.", "Показывает текущую реплику и персонажа поверх видео.", "Показує поточну репліку й персонажа поверх відео.")));
                 ui.add_enabled_ui(self.prefs.captions, |ui| {
-                    ui.add(egui::Slider::new(&mut self.prefs.caption_size, 14.0..=36.0).integer().suffix(" px"));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 76.0).max(64.0);
+                        super::super::widgets::slider(ui, &mut self.prefs.caption_size, 14.0..=36.0, 0, " px");
+                    });
                 });
             });
             section(right, lang.choose(("Panel layout", "Раскладка панелей", "Розкладка панелей")), |ui| {
@@ -377,11 +384,9 @@ impl Studio {
             section(&mut columns[0], lang.choose(("Project storage folder", "Папка хранения проектов", "Папка зберігання проєктів")), |ui| {
                 muted(ui, lang.tr("storage.help"));
                 ui.label(self.store.root().display().to_string());
-                if let Some(pending) = &self.prefs.pending_workspace {
-                    muted(ui, lang.tf("storage.pending", &[("path", &pending.join("Dubline").display())]));
-                }
-                if !self.local() {
-                    muted(ui, lang.tr("storage.hostHelp"));
+                if let Some(problem) = &self.storage_problem {
+                    let danger = Palette::of(ui.ctx()).danger;
+                    ui.add(egui::Label::new(RichText::new(lang.tf("storage.error.unavailable", &[("message", problem)])).color(danger)).wrap());
                 }
                 if ui.add_enabled(self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.change"))).clicked() {
                     self.choose_workspace();
@@ -431,11 +436,13 @@ impl Studio {
             });
             section(&mut columns[1], lang.choose(("Dubline projects", "Проекты Dubline", "Проєкти Dubline")), |ui| {
                 muted(ui, lang.choose(("Open .dubline files with Dubline 2 when you double-click them.", "Открывать файлы .dubline в Dubline 2 двойным щелчком.", "Відкривати файли .dubline у Dubline 2 подвійним клацанням.")));
-                let mut registered = crate::desktop::association_registered();
+                // Read once: the check runs reg.exe, which must not happen every frame.
+                let mut registered = *self.dialogs.association.get_or_insert_with(crate::desktop::association_registered);
                 if super::super::widgets::toggle(ui, &mut registered, lang.choose(("Associate .dubline files", "Связать файлы .dubline", "Пов’язати файли .dubline")), false).changed() {
                     if let Err(error) = crate::desktop::set_association(registered) {
                         self.failure(error);
                     }
+                    self.dialogs.association = None;
                 }
             });
             section(&mut columns[0], lang.choose(("Updates", "Обновления", "Оновлення")), |ui| {
@@ -809,14 +816,12 @@ fn percentage(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>
     let mut percent = *value * 100.0;
     ui.spacing_mut().slider_width = (ui.available_width() - 76.0).max(64.0);
     let limits = (*range.start() * 100.0)..=(*range.end() * 100.0);
-    if ui
-        .add(
-            egui::Slider::new(&mut percent, limits)
-                .integer()
-                .suffix("%"),
-        )
-        .changed()
-    {
+    percent = percent.round();
+    let changed = ui
+        .horizontal(|ui| super::super::widgets::slider(ui, &mut percent, limits, 0, "%"))
+        .inner
+        .changed();
+    if changed {
         *value = percent / 100.0;
     }
 }

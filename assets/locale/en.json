@@ -790,6 +790,8 @@
  "storage.error.overlap": "Choose a folder outside the current storage folder.",
  "storage.error.missing": "The storage folder is unavailable. Connect the drive and retry.",
  "storage.error.space": "Not enough free space in the destination. Existing projects remain in their current folder.",
+ "storage.error.unwritable": "This folder cannot be used: {message}. Choose another folder.",
+ "storage.error.unavailable": "The project storage folder is unavailable: {message}. Dubline is using its default folder until you choose another one or reconnect the drive.",
  "storage.error.busy": "Wait for the current operation to finish.",
  "storage.error.config": "The storage setting is damaged. Restore storage.json in the app profile.",
  "storage.error.io": "Could not move project data: {message}. Existing projects remain available in their current folder.",

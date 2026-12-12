@@ -11,7 +11,7 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 cpal = "0.15"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "wgpu", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu", "x11"] }
 hex = "0.4"
 hound = "3"
 nnnoiseless = { version = "0.5", default-features = false }

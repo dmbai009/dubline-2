@@ -225,6 +225,20 @@ pub fn serve_bridge(listener: TcpListener, port: u16, closed: Arc<AtomicBool>) {
 
 /// Where a `cloudflared` executable is: next to Dubline, in Program Files or on PATH.
 pub fn cloudflared() -> Option<PathBuf> {
+    // The UI asks every frame; look on disk at most every few seconds.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((checked, path)) = cache.as_ref()
+        && checked.elapsed() < std::time::Duration::from_secs(3)
+    {
+        return path.clone();
+    }
+    let path = find_cloudflared();
+    *cache = Some((std::time::Instant::now(), path.clone()));
+    path
+}
+
+fn find_cloudflared() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
