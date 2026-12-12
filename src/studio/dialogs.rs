@@ -457,6 +457,58 @@ impl Studio {
         }
     }
 
+    /// What "Check scene" finds: (text, line, whether it blocks an export), errors first.
+    pub(super) fn review_issues(&self, missing_lines: &BTreeSet<u64>, missing_sources: &[&str]) -> Vec<(String, Option<u64>, bool)> {
+        let lang = self.prefs.locale;
+        let recorded = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
+        let mut issues: Vec<(String, Option<u64>, bool)> = Vec::new();
+        if self.scene.media.video.is_none() || self.info.is_none() {
+            issues.push((lang.tr("review.noVideo").into(), None, true));
+        }
+        let pending = usize::from(self.recording.is_some()) + self.pending.items().iter().filter(|item| item.held.is_none()).count();
+        if pending > 0 {
+            issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
+        }
+        let unrecorded_text = lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]);
+        if recorded < self.scene.lines.len() {
+            issues.push((unrecorded_text.clone(), None, false));
+        }
+        let mut lines: Vec<&Line> = self.scene.lines.iter().collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        for line in lines {
+            if line.take.asset.is_none() || !self.can_hear(line, &line.take) {
+                continue;
+            }
+            if line.needs_retake {
+                issues.push((lang.tr("review.retake").into(), Some(line.id), false));
+            }
+            let take_voice = crate::voice::Voice::of_take(&line.take);
+            let role_voice = crate::voice::Voice::of_role(&crate::voice::role(&self.scene, &line.character));
+            let missing_preset = |voice: &crate::voice::Voice| voice.preset.is_some() && crate::voice::preset(&self.scene, voice).is_none();
+            if missing_preset(&take_voice) || missing_preset(&role_voice) {
+                issues.push((lang.tr("review.presetMissing").into(), Some(line.id), true));
+            } else {
+                let (pitch, chain) = crate::voice::resolve(&self.scene, line, &line.take);
+                if !crate::voice::safe(pitch, &chain) {
+                    issues.push((lang.tr("review.chain").into(), Some(line.id), true));
+                }
+            }
+            if missing_lines.contains(&line.id) {
+                issues.push((lang.tr("review.missingTake").into(), Some(line.id), true));
+            }
+            for warning in line.take.quality.iter().flat_map(|quality| quality.warnings.iter()) {
+                issues.push((lang.tr(&format!("quality.{warning}")).into(), Some(line.id), false));
+            }
+        }
+        for resource in missing_sources {
+            let name = lang.tr(&format!("review.source.{resource}"));
+            issues.push((lang.tf("review.sourceFile", &[("resource", &name)]), None, true));
+        }
+        // Errors first, then warnings.
+        issues.sort_by_key(|(_, _, error)| !*error);
+        issues
+    }
+
     /// "Check scene" (`scene-review-model.js`): recordings, retakes and file problems.
     fn review_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
@@ -506,57 +558,13 @@ impl Studio {
             }
         }
         let (missing_lines, missing_sources) = self.dialogs.review_files.clone().unwrap_or_default();
-        // (text, line, error)
-        let mut issues: Vec<(String, Option<u64>, bool)> = Vec::new();
-        if self.scene.media.video.is_none() || self.info.is_none() {
-            issues.push((lang.tr("review.noVideo").into(), None, true));
-        }
-        let pending = usize::from(self.recording.is_some()) + self.pending.items().iter().filter(|item| item.held.is_none()).count();
-        if pending > 0 {
-            issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
-        }
         let unrecorded_text = lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]);
-        if recorded < self.scene.lines.len() {
-            issues.push((unrecorded_text.clone(), None, false));
-        }
-        let mut lines: Vec<&Line> = self.scene.lines.iter().collect();
-        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        for line in lines {
-            if line.take.asset.is_none() || !self.can_hear(line, &line.take) {
-                continue;
-            }
-            if line.needs_retake {
-                issues.push((lang.tr("review.retake").into(), Some(line.id), false));
-            }
-            let take_voice = crate::voice::Voice::of_take(&line.take);
-            let role_voice = crate::voice::Voice::of_role(&crate::voice::role(&self.scene, &line.character));
-            let missing_preset = |voice: &crate::voice::Voice| voice.preset.is_some() && crate::voice::preset(&self.scene, voice).is_none();
-            if missing_preset(&take_voice) || missing_preset(&role_voice) {
-                issues.push((lang.tr("review.presetMissing").into(), Some(line.id), true));
-            } else {
-                let (pitch, chain) = crate::voice::resolve(&self.scene, line, &line.take);
-                if !crate::voice::safe(pitch, &chain) {
-                    issues.push((lang.tr("review.chain").into(), Some(line.id), true));
-                }
-            }
-            if missing_lines.contains(&line.id) {
-                issues.push((lang.tr("review.missingTake").into(), Some(line.id), true));
-            }
-            for warning in line.take.quality.iter().flat_map(|quality| quality.warnings.iter()) {
-                issues.push((lang.tr(&format!("quality.{warning}")).into(), Some(line.id), false));
-            }
-        }
-        for resource in missing_sources {
-            let name = lang.tr(&format!("review.source.{resource}"));
-            issues.push((lang.tf("review.sourceFile", &[("resource", &name)]), None, true));
-        }
+        let issues = self.review_issues(&missing_lines, &missing_sources);
         let mut go = None;
         let mut show_unrecorded = false;
         if issues.is_empty() {
             ui.label(RichText::new(format!("✓ {}", lang.tr("review.ready"))).color(palette.success));
         }
-        // Errors first, then warnings.
-        issues.sort_by_key(|(_, _, error)| !*error);
         for (text, line, error) in issues {
             let unrecorded = line.is_none() && text == unrecorded_text;
             ui.horizontal_wrapped(|ui| {

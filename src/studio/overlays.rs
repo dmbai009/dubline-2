@@ -5,7 +5,7 @@ use super::*;
 use egui::{Align, Align2, CornerRadius, Layout};
 
 pub(super) struct Toast {
-    text: String,
+    pub(super) text: String,
     until: Instant,
     action: Option<(String, ToastAction)>,
 }
