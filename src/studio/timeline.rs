@@ -321,7 +321,7 @@ impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
         let palette = self.prefs.theme.palette();
         let rect = ui.max_rect();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut y = rect.top();
         let band = |top: f32, height: f32| {
             Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), height))
@@ -376,7 +376,7 @@ impl Studio {
     fn timeline_toolbar(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         ui.spacing_mut().item_spacing.x = 8.0;
         let can_switch = self.can_moderate() && self.recording.is_none() && self.info.is_some();
         egui::Frame::new()
@@ -387,7 +387,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 ui.add_enabled_ui(can_switch, |ui| {
-                    for (mode, key) in [("dub", "mode.dub"), ("edit", "mode.edit")] {
+                    for (mode, key) in [(EditorMode::Dub, "mode.dub"), (EditorMode::Edit, "mode.edit")] {
                         let active = self.scene.editor_mode == mode;
                         let mut button = CssButton::new(Kind::Plain, lang.tr(key))
                             .padding(9.0, 4.0)
@@ -398,9 +398,9 @@ impl Studio {
                         } else {
                             button.color(palette.secondary)
                         };
-                        let button = if mode == "edit" { button.hint(lang.tr("editor.banner")) } else { button };
+                        let button = if mode == EditorMode::Edit { button.hint(lang.tr("editor.banner")) } else { button };
                         if ui.add(button).clicked() && !active {
-                            self.edit_room(Edit::SetEditMode(mode == "edit"));
+                            self.edit_room(Edit::SetEditMode(mode == EditorMode::Edit));
                         }
                     }
                 });
@@ -1107,7 +1107,7 @@ impl Studio {
         let seconds = self.timeline_seconds();
         let track_w = ((seconds + TAIL) as f32 * zoom).max(1.0);
         let duration = self.duration();
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let can_edit = edit && self.recording.is_none();
         let locked = self.scene.protect_timings;
         let single = self.local();
@@ -2252,7 +2252,7 @@ impl Studio {
             return;
         };
         ui.set_min_width(200.0);
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         if edit
             && let Some(role) = &role
             && ui.add_enabled(structural, egui::Button::new(lang.tr("menu.addLineHere"))).clicked()
@@ -2351,7 +2351,7 @@ impl Studio {
         let lang = self.prefs.locale;
         ui.set_min_width(220.0);
         let id = line.id;
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let recorded = line.take.asset.is_some();
         let idle = self.recording.is_none();
         let roles: Vec<String> = characters(&self.scene).into_iter().filter(|role| *role != line.character).collect();
@@ -2496,7 +2496,7 @@ impl Studio {
         let lang = self.prefs.locale;
         let clip = if hovered && !ghost { clip.translate(Vec2::new(0.0, -2.0)) } else { clip };
         let owner = self.line_owner(line);
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let recorded = line.take.asset.is_some();
         let light = palette.light;
         let (fill, border) = if recorded && line.needs_retake {

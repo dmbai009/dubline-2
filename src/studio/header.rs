@@ -233,7 +233,7 @@ impl Studio {
     fn host_panel(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let editing = self.scene.editor_mode == "edit";
+        let editing = self.scene.editor_mode == EditorMode::Edit;
         let moderator = self.can_moderate() && self.host.is_none();
         let host = self.host.is_some();
         let (fill, stroke, color) = (

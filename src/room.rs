@@ -1,7 +1,7 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
     editor::{self, Patch, PresetOp, SceneOp},
-    model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
+    model::{EditorMode, Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
     permissions, relay,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -565,7 +565,7 @@ fn shuffle<T>(items: &mut [T]) {
 impl State {
     /// Who else holds an edit lease on any of `ids` in Edit mode (`editor.locked`).
     fn leased(&self, author: &str, ids: &[u64]) -> Result<()> {
-        if self.scene.editor_mode != "edit" {
+        if self.scene.editor_mode != EditorMode::Edit {
             return Ok(());
         }
         for (name, (presence, at)) in &self.presence {
@@ -759,7 +759,7 @@ impl State {
                 self.system("system.takesRevealed", &[("nick", author)], format!("👁 {author} revealed the takes"));
             }
             Edit::Scene(op) => {
-                let editing = self.scene.editor_mode == "edit";
+                let editing = self.scene.editor_mode == EditorMode::Edit;
                 let allowed = match &op {
                     SceneOp::CreateLine(_)
                     | SceneOp::DeleteLines(_)
@@ -826,7 +826,7 @@ impl State {
             }
             Edit::RandomCast => {
                 ensure!(moderator, "Only a moderator can cast roles");
-                ensure!(self.scene.editor_mode == "dub", "Switch to Dub mode first");
+                ensure!(self.scene.editor_mode == EditorMode::Dub, "Switch to Dub mode first");
                 let mut players = self.online();
                 let mut roles: Vec<String> = Vec::new();
                 for line in &self.scene.lines {
@@ -934,7 +934,7 @@ impl State {
                     host || self.moderators.contains(author),
                     "Only a moderator can change the room mode"
                 );
-                self.scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+                self.scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
             }
             Edit::ProtectTimings(enabled) => {
                 ensure!(
@@ -1172,7 +1172,7 @@ impl State {
 
     fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
         ensure!(
-            self.scene.editor_mode == "dub",
+            self.scene.editor_mode == EditorMode::Dub,
             "Switch to Dub mode to record"
         );
         let line = self
@@ -2269,7 +2269,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.roles = vec!["Hero".into(), "Friend".into()];
         for (id, role) in [(1, "Hero"), (2, "Friend")] {
             scene.lines.push(Line { id, character: role.into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
@@ -2379,7 +2379,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.roles = vec!["Hero".into()];
         scene.lines.push(Line { id: 1, character: "Hero".into(), caption: "Hi".into(), start: 1.0, end: 2.0, ..Line::default() });
         let host = Host::start(0, "Alice".into(), scene, store)?;
@@ -2736,7 +2736,7 @@ mod tests {
             enabled: true,
         })?;
         guest.edit(Edit::SetEditMode(true))?;
-        assert_eq!(host.snapshot().scene.editor_mode, "edit");
+        assert_eq!(host.snapshot().scene.editor_mode, EditorMode::Edit);
         guest
             .edit(Edit::ClaimRole {
                 role: "Narrator".into(),
@@ -2755,7 +2755,7 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
         let mut scene = Scene::new("Studio".into());
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         scene.protect_timings = true;
         scene.roles.push("Narrator".into());
         let line = Line {

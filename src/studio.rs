@@ -5,7 +5,7 @@ use crate::{
     audio::{self, Capture, Mixer, Output},
     editor,
     media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
-    model::{self, Chain, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
+    model::{self, Chain, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
     relay::Published,
     room::{Edit, Guest, Host, Snapshot},
     subtitles::{self, Format},
@@ -614,7 +614,7 @@ impl Studio {
         selection.truncate(2_000);
         // Edit leases: the line whose fields the inspector changes and the clips being dragged.
         let mut editing = Vec::new();
-        if self.scene.editor_mode == "edit" {
+        if self.scene.editor_mode == EditorMode::Edit {
             if let Some(draft) = &self.draft
                 && let Some(line) = self.scene.lines.iter().find(|line| line.id == draft.id)
                 && (draft.caption != line.caption || draft.start != line.start || draft.end != line.end || draft.character != line.character)
@@ -641,7 +641,7 @@ impl Studio {
         };
         crate::room::Presence {
             selection,
-            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
+            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit),
             editing,
             busy: busy.map(str::to_owned),
         }
@@ -1078,7 +1078,7 @@ impl Studio {
             Edit::PatchLines(patches) => self.edit_scene(|scene| editor::apply(scene, &patches)),
             Edit::UndoCaptionEdit => self.undo_edit(false),
             Edit::SetEditMode(edit) => self.edit_scene(|scene| {
-                scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+                scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
                 Ok(())
             }),
             Edit::ProtectTimings(enabled) => self.edit_scene(|scene| {
@@ -1927,7 +1927,7 @@ impl Studio {
             self.stop_recording();
             return;
         }
-        if self.scene.editor_mode == "edit" {
+        if self.scene.editor_mode == EditorMode::Edit {
             self.status(self.prefs.locale.t("Switch to Dub mode to record"));
             return;
         }
@@ -2100,7 +2100,7 @@ impl Studio {
         let Some(guest) = self.guest.clone() else { return };
         if self.upload_in_flight.is_some()
             || self.recording.is_some()
-            || self.scene.editor_mode == "edit"
+            || self.scene.editor_mode == EditorMode::Edit
             || (!now && self.last_upload.elapsed() < Duration::from_secs(5))
         {
             return;
@@ -2142,7 +2142,7 @@ impl Studio {
             );
         }
         // Edit mode holds a finished take locally until the room is back in Dub mode.
-        let held = self.scene.editor_mode == "edit";
+        let held = self.scene.editor_mode == EditorMode::Edit;
         if held && self.guest() && self.room_has_unsent() && self.upload_failures == 0 {
             self.upload_failures = 1;
             self.overlays.toast(self.prefs.locale.tr("toast.takeQueued"));
@@ -2179,7 +2179,7 @@ impl Studio {
             && !self.guest_pending
         {
             self.guest_pending = true;
-            let fast = self.scene.editor_mode == "edit";
+            let fast = self.scene.editor_mode == EditorMode::Edit;
             let delay = guest_interval(fast, &self.remote_presence).saturating_sub(self.last_poll.elapsed());
             let (generation, revision, store) = (
                 self.guest_generation,
@@ -3030,7 +3030,7 @@ impl Studio {
             self.show_search = true;
             self.focus_search = true;
         }
-        let editing = self.scene.editor_mode == "edit" && self.recording.is_none();
+        let editing = self.scene.editor_mode == EditorMode::Edit && self.recording.is_none();
         let step: f64 = ctx.input(|i| if i.modifiers.shift { 1.0 } else { 0.1 });
         let delta = ctx.input(|i| {
             if i.modifiers.alt || i.modifiers.command {
@@ -3101,7 +3101,7 @@ impl Studio {
         }
         let me = self.prefs.name.clone();
         let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.line_visible(line)).collect();
-        if !self.local() && self.scene.editor_mode != "edit" && lines.iter().any(|line| self.line_owner(line).as_deref() == Some(me.as_str())) {
+        if !self.local() && self.scene.editor_mode != EditorMode::Edit && lines.iter().any(|line| self.line_owner(line).as_deref() == Some(me.as_str())) {
             lines.retain(|line| self.line_owner(line).as_deref() == Some(me.as_str()));
         }
         lines.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
@@ -3233,7 +3233,7 @@ impl Studio {
     }
 
     fn delete_lines(&mut self, ids: BTreeSet<u64>) {
-        if self.scene.protect_timings || self.scene.editor_mode != "edit" || self.recording.is_some() {
+        if self.scene.protect_timings || self.scene.editor_mode != EditorMode::Edit || self.recording.is_some() {
             return;
         }
         self.scene_op(editor::SceneOp::DeleteLines(ids.into_iter().collect()));
@@ -3313,7 +3313,7 @@ impl Studio {
                 }
             });
         }
-        let can_restore = self.scene.editor_mode == "edit" && self.can_moderate() && !self.scene.protect_timings;
+        let can_restore = self.scene.editor_mode == EditorMode::Edit && self.can_moderate() && !self.scene.protect_timings;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(can_restore, |ui| {
@@ -3339,7 +3339,7 @@ impl Studio {
             }
         });
         if !can_restore {
-            ui.label(RichText::new(lang.tr(if self.scene.editor_mode != "edit" { "help.mode" } else { "help.moderator" })).size(11.0).color(palette.muted));
+            ui.label(RichText::new(lang.tr(if self.scene.editor_mode != EditorMode::Edit { "help.mode" } else { "help.moderator" })).size(11.0).color(palette.muted));
         }
         match action {
             Some((false, ids)) => {

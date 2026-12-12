@@ -113,7 +113,7 @@ impl Studio {
         };
         let numbers = self.line_numbers();
         let number = numbers.get(&line.id).copied().unwrap_or(0);
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut commands = Vec::new();
         let outer = ui.available_width();
         egui::ScrollArea::vertical()
@@ -217,7 +217,7 @@ impl Studio {
         match group {
             Group::Mix => line.take.asset.is_some(),
             Group::History => line.take.asset.is_some() && self.can_moderate() || line.take.quality.as_ref().is_some_and(|q| !q.warnings.is_empty()),
-            Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != "edit",
+            Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != EditorMode::Edit,
             _ => true,
         }
     }
@@ -463,7 +463,7 @@ impl Studio {
                     record = record.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
                 }
                 if ui
-                    .add_enabled(self.task.is_none() && self.scene.editor_mode == "dub", record)
+                    .add_enabled(self.task.is_none() && self.scene.editor_mode == EditorMode::Dub, record)
                     .clicked()
                 {
                     commands.push(Command::Record);
@@ -983,7 +983,7 @@ impl Studio {
         // Borrowed, not copied: hundreds of selected lines are shown every frame.
         let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).collect();
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let edit = self.scene.editor_mode == "edit";
+        let edit = self.scene.editor_mode == EditorMode::Edit;
         let mut commands = Vec::new();
         let outer = ui.available_width();
         egui::ScrollArea::vertical().id_salt("multi-inspector").auto_shrink([false; 2]).show(ui, |ui| {

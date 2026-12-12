@@ -1,10 +1,10 @@
 //! Who may do what in a scene. The room host enforces these rules and the interface
 //! enables its controls by the same ones, so that both always agree.
-use crate::model::{Line, Scene};
+use crate::model::{EditorMode, Line, Scene};
 
 /// Whether the scene is being edited rather than dubbed.
 pub fn editing(scene: &Scene) -> bool {
-    scene.editor_mode == "edit"
+    scene.editor_mode == EditorMode::Edit
 }
 
 /// Whether `actor` owns `line` (see [`Scene::owner`]).
@@ -122,7 +122,7 @@ mod tests {
         let (mut scene, _) = scene(None, None, None);
         assert!(!can_mix(&scene, false) && can_mix(&scene, true));
         assert!(!can_add_track(&scene, false) && can_add_track(&scene, true));
-        scene.editor_mode = "edit".into();
+        scene.editor_mode = EditorMode::Edit;
         assert!(editing(&scene) && can_mix(&scene, false) && can_add_track(&scene, false));
     }
 }
