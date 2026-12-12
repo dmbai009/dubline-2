@@ -125,9 +125,15 @@ pub struct Capture {
     pub started: Instant,
     first: Arc<std::sync::OnceLock<Instant>>,
     error: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
 }
 
 impl Capture {
+    /// Peak input level since the previous call, for the live meter.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+    }
+
     pub fn start(store: &Store, microphone: &str, gain: f32) -> Result<(String, Self)> {
         let device = device(true, microphone)?;
         let supported = device.default_input_config()?;
@@ -138,8 +144,10 @@ impl Capture {
         let (tx, rx) = bounded::<Vec<f32>>(64);
         let error = Arc::new(AtomicBool::new(false));
         let first = Arc::new(std::sync::OnceLock::new());
+        let level = Arc::new(AtomicU32::new(0));
         macro_rules! input {
             ($ty:ty, $convert:expr) => {{
+                let meter = level.clone();
                 let stream_error = error.clone();
                 let callback_error = error.clone();
                 let first = first.clone();
@@ -165,7 +173,11 @@ impl Capture {
                                     / channels as f32
                                     * gain
                             })
-                            .collect();
+                            .collect::<Vec<f32>>();
+                        let peak = mono.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+                        if peak > f32::from_bits(meter.load(Ordering::Relaxed)) {
+                            meter.store(peak.to_bits(), Ordering::Relaxed);
+                        }
                         if tx.try_send(mono).is_err() {
                             callback_error.store(true, Ordering::Relaxed);
                         }
@@ -226,6 +238,7 @@ impl Capture {
                 started,
                 first,
                 error,
+                level,
             },
         ))
     }

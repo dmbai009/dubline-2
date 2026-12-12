@@ -299,6 +299,12 @@ impl Studio {
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(lang.tr("take.pendingNotice")).size(11.0).color(palette.warning_text)).wrap());
+                    if ui
+                        .add_enabled(!self.upload_in_flight, CssButton::new(Kind::Outline, lang.tr("take.sendNow")).padding(9.0, 4.0).size(11.0))
+                        .clicked()
+                    {
+                        self.last_upload = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                    }
                 });
         }
         let recording = self.recording.as_ref().is_some_and(|recording| recording.line == line.id);
@@ -416,6 +422,29 @@ impl Studio {
                     }
                 }
             });
+        }
+        if recording && let Some(capture) = self.recording.as_ref().map(|recording| recording.input.level()) {
+            // Live input meter (`#visualizerCanvas`).
+            self.meter.push_back(capture.min(1.0));
+            while self.meter.len() > 120 {
+                self.meter.pop_front();
+            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+            ui.painter().rect(rect, 6, palette.bg, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);
+            let step = rect.width() / 120.0;
+            for (index, level) in self.meter.iter().enumerate() {
+                let height = (level.sqrt() * (rect.height() - 4.0)).max(1.0);
+                let x = rect.right() - (self.meter.len() - index) as f32 * step;
+                let color = if *level > 0.95 { palette.danger } else if *level > 0.6 { palette.warning } else { palette.success };
+                ui.painter().rect_filled(
+                    Rect::from_center_size(Pos2::new(x + step / 2.0, rect.center().y), Vec2::new((step - 1.0).max(1.0), height)),
+                    1,
+                    color,
+                );
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        } else if !self.meter.is_empty() && self.recording.is_none() {
+            self.meter.clear();
         }
         if mine && !recorded && self.recording.is_none() {
             ui.add(egui::Label::new(RichText::new(lang.tr("record.hint")).size(10.0).color(palette.muted)).wrap());

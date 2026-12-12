@@ -182,6 +182,7 @@ enum Event {
     Rejoined(u64, Result<Guest>),
     Garbage(usize),
     Release(Option<String>),
+    Uploaded(Result<()>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -275,6 +276,10 @@ pub struct Studio {
     sent_recording: Option<u64>,
     release: Option<String>,
     close_confirmed: bool,
+    meter: std::collections::VecDeque<f32>,
+    upload_in_flight: bool,
+    last_upload: Instant,
+    upload_failures: u32,
     data_dir: PathBuf,
     watch: Option<crate::room::Watch>,
     watch_left: bool,
@@ -445,6 +450,10 @@ impl Studio {
             sent_recording: None,
             release: None,
             close_confirmed: false,
+            meter: std::collections::VecDeque::new(),
+            upload_in_flight: false,
+            last_upload: Instant::now(),
+            upload_failures: 0,
             data_dir: data.clone(),
             watch: None,
             watch_left: false,
@@ -1487,13 +1496,10 @@ impl Studio {
                     let store = self.store.clone();
                     let (line, previous) = (recording.line, recording.previous);
                     self.pending_take = Some((line, previous.clone(), take.clone()));
-                    self.job(move || {
-                        Event::Operation(
-                            guest
-                                .upload(&store, line, previous, take)
-                                .map(|()| "Take uploaded".into()),
-                        )
-                    });
+                    self.save_pending_take();
+                    self.upload_in_flight = true;
+                    self.last_upload = Instant::now();
+                    self.job(move || Event::Uploaded(guest.upload(&store, line, previous, take)));
                 } else {
                     let expected = recording.previous;
                     self.edit_scene(|scene| {
@@ -1530,6 +1536,16 @@ impl Studio {
     }
 
     fn poll(&mut self) {
+        if let (Some(guest), Some((line, previous, take))) = (self.guest.clone(), self.pending_take.clone())
+            && !self.upload_in_flight
+            && self.recording.is_none()
+            && self.last_upload.elapsed() > Duration::from_secs(5)
+        {
+            self.upload_in_flight = true;
+            self.last_upload = Instant::now();
+            let store = self.store.clone();
+            self.job(move || Event::Uploaded(guest.upload(&store, line, previous, take)));
+        }
         if let Some(snapshot) = self
             .host
             .as_ref()
@@ -1636,6 +1652,7 @@ impl Studio {
                         self.task = None;
                         self.launching = false;
                         self.guest = Some(guest);
+                        self.restore_pending_take();
                         self.guest_generation += 1;
                         self.take_snapshot(snapshot);
                         self.status("Connected to room");
@@ -1727,6 +1744,40 @@ impl Studio {
                     }
                 }
                 Event::Rejoined(..) | Event::Garbage(_) => {}
+                Event::Uploaded(result) => {
+                    self.upload_in_flight = false;
+                    let lang = self.prefs.locale;
+                    match result {
+                        Ok(()) => {
+                            if self.upload_failures > 0 {
+                                self.overlays.toast(lang.tr("toast.takeSent"));
+                            } else {
+                                self.status("Take uploaded");
+                            }
+                            self.upload_failures = 0;
+                            self.pending_take = None;
+                            self.save_pending_take();
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            // Rejections by the room will not succeed on a retry.
+                            let permanent = ["changed while you were recording", "Claim this role", "Switch to Dub mode", "Line is unavailable", "Invalid take", "Invalid recording", crate::room::REMOVED]
+                                .iter()
+                                .any(|reason| message.contains(reason));
+                            if permanent {
+                                self.overlays.toast(lang.tf("toast.takeDropped", &[("reason", &message)]));
+                                self.pending_take = None;
+                                self.upload_failures = 0;
+                                self.save_pending_take();
+                            } else {
+                                if self.upload_failures == 0 {
+                                    self.overlays.toast(lang.tr("toast.takeQueued"));
+                                }
+                                self.upload_failures += 1;
+                            }
+                        }
+                    }
+                }
                 Event::Release(version) => {
                     self.release = version.filter(|version| *version != self.prefs.dismissed_update);
                 }
@@ -2618,6 +2669,43 @@ impl Studio {
             );
             prompt.danger = true;
             self.ask(prompt);
+        }
+    }
+
+    /// Keeps the unsent take on disk so it survives a restart (`local-database.js`).
+    fn save_pending_take(&self) {
+        let path = self.data_dir.join("pending-take.json");
+        match &self.pending_take {
+            Some((line, previous, take)) => {
+                let record = serde_json::json!({
+                    "invite": self.invite_input.trim(),
+                    "line": line,
+                    "previous": previous,
+                    "take": take,
+                });
+                let _ = archive::atomic_write(&path, |file| Ok(serde_json::to_writer(file, &record)?));
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Restores an unsent take after joining the room it was recorded in.
+    fn restore_pending_take(&mut self) {
+        let Ok(bytes) = fs::read(self.data_dir.join("pending-take.json")) else { return };
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
+        if record["invite"].as_str() != Some(self.invite_input.trim()) || self.pending_take.is_some() {
+            return;
+        }
+        let (Some(line), Ok(take)) = (record["line"].as_u64(), serde_json::from_value::<Take>(record["take"].clone())) else {
+            return;
+        };
+        let previous = record["previous"].as_str().map(str::to_owned);
+        if take.asset.as_ref().is_some_and(|asset| self.store.path(asset).is_ok_and(|path| path.exists())) {
+            self.pending_take = Some((line, previous, take));
+            self.upload_failures = 1;
+            self.last_upload = Instant::now() - Duration::from_secs(10);
         }
     }
 
