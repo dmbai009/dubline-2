@@ -28,6 +28,8 @@ enum Command {
     Reassign(String),
     Clear,
     DeleteSelected,
+    ReleaseSelected,
+    Bulk(Vec<Line>),
     AssignSelected(String),
 }
 
@@ -866,8 +868,14 @@ impl Studio {
                     }
                 });
             }
+            self.bulk_mix(ui, &lines, &mut commands);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                if self.can_moderate() && !self.local()
+                    && ui.add(CssButton::new(Kind::Host, lang.tr("multi.release")).padding(6.0, 4.0).size(10.0)).clicked()
+                {
+                    commands.push(Command::ReleaseSelected);
+                }
                 if edit
                     && ui
                         .add_enabled(!self.scene.protect_timings, CssButton::new(Kind::Delete, lang.tr("multi.delete")).padding(6.0, 4.0).size(10.0))
@@ -885,6 +893,91 @@ impl Studio {
         for command in commands {
             self.inspector_command(command, &first);
         }
+    }
+
+    /// Clip mix and preset for several recorded lines (`clip.bulk`, `preset.bulk`).
+    fn bulk_mix(&mut self, ui: &mut Ui, lines: &[Line], commands: &mut Vec<Command>) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let recorded: Vec<&Line> = lines.iter().filter(|line| line.take.asset.is_some()).collect();
+        if recorded.is_empty() {
+            return;
+        }
+        let editable: Vec<Line> = recorded.iter().filter(|line| self.can_edit_take(line)).map(|line| (*line).clone()).collect();
+        Self::section(&palette, ui, Some(lang.tr("clip.title")), |ui| {
+            ui.add(egui::Label::new(RichText::new(lang.tf("clip.bulk", &[("n", &editable.len()), ("total", &recorded.len())])).size(10.0).color(palette.muted)).wrap());
+            ui.add_enabled_ui(!editable.is_empty(), |ui| {
+                for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
+                    let value = |line: &Line| if field == 0 { line.take.volume } else { line.take.pan };
+                    let first = editable.first().map(value).unwrap_or(if field == 0 { 1.0 } else { 0.0 });
+                    let mixed = editable.iter().any(|line| (value(line) - first).abs() > 0.001);
+                    let key = egui::Id::unique(("bulk-mix", field));
+                    let mut current = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(f64::from(first));
+                    ui.label(RichText::new(lang.tr(label)).size(12.0).color(palette.text));
+                    ui.horizontal(|ui| {
+                        let span = if field == 0 { 0.0..=3.0 } else { -1.0..=1.0 };
+                        let response = range(ui, &mut current, span, (ui.available_width() - 63.0).max(40.0), lang.tr(label));
+                        if response.changed() {
+                            ui.data_mut(|data| data.insert_temp(key, current));
+                        }
+                        let text = if mixed && !response.dragged() { lang.tr("clip.mixed").to_owned() } else { format!("{}", (current * 100.0).round()) };
+                        ui.label(RichText::new(text).size(11.0).color(palette.text));
+                        if response.drag_stopped() || response.clicked() {
+                            ui.data_mut(|data| data.remove::<f64>(key));
+                            let rounded = ((current * 100.0).round() / 100.0) as f32;
+                            let next: Vec<Line> = editable
+                                .iter()
+                                .cloned()
+                                .map(|mut line| {
+                                    if field == 0 { line.take.volume = rounded } else { line.take.pan = rounded }
+                                    line
+                                })
+                                .collect();
+                            commands.push(Command::Bulk(next));
+                        }
+                    });
+                }
+                // One preset for every editable selected clip.
+                let mut presets: Vec<&Preset> = self.scene.voice_presets.values().filter(|preset| preset.role.is_none()).collect();
+                presets.sort_by_key(|preset| preset.name.to_lowercase());
+                if !presets.is_empty() {
+                    ui.label(RichText::new(lang.tf("preset.bulk.title", &[("n", &editable.len()), ("total", &lines.len())])).size(11.0).color(palette.secondary));
+                    let mut options = vec![lang.tr("preset.quick.detach").to_owned()];
+                    options.extend(presets.iter().map(|preset| preset.name.clone()));
+                    let key = egui::Id::unique("bulk-preset");
+                    let mut chosen = ui.data(|data| data.get_temp::<usize>(key)).unwrap_or(0).min(options.len() - 1);
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 90.0).max(60.0);
+                        if let Some(index) = select(ui, "bulk-preset", lang.tr("preset.choose"), chosen, &options, Some(width)) {
+                            chosen = index;
+                            ui.data_mut(|data| data.insert_temp(key, index));
+                        }
+                        if ui.add(CssButton::new(Kind::Outline, lang.tr("char.apply")).min_size(Vec2::new(0.0, 32.0))).clicked() {
+                            let preset = (chosen > 0).then(|| presets[chosen - 1].id.clone());
+                            let next: Vec<Line> = editable
+                                .iter()
+                                .cloned()
+                                .map(|mut line| {
+                                    if let Some(id) = &preset {
+                                        line.take.effects = Some(Vec::new());
+                                        line.take.voice_preset_id = Some(id.clone());
+                                        line.take.preset_modified = Some(false);
+                                        line.take.use_preset_pitch = true;
+                                    } else {
+                                        line.take.effects = Some(self.scene.effects_for(&line, &line.take));
+                                        line.take.voice_preset_id = None;
+                                        line.take.preset_modified = None;
+                                    }
+                                    line
+                                })
+                                .collect();
+                            commands.push(Command::Bulk(next));
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(lang.tr("preset.bulk.help")).size(10.0).color(palette.muted)).wrap());
+                }
+            });
+        });
     }
 
     fn inspector_command(&mut self, command: Command, line: &Line) {
@@ -920,6 +1013,23 @@ impl Studio {
                     prompt::PromptAction::Reassign(line.id, name),
                 );
                 self.ask(prompt);
+            }
+            Command::ReleaseSelected => {
+                let ids: Vec<u64> = self.selected.iter().copied().collect();
+                for id in ids {
+                    if self.scene.lines.iter().any(|line| line.id == id && line.claimed_by.is_some()) {
+                        self.edit_room(Edit::ClaimLine { id, release: true });
+                    }
+                }
+            }
+            Command::Bulk(next) => {
+                for line in next {
+                    if let Some(expected) = self.scene.lines.iter().find(|row| row.id == line.id).cloned()
+                        && expected != line
+                    {
+                        self.edit_room(Edit::UpdateLine { expected, line });
+                    }
+                }
             }
             Command::Clear => {
                 self.selected.clear();
