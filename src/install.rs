@@ -115,26 +115,7 @@ fn put(path: &Path, reader: &mut impl Read) -> Result<()> {
 
 /// Installs the payload of `setup` into `options.dir`; `progress` receives 0…1.
 pub fn install(setup: &Path, options: &Options, progress: &dyn Fn(f32)) -> Result<()> {
-    let (start, length) = payload(setup)?;
-    let section = Section { file: File::open(setup)?, start, length, position: 0 };
-    let mut archive = zip::ZipArchive::new(section)?;
-    fs::create_dir_all(&options.dir)?;
-    let count = archive.len().max(1);
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let Some(relative) = entry.enclosed_name() else { bail!("The setup payload has an unsafe path") };
-        let target = options.dir.join(relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else {
-            put(&target, &mut entry)?;
-        }
-        progress((index + 1) as f32 / count as f32 * 0.9);
-    }
-    ensure!(options.dir.join(APP_EXE).is_file(), "The setup payload has no {APP_EXE}");
-    // The uninstaller is the setup program without its payload.
-    let mut stub = File::open(setup)?.take(start);
-    put(&options.dir.join(UNINSTALLER), &mut stub)?;
+    extract(setup, &options.dir, progress)?;
     register(options)?;
     shortcuts(options)?;
     if options.associate {
@@ -142,6 +123,30 @@ pub fn install(setup: &Path, options: &Options, progress: &dyn Fn(f32)) -> Resul
     }
     progress(1.0);
     Ok(())
+}
+
+/// The files of an installation: the payload of `setup` and the uninstaller.
+fn extract(setup: &Path, dir: &Path, progress: &dyn Fn(f32)) -> Result<()> {
+    let (start, length) = payload(setup)?;
+    let section = Section { file: File::open(setup)?, start, length, position: 0 };
+    let mut archive = zip::ZipArchive::new(section)?;
+    fs::create_dir_all(dir)?;
+    let count = archive.len().max(1);
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Some(relative) = entry.enclosed_name() else { bail!("The setup payload has an unsafe path") };
+        let target = dir.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            put(&target, &mut entry)?;
+        }
+        progress((index + 1) as f32 / count as f32 * 0.9);
+    }
+    ensure!(dir.join(APP_EXE).is_file(), "The setup payload has no {APP_EXE}");
+    // The uninstaller is the setup program without its payload.
+    let mut stub = File::open(setup)?.take(start);
+    put(&dir.join(UNINSTALLER), &mut stub)
 }
 
 fn size_kb(dir: &Path) -> u64 {
@@ -256,7 +261,7 @@ fn shortcuts(options: &Options) -> Result<()> {
 
 /// Removes the installation in `dir`; files still in use are reported.
 pub fn uninstall(dir: &Path) -> Result<Vec<PathBuf>> {
-    ensure!(dir.join(APP_EXE).is_file() || dir.join(UNINSTALLER).is_file(), "{} is not a Dubline 2 installation", dir.display());
+    ensure_installation(dir)?;
     let (desktop, programs) = shortcut_paths();
     for link in [desktop, programs].into_iter().flatten() {
         let _ = fs::remove_file(link);
@@ -268,6 +273,12 @@ pub fn uninstall(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut left = Vec::new();
     remove_tree(dir, &mut left);
     Ok(left)
+}
+
+/// Refuses to remove a folder that holds no Dubline 2 installation.
+fn ensure_installation(dir: &Path) -> Result<()> {
+    ensure!(dir.join(APP_EXE).is_file() || dir.join(UNINSTALLER).is_file(), "{} is not a Dubline 2 installation", dir.display());
+    Ok(())
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -290,9 +301,10 @@ fn remove_tree(dir: &Path, left: &mut Vec<PathBuf>) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Removes files a previous update set aside next to `exe`.
+/// Removes files a previous update set aside next to `exe`. Only updates of an installation
+/// set files aside: next to a portable copy, `.old` files are the person's own.
 pub fn clean_old_files(exe: &Path) {
-    let Some(dir) = exe.parent() else { return };
+    let Some(dir) = exe.parent().filter(|_| is_installed(exe)) else { return };
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().ends_with(".old") {
@@ -342,6 +354,129 @@ mod tests {
         }
         assert_eq!(fs::read(target.join(APP_EXE))?, b"app v2");
         assert_eq!(fs::read(target.join("Third-party licenses/x/LICENSE"))?, b"MIT");
+        Ok(())
+    }
+
+    /// A setup program: `stub`, the payload of `entries` and the footer.
+    fn setup(dir: &Path, stub: &[u8], entries: &[(&str, &[u8])]) -> Result<PathBuf> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(bytes)?;
+        }
+        let mut bytes = stub.to_vec();
+        bytes.extend_from_slice(&zip.finish()?.into_inner());
+        bytes.extend_from_slice(&(stub.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(MAGIC);
+        let path = dir.join(format!("setup-{}.exe", uuid::Uuid::new_v4()));
+        fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    /// Runs a copy of a system program as `path`, so that the file is in use as a running
+    /// Dubline 2 would be.
+    #[cfg(windows)]
+    fn running(path: &Path) -> Result<std::process::Child> {
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        fs::copy(system.join("System32").join("PING.EXE"), path)?;
+        Ok(quiet(&mut std::process::Command::new(path))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()?)
+    }
+
+    #[test]
+    fn a_damaged_or_hostile_payload_installs_nothing_outside_the_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (case, bytes) in [
+            ("a tiny file", b"MZ".to_vec()),
+            ("no payload", [b"MZ-stub-without-payload".as_slice(), &[0; 16]].concat()),
+            ("a start past the end", [b"MZ".as_slice(), &u64::MAX.to_le_bytes(), MAGIC].concat()),
+        ] {
+            let path = dir.path().join("broken.exe");
+            fs::write(&path, bytes)?;
+            assert!(payload(&path).is_err(), "{case}");
+        }
+        let target = dir.path().join("Programs").join("Dubline 2");
+        let hostile = setup(dir.path(), b"MZ", &[(APP_EXE, b"app"), ("../../outside.txt", b"escape")])?;
+        assert!(extract(&hostile, &target, &|_| {}).is_err());
+        assert!(!dir.path().join("outside.txt").exists() && !dir.path().join("Programs").join("outside.txt").exists());
+        let without_app = setup(dir.path(), b"MZ", &[("README.md", b"readme")])?;
+        assert!(extract(&without_app, &dir.path().join("Other"), &|_| {}).is_err());
+        assert!(!dir.path().join("Other").join(UNINSTALLER).exists(), "No uninstaller for a folder without the app");
+        Ok(())
+    }
+
+    #[test]
+    fn an_installation_gets_the_payload_and_an_uninstaller_without_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Програми").join("Dubline 2");
+        let program = setup(dir.path(), b"MZ-setup-stub", &[(APP_EXE, b"app v2"), ("Third-party licenses/zip-4/LICENSE", b"MIT")])?;
+        let reports = std::cell::RefCell::new(Vec::new());
+        extract(&program, &target, &|value| reports.borrow_mut().push(value))?;
+        assert_eq!(fs::read(target.join(APP_EXE))?, b"app v2");
+        assert_eq!(fs::read(target.join("Third-party licenses/zip-4/LICENSE"))?, b"MIT");
+        assert_eq!(fs::read(target.join(UNINSTALLER))?, b"MZ-setup-stub");
+        assert!(is_installed(&target.join(APP_EXE)) && !is_installed(&dir.path().join(APP_EXE)));
+        let reports = reports.into_inner();
+        assert!(reports.windows(2).all(|pair| pair[0] <= pair[1]) && reports.last().is_some_and(|last| *last <= 0.9));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_sets_a_running_program_aside_and_cleans_up_on_the_next_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Dubline 2");
+        fs::create_dir_all(&target)?;
+        let mut app = running(&target.join(APP_EXE))?;
+        let result = (|| -> Result<()> {
+            let update = setup(dir.path(), b"MZ-new-stub", &[(APP_EXE, b"app v3")])?;
+            extract(&update, &target, &|_| {})?;
+            assert_eq!(fs::read(target.join(APP_EXE))?, b"app v3");
+            assert!(target.join("dubline.exe.old").is_file(), "The running program was set aside");
+            Ok(())
+        })();
+        app.kill()?;
+        app.wait()?;
+        result?;
+        // The next start of the installed program removes what the update set aside.
+        clean_old_files(&target.join(APP_EXE));
+        assert!(!target.join("dubline.exe.old").exists());
+        assert_eq!(fs::read(target.join(APP_EXE))?, b"app v3");
+        Ok(())
+    }
+
+    #[test]
+    fn a_portable_copy_never_deletes_files_next_to_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(APP_EXE), b"portable")?;
+        fs::write(dir.path().join("report.docx.old"), b"the person's backup")?;
+        clean_old_files(&dir.path().join(APP_EXE));
+        assert_eq!(fs::read(dir.path().join("report.docx.old"))?, b"the person's backup");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstalling_removes_only_an_installation_and_reports_files_in_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A folder without the program is never emptied.
+        let projects = dir.path().join("Projects");
+        fs::create_dir_all(&projects)?;
+        fs::write(projects.join("scene.dubline"), b"project")?;
+        assert!(ensure_installation(&projects).is_err());
+        let target = dir.path().join("Dubline 2");
+        extract(&setup(dir.path(), b"MZ", &[(APP_EXE, b"app"), ("cloudflared.exe", b"tunnel")])?, &target, &|_| {})?;
+        ensure_installation(&target)?;
+        let mut helper = running(&target.join("cloudflared.exe"))?;
+        let mut left = Vec::new();
+        remove_tree(&target, &mut left);
+        helper.kill()?;
+        helper.wait()?;
+        assert_eq!(left, [target.join("cloudflared.exe")]);
+        assert!(!target.join(APP_EXE).exists() && !target.join(UNINSTALLER).exists());
+        assert_eq!(fs::read(projects.join("scene.dubline"))?, b"project");
         Ok(())
     }
 }

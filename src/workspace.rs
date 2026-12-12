@@ -85,12 +85,9 @@ impl Library {
                 continue;
             }
             let path = file.path();
-            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+            let Some(id) = scene_id(&path) else {
                 continue;
             };
-            if path.extension().is_none_or(|ext| ext != "json") || Uuid::parse_str(id).is_err() {
-                continue;
-            }
             let file = BufReader::new(
                 File::open(&path).with_context(|| format!("Opening {}", path.display()))?,
             );
@@ -123,12 +120,9 @@ impl Library {
         let mut referenced = std::collections::BTreeSet::new();
         for file in fs::read_dir(&self.root)? {
             let path = file?.path();
-            let Some(id) = path.file_stem().and_then(|name| name.to_str()) else {
+            let Some(id) = scene_id(&path).filter(|_| path.is_file()) else {
                 continue;
             };
-            if path.extension().is_none_or(|ext| ext != "json") || Uuid::parse_str(id).is_err() || !path.is_file() {
-                continue;
-            }
             let document = self.read(id).with_context(|| format!("Reading {}", path.display()))?;
             referenced.extend(references(&document.scene, &document.trash));
         }
@@ -164,6 +158,14 @@ impl Library {
         })?;
         archive::atomic_write(&self.path(id)?, |file| Ok(file.write_all(&bytes)?))
     }
+}
+
+/// The id a scene file is named after, in the spelling [`Library::save`] writes. Other
+/// spellings of a UUID are passed over: [`Library::read`] could not find them by that id.
+fn scene_id(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    let canonical = Uuid::parse_str(stem).is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(stem));
+    (canonical && path.extension().is_some_and(|ext| ext == "json")).then_some(stem)
 }
 
 /// Assets referenced by a scene and its trash.
@@ -456,13 +458,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
 /// used as it is instead of receiving a copy.
 pub fn is_workspace(dir: &Path) -> bool {
     fs::read_dir(dir.join(LIBRARY)).is_ok_and(|mut files| {
-        files.any(|file| {
-            file.is_ok_and(|file| {
-                let path = file.path();
-                path.extension().is_some_and(|ext| ext == "json")
-                    && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| Uuid::parse_str(stem).is_ok())
-            })
-        })
+        files.any(|file| file.is_ok_and(|file| scene_id(&file.path()).is_some()))
     })
 }
 
@@ -485,26 +481,34 @@ pub fn destination_for(parent: &Path) -> PathBuf {
     if parent.file_name().is_some_and(|name| name == "Dubline") { parent.to_path_buf() } else { parent.join("Dubline") }
 }
 
-/// Completes a move after the copy: files that appeared in `old` meanwhile (a take that arrived
-/// during the copy) are copied too, then each old file is removed once its copy is in place.
+/// Completes a move after the copy: files that appeared or scenes that were saved again in `old`
+/// meanwhile (a take that arrived during the copy) are copied too, then each old file is
+/// removed once its copy is in place.
 /// Returns the files that stay in the old folder.
 pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
     let mut leftovers = Vec::new();
     for (path, subdir, size) in workspace_files(old).unwrap_or_default() {
         let Some(name) = path.file_name() else { continue };
         let target = new.join(&subdir).join(name);
-        let copied = match fs::metadata(&target) {
-            Ok(meta) => meta.len() == size,
-            Err(_) => (|| -> Result<()> {
+        // Media and takes never change once written, but a scene is saved again in place (a
+        // room keeps saving during the copy): then the old folder holds the newer version.
+        let scene = subdir == LIBRARY;
+        let current = fs::metadata(&target)
+            .is_ok_and(|meta| meta.len() == size && (!scene || fs::read(&path).ok() == fs::read(&target).ok()));
+        let copied = current
+            || (|| -> Result<()> {
                 fs::create_dir_all(new.join(&subdir))?;
                 let mut file = tempfile::NamedTempFile::new_in(new.join(&subdir))?;
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
-                file.persist_noclobber(&target)?;
+                if scene {
+                    file.persist(&target)?;
+                } else {
+                    file.persist_noclobber(&target)?;
+                }
                 Ok(())
             })()
-            .is_ok(),
-        };
+            .is_ok();
         if !copied || fs::remove_file(&path).is_err() {
             leftovers.push(path);
         }

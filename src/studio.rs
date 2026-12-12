@@ -440,6 +440,25 @@ pub fn adapter_description(cc: &eframe::CreationContext<'_>) -> String {
         .unwrap_or_else(|| "GPU adapter unavailable".into())
 }
 
+/// Reads saved preferences. A value this version cannot read (written by a newer version, or
+/// damaged) falls back to its default alone, so that the rest is kept: the chosen storage
+/// folder above all.
+fn read_preferences(bytes: &[u8]) -> Option<Preferences> {
+    let saved: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if let Ok(prefs) = Preferences::deserialize(&saved) {
+        return Some(prefs);
+    }
+    let mut merged = serde_json::to_value(Preferences::default()).ok()?;
+    for (key, value) in saved.as_object()? {
+        let mut candidate = merged.clone();
+        candidate[key] = value.clone();
+        if Preferences::deserialize(&candidate).is_ok() {
+            merged = candidate;
+        }
+    }
+    Preferences::deserialize(&merged).ok()
+}
+
 /// Where settings, the crash log and unsent takes live.
 pub fn data_dir() -> Result<PathBuf> {
     Ok(match std::env::var_os("DUBLINE_DATA_DIR") {
@@ -467,7 +486,7 @@ impl Studio {
         let settings_path = data.join("settings.json");
         // A settings file cut off by a crash falls back to the copy made before the last save,
         // so the chosen storage folder is not forgotten.
-        let read = |path: &Path| fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok());
+        let read = |path: &Path| fs::read(path).ok().and_then(|bytes| read_preferences(&bytes));
         let mut prefs: Preferences = read(&settings_path)
             .or_else(|| read(&settings_path.with_extension("json.bak")))
             .unwrap_or_default();
@@ -475,10 +494,8 @@ impl Studio {
         // app: work from the default folder and say so.
         let mut storage_problem = None;
         let store = match &prefs.workspace {
-            Some(chosen) => match Store::new(chosen.clone()).and_then(|store| {
-                workspace::check_writable(store.root())?;
-                Ok(store)
-            }) {
+            // The check comes first: its error names the folder.
+            Some(chosen) => match workspace::check_writable(chosen).and_then(|()| Store::new(chosen.clone())) {
                 Ok(store) => store,
                 Err(error) => {
                     storage_problem = Some(format!("{error:#}"));
@@ -825,7 +842,7 @@ impl Studio {
             return Ok(());
         }
         // The last readable settings stay next to the new ones.
-        if fs::read(&self.settings_path).ok().is_some_and(|bytes| serde_json::from_slice::<Preferences>(&bytes).is_ok()) {
+        if fs::read(&self.settings_path).ok().is_some_and(|bytes| read_preferences(&bytes).is_some()) {
             let _ = fs::copy(&self.settings_path, self.settings_path.with_extension("json.bak"));
         }
         archive::atomic_write(&self.settings_path, |file| Ok(file.write_all(&bytes)?))?;
@@ -3346,17 +3363,22 @@ impl Studio {
         self.room_sessions.1.clone().unwrap_or_else(|| self.invite_input.trim().to_owned())
     }
 
+    /// The saved edit queues by room, each as written: a queue this version cannot read (an
+    /// edit of a newer version) is kept as it is and never costs the other rooms theirs.
+    fn edit_queues(&self) -> BTreeMap<String, serde_json::Value> {
+        fs::read(self.edit_queue_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
     /// Writes the queue of the room open now next to those of other rooms.
     fn save_edit_queue(&self) {
         let Some(session) = self.session.joined() else { return };
         let path = self.edit_queue_path();
-        let mut queues: BTreeMap<String, Vec<(String, Edit)>> =
-            fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let mut queues = self.edit_queues();
         let key = self.room_key();
         if session.edit_queue.is_empty() {
             queues.remove(&key);
-        } else {
-            queues.insert(key, session.edit_queue.iter().cloned().collect());
+        } else if let Ok(queue) = serde_json::to_value(&session.edit_queue) {
+            queues.insert(key, queue);
         }
         let _ = if queues.is_empty() {
             fs::remove_file(&path).map_err(anyhow::Error::from)
@@ -3368,9 +3390,8 @@ impl Studio {
     /// Puts back the edits left unconfirmed when this room was last open; they replay once
     /// (the host recognizes each by its operation id).
     fn restore_edit_queue(&mut self) {
-        let Ok(bytes) = fs::read(self.edit_queue_path()) else { return };
-        let Ok(mut queues) = serde_json::from_slice::<BTreeMap<String, Vec<(String, Edit)>>>(&bytes) else { return };
-        let Some(saved) = queues.remove(&self.room_key()) else { return };
+        let Some(saved) = self.edit_queues().remove(&self.room_key()) else { return };
+        let Ok(saved) = serde_json::from_value::<Vec<(String, Edit)>>(saved) else { return };
         let Some(session) = self.session.joined_mut() else { return };
         for entry in saved.into_iter().rev() {
             if !session.edit_queue.iter().any(|(id, _)| *id == entry.0) {
@@ -4409,6 +4430,76 @@ mod reliability_tests {
 
     fn studio_keep(dir: &Path) -> Result<Studio> {
         Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())
+    }
+
+    fn saved_workspace(dir: &Path) -> Result<Option<PathBuf>> {
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("settings.json"))?)?;
+        Ok(saved["workspace"].as_str().map(PathBuf::from))
+    }
+
+    #[test]
+    fn settings_keep_the_storage_folder_when_one_value_is_unreadable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chosen = dir.path().join("Projects");
+        // A newer version wrote a theme and a limit this one does not know, and a new option.
+        let settings = serde_json::json!({
+            "workspace": chosen, "name": "Bob", "check_updates": false, "cache_gb": 7.5,
+            "theme": "midnight", "upload_limit": -1, "future_option": { "x": 1 },
+        });
+        fs::write(dir.path().join("settings.json"), settings.to_string())?;
+        fs::write(dir.path().join("settings.json").with_extension("json.bak"), br#"{"check_updates":false}"#)?;
+        let app = studio_keep(dir.path())?;
+        assert_eq!(app.prefs.workspace.as_deref(), Some(chosen.as_path()));
+        assert_eq!(app.store.root(), chosen.as_path());
+        assert_eq!((app.prefs.name.as_str(), app.prefs.cache_gb, app.prefs.upload_limit), ("Bob", 7.5, 0));
+        assert!(app.storage_problem.is_none());
+        app.save_prefs()?;
+        assert_eq!(saved_workspace(dir.path())?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unavailable_storage_folder_is_reported_and_remembered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("Blocker");
+        fs::write(&blocked, b"not a folder")?;
+        let chosen = blocked.join("Projects");
+        let settings = serde_json::json!({ "workspace": chosen, "check_updates": false });
+        fs::write(dir.path().join("settings.json"), settings.to_string())?;
+        let app = studio_keep(dir.path())?;
+        assert!(app.storage_problem.as_deref().is_some_and(|problem| problem.contains("Blocker")));
+        assert_eq!(app.store.root(), dir.path().join("workspace").as_path(), "Work goes on in the default folder");
+        // Once the folder is back, the next start uses it again.
+        app.save_prefs()?;
+        assert_eq!(saved_workspace(dir.path())?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn one_unreadable_room_queue_never_costs_the_others_their_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest.clone())));
+        app.invite_input = invite;
+        app.take_snapshot(guest.poll(0)?.context("snapshot")?);
+        // Another room's queue holds an edit a newer version wrote, which this one cannot read.
+        let other = serde_json::json!([["op-other", Edit::Chat("later".into())]]);
+        let future = serde_json::json!([["op-future", { "FutureEdit": { "x": 1 } }]]);
+        let mut queues = serde_json::Map::new();
+        queues.insert(app.room_key(), serde_json::json!([["op-claim", Edit::ClaimRole { role: "Narrator".into(), release: false }]]));
+        queues.insert("other:1#key".into(), other.clone());
+        queues.insert("future:2#key".into(), future.clone());
+        fs::write(app.edit_queue_path(), serde_json::Value::Object(queues).to_string())?;
+        app.restore_edit_queue();
+        wait(&mut app, |app| app.session.queued_edits() == 0 && !app.session.joined().is_some_and(|session| session.edit_in_flight));
+        assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(app.edit_queue_path())?)?;
+        assert_eq!((&saved["other:1#key"], &saved["future:2#key"]), (&other, &future));
+        assert!(saved.get(app.room_key()).is_none(), "The sent edit is no longer queued");
+        Ok(())
     }
 }
 

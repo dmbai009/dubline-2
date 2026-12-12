@@ -45,6 +45,29 @@ fn third_party(root: &Path) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>> 
         .output()?;
     ensure!(output.status.success(), "cargo metadata failed");
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let mut licenses = BTreeMap::new();
+    for (name, dir, expression) in shipped(&metadata)? {
+        licenses.insert(name.clone(), license_files(&dir, &name, &expression)?);
+    }
+    licenses.insert(
+        format!("cloudflared-{CLOUDFLARED_VERSION}"),
+        vec![("LICENSE".into(), fs::read(root.join("assets/licenses/cloudflared/LICENSE"))?)],
+    );
+    // Compiled in from vendor/rnnoise.
+    licenses.insert(
+        "rnnoise-70f1d256".into(),
+        vec![
+            ("LICENSE".into(), fs::read(root.join("assets/licenses/rnnoise/LICENSE"))?),
+            ("PROVENANCE.md".into(), fs::read(root.join("assets/licenses/rnnoise/PROVENANCE.md"))?),
+        ],
+    );
+    Ok(licenses)
+}
+
+/// The crates `cargo metadata` lists as built into the application: reachable from the root
+/// through normal and build dependencies, not dev-only ones. Each comes as its `name-version`,
+/// its source folder and its license expression.
+fn shipped(metadata: &serde_json::Value) -> Result<Vec<(String, PathBuf, String)>> {
     let packages: BTreeMap<String, &serde_json::Value> = metadata["packages"]
         .as_array()
         .context("No packages")?
@@ -73,38 +96,32 @@ fn third_party(root: &Path) -> Result<BTreeMap<String, Vec<(String, Vec<u8>)>>> 
             }
         }
     }
-    let mut licenses = BTreeMap::new();
+    let mut crates = Vec::new();
     for id in seen.into_iter().filter(|id| *id != root_id) {
         let Some(package) = packages.get(&id) else { continue };
         let name = format!("{}-{}", package["name"].as_str().unwrap_or("?"), package["version"].as_str().unwrap_or("?"));
         let dir = Path::new(package["manifest_path"].as_str().unwrap_or_default()).parent().map(Path::to_path_buf).unwrap_or_default();
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            let upper = file.to_uppercase();
-            if entry.path().is_file() && ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"].iter().any(|prefix| upper.starts_with(prefix)) {
-                files.push((file, fs::read(entry.path())?));
-            }
-        }
-        if files.is_empty() {
-            let expression = package["license"].as_str().unwrap_or("see the crate");
-            files.push(("LICENSE-NOTE.txt".into(), format!("{name} is distributed under {expression}.\n").into_bytes()));
-        }
-        licenses.insert(name, files);
+        crates.push((name, dir, package["license"].as_str().unwrap_or("see the crate").to_owned()));
     }
-    licenses.insert(
-        format!("cloudflared-{CLOUDFLARED_VERSION}"),
-        vec![("LICENSE".into(), fs::read(root.join("assets/licenses/cloudflared/LICENSE"))?)],
-    );
-    // Compiled in from vendor/rnnoise.
-    licenses.insert(
-        "rnnoise-70f1d256".into(),
-        vec![
-            ("LICENSE".into(), fs::read(root.join("assets/licenses/rnnoise/LICENSE"))?),
-            ("PROVENANCE.md".into(), fs::read(root.join("assets/licenses/rnnoise/PROVENANCE.md"))?),
-        ],
-    );
-    Ok(licenses)
+    Ok(crates)
+}
+
+/// The license files of a crate in `dir`, or a note of its license `expression` when it ships
+/// none.
+fn license_files(dir: &Path, name: &str, expression: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let upper = file.to_uppercase();
+        if entry.path().is_file() && ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"].iter().any(|prefix| upper.starts_with(prefix)) {
+            files.push((file, fs::read(entry.path())?));
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        files.push(("LICENSE-NOTE.txt".into(), format!("{name} is distributed under {expression}.\n").into_bytes()));
+    }
+    Ok(files)
 }
 
 fn main() -> Result<()> {
@@ -161,4 +178,60 @@ fn main() -> Result<()> {
     }
     println!("{} third-party components", licenses.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn package(id: &str, dir: &Path, license: Option<&str>) -> serde_json::Value {
+        json!({ "id": id, "name": id, "version": "1.0.0", "license": license, "manifest_path": dir.join(id).join("Cargo.toml") })
+    }
+
+    fn dependency(id: &str, kinds: &[Option<&str>]) -> serde_json::Value {
+        json!({ "pkg": id, "dep_kinds": kinds.iter().map(|kind| json!({ "kind": kind })).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn licenses_cover_what_ships_and_nothing_built_only_for_tests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ids = ["app", "runtime", "nested", "build-helper", "test-only", "both", "unreachable"];
+        let metadata = json!({
+            "packages": ids.iter().map(|id| package(id, dir.path(), Some("MIT OR Apache-2.0"))).collect::<Vec<_>>(),
+            "resolve": {
+                "root": "app",
+                "nodes": [
+                    { "id": "app", "deps": [
+                        dependency("runtime", &[None]),
+                        dependency("build-helper", &[Some("build")]),
+                        dependency("test-only", &[Some("dev")]),
+                        dependency("both", &[Some("dev"), None]),
+                    ] },
+                    { "id": "runtime", "deps": [dependency("nested", &[None])] },
+                    { "id": "test-only", "deps": [dependency("unreachable", &[None])] },
+                ]
+            }
+        });
+        let names: BTreeSet<String> = shipped(&metadata)?.into_iter().map(|(name, _, _)| name).collect();
+        let expected: BTreeSet<String> = ["both", "build-helper", "nested", "runtime"].iter().map(|id| format!("{id}-1.0.0")).collect();
+        assert_eq!(names, expected);
+        assert!(shipped(&json!({ "packages": [] })).is_err(), "Without a dependency graph nothing is assumed");
+        Ok(())
+    }
+
+    #[test]
+    fn license_files_are_found_in_any_spelling_or_noted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (name, bytes) in [("LICENSE-MIT", "mit"), ("license-apache.txt", "apache"), ("COPYING", "gpl"), ("NOTICE.md", "notice"), ("README.md", "readme")] {
+            fs::write(dir.path().join(name), bytes)?;
+        }
+        fs::create_dir(dir.path().join("LICENSES"))?;
+        let names: Vec<String> = license_files(dir.path(), "crate-1.0.0", "MIT")?.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["COPYING", "LICENSE-MIT", "NOTICE.md", "license-apache.txt"]);
+        let empty = tempfile::tempdir()?;
+        let note = license_files(empty.path(), "bare-0.1.0", "Zlib")?;
+        assert_eq!(note, [("LICENSE-NOTE.txt".to_owned(), b"bare-0.1.0 is distributed under Zlib.\n".to_vec())]);
+        Ok(())
+    }
 }

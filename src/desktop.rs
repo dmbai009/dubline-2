@@ -21,7 +21,11 @@ pub fn running() -> bool {
 /// Hands `open` to an already running Dubline 2. Returns `true` when another
 /// instance accepted it, so this process should exit.
 pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)) else {
+    forward(PORT, open)
+}
+
+fn forward(port: u16, open: Option<&std::path::Path>) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(300)) else {
         return false;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -39,10 +43,15 @@ pub fn listen(wake: impl Fn() + Send + 'static) {
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) else {
         return;
     };
-    let (tx, rx): (Sender<Option<PathBuf>>, _) = unbounded();
+    let (tx, rx) = unbounded();
     if INCOMING.set(rx).is_err() {
         return;
     }
+    serve(listener, tx, wake);
+}
+
+/// Answers launch requests on `listener` from a thread of its own.
+fn serve(listener: TcpListener, tx: Sender<Option<PathBuf>>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -187,13 +196,17 @@ fn newest_release(list: &serde_json::Value, current: &str) -> Result<Option<Rele
 /// A GitHub release, when it is newer than `current`.
 fn parse_release(release: &serde_json::Value, current: &str) -> Result<Option<Release>> {
     let tag = release["tag_name"].as_str().context("Release has no tag")?;
-    if !newer(tag, current) {
+    // Stable builds stay on stable releases, even when a beta is published as the latest one.
+    let prerelease = release["prerelease"].as_bool() == Some(true) || tag.contains('-');
+    if release["draft"].as_bool() == Some(true) || (prerelease && !current.contains('-')) || !newer(tag, current) {
         return Ok(None);
     }
-    // The setup of the release, with the SHA-256 digest GitHub publishes for assets.
+    // The setup of the release, with the SHA-256 digest GitHub publishes for assets. Its name
+    // becomes a file name in the temporary folder, so it may not hold a path.
     let setup = release["assets"].as_array().into_iter().flatten().find_map(|asset| {
         let name = asset["name"].as_str()?;
-        (name.starts_with("Dubline-2-") && name.ends_with("-Setup.exe")).then(|| ReleaseAsset {
+        let plain = !name.contains("..") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        (plain && name.starts_with("Dubline-2-") && name.ends_with("-Setup.exe")).then(|| ReleaseAsset {
             name: name.to_owned(),
             url: asset["browser_download_url"].as_str().unwrap_or_default().to_owned(),
             size: asset["size"].as_u64().unwrap_or(0),
@@ -220,15 +233,11 @@ pub struct ReleaseAsset {
 
 /// Downloads and checks a release setup, returning where it was saved.
 pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32)) -> Result<PathBuf> {
-    use sha2::Digest;
     let bytes = download(&asset.url, 512 << 20, &|done, total| {
         let total = if total > 0 { total } else { asset.size.max(1) };
         progress(done as f32 / total as f32);
     })?;
-    ensure!(asset.size == 0 || bytes.len() as u64 == asset.size, "The update download is incomplete");
-    if let Some(expected) = &asset.sha256 {
-        ensure!(hex::encode(sha2::Sha256::digest(&bytes)) == expected.to_lowercase(), "The update does not match its published checksum");
-    }
+    verify_setup(asset, &bytes)?;
     let dir = std::env::temp_dir().join("Dubline 2 update");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(&asset.name);
@@ -236,10 +245,21 @@ pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32)) -> Result<Pa
     Ok(path)
 }
 
+/// Checks a downloaded setup against the size and SHA-256 digest its release publishes.
+fn verify_setup(asset: &ReleaseAsset, bytes: &[u8]) -> Result<()> {
+    use sha2::Digest;
+    ensure!(asset.size == 0 || bytes.len() as u64 == asset.size, "The update download is incomplete");
+    if let Some(expected) = &asset.sha256 {
+        ensure!(hex::encode(sha2::Sha256::digest(bytes)) == expected.to_lowercase(), "The update does not match its published checksum");
+    }
+    Ok(())
+}
+
 /// Compares `major.minor.patch[-pre.n]` versions.
 pub fn newer(candidate: &str, current: &str) -> bool {
     fn parts(version: &str) -> (Vec<u64>, Option<Vec<u64>>) {
-        let version = version.trim().trim_start_matches('v');
+        // Build metadata (`+build.2`) does not order versions.
+        let version = version.trim().trim_start_matches('v').split('+').next().unwrap_or_default();
         let (core, pre) = version.split_once('-').map_or((version, None), |(core, pre)| (core, Some(pre)));
         let numbers = |text: &str| text.split('.').filter_map(|part| part.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<u64>>();
         (numbers(core), pre.map(numbers))
@@ -494,6 +514,116 @@ mod tests {
             { "tag_name": "v2.0.0-dev.4", "prerelease": true, "assets": [] }
         ]);
         assert_eq!(newest_release(&list, "2.0.0-dev.2")?.map(|release| release.version).as_deref(), Some("2.0.0-dev.4"));
+        Ok(())
+    }
+
+    #[test]
+    fn versions_follow_the_published_order() {
+        let sequence = ["1.3.9", "1.4.0-beta.1", "1.4.0-beta.2", "1.4.0-beta.10", "1.4.0", "1.4.1-beta.1", "1.4.1"];
+        for (a, candidate) in sequence.iter().enumerate() {
+            for (b, current) in sequence.iter().enumerate() {
+                assert_eq!(newer(candidate, current), a > b, "{candidate} after {current}");
+            }
+        }
+        assert!(newer("v1.10.0", "1.9.9"));
+        // Build metadata does not order versions.
+        assert!(!newer("1.4.0+build.2", "1.4.0+build.1") && !newer("1.4.0+2", "1.4.0"));
+        for tag in ["nightly", "release/latest", ""] {
+            assert!(!newer(tag, "1.0.0"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn stable_builds_never_take_a_prerelease_or_a_draft() -> Result<()> {
+        let release = |tag: &str, prerelease: bool, draft: bool| serde_json::json!({ "tag_name": tag, "prerelease": prerelease, "draft": draft, "assets": [] });
+        let version = |json: serde_json::Value, current: &str| parse_release(&json, current).map(|release| release.map(|release| release.version));
+        assert_eq!(version(release("v2.1.0", false, false), "2.0.0")?.as_deref(), Some("2.1.0"));
+        // Even a beta published as the latest release stays with the beta channel.
+        assert_eq!(version(release("v2.1.0-beta.1", false, false), "2.0.0")?, None);
+        assert_eq!(version(release("v2.1.0", true, false), "2.0.0")?, None);
+        assert_eq!(version(release("v2.1.0", false, true), "2.0.0")?, None);
+        // Prerelease builds follow prereleases in any publish order and graduate to stable.
+        let list = serde_json::json!([
+            release("v2.0.0-dev.3", true, false),
+            release("v2.0.0", false, false),
+            release("v2.0.1-dev.1", true, true),
+            release("v1.9.0", false, false),
+        ]);
+        assert_eq!(newest_release(&list, "2.0.0-dev.2")?.map(|release| release.version).as_deref(), Some("2.0.0"));
+        assert!(newest_release(&list, "2.0.0")?.is_none());
+        assert!(newest_release(&serde_json::json!({ "message": "API rate limit exceeded" }), "2.0.0-dev.2")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_setup_must_be_an_https_file_named_like_ours() -> Result<()> {
+        let setup = |name: &str, url: &str, digest: serde_json::Value| -> Result<Option<ReleaseAsset>> {
+            let json = serde_json::json!({ "tag_name": "v2.1.0", "assets": [{ "name": name, "browser_download_url": url, "size": 42, "digest": digest }] });
+            Ok(parse_release(&json, "2.0.0")?.context("newer")?.setup)
+        };
+        let url = "https://github.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe";
+        let found = setup("Dubline-2-2.1.0-Setup.exe", url, "sha256:AB12".into())?.context("setup")?;
+        assert_eq!((found.size, found.sha256.as_deref()), (42, Some("AB12")));
+        // Without a SHA-256 digest only the size can be checked.
+        assert_eq!(setup("Dubline-2-2.1.0-Setup.exe", url, serde_json::Value::Null)?.context("setup")?.sha256, None);
+        assert_eq!(setup("Dubline-2-2.1.0-Setup.exe", url, "sha512:AB12".into())?.context("setup")?.sha256, None);
+        // The name becomes a file name in the temporary folder: no paths.
+        for name in ["Dubline-2-../../evil-Setup.exe", "Dubline-2-..\\..\\evil-Setup.exe", "Dubline-2-C:\\evil-Setup.exe", "Dubline-2-a/b-Setup.exe", "Dubline-2-x:stream-Setup.exe"] {
+            assert_eq!(setup(name, url, serde_json::Value::Null)?, None, "{name}");
+        }
+        for url in ["http://github.com/x/Dubline-2-2.1.0-Setup.exe", "file:///C:/Dubline-2-2.1.0-Setup.exe", "//github.com/x.exe", ""] {
+            assert_eq!(setup("Dubline-2-2.1.0-Setup.exe", url, serde_json::Value::Null)?, None, "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_downloaded_setup_must_match_its_published_size_and_checksum() {
+        use sha2::Digest;
+        let bytes = b"setup bytes";
+        let digest = hex::encode(sha2::Sha256::digest(bytes));
+        let asset = |size: u64, sha256: Option<String>| ReleaseAsset { name: "Dubline-2-2.1.0-Setup.exe".into(), url: String::new(), size, sha256 };
+        assert!(verify_setup(&asset(11, Some(digest.to_uppercase())), bytes).is_ok());
+        assert!(verify_setup(&asset(12, Some(digest.clone())), bytes).is_err(), "A cut-off download");
+        assert!(verify_setup(&asset(11, Some("0".repeat(64))), bytes).is_err(), "Other bytes");
+        assert!(verify_setup(&asset(11, None), &bytes[..10]).is_err());
+        assert!(verify_setup(&asset(0, Some(digest)), &bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn a_second_launch_hands_its_project_to_the_running_window() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let (tx, rx) = unbounded();
+        let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = woken.clone();
+        serve(listener, tx, move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let project = std::path::Path::new(r"D:\Проєкти\Сцена з пробілами.DUBLINE");
+        assert!(forward(port, Some(project)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
+        // A launch without a file only brings the window forward.
+        assert!(forward(port, None));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, None);
+        // Anything else that connects is ignored and gets no answer.
+        let mut stranger = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+        stranger.set_read_timeout(Some(Duration::from_secs(5)))?;
+        writeln!(stranger, "GET / HTTP/1.1\nC:\\Windows\\win.ini")?;
+        let mut answer = String::new();
+        let _ = BufReader::new(&stranger).read_line(&mut answer);
+        assert!(answer.is_empty() && rx.try_recv().is_err());
+        assert!(forward(port, Some(project)), "The listener survives strangers");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
+        // The window is woken for each request (just after the answer).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while woken.load(std::sync::atomic::Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // Nobody listening: this launch opens a window of its own.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+        assert!(!forward(free, Some(project)));
         Ok(())
     }
 }
