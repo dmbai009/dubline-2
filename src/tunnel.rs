@@ -343,9 +343,7 @@ fn trycloudflare_url(line: &str) -> Option<String> {
 /// A WebSocket client connection carrying room bytes (`http://` or `https://` URL).
 pub struct WsStream {
     #[cfg(windows)]
-    socket: windows_socket::Socket,
-    buffer: Vec<u8>,
-    position: usize,
+    socket: Arc<windows_socket::Socket>,
 }
 
 impl WsStream {
@@ -364,7 +362,7 @@ impl WsStream {
         };
         #[cfg(windows)]
         {
-            Ok(Self { socket: windows_socket::Socket::open(host, port, &path, secure)?, buffer: Vec::new(), position: 0 })
+            Ok(Self { socket: Arc::new(windows_socket::Socket::open(host, port, &path, secure)?) })
         }
         #[cfg(not(windows))]
         {
@@ -372,9 +370,40 @@ impl WsStream {
             bail!("Tunnel connections require Windows")
         }
     }
+
+    /// Receiving and sending halves: WinHTTP allows one receive and one send at a time,
+    /// so a thread can wait for messages while another sends.
+    pub fn split(self) -> (WsReader, WsWriter) {
+        (
+            WsReader {
+                #[cfg(windows)]
+                socket: self.socket.clone(),
+                buffer: Vec::new(),
+                position: 0,
+            },
+            WsWriter {
+                #[cfg(windows)]
+                socket: self.socket,
+            },
+        )
+    }
 }
 
-impl Read for WsStream {
+/// The receiving half of a [`WsStream`].
+pub struct WsReader {
+    #[cfg(windows)]
+    socket: Arc<windows_socket::Socket>,
+    buffer: Vec<u8>,
+    position: usize,
+}
+
+/// The sending half of a [`WsStream`].
+pub struct WsWriter {
+    #[cfg(windows)]
+    socket: Arc<windows_socket::Socket>,
+}
+
+impl Read for WsReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.position >= self.buffer.len() {
             #[cfg(windows)]
@@ -393,7 +422,7 @@ impl Read for WsStream {
     }
 }
 
-impl Write for WsStream {
+impl Write for WsWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         #[cfg(windows)]
         self.socket.send(data)?;
@@ -422,8 +451,10 @@ mod windows_socket {
             }
         }
     }
-    // WinHTTP handles may be used from any thread.
+    // WinHTTP handles may be used from any thread; a WebSocket handle takes one receive
+    // and one send at the same time.
     unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
 
     pub struct Socket {
         socket: Handle,
@@ -530,6 +561,29 @@ mod tests {
             assert_eq!(snapshot.scene.title, "Tunnelled scene");
             guest.edit(crate::room::Edit::Chat("over the tunnel".into()))?;
             assert!(host.snapshot().chat.iter().any(|message| message.text == "over the tunnel"));
+            // A live session receives over the WebSocket while it sends heartbeats.
+            let (sender, events) = std::sync::mpsc::channel();
+            let sender = Mutex::new(sender);
+            let timing = crate::room::Timing { heartbeat: Duration::from_millis(100), silence: Duration::from_secs(3) };
+            let link = crate::room::Link::start(&guest, timing, move |event| {
+                let _ = sender.lock().unwrap().send(event);
+            });
+            let wanted = |events: &std::sync::mpsc::Receiver<crate::room::LinkEvent>, text: &str| -> Result<()> {
+                loop {
+                    if let crate::room::LinkEvent::Snapshot(snapshot) = events.recv_timeout(Duration::from_secs(10))?
+                        && snapshot.chat.iter().any(|message| message.text == text)
+                    {
+                        return Ok(());
+                    }
+                }
+            };
+            wanted(&events, "over the tunnel")?;
+            std::thread::sleep(Duration::from_millis(600));
+            host.apply(crate::room::Edit::Chat("pushed".into()))?;
+            wanted(&events, "pushed")?;
+            guest.edit(crate::room::Edit::Chat("called".into()))?;
+            wanted(&events, "called")?;
+            drop(link);
             Ok(())
         })();
         closed.store(true, Ordering::Release);

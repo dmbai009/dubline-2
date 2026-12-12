@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use snow::{Builder, TransportState};
+use snow::{Builder, StatelessTransportState};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -19,10 +19,20 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub mod delta;
+mod session;
+
+pub use session::{Link, LinkEvent, Timing};
+
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
-const PROTOCOL: u16 = 3;
+/// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
+const PROTOCOL: u16 = 4;
+const OLDEST_PROTOCOL: u16 = 3;
 const CHUNK: usize = 60 * 1024;
-const MAX_CONNECTIONS: usize = 24;
+/// Guests in a room, each with at most one live session.
+const MAX_SESSIONS: usize = 24;
+/// One-shot connections at a time: polls, edits, media and take transfers.
+const MAX_BULK: usize = 24;
 const MAX_TAKE_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +200,13 @@ enum Request {
         take: Box<Take>,
         asset: Asset,
     },
+    /// Turns this connection into a live session ([`session`]). `epoch` and `revision` say
+    /// what the guest already holds, so that a reconnect resumes with the missed updates.
+    Open {
+        token: String,
+        epoch: u64,
+        revision: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -215,20 +232,61 @@ enum Response {
     },
     Ready,
     Ok,
+    /// The connection is a live session from now on.
+    Opened {
+        epoch: u64,
+    },
 }
 
-/// A byte stream the encrypted room protocol runs over: TCP or a tunnel.
-trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+/// Reaches a connection from outside the threads that read and write it.
+#[derive(Clone)]
+enum Control {
+    Tcp(Arc<TcpStream>),
+    /// A tunnel connection: it ends when both halves are dropped.
+    Detached,
+}
 
-struct Wire {
-    socket: Box<dyn Stream>,
-    noise: TransportState,
+impl Control {
+    /// Ends the connection, waking a thread blocked reading it.
+    fn abort(&self) {
+        if let Self::Tcp(socket) = self {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Duration) {
+        if let Self::Tcp(socket) = self {
+            let _ = socket.set_read_timeout(Some(timeout));
+        }
+    }
+}
+
+/// The receiving half of an encrypted room connection. Each direction counts its own
+/// nonces, so one thread can receive while another sends.
+struct WireReader {
+    socket: Box<dyn Read + Send>,
+    noise: Arc<StatelessTransportState>,
+    nonce: u64,
     encrypted: Vec<u8>,
     plain: Vec<u8>,
 }
 
-fn recv_frame(socket: &mut dyn Stream, buf: &mut Vec<u8>) -> Result<()> {
+/// The sending half of an encrypted room connection.
+struct WireWriter {
+    socket: Box<dyn Write + Send>,
+    noise: Arc<StatelessTransportState>,
+    nonce: u64,
+    encrypted: Vec<u8>,
+}
+
+/// An encrypted room connection: a Noise session over TCP or a tunnel.
+struct Wire {
+    reader: WireReader,
+    writer: WireWriter,
+    control: Control,
+}
+
+fn recv_frame(socket: &mut dyn Read, buf: &mut Vec<u8>) -> Result<()> {
     let mut length = [0u8; 2];
     socket.read_exact(&mut length)?;
     let length = usize::from(u16::from_be_bytes(length));
@@ -238,13 +296,16 @@ fn recv_frame(socket: &mut dyn Stream, buf: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn send_frame(socket: &mut dyn Stream, bytes: &[u8]) -> Result<()> {
+fn send_frame(socket: &mut dyn Write, bytes: &[u8]) -> Result<()> {
     let mut frame = Vec::with_capacity(bytes.len() + 2);
     frame.extend_from_slice(&u16::try_from(bytes.len())?.to_be_bytes());
     frame.extend_from_slice(bytes);
     socket.write_all(&frame)?;
     Ok(())
 }
+
+/// The largest room message, a snapshot with its manifest.
+const MESSAGE_LIMIT: u64 = MANIFEST_LIMIT + 1024 * 1024;
 
 impl Wire {
     fn connect(socket: TcpStream, key: &[u8], host: bool) -> Result<Self> {
@@ -259,11 +320,19 @@ impl Wire {
         socket
             .set_nodelay(true)
             .context("Configuring the room socket")?;
-        Self::over(Box::new(socket), key, host)
+        let reader = socket.try_clone()?;
+        let control = Control::Tcp(Arc::new(socket.try_clone()?));
+        Self::over(Box::new(reader), Box::new(socket), control, key, host)
     }
 
-    /// Runs the Noise handshake over any byte stream.
-    fn over(mut socket: Box<dyn Stream>, key: &[u8], host: bool) -> Result<Self> {
+    /// Runs the Noise handshake over any pair of byte stream halves.
+    fn over(
+        mut reader: Box<dyn Read + Send>,
+        mut writer: Box<dyn Write + Send>,
+        control: Control,
+        key: &[u8],
+        host: bool,
+    ) -> Result<Self> {
         let builder = Builder::new(NOISE.parse()?).prologue(b"Dubline native room v2")?;
         let mut handshake = if host {
             builder.local_private_key(key)?.build_responder()?
@@ -275,40 +344,59 @@ impl Wire {
         let mut scratch = vec![0; u16::MAX as usize];
         if !host {
             let count = handshake.write_message(&[], &mut out)?;
-            send_frame(&mut *socket, &out[..count]).context("Sending the host handshake request")?;
+            send_frame(&mut *writer, &out[..count]).context("Sending the host handshake request")?;
         }
-        recv_frame(&mut *socket, &mut incoming).context("Receiving the room handshake")?;
+        recv_frame(&mut *reader, &mut incoming).context("Receiving the room handshake")?;
         handshake.read_message(&incoming, &mut scratch)?;
         if host {
             let count = handshake.write_message(&[], &mut out)?;
-            send_frame(&mut *socket, &out[..count])?;
+            send_frame(&mut *writer, &out[..count])?;
         }
+        let noise = Arc::new(handshake.into_stateless_transport_mode()?);
         Ok(Self {
-            socket,
-            noise: handshake.into_transport_mode()?,
-            encrypted: out,
-            plain: scratch,
+            reader: WireReader { socket: reader, noise: noise.clone(), nonce: 0, encrypted: incoming, plain: scratch },
+            writer: WireWriter { socket: writer, noise, nonce: 0, encrypted: out },
+            control,
         })
     }
 
-    fn write(&mut self, raw: &[u8]) -> Result<()> {
-        self.encrypted.resize(u16::MAX as usize, 0);
-        let count = self.noise.write_message(raw, &mut self.encrypted)?;
-        send_frame(&mut *self.socket, &self.encrypted[..count])
-    }
-
-    fn read(&mut self) -> Result<&[u8]> {
-        recv_frame(&mut *self.socket, &mut self.encrypted)?;
-        let count = self.noise.read_message(&self.encrypted, &mut self.plain)?;
-        Ok(&self.plain[..count])
+    /// The two halves, to receive on one thread while sending on another.
+    fn split(self) -> (WireReader, WireWriter, Control) {
+        (self.reader, self.writer, self.control)
     }
 
     fn send<T: Serialize>(&mut self, data: &T) -> Result<()> {
-        let data = serde_json::to_vec(data)?;
-        ensure!(
-            data.len() as u64 <= MANIFEST_LIMIT + 1024 * 1024,
-            "Room message too large"
-        );
+        self.writer.send(data)
+    }
+
+    fn receive<T: DeserializeOwned>(&mut self, limit: u64) -> Result<T> {
+        self.reader.receive(limit)
+    }
+
+    fn response(&mut self) -> Result<Response> {
+        self.reader.response()
+    }
+
+    fn send_file(&mut self, file: File, size: u64) -> Result<()> {
+        self.writer.send_file(file, size)
+    }
+
+    fn receive_file(&mut self, target: &mut impl Write, asset: &Asset) -> Result<()> {
+        self.reader.receive_file(target, asset)
+    }
+}
+
+impl WireWriter {
+    fn write(&mut self, raw: &[u8]) -> Result<()> {
+        self.encrypted.resize(u16::MAX as usize, 0);
+        let count = self.noise.write_message(self.nonce, raw, &mut self.encrypted)?;
+        self.nonce += 1;
+        send_frame(&mut *self.socket, &self.encrypted[..count])
+    }
+
+    /// Sends one message that is already encoded.
+    fn send_bytes(&mut self, data: &[u8]) -> Result<()> {
+        ensure!(data.len() as u64 <= MESSAGE_LIMIT, "Room message too large");
         self.write(&(data.len() as u32).to_be_bytes())?;
         for chunk in data.chunks(CHUNK) {
             self.write(chunk)?;
@@ -316,29 +404,8 @@ impl Wire {
         Ok(())
     }
 
-    fn receive<T: DeserializeOwned>(&mut self, limit: u64) -> Result<T> {
-        let length = u32::from_be_bytes(self.read()?.try_into()?) as u64;
-        ensure!(
-            (1..=limit).contains(&length),
-            "Room message exceeds its limit"
-        );
-        let mut data = Vec::with_capacity(length as usize);
-        while data.len() < length as usize {
-            let chunk = self.read()?;
-            ensure!(
-                !chunk.is_empty() && data.len() + chunk.len() <= length as usize,
-                "Invalid room message length"
-            );
-            data.extend_from_slice(chunk);
-        }
-        Ok(serde_json::from_slice(&data)?)
-    }
-
-    fn response(&mut self) -> Result<Response> {
-        match self.receive(MANIFEST_LIMIT + 1024 * 1024)? {
-            Response::Error(message) => Err(Refused(message).into()),
-            response => Ok(response),
-        }
+    fn send<T: Serialize>(&mut self, data: &T) -> Result<()> {
+        self.send_bytes(&serde_json::to_vec(data)?)
     }
 
     fn send_file(&mut self, mut file: File, size: u64) -> Result<()> {
@@ -362,6 +429,45 @@ impl Wire {
             }
         }
         Ok(())
+    }
+}
+
+impl WireReader {
+    fn read(&mut self) -> Result<&[u8]> {
+        recv_frame(&mut *self.socket, &mut self.encrypted)?;
+        self.plain.resize(u16::MAX as usize, 0);
+        let count = self.noise.read_message(self.nonce, &self.encrypted, &mut self.plain)?;
+        self.nonce += 1;
+        Ok(&self.plain[..count])
+    }
+
+    fn receive_bytes(&mut self, limit: u64) -> Result<Vec<u8>> {
+        let length = u32::from_be_bytes(self.read()?.try_into()?) as u64;
+        ensure!(
+            (1..=limit).contains(&length),
+            "Room message exceeds its limit"
+        );
+        let mut data = Vec::with_capacity(length as usize);
+        while data.len() < length as usize {
+            let chunk = self.read()?;
+            ensure!(
+                !chunk.is_empty() && data.len() + chunk.len() <= length as usize,
+                "Invalid room message length"
+            );
+            data.extend_from_slice(chunk);
+        }
+        Ok(data)
+    }
+
+    fn receive<T: DeserializeOwned>(&mut self, limit: u64) -> Result<T> {
+        Ok(serde_json::from_slice(&self.receive_bytes(limit)?)?)
+    }
+
+    fn response(&mut self) -> Result<Response> {
+        match self.receive(MESSAGE_LIMIT)? {
+            Response::Error(message) => Err(Refused(message).into()),
+            response => Ok(response),
+        }
     }
 
     fn receive_file(&mut self, target: &mut impl Write, asset: &Asset) -> Result<()> {
@@ -1183,6 +1289,60 @@ impl State {
         Ok(())
     }
 
+    /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
+    fn guest_edit(&mut self, token: &str, edit: Edit, operation: Option<String>) -> Result<()> {
+        let author = self.authorize(token)?;
+        let seen = operation.as_ref().is_some_and(|id| self.operations.contains(id));
+        if !seen {
+            self.edit(&author, edit, false)?;
+            if let Some(id) = operation {
+                if self.operations.len() == OPERATION_MEMORY {
+                    self.operations.pop_front();
+                }
+                self.operations.push_back(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a guest who leaves.
+    fn leave(&mut self, token: &str) {
+        if let Some(peer) = self.clients.remove(token) {
+            self.moderators.remove(&peer.author);
+            self.caption_history.remove(&peer.author);
+            self.revision += 1;
+        }
+    }
+
+    /// Keeps a guest's presence; true when others see something new.
+    fn report_presence(&mut self, author: &str, presence: Presence) -> bool {
+        if !presence.valid(&self.scene) {
+            return false;
+        }
+        let fresh = self.presence.get(author).is_none_or(|(old, at)| *old != presence || at.elapsed() >= PRESENCE_TTL);
+        self.presence.insert(author.to_owned(), (presence, Instant::now()));
+        fresh
+    }
+
+    /// Keeps a guest's ping and download progress; true when the shown values change.
+    fn report_status(&mut self, token: &str, ping: Option<u32>, activity: Option<u8>) -> bool {
+        let Some(peer) = self.clients.get_mut(token) else { return false };
+        let changed = peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity;
+        peer.ping = ping;
+        peer.activity = activity;
+        changed
+    }
+
+    /// Keeps what a guest offers to other guests, or refreshes what it offered before.
+    fn report_peer(&mut self, author: &str, peer: Option<PeerInfo>, remote: std::net::IpAddr) {
+        if let Some(peer) = peer.filter(|peer| peer.have.len() <= 20_000 && peer.key.len() == 64) {
+            self.peers_info.insert(author.to_owned(), (peer, Some(remote), Instant::now()));
+        } else if let Some(entry) = self.peers_info.get_mut(author) {
+            entry.1 = Some(remote);
+            entry.2 = Instant::now();
+        }
+    }
+
     fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
         ensure!(
             self.scene.editor_mode == EditorMode::Dub,
@@ -1211,6 +1371,8 @@ pub struct Host {
     /// Where room media lives; replaced when the project storage folder moves.
     store: Arc<Mutex<Store>>,
     closed: Arc<AtomicBool>,
+    /// Live sessions and the updates published to them.
+    hub: Arc<session::Hub>,
     pub port: u16,
     pub public_key: String,
     pub code: String,
@@ -1294,13 +1456,16 @@ impl Host {
         let shared = state.clone();
         let shutdown = closed.clone();
         let secret = code.clone();
+        let hub = session::Hub::start(state.clone());
+        let publisher = hub.clone();
         std::thread::spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
                 match server.accept() {
-                    Ok((socket, remote)) if active.load(Ordering::Relaxed) < MAX_CONNECTIONS => {
+                    Ok((socket, remote)) if active.load(Ordering::Relaxed) < MAX_BULK => {
                         active.fetch_add(1, Ordering::Relaxed);
-                        let (shared, store, key, secret, active, shutdown) = (
+                        let (shared, hub, store, key, secret, active, shutdown) = (
                             shared.clone(),
+                            publisher.clone(),
                             lock(&current_store).clone(),
                             private_key.clone(),
                             secret.clone(),
@@ -1309,15 +1474,23 @@ impl Host {
                         );
                         std::thread::spawn(move || {
                             match Wire::connect(socket, &key, true) {
-                                Ok(mut wire) => {
-                                    if let Err(error) =
-                                        respond(&mut wire, &shared, &store, &secret, &shutdown, remote.ip())
-                                    {
-                                        #[cfg(test)]
-                                        eprintln!("Room request failed: {error:#}");
-                                        let _ = wire.send(&Response::Error(format!("{error:#}")));
+                                Ok(mut wire) => match wire.receive::<Request>(MANIFEST_LIMIT) {
+                                    Ok(Request::Open { token, epoch, revision }) => {
+                                        // A live session lasts: it counts against the session limit instead.
+                                        active.fetch_sub(1, Ordering::Relaxed);
+                                        session::serve(wire, &shared, &hub, &token, epoch, revision, remote.ip());
+                                        return;
                                     }
-                                }
+                                    request => {
+                                        if let Err(error) = request.and_then(|request| {
+                                            respond(&mut wire, request, &shared, &hub, &store, &secret, &shutdown, remote.ip())
+                                        }) {
+                                            #[cfg(test)]
+                                            eprintln!("Room request failed: {error:#}");
+                                            let _ = wire.send(&Response::Error(format!("{error:#}")));
+                                        }
+                                    }
+                                },
                                 Err(_error) => {
                                     #[cfg(test)]
                                     eprintln!("Room handshake failed: {_error:#}");
@@ -1338,6 +1511,7 @@ impl Host {
             state,
             store: stores,
             closed,
+            hub,
             port,
             identity,
             public_key,
@@ -1376,6 +1550,8 @@ impl Host {
         }
         state.scene = candidate;
         state.revision += 1;
+        drop(state);
+        self.hub.changed();
         Ok(())
     }
 
@@ -1415,15 +1591,21 @@ impl Host {
     pub fn presence(&self, own: Option<Presence>) -> Vec<(String, Presence)> {
         let mut state = lock(&self.state);
         let host = state.host.clone();
-        match own.filter(|presence| presence.valid(&state.scene)) {
+        let changed = match own.filter(|presence| presence.valid(&state.scene)) {
             Some(presence) => {
+                // The window renews unchanged presence every frame: only changes go out.
+                let fresh = state.presence.get(&host).is_none_or(|(old, _)| *old != presence);
                 state.presence.insert(host.clone(), (presence, Instant::now()));
+                fresh
             }
-            None => {
-                state.presence.remove(&host);
-            }
+            None => state.presence.remove(&host).is_some(),
+        };
+        let others = state.presence_for(&host);
+        drop(state);
+        if changed {
+            self.hub.presence_changed();
         }
-        state.presence_for(&host)
+        others
     }
 
     /// Guests' current ping and download progress (not part of the revisioned state).
@@ -1444,9 +1626,13 @@ impl Host {
     }
 
     pub fn apply(&self, edit: Edit) -> Result<()> {
-        let mut state = lock(&self.state);
-        let author = state.host.clone();
-        state.edit(&author, edit, true)
+        let result = {
+            let mut state = lock(&self.state);
+            let author = state.host.clone();
+            state.edit(&author, edit, true)
+        };
+        self.hub.changed();
+        result
     }
 
     /// Publishes the room's session list (read-only for guests). Guests see when a session
@@ -1463,6 +1649,8 @@ impl Host {
             state.sessions = sessions;
             state.active_session = active;
             state.revision += 1;
+            drop(state);
+            self.hub.changed();
         }
     }
 
@@ -1471,6 +1659,8 @@ impl Host {
         let mut state = lock(&self.state);
         state.trash = trash;
         state.revision += 1;
+        drop(state);
+        self.hub.changed();
     }
 
     pub fn replace(&self, expected: u64, scene: Scene) -> Result<u64> {
@@ -1485,34 +1675,47 @@ impl Host {
         }
         state.scene = scene;
         state.revision += 1;
-        Ok(state.revision)
+        let revision = state.revision;
+        drop(state);
+        self.hub.changed();
+        Ok(revision)
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.hub.close();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn respond(
     wire: &mut Wire,
+    request: Request,
     state: &Mutex<State>,
+    hub: &session::Hub,
     store: &Store,
     code: &str,
     shutdown: &AtomicBool,
     remote: std::net::IpAddr,
 ) -> Result<()> {
-    let request: Request = wire.receive(MANIFEST_LIMIT)?;
     ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
     let before = lock(state).revision;
     let mut notify = false;
     let result = answer(wire, state, store, code, shutdown, remote, request, &mut notify);
-    // Wake the host's window for anything it shows: room changes, presence and status.
+    // Wake the host's window and the live sessions for anything they show: room changes,
+    // presence and status.
     let (revision, wake) = {
         let state = lock(state);
         (state.revision, state.wake.clone())
     };
+    if revision != before {
+        hub.changed();
+    }
+    if notify {
+        hub.presence_changed();
+    }
     if (notify || revision != before)
         && let Some(wake) = wake
     {
@@ -1539,7 +1742,11 @@ fn answer(
             author,
             device,
         } => {
-            ensure!(version == PROTOCOL, "Incompatible Dubline room protocol (host {})", env!("CARGO_PKG_VERSION"));
+            ensure!(
+                (OLDEST_PROTOCOL..=PROTOCOL).contains(&version),
+                "Incompatible Dubline room protocol (host {})",
+                env!("CARGO_PKG_VERSION")
+            );
             let token = Uuid::new_v4().simple().to_string();
             {
                 let mut state = lock(state);
@@ -1560,7 +1767,7 @@ fn answer(
                 ensure!(device.is_empty() || !state.banned.contains(&device), REMOVED);
                 state.refresh_presence();
                 ensure!(
-                    state.clients.len() < MAX_CONNECTIONS
+                    state.clients.len() < MAX_SESSIONS
                         && !state.host.eq_ignore_ascii_case(&author)
                         && !state
                             .clients
@@ -1586,24 +1793,13 @@ fn answer(
             let response = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
-                if let Some(peer) = peer.filter(|peer| peer.have.len() <= 20_000 && peer.key.len() == 64) {
-                    state.peers_info.insert(author.clone(), (peer, Some(remote), Instant::now()));
-                } else if let Some(entry) = state.peers_info.get_mut(&author) {
-                    entry.1 = Some(remote);
-                    entry.2 = Instant::now();
-                }
-                if let Some(presence) = presence.filter(|presence| presence.valid(&state.scene)) {
-                    let fresh = state.presence.get(&author).is_none_or(|(old, at)| *old != presence || at.elapsed() >= PRESENCE_TTL);
-                    *notify |= fresh;
-                    state.presence.insert(author.clone(), (presence, Instant::now()));
+                state.report_peer(&author, peer, remote);
+                if let Some(presence) = presence {
+                    *notify |= state.report_presence(&author, presence);
                 }
                 let others = state.presence_for(&author);
                 // Ping and download progress travel with every answer and never resend the scene.
-                if let Some(peer) = state.clients.get_mut(&token) {
-                    *notify |= peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity;
-                    peer.ping = ping;
-                    peer.activity = activity;
-                }
+                *notify |= state.report_status(&token, ping, activity);
                 let snapshot = (state.revision != revision).then(|| {
                     let mut snapshot = state.snapshot();
                     snapshot.scene.media.original_video = None;
@@ -1615,33 +1811,15 @@ fn answer(
             wire.send(&response)?;
         }
         Request::Leave { token } => {
-            {
-                let mut state = lock(state);
-                if let Some(peer) = state.clients.remove(&token) {
-                    state.moderators.remove(&peer.author);
-                    state.caption_history.remove(&peer.author);
-                    state.revision += 1;
-                }
-            }
+            lock(state).leave(&token);
             wire.send(&Response::Ok)?;
         }
         Request::Edit { token, edit, operation } => {
-            {
-                let mut state = lock(state);
-                let author = state.authorize(&token)?;
-                let seen = operation.as_ref().is_some_and(|id| state.operations.contains(id));
-                if !seen {
-                    state.edit(&author, *edit, false)?;
-                    if let Some(id) = operation {
-                        if state.operations.len() == OPERATION_MEMORY {
-                            state.operations.pop_front();
-                        }
-                        state.operations.push_back(id);
-                    }
-                }
-            }
+            lock(state).guest_edit(&token, *edit, operation)?;
             wire.send(&Response::Ok)?;
         }
+        // Sessions are served before requests reach here.
+        Request::Open { .. } => bail!("Unexpected live session request"),
         Request::Locate { token, asset } => {
             let (peers, known) = {
                 let mut state = lock(state);
@@ -1793,6 +1971,8 @@ pub struct Guest {
     peer_downloads: Arc<AtomicUsize>,
     key: Vec<u8>,
     token: String,
+    /// The live session of this guest, when one runs ([`Link`]).
+    live: session::Slot,
 }
 
 impl Guest {
@@ -1830,12 +2010,24 @@ impl Guest {
             peer_downloads: Arc::new(AtomicUsize::new(0)),
             key,
             token: String::new(),
+            live: session::Slot::default(),
         };
-        let mut wire = guest
+        guest.token = match guest.admit(PROTOCOL, code, author, device) {
+            // A host of the previous release knows only polling guests.
+            Err(error) if format!("{error:#}").contains("Incompatible Dubline room protocol") => {
+                guest.admit(OLDEST_PROTOCOL, code, author, device)?
+            }
+            result => result?,
+        };
+        Ok(guest)
+    }
+
+    fn admit(&self, version: u16, code: &str, author: &str, device: &str) -> Result<String> {
+        let mut wire = self
             .connect()
             .context("Opening an encrypted room socket")?;
         wire.send(&Request::Join {
-            version: PROTOCOL,
+            version,
             code: code.into(),
             author: author.into(),
             device: device.into(),
@@ -1847,8 +2039,7 @@ impl Guest {
         else {
             bail!("Unexpected room response");
         };
-        guest.token = token;
-        Ok(guest)
+        Ok(token)
     }
 
     /// How many files came from other participants.
@@ -1867,8 +2058,8 @@ impl Guest {
 
     fn connect(&self) -> Result<Wire> {
         if let Some(url) = &self.tunnel {
-            let stream = crate::tunnel::WsStream::connect(url).context("Could not reach the Dubline host")?;
-            return Wire::over(Box::new(stream), &self.key, false);
+            let (reader, writer) = crate::tunnel::WsStream::connect(url).context("Could not reach the Dubline host")?.split();
+            return Wire::over(Box::new(reader), Box::new(writer), Control::Detached, &self.key, false);
         }
         let socket = if let Some(room) = self.relay_room {
             relay::connect(&self.addresses, room)?
@@ -1947,15 +2138,7 @@ impl Guest {
         if let Some(mut snapshot) = snapshot {
             snapshot.scene.media.original_video = None;
             snapshot.scene.media.original_video_name = None;
-            snapshot.scene.validate()?;
-            ensure!(
-                snapshot
-                    .scene
-                    .asset_refs()
-                    .into_iter()
-                    .all(archive::safe_asset),
-                "Invalid room media references"
-            );
+            verify(&snapshot)?;
             Ok(Some(*snapshot))
         } else {
             Ok(None)
@@ -1967,7 +2150,12 @@ impl Guest {
     }
 
     /// Sends an edit identified by `operation`; sending it again never applies it twice.
+    /// It goes over the live session when one is connected, else over its own connection.
     pub fn edit_once(&self, edit: Edit, operation: String) -> Result<()> {
+        let edit = match session::call(&self.live, edit, operation.clone()) {
+            session::Called::Done(result) => return result,
+            session::Called::Offline(edit) => edit,
+        };
         let mut wire = self.connect()?;
         wire.send(&Request::Edit {
             token: self.token.clone(),
@@ -1979,6 +2167,11 @@ impl Guest {
             "Room edit did not complete"
         );
         Ok(())
+    }
+
+    /// Offers this guest's peer server and media to the room over the live session.
+    pub fn announce(&self, peer: PeerInfo) {
+        session::announce(&self.live, peer);
     }
 
     pub fn leave(&self) -> Result<()> {
@@ -2104,6 +2297,21 @@ impl Guest {
         );
         Ok(())
     }
+}
+
+/// Checks a room snapshot from the host before it is shown: a valid scene whose media
+/// stays inside the room's storage.
+fn verify(snapshot: &Snapshot) -> Result<()> {
+    snapshot.scene.validate()?;
+    ensure!(
+        snapshot
+            .scene
+            .asset_refs()
+            .into_iter()
+            .all(archive::safe_asset),
+        "Invalid room media references"
+    );
+    Ok(())
 }
 
 /// Fetches a room file from another participant, verifying its size and hash.
