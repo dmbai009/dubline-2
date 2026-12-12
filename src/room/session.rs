@@ -863,8 +863,11 @@ impl Shared {
             }
             Down::Delta(delta) => {
                 let mut state = lock(&self.state);
-                match state.snapshot.take() {
-                    Some(mut snapshot) if snapshot.revision == delta.from => {
+                match state.snapshot.as_ref() {
+                    Some(held) if held.revision == delta.from => {
+                        // The held room stays in place while the update applies to a copy: a
+                        // reconnect meanwhile resumes from it instead of asking for the whole room.
+                        let mut snapshot = held.clone();
                         drop(state);
                         let applied = delta::apply(&mut snapshot, &delta)
                             .and_then(|()| {
@@ -873,7 +876,9 @@ impl Shared {
                             })
                             .and_then(|()| verify(&snapshot));
                         let mut state = lock(&self.state);
-                        if applied.is_ok() {
+                        if state.snapshot.as_ref().is_none_or(|held| held.revision != delta.from) {
+                            // Another connection brought a newer room meanwhile: this update is old.
+                        } else if applied.is_ok() {
                             state.snapshot = Some(snapshot.clone());
                             drop(state);
                             (self.sink)(LinkEvent::Snapshot(snapshot));
@@ -884,9 +889,8 @@ impl Shared {
                         }
                     }
                     // An update this guest already has.
-                    Some(snapshot) if delta.to <= snapshot.revision => state.snapshot = Some(snapshot),
-                    other => {
-                        state.snapshot = other;
+                    Some(held) if delta.to <= held.revision => {}
+                    _ => {
                         state.resync = true;
                         self.wake.notify_all();
                     }
