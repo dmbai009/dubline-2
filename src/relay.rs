@@ -17,9 +17,18 @@ const ATTACH: u8 = 2;
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 const MAX_ROOMS: usize = 200;
+/// Connections a room keeps registered and waiting for guests.
 const WORKERS: usize = 6;
 const MAX_CONNECTIONS: usize = 128;
 const SLOT_LIFETIME: Duration = Duration::from_secs(24);
+/// Connections the host keeps through the relay at most: waiting ones and live sessions.
+const MAX_RELAYED: usize = 48;
+/// A bridged connection that carries nothing for this long ends; live sessions send
+/// heartbeats well within it.
+#[cfg(not(test))]
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Slot {
     socket: TcpStream,
@@ -161,8 +170,8 @@ fn accepted(socket: &mut TcpStream) -> Result<()> {
 
 fn bridge(mut left: TcpStream, mut right: TcpStream) -> Result<()> {
     for stream in [&left, &right] {
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_read_timeout(Some(BRIDGE_TIMEOUT))?;
+        stream.set_write_timeout(Some(BRIDGE_TIMEOUT))?;
     }
     let mut from_right = right.try_clone()?;
     let mut to_left = left.try_clone()?;
@@ -185,8 +194,72 @@ pub(crate) fn connect(addrs: &[SocketAddr], room: Uuid) -> Result<TcpStream> {
 pub struct Published {
     address: String,
     id: Uuid,
-    closed: Arc<AtomicBool>,
-    ready: Arc<AtomicUsize>,
+    slots: Arc<Slots>,
+}
+
+/// The host's connections to the relay. Guests' live sessions hold a connection for as long
+/// as they last, so each one that pairs is replaced by a new waiting one.
+struct Slots {
+    address: String,
+    port: u16,
+    id: Uuid,
+    secret: Uuid,
+    closed: AtomicBool,
+    /// Registered at the relay and waiting for a guest.
+    ready: AtomicUsize,
+    /// Registering or registered: not yet carrying a guest.
+    waiting: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl Slots {
+    fn spawn(self: &Arc<Self>) {
+        self.total.fetch_add(1, Ordering::AcqRel);
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let slots = self.clone();
+        std::thread::spawn(move || slots.work());
+    }
+
+    fn work(self: &Arc<Self>) {
+        while !self.closed.load(Ordering::Acquire) {
+            match self.serve() {
+                // After a guest left, keep waiting only while too few others do.
+                Ok(()) => {
+                    let rejoined = self.waiting.fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| (waiting < WORKERS).then_some(waiting + 1));
+                    if rejoined.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(750)),
+            }
+        }
+        self.total.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Waits for one guest and carries its connection. An error means the slot is still
+    /// waiting (it expired or the relay is unreachable); `Ok` means it carried a guest.
+    fn serve(self: &Arc<Self>) -> Result<()> {
+        let addrs = self.address.to_socket_addrs()?.collect::<Vec<_>>();
+        let mut stream = socket(&addrs)?;
+        handshake(&mut stream, REGISTER, self.id, Some(self.secret))?;
+        stream.set_read_timeout(Some(SLOT_LIFETIME + Duration::from_secs(1)))?;
+        self.ready.fetch_add(1, Ordering::AcqRel);
+        let paired = accepted(&mut stream);
+        self.ready.fetch_sub(1, Ordering::AcqRel);
+        paired?;
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // A new slot takes this one's place while it carries the guest.
+        if self.total.load(Ordering::Acquire) < MAX_RELAYED {
+            self.spawn();
+        }
+        if let Ok(local) = TcpStream::connect(("127.0.0.1", self.port)) {
+            let _ = bridge(stream, local);
+        }
+        Ok(())
+    }
 }
 
 impl Published {
@@ -196,44 +269,24 @@ impl Published {
             "Use a relay host and port"
         );
         let id = Uuid::new_v4();
-        let secret = Uuid::new_v4();
-        let closed = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(AtomicUsize::new(0));
-        for _ in 0..WORKERS {
-            let (address, closed, ready) = (address.clone(), closed.clone(), ready.clone());
-            std::thread::spawn(move || {
-                while !closed.load(Ordering::Acquire) {
-                    let step = || -> Result<()> {
-                        let addrs = address.to_socket_addrs()?.collect::<Vec<_>>();
-                        let mut stream = socket(&addrs)?;
-                        handshake(&mut stream, REGISTER, id, Some(secret))?;
-                        stream.set_read_timeout(Some(SLOT_LIFETIME + Duration::from_secs(1)))?;
-                        ready.fetch_add(1, Ordering::Release);
-                        let paired = accepted(&mut stream);
-                        ready.fetch_sub(1, Ordering::Release);
-                        paired?;
-                        if !closed.load(Ordering::Acquire) {
-                            let local = TcpStream::connect(("127.0.0.1", port))?;
-                            bridge(stream, local)?;
-                        }
-                        Ok(())
-                    };
-                    if step().is_err() {
-                        std::thread::sleep(Duration::from_millis(750));
-                    }
-                }
-            });
-        }
-        Ok(Self {
-            address,
+        let slots = Arc::new(Slots {
+            address: address.clone(),
+            port,
             id,
-            closed,
-            ready,
-        })
+            secret: Uuid::new_v4(),
+            closed: AtomicBool::new(false),
+            ready: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        });
+        for _ in 0..WORKERS {
+            slots.spawn();
+        }
+        Ok(Self { address, id, slots })
     }
 
     pub fn ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire) > 0
+        self.slots.ready.load(Ordering::Acquire) > 0
     }
 
     pub fn invitation(&self, public_key: &str) -> String {
@@ -243,7 +296,7 @@ impl Published {
 
 impl Drop for Published {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
+        self.slots.closed.store(true, Ordering::Release);
     }
 }
 
@@ -287,5 +340,81 @@ mod tests {
         closed.store(true, Ordering::Release);
         server.join().expect("Relay server panicked")?;
         result
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::{
+        archive::Store,
+        model::Scene,
+        room::{Edit, Guest, Host, Link, LinkEvent, Timing},
+    };
+    use std::sync::mpsc;
+
+    /// Ten guests keep live sessions through one relay, more than the six waiting slots,
+    /// and stay connected through a quiet spell longer than the relay's idle timeout.
+    #[test]
+    fn ten_live_sessions_share_one_relay_and_outlast_its_idle_timeout() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Remote scene".into()), Store::new(directory.path().into())?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = closed.clone();
+        let server = std::thread::spawn(move || serve(listener, shutdown));
+        let published = Published::start(address, host.port)?;
+        let result = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !published.ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let timing = Timing { heartbeat: Duration::from_millis(400), silence: Duration::from_secs(3) };
+            let mut links = Vec::new();
+            for index in 0..10 {
+                let invite = published.invitation(&host.public_key);
+                // A slot may be on its way back from a guest that just paired: retry briefly.
+                let guest = (0..20)
+                    .find_map(|_| Guest::join(&invite, &host.code, &format!("Guest{index}")).ok().or_else(|| {
+                        std::thread::sleep(Duration::from_millis(100));
+                        None
+                    }))
+                    .context("Joining through the relay")?;
+                let (sender, events) = mpsc::channel();
+                let sender = Mutex::new(sender);
+                let link = Link::start(&guest, timing, move |event| {
+                    let _ = sender.lock().unwrap().send(event);
+                });
+                wait_for(&events, |event| matches!(event, LinkEvent::Snapshot(_)))?;
+                links.push((guest, link, events));
+            }
+            // Quiet for longer than the relay lets a silent connection live.
+            std::thread::sleep(BRIDGE_TIMEOUT + Duration::from_secs(2));
+            host.apply(Edit::Chat("still there?".into()))?;
+            for (_, _, events) in &links {
+                wait_for(events, |event| {
+                    matches!(event, LinkEvent::Snapshot(snapshot) if snapshot.chat.iter().any(|message| message.text == "still there?"))
+                })?;
+            }
+            for (_, _, events) in &links {
+                assert!(!events.try_iter().any(|event| matches!(event, LinkEvent::Lost(_))), "No session dropped");
+            }
+            Ok(())
+        })();
+        drop(published);
+        closed.store(true, Ordering::Release);
+        server.join().expect("Relay server panicked")?;
+        result
+    }
+
+    fn wait_for(events: &mpsc::Receiver<LinkEvent>, wanted: impl Fn(&LinkEvent) -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.checked_duration_since(Instant::now()).context("timed out")?;
+            if wanted(&events.recv_timeout(left)?) {
+                return Ok(());
+            }
+        }
     }
 }
