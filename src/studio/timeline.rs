@@ -52,13 +52,13 @@ pub(super) struct TimelineView {
     height_drag: Option<(String, f32, f32)>,
     map_drag: Option<MapDrag>,
     selecting: Option<f64>,
-    take_drag: Option<TakeDrag>,
+    pub(super) take_drag: Option<TakeDrag>,
     pub follow: bool,
 }
 
 /// Dragging a recorded take in Dub mode; Shift moves all of your takes (microphone delay).
 #[derive(Clone, Copy)]
-struct TakeDrag {
+pub(super) struct TakeDrag {
     line: u64,
     origin: f32,
     start: f64,

@@ -25,6 +25,8 @@ pub(super) enum PromptAction {
     CloseAnyway,
     ClearData,
     Fx(super::effects::FxPrompt),
+    /// Save the project although some participants are not ready (third: check again).
+    SaveAnyway,
     /// Export with (confirm) or without (cancel) the takes hidden by Blind Mode.
     ExportBlind(Option<super::dialogs::VideoExport>, bool, bool),
 }
@@ -172,6 +174,12 @@ impl Studio {
             self.fx_prompt(action, choice, prompt.text.unwrap_or_default());
             return;
         }
+        if prompt.action == PromptAction::SaveAnyway {
+            if accepted || third {
+                self.save_project_checked(accepted);
+            }
+            return;
+        }
         if let PromptAction::ExportBlind(video, stems, selected) = prompt.action {
             self.export_media_with(video, stems, selected, accepted);
             return;
@@ -241,7 +249,7 @@ impl Studio {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PromptAction::ClearData => self.clear_all_data(),
-            PromptAction::Fx(_) | PromptAction::ExportBlind(..) => {}
+            PromptAction::Fx(_) | PromptAction::ExportBlind(..) | PromptAction::SaveAnyway => {}
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {

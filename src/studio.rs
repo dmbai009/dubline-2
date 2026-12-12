@@ -534,10 +534,25 @@ impl Studio {
                 editing.extend(drag.lines());
             }
         }
+        // Save barrier readiness (`snapshot.reason.*`).
+        let busy = if self.recording.is_some() {
+            Some("recording")
+        } else if !self.edit_queue.is_empty() {
+            Some("pending")
+        } else if self.pending_take.is_some() || self.upload_in_flight {
+            Some("upload")
+        } else if self.clip_drag.is_some() || self.tl.take_drag.is_some() {
+            Some("gesture")
+        } else if !editing.is_empty() {
+            Some("draft")
+        } else {
+            None
+        };
         crate::room::Presence {
             selection,
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
             editing,
+            busy: busy.map(str::to_owned),
         }
     }
 
@@ -1108,6 +1123,30 @@ impl Studio {
     }
 
     fn save_project(&mut self) {
+        self.save_project_checked(false);
+    }
+
+    /// Saves the project; a host first waits for participants whose changes are in flight.
+    pub(in crate::studio) fn save_project_checked(&mut self, force: bool) {
+        if self.host.is_some() && !force {
+            let lang = self.prefs.locale;
+            let busy: Vec<String> = self
+                .remote_presence
+                .iter()
+                .filter_map(|(name, presence)| presence.busy.as_ref().map(|reason| format!("{name}: {}", lang.tr(&format!("snapshot.reason.{reason}")))))
+                .collect();
+            if !busy.is_empty() {
+                let mut prompt = prompt::Prompt::confirm(
+                    format!("{}\n\n{}", lang.tr("snapshot.notReady"), busy.join("\n")),
+                    prompt::PromptAction::SaveAnyway,
+                );
+                prompt.confirm_key = "snapshot.force";
+                prompt.cancel_key = "snapshot.cancel";
+                prompt.third = Some("snapshot.retry");
+                self.ask(prompt);
+                return;
+            }
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("Scene.dubline")
             .add_filter("Dubline project", &["dubline"])

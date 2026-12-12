@@ -386,6 +386,10 @@ pub struct Presence {
     /// Lines whose text, timing or role this participant is changing (an edit lease).
     #[serde(default)]
     pub editing: Vec<u64>,
+    /// Why this participant's changes may be missing from a saved snapshot
+    /// (`snapshot.reason.*`: recording, pending, draft, gesture or upload).
+    #[serde(default)]
+    pub busy: Option<String>,
 }
 
 /// A timeline pointer: time, row (`role`, `audio` or `ruler`) and the height within it.
@@ -401,6 +405,7 @@ impl Presence {
     fn valid(&self, scene: &Scene) -> bool {
         self.selection.len() <= 2_000
             && self.editing.len() <= 2_000
+            && self.busy.as_deref().is_none_or(|reason| ["recording", "pending", "draft", "gesture", "upload"].contains(&reason))
             && self.cursor.as_ref().is_none_or(|cursor| {
                 (0.0..=43_200.0).contains(&cursor.time)
                     && (0.0..=1.0).contains(&cursor.y)
