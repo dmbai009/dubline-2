@@ -3356,17 +3356,22 @@ impl Studio {
         self.room_sessions.1.clone().unwrap_or_else(|| self.invite_input.trim().to_owned())
     }
 
+    /// The saved edit queues by room, each as written: a queue this version cannot read (an
+    /// edit of a newer version) is kept as it is and never costs the other rooms theirs.
+    fn edit_queues(&self) -> BTreeMap<String, serde_json::Value> {
+        fs::read(self.edit_queue_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
     /// Writes the queue of the room open now next to those of other rooms.
     fn save_edit_queue(&self) {
         let Some(session) = self.session.joined() else { return };
         let path = self.edit_queue_path();
-        let mut queues: BTreeMap<String, Vec<(String, Edit)>> =
-            fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let mut queues = self.edit_queues();
         let key = self.room_key();
         if session.edit_queue.is_empty() {
             queues.remove(&key);
-        } else {
-            queues.insert(key, session.edit_queue.iter().cloned().collect());
+        } else if let Ok(queue) = serde_json::to_value(&session.edit_queue) {
+            queues.insert(key, queue);
         }
         let _ = if queues.is_empty() {
             fs::remove_file(&path).map_err(anyhow::Error::from)
@@ -3378,9 +3383,8 @@ impl Studio {
     /// Puts back the edits left unconfirmed when this room was last open; they replay once
     /// (the host recognizes each by its operation id).
     fn restore_edit_queue(&mut self) {
-        let Ok(bytes) = fs::read(self.edit_queue_path()) else { return };
-        let Ok(mut queues) = serde_json::from_slice::<BTreeMap<String, Vec<(String, Edit)>>>(&bytes) else { return };
-        let Some(saved) = queues.remove(&self.room_key()) else { return };
+        let Some(saved) = self.edit_queues().remove(&self.room_key()) else { return };
+        let Ok(saved) = serde_json::from_value::<Vec<(String, Edit)>>(saved) else { return };
         let Some(session) = self.session.joined_mut() else { return };
         for entry in saved.into_iter().rev() {
             if !session.edit_queue.iter().any(|(id, _)| *id == entry.0) {
