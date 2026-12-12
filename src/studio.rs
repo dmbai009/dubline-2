@@ -32,6 +32,7 @@ mod fonts;
 mod header;
 mod i18n;
 mod inspector;
+mod launcher;
 mod layout;
 mod overlays;
 mod panels;
@@ -246,6 +247,9 @@ pub struct Studio {
     error: bool,
     task: Option<RenderTask>,
     overlays: overlays::Overlays,
+    launch: launcher::LauncherState,
+    launching: bool,
+    launch_after_open: bool,
     tl: timeline::TimelineView,
     waves: waves::Waves,
     prompt: Option<prompt::Prompt>,
@@ -404,6 +408,9 @@ impl Studio {
             error: false,
             task: None,
             overlays: overlays::Overlays::default(),
+            launch: launcher::LauncherState::default(),
+            launching: open.is_none(),
+            launch_after_open: false,
             tl: timeline::TimelineView::default(),
             waves: waves::Waves::default(),
             prompt: None,
@@ -759,6 +766,7 @@ impl Studio {
         if self.guest() || self.recording.is_some() || self.task.is_some() {
             return;
         }
+        self.launching = false;
         let store = self.store.clone();
         let ext = archive::extension(&path).unwrap_or_default();
         if matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt") {
@@ -1449,6 +1457,9 @@ impl Studio {
                             self.draft = None;
                             self.draft_base = None;
                             self.status("Scene loaded");
+                            if std::mem::take(&mut self.launch_after_open) && self.host.is_none() {
+                                self.start_host();
+                            }
                         }
                         Err(error) => self.failure(error),
                     }
@@ -1502,6 +1513,7 @@ impl Studio {
                 Event::Joined(result) => match result {
                     Ok((guest, snapshot)) => {
                         self.task = None;
+                        self.launching = false;
                         self.guest = Some(guest);
                         self.guest_generation += 1;
                         self.take_snapshot(snapshot);
@@ -1509,6 +1521,9 @@ impl Studio {
                     }
                     Err(error) => {
                         self.task = None;
+                        if self.launching {
+                            self.launch.error = format!("{error:#}");
+                        }
                         self.failure(error);
                     }
                 },
@@ -1771,6 +1786,11 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.launching {
+            self.launcher(ui);
+            self.overlays(&ctx);
+            return;
+        }
         if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
         {
             self.hotkeys(&ctx);
@@ -2418,21 +2438,7 @@ impl Studio {
                     .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Host room")))
                     .clicked()
                 {
-                    match Host::start(
-                        self.port,
-                        self.prefs.name.clone(),
-                        self.scene.clone(),
-                        self.store.clone(),
-                    ) {
-                        Ok(host) => {
-                            let snapshot = host.snapshot();
-                            self.host = Some(host);
-                            self.take_snapshot(snapshot);
-                            let _ = self.save_prefs();
-                            self.status("Room open");
-                        }
-                        Err(error) => self.failure(error),
-                    }
+                    self.start_host();
                 }
             });
             ui.separator();
@@ -2450,21 +2456,7 @@ impl Studio {
                 .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Join room")))
                 .clicked()
             {
-                let (invite, code, name, store) = (
-                    self.invite_input.clone(),
-                    self.invite_code.clone(),
-                    self.prefs.name.clone(),
-                    self.store.clone(),
-                );
-                self.begin("Joining room");
-                self.job(move || {
-                    Event::Joined((|| {
-                        let guest = Guest::join(&invite, &code, &name)?;
-                        let snapshot = guest.poll(0)?.context("Room snapshot is missing")?;
-                        guest.sync(&store, &snapshot.scene)?;
-                        Ok((guest, snapshot))
-                    })())
-                });
+                self.join_room();
             }
             return;
         }
@@ -2506,6 +2498,55 @@ impl Studio {
             )
             .clicked()
         {
+            self.leave_room();
+        }
+    }
+
+    /// Opens a room for the current scene on `self.port`.
+    pub(super) fn start_host(&mut self) -> bool {
+        match Host::start(
+            self.port,
+            self.prefs.name.clone(),
+            self.scene.clone(),
+            self.store.clone(),
+        ) {
+            Ok(host) => {
+                let snapshot = host.snapshot();
+                self.host = Some(host);
+                self.take_snapshot(snapshot);
+                let _ = self.save_prefs();
+                self.status("Room open");
+                true
+            }
+            Err(error) => {
+                self.failure(error);
+                false
+            }
+        }
+    }
+
+    /// Joins the room in `invite_input` with `invite_code` in the background.
+    pub(super) fn join_room(&mut self) {
+        let (invite, code, name, store) = (
+            self.invite_input.trim().to_owned(),
+            self.invite_code.trim().to_owned(),
+            self.prefs.name.clone(),
+            self.store.clone(),
+        );
+        self.begin("Joining room");
+        self.job(move || {
+            Event::Joined((|| {
+                let guest = Guest::join(&invite, &code, &name)?;
+                let snapshot = guest.poll(0)?.context("Room snapshot is missing")?;
+                guest.sync(&store, &snapshot.scene)?;
+                Ok((guest, snapshot))
+            })())
+        });
+    }
+
+    /// Closes the hosted room or leaves the joined one.
+    pub(super) fn leave_room(&mut self) {
+        let guest = self.guest();
             self.host = None;
             self.published = None;
             if let Some(guest) = self.guest.take() {
@@ -2542,8 +2583,7 @@ impl Studio {
                 self.draft_base = None;
                 self.monitor = None;
             }
-            self.status("Room closed");
-        }
+        self.status("Room closed");
     }
 
     fn audio_dialog(&mut self, ui: &mut Ui) {

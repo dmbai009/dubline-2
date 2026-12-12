@@ -156,6 +156,20 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
+    /// Preselects the invitation method chosen in the launcher.
+    pub(super) fn connection_for(&mut self, mode: super::launcher::HostMode, vpn: Option<String>) {
+        use super::launcher::HostMode;
+        self.connection = match mode {
+            HostMode::Direct => ConnectionTab::Direct,
+            HostMode::Relay => ConnectionTab::Relay,
+            HostMode::Vpn => ConnectionTab::Vpn,
+            HostMode::Porthole | HostMode::Custom => ConnectionTab::Tunnel,
+        };
+        if let Some(ip) = vpn {
+            self.vpn_address = ip;
+        }
+    }
+
     /// Opens the Files dialog on Export with the timeline range preselected.
     pub(super) fn open_export_range(&mut self) {
         self.files = FilesTab::Export;

@@ -235,25 +235,38 @@ impl Studio {
                 if !(host || moderator) {
                     return;
                 }
+                let watching = self.watching();
+                let mut buttons: Vec<(Kind, String, &'static str, HostCommand)> = Vec::new();
                 if host && !editing {
-                    let watching = self.watching();
-                    let label = lang.tr(if watching { "host.watchStop" } else { "host.watch" });
-                    if ui.add(CssButton::new(Kind::Host, label)).clicked() {
-                        command = Some(if watching { HostCommand::WatchStop } else { HostCommand::WatchStart });
+                    let (key, icon, cmd) = if watching {
+                        ("host.watchStop", "⏹", HostCommand::WatchStop)
+                    } else {
+                        ("host.watch", "🎬", HostCommand::WatchStart)
+                    };
+                    buttons.push((Kind::Host, lang.tr(key).to_owned(), icon, cmd));
+                }
+                if !editing {
+                    buttons.push((Kind::HostCast, lang.tr("randomCast").to_owned(), "🎲", HostCommand::RandomCast));
+                }
+                buttons.push((Kind::HostPause, lang.tr("host.pause").to_owned(), "⏸", HostCommand::PauseEveryone));
+                if !editing {
+                    buttons.push((Kind::HostReset, lang.tr("host.reset").to_owned(), "♻", HostCommand::ResetRoles));
+                }
+                // Collapse to icons with tooltips when the header is narrow.
+                let needed: f32 = buttons
+                    .iter()
+                    .map(|(kind, label, ..)| CssButton::new(*kind, label.clone()).natural_width(ui) + 6.0)
+                    .sum();
+                let compact = needed > ui.available_width() - 24.0;
+                for (kind, label, icon, cmd) in buttons {
+                    let button = if compact {
+                        CssButton::new(kind, icon).hint(label)
+                    } else {
+                        CssButton::new(kind, label)
+                    };
+                    if ui.add(button).clicked() {
+                        command = Some(cmd);
                     }
-                }
-                if !editing
-                    && ui.add(CssButton::new(Kind::HostCast, lang.tr("randomCast"))).clicked()
-                {
-                    command = Some(HostCommand::RandomCast);
-                }
-                if ui.add(CssButton::new(Kind::HostPause, lang.tr("host.pause"))).clicked() {
-                    command = Some(HostCommand::PauseEveryone);
-                }
-                if !editing
-                    && ui.add(CssButton::new(Kind::HostReset, lang.tr("host.reset"))).clicked()
-                {
-                    command = Some(HostCommand::ResetRoles);
                 }
             });
         if let Some(command) = command {
