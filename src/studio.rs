@@ -184,7 +184,8 @@ enum Event {
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
     Garbage(usize),
-    Release(Option<String>),
+    Release(Option<crate::desktop::Release>),
+    UpdateReady(Result<PathBuf>),
     Uploaded(Result<()>),
     FxPreview(u64, Result<Mixer>),
     Tools(crate::desktop::NetworkTools),
@@ -298,7 +299,7 @@ pub struct Studio {
     offline: u32,
     removed: bool,
     sent_recording: Option<u64>,
-    release: Option<String>,
+    release: Option<crate::desktop::Release>,
     close_confirmed: bool,
     meter: std::collections::VecDeque<f32>,
     upload_in_flight: bool,
@@ -509,6 +510,9 @@ impl Studio {
             app.reload_video();
         }
         crate::room::set_upload_limit(app.prefs.upload_limit);
+        if let Ok(exe) = std::env::current_exe() {
+            crate::install::clean_old_files(&exe);
+        }
         // A storage move chosen during a room runs now that no room is open.
         if let Some(parent) = app.prefs.pending_workspace.clone() {
             app.move_workspace(parent);
@@ -561,6 +565,44 @@ impl Studio {
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
             editing,
             busy: busy.map(str::to_owned),
+        }
+    }
+
+    /// Downloads the release setup in the background (`Install update`).
+    pub(super) fn download_update(&mut self) {
+        let Some(asset) = self.release.as_ref().and_then(|release| release.setup.clone()) else { return };
+        let cancel = self.begin("Downloading update");
+        let (tx, ctx) = (self.events.clone(), self.ctx.clone());
+        self.job(move || {
+            let progress = |value: f32| {
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(Event::Progress(value.clamp(0.0, 1.0)));
+                    ctx.request_repaint();
+                }
+            };
+            Event::UpdateReady(crate::desktop::download_setup(&asset, &progress))
+        });
+    }
+
+    /// Hands the downloaded setup to its silent update mode and closes Dubline 2.
+    fn install_update(&mut self, setup: &Path) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(dir) = exe.parent() else { return };
+        if let Err(error) = self.persist() {
+            self.failure(error);
+            return;
+        }
+        match std::process::Command::new(setup)
+            .args(["--silent", "--update", "--wait", "--run", "--dir"])
+            .arg(dir)
+            .spawn()
+        {
+            Ok(_) => {
+                self.close_confirmed = true;
+                self.recording = None;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => self.failure(error.into()),
         }
     }
 
@@ -2059,6 +2101,13 @@ impl Studio {
                 Event::Download(fraction) => self.download = fraction,
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
+                Event::UpdateReady(result) => {
+                    self.task = None;
+                    match result {
+                        Ok(setup) => self.install_update(&setup),
+                        Err(error) => self.failure(error),
+                    }
+                }
                 Event::EditSent(id, result) => {
                     self.edit_in_flight = false;
                     match result {
@@ -2115,7 +2164,7 @@ impl Studio {
                     }
                 }
                 Event::Release(version) => {
-                    self.release = version.filter(|version| *version != self.prefs.dismissed_update);
+                    self.release = version.filter(|release| release.version != self.prefs.dismissed_update);
                 }
                 Event::Wave(key, result) => {
                     self.waves.states.insert(

@@ -273,7 +273,12 @@ impl Studio {
             }
         }
 
-        if let Some(version) = self.release.clone() {
+        if let Some(release) = self.release.clone() {
+            let version = release.version.clone();
+            // Installed copies update themselves; portable ones open the release page.
+            let installable = release.setup.is_some()
+                && std::env::current_exe().is_ok_and(|exe| crate::install::is_installed(&exe));
+            let mut install = false;
             let mut close = false;
             egui::Area::new(egui::Id::unique("app-update-banner"))
                 .order(egui::Order::Foreground)
@@ -293,7 +298,15 @@ impl Studio {
                                     ui.label(RichText::new(lang.tr("desktop.update.title")).font(bold(13.0)).color(palette.text));
                                     ui.label(RichText::new(lang.tf("desktop.update.version", &[("version", &version)])).size(11.0).color(palette.secondary));
                                     ui.horizontal(|ui| {
-                                        if ui.add(CssButton::new(Kind::Accent, lang.tr("desktop.update.download")).padding(9.0, 6.0).size(11.0)).clicked() {
+                                        if installable
+                                            && ui
+                                                .add_enabled(self.task.is_none(), CssButton::new(Kind::Accent, lang.choose(("Install update", "Установить обновление", "Встановити оновлення"))).padding(9.0, 6.0).size(11.0))
+                                                .clicked()
+                                        {
+                                            install = true;
+                                        }
+                                        let kind = if installable { Kind::Outline } else { Kind::Accent };
+                                        if ui.add(CssButton::new(kind, lang.tr("desktop.update.download")).padding(9.0, 6.0).size(11.0)).clicked() {
                                             ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/dmbai009/dubline-2/releases/latest"));
                                         }
                                         if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.update.later")).padding(9.0, 6.0).size(11.0)).clicked() {
@@ -304,6 +317,9 @@ impl Studio {
                             });
                         });
                 });
+            if install {
+                self.download_update();
+            }
             if close {
                 self.prefs.dismissed_update = version;
                 self.release = None;

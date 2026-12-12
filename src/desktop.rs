@@ -13,6 +13,11 @@ const PORT: u16 = 27_849;
 
 static INCOMING: OnceLock<Receiver<Option<PathBuf>>> = OnceLock::new();
 
+/// Whether Dubline 2 is running for this user.
+pub fn running() -> bool {
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)).is_ok()
+}
+
 /// Hands `open` to an already running Dubline 2. Returns `true` when another
 /// instance accepted it, so this process should exit.
 pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
@@ -70,25 +75,79 @@ pub fn association_registered() -> bool {
     output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&*exe.to_string_lossy()))
 }
 
-/// Registers or removes the per-user `.dubline` association.
+/// Registers or removes the per-user `.dubline` association for this executable.
 #[cfg(windows)]
 pub fn set_association(enabled: bool) -> Result<()> {
-    use std::process::Command;
+    let exe = std::env::current_exe()?;
+    if enabled { register_association(&exe) } else { unregister_association(&exe) }
+}
+
+#[cfg(windows)]
+fn reg(args: &[&str]) -> Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    Ok(std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output()?)
+}
+
+/// Opens `.dubline` projects with `exe`: the program is listed under Open with, and
+/// becomes the default only when no other program is (as the original setup does).
+#[cfg(windows)]
+pub fn register_association(exe: &std::path::Path) -> Result<()> {
     let run = |args: &[&str]| -> Result<()> {
-        let status = Command::new("reg").args(args).output()?.status;
-        ensure!(status.success(), "Could not update the file association");
+        ensure!(reg(args)?.status.success(), "Could not update the file association");
         Ok(())
     };
-    if enabled {
-        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let exe = exe.to_string_lossy().into_owned();
+    run(&["add", r"HKCU\Software\Classes\Dubline2.Project", "/ve", "/d", "Dubline project", "/f"])?;
+    run(&["add", r"HKCU\Software\Classes\Dubline2.Project", "/v", "DublineOwner", "/d", &exe, "/f"])?;
+    run(&["add", r"HKCU\Software\Classes\Dubline2.Project\DefaultIcon", "/ve", "/d", &format!("\"{exe}\",0"), "/f"])?;
+    run(&["add", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
+    run(&["add", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", "Dubline2.Project", "/d", "", "/f"])?;
+    let current = reg(&["query", r"HKCU\Software\Classes\.dubline", "/ve"])?;
+    let current = String::from_utf8_lossy(&current.stdout).into_owned();
+    let owned = current.lines().any(|line| line.contains("REG_SZ") && line.split("REG_SZ").nth(1).is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && value != "Dubline2.Project"
+    }));
+    if !owned {
         run(&["add", r"HKCU\Software\Classes\.dubline", "/ve", "/d", "Dubline2.Project", "/f"])?;
-        run(&["add", r"HKCU\Software\Classes\Dubline2.Project", "/ve", "/d", "Dubline project", "/f"])?;
-        run(&["add", r"HKCU\Software\Classes\Dubline2.Project\DefaultIcon", "/ve", "/d", &format!("\"{exe}\",0"), "/f"])?;
-        run(&["add", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
-    } else {
-        let _ = run(&["delete", r"HKCU\Software\Classes\Dubline2.Project", "/f"]);
-        let _ = run(&["delete", r"HKCU\Software\Classes\.dubline", "/f"]);
     }
+    notify_associations();
+    Ok(())
+}
+
+/// Removes the association when it belongs to `exe`.
+#[cfg(windows)]
+pub fn unregister_association(exe: &std::path::Path) -> Result<()> {
+    let owner = reg(&["query", r"HKCU\Software\Classes\Dubline2.Project", "/v", "DublineOwner"])?;
+    let owner = String::from_utf8_lossy(&owner.stdout).into_owned();
+    let exe = exe.to_string_lossy().into_owned();
+    let legacy = !owner.contains("DublineOwner");
+    if !legacy && !owner.to_lowercase().contains(&exe.to_lowercase()) {
+        return Ok(());
+    }
+    let _ = reg(&["delete", r"HKCU\Software\Classes\Dubline2.Project", "/f"]);
+    let _ = reg(&["delete", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", "Dubline2.Project", "/f"]);
+    let current = reg(&["query", r"HKCU\Software\Classes\.dubline", "/ve"])?;
+    if String::from_utf8_lossy(&current.stdout).contains("Dubline2.Project") {
+        let _ = reg(&["delete", r"HKCU\Software\Classes\.dubline", "/ve", "/f"]);
+    }
+    notify_associations();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn notify_associations() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
+#[cfg(not(windows))]
+pub fn register_association(_: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn unregister_association(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
@@ -103,11 +162,61 @@ pub fn set_association(_: bool) -> Result<()> {
 }
 
 /// The newest published release of Dubline 2, when it is newer than this build.
-pub fn newer_release() -> Result<Option<String>> {
+pub fn newer_release() -> Result<Option<Release>> {
     let body = https_get("api.github.com", "/repos/dmbai009/dubline-2/releases/latest")?;
-    let release: serde_json::Value = serde_json::from_slice(&body)?;
+    parse_release(&serde_json::from_slice(&body)?, env!("CARGO_PKG_VERSION"))
+}
+
+/// A GitHub release, when it is newer than `current`.
+fn parse_release(release: &serde_json::Value, current: &str) -> Result<Option<Release>> {
     let tag = release["tag_name"].as_str().context("Release has no tag")?;
-    Ok(newer(tag, env!("CARGO_PKG_VERSION")).then(|| tag.trim_start_matches('v').to_owned()))
+    if !newer(tag, current) {
+        return Ok(None);
+    }
+    // The setup of the release, with the SHA-256 digest GitHub publishes for assets.
+    let setup = release["assets"].as_array().into_iter().flatten().find_map(|asset| {
+        let name = asset["name"].as_str()?;
+        (name.starts_with("Dubline-2-") && name.ends_with("-Setup.exe")).then(|| ReleaseAsset {
+            name: name.to_owned(),
+            url: asset["browser_download_url"].as_str().unwrap_or_default().to_owned(),
+            size: asset["size"].as_u64().unwrap_or(0),
+            sha256: asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).map(str::to_owned),
+        })
+    });
+    Ok(Some(Release { version: tag.trim_start_matches('v').to_owned(), setup: setup.filter(|asset| asset.url.starts_with("https://")) }))
+}
+
+/// A newer Dubline 2 release.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub setup: Option<ReleaseAsset>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+/// Downloads and checks a release setup, returning where it was saved.
+pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32)) -> Result<PathBuf> {
+    use sha2::Digest;
+    let bytes = download(&asset.url, 512 << 20, &|done, total| {
+        let total = if total > 0 { total } else { asset.size.max(1) };
+        progress(done as f32 / total as f32);
+    })?;
+    ensure!(asset.size == 0 || bytes.len() as u64 == asset.size, "The update download is incomplete");
+    if let Some(expected) = &asset.sha256 {
+        ensure!(hex::encode(sha2::Sha256::digest(&bytes)) == expected.to_lowercase(), "The update does not match its published checksum");
+    }
+    let dir = std::env::temp_dir().join("Dubline 2 update");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(&asset.name);
+    std::fs::write(&path, bytes)?;
+    Ok(path)
 }
 
 /// Compares `major.minor.patch[-pre.n]` versions.
@@ -131,8 +240,20 @@ pub fn newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-#[cfg(windows)]
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
+    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {})
+}
+
+/// Downloads an `https://` URL (redirects included) up to `limit` bytes,
+/// reporting received and expected bytes.
+pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+    let rest = url.strip_prefix("https://").context("Only HTTPS downloads are supported")?;
+    let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(host, path)| (host, format!("/{path}")));
+    https(host, &path, "application/octet-stream", limit, progress)
+}
+
+#[cfg(windows)]
+fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
     use std::{ffi::c_void, ptr};
     use windows::{
         Win32::Networking::WinHttp::*,
@@ -158,15 +279,18 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
         WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 15_000)?;
         let connection = open(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
         let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(resource.as_ptr()), null, null, ptr::null(), WINHTTP_FLAG_SECURE))?;
-        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
+        let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
         WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)?;
         WinHttpReceiveResponse(request.0, ptr::null_mut())?;
         let mut status = 0u32;
         let mut length = 4;
         WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut status).cast()), &mut length, ptr::null_mut())?;
         ensure!(status == 200, "HTTP {status}");
+        let mut expected = 0u32;
+        let mut size = 4;
+        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut expected).cast()), &mut size, ptr::null_mut());
         let mut body = Vec::new();
-        let mut buffer = [0u8; 16 * 1024];
+        let mut buffer = vec![0u8; 64 * 1024];
         loop {
             let mut count = 0;
             WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count)?;
@@ -174,15 +298,16 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
                 break;
             }
             body.extend_from_slice(&buffer[..count as usize]);
-            ensure!(body.len() < 4 * 1024 * 1024, "Response is too large");
+            ensure!(body.len() < limit, "Response is too large");
+            progress(body.len() as u64, u64::from(expected));
         }
         Ok(body)
     }
 }
 
 #[cfg(not(windows))]
-fn https_get(_: &str, _: &str) -> Result<Vec<u8>> {
-    anyhow::bail!("Release checks require Windows")
+fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+    anyhow::bail!("Downloads require Windows")
 }
 
 /// Whether a connection helper is installed and running (`detectNetworkTools`).
@@ -330,5 +455,22 @@ mod tests {
         assert!(newer("2.1.0", "2.0.9"));
         assert!(!newer("2.0.0-dev.2", "2.0.0-dev.2"));
         assert!(!newer("1.9.0", "2.0.0-dev.2"));
+    }
+
+    #[test]
+    fn releases_offer_their_setup_and_checksum() -> Result<()> {
+        let json = serde_json::json!({
+            "tag_name": "v2.1.0",
+            "assets": [
+                { "name": "Dubline-2-2.1.0-Windows-x64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10 },
+                { "name": "Dubline-2-2.1.0-Setup.exe", "browser_download_url": "https://github.com/x/s.exe", "size": 42, "digest": "sha256:abc" }
+            ]
+        });
+        let release = parse_release(&json, "2.0.0-dev.2")?.context("newer")?;
+        assert_eq!(release.version, "2.1.0");
+        let setup = release.setup.context("setup")?;
+        assert_eq!((setup.size, setup.sha256.as_deref()), (42, Some("abc")));
+        assert!(parse_release(&json, "2.1.0")?.is_none());
+        Ok(())
     }
 }
