@@ -224,6 +224,9 @@ pub struct Studio {
     room_sessions: (Vec<SceneEntry>, Option<String>),
     /// When the host last published its session list.
     sessions_published: Instant,
+    /// This guest's server for sharing room media with other participants.
+    peer_server: Option<crate::room::PeerServer>,
+    peer_announced: Instant,
     /// Guest edits not yet confirmed by the host, oldest first (`editor.pending`).
     edit_queue: std::collections::VecDeque<(String, Edit)>,
     edit_in_flight: bool,
@@ -412,6 +415,8 @@ impl Studio {
             cache_size: None,
             room_sessions: (Vec::new(), None),
             sessions_published: Instant::now() - Duration::from_secs(60),
+            peer_server: None,
+            peer_announced: Instant::now() - Duration::from_secs(60),
             edit_queue: Default::default(),
             edit_in_flight: false,
             edit_retry: None,
@@ -1794,12 +1799,28 @@ impl Studio {
             );
             let (ping, activity) = (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8));
             let (events, ctx) = (self.events.clone(), self.ctx.clone());
+            // Offer the media this guest holds to the others (refreshed while the room runs).
+            let peer = self.peer_server.as_ref().filter(|_| self.peer_announced.elapsed() > Duration::from_secs(20)).map(|server| {
+                let shared: BTreeSet<String> = self
+                    .scene
+                    .asset_refs()
+                    .into_iter()
+                    .filter(|name| self.scene.media.original_video.as_deref() != Some(*name))
+                    .filter(|name| self.store.path(name).is_ok_and(|path| path.is_file()))
+                    .map(str::to_owned)
+                    .collect();
+                server.set_shared(shared);
+                server.info()
+            });
+            if peer.is_some() {
+                self.peer_announced = Instant::now();
+            }
             self.job(move || {
                 Event::GuestSnapshot(
                     generation,
                     (|| {
                         let started = Instant::now();
-                        let (snapshot, time, presence) = guest.poll_presence(revision, ping, activity, Some(own))?;
+                        let (snapshot, time, presence) = guest.poll_peer(revision, ping, activity, Some(own), peer)?;
                         let rtt = started.elapsed().as_millis().min(60_000) as u32;
                         if let Some(snapshot) = &snapshot {
                             let report = |fraction: f32| {
@@ -1890,6 +1911,8 @@ impl Studio {
                         self.task = None;
                         self.launching = false;
                         self.guest = Some(guest);
+                        self.peer_server = crate::room::PeerServer::start(self.store.clone()).ok();
+                        self.peer_announced = Instant::now() - Duration::from_secs(60);
                         self.restore_pending_take();
                         self.guest_generation += 1;
                         let hidden = snapshot.scene.blind_players.contains(&self.prefs.name);
@@ -3405,6 +3428,7 @@ impl Studio {
         self.remote_presence.clear();
         self.edit_queue.clear();
         self.edit_in_flight = false;
+        self.peer_server = None;
         if guest {
             // Room media stays cached up to the limit.
             self.collect_garbage();

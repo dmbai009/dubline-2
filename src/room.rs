@@ -157,6 +157,14 @@ enum Request {
         activity: Option<u8>,
         #[serde(default)]
         presence: Option<Presence>,
+        /// This guest's peer server and media, sent when they change.
+        #[serde(default)]
+        peer: Option<PeerInfo>,
+    },
+    /// Asks which participants can serve a room file, with its size and hash.
+    Locate {
+        token: String,
+        asset: String,
     },
     Leave {
         token: String,
@@ -195,6 +203,10 @@ enum Response {
         presence: Vec<(String, Presence)>,
     },
     Asset(Asset),
+    Located {
+        asset: Asset,
+        peers: Vec<PeerHint>,
+    },
     Ready,
     Ok,
 }
@@ -437,6 +449,30 @@ pub fn set_upload_limit(megabytes: u32) {
     UPLOAD_LIMIT.store(u64::from(megabytes) * 1024 * 1024, Ordering::Relaxed);
 }
 
+/// What a guest offers to other guests: its peer server and the room media it holds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub port: u16,
+    pub key: String,
+    pub have: Vec<String>,
+}
+
+/// Where another participant serves a file (`p2p_find`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeerHint {
+    pub name: String,
+    pub address: String,
+    pub key: String,
+}
+
+/// Peers are forgotten when they stop reporting.
+const PEER_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Serialize, Deserialize)]
+enum PeerRequest {
+    Fetch { asset: String },
+}
+
 /// The host answered and refused a request; retrying the same request will not help.
 #[derive(Debug)]
 pub struct Refused(pub String);
@@ -487,6 +523,10 @@ struct State {
     sessions: Vec<crate::workspace::Entry>,
     active_session: Option<String>,
     operations: VecDeque<String>,
+    /// Guests' peer servers: info, the address they connect from, and when reported.
+    peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
+    /// Sizes and hashes of room files, computed once.
+    asset_info: BTreeMap<String, Asset>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -1177,6 +1217,8 @@ impl Host {
             sessions: Vec::new(),
             active_session: None,
             operations: VecDeque::new(),
+            peers_info: BTreeMap::new(),
+            asset_info: BTreeMap::new(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1186,7 +1228,7 @@ impl Host {
         std::thread::spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
                 match server.accept() {
-                    Ok((socket, _)) if active.load(Ordering::Relaxed) < MAX_CONNECTIONS => {
+                    Ok((socket, remote)) if active.load(Ordering::Relaxed) < MAX_CONNECTIONS => {
                         active.fetch_add(1, Ordering::Relaxed);
                         let (shared, store, key, secret, active, shutdown) = (
                             shared.clone(),
@@ -1200,7 +1242,7 @@ impl Host {
                             match Wire::connect(socket, &key, true) {
                                 Ok(mut wire) => {
                                     if let Err(error) =
-                                        respond(&mut wire, &shared, &store, &secret, &shutdown)
+                                        respond(&mut wire, &shared, &store, &secret, &shutdown, remote.ip())
                                     {
                                         #[cfg(test)]
                                         eprintln!("Room request failed: {error:#}");
@@ -1312,6 +1354,7 @@ fn respond(
     store: &Store,
     code: &str,
     shutdown: &AtomicBool,
+    remote: std::net::IpAddr,
 ) -> Result<()> {
     let request: Request = wire.receive(MANIFEST_LIMIT)?;
     ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
@@ -1365,10 +1408,16 @@ fn respond(
             }
             wire.send(&Response::Joined(token))?;
         }
-        Request::Poll { token, revision, ping, activity, presence } => {
+        Request::Poll { token, revision, ping, activity, presence, peer } => {
             let response = {
                 let mut state = state.lock().unwrap();
                 let author = state.authorize(&token)?;
+                if let Some(peer) = peer.filter(|peer| peer.have.len() <= 20_000 && peer.key.len() == 64) {
+                    state.peers_info.insert(author.clone(), (peer, Some(remote), Instant::now()));
+                } else if let Some(entry) = state.peers_info.get_mut(&author) {
+                    entry.1 = Some(remote);
+                    entry.2 = Instant::now();
+                }
                 if let Some(presence) = presence.filter(|presence| presence.valid(&state.scene)) {
                     state.presence.insert(author.clone(), (presence, Instant::now()));
                 }
@@ -1417,6 +1466,45 @@ fn respond(
                 }
             }
             wire.send(&Response::Ok)?;
+        }
+        Request::Locate { token, asset } => {
+            let (peers, known) = {
+                let mut state = state.lock().unwrap();
+                let author = state.authorize(&token)?;
+                ensure!(
+                    state.scene.media.original_video.as_deref() != Some(&asset)
+                        && state.scene.asset_refs().contains(asset.as_str()),
+                    "Asset is unavailable to guests"
+                );
+                state.peers_info.retain(|_, (_, _, at)| at.elapsed() < PEER_TTL);
+                let online: BTreeSet<String> = state.clients.values().map(|peer| peer.author.clone()).collect();
+                let peers = state
+                    .peers_info
+                    .iter()
+                    .filter(|(name, (info, ip, _))| {
+                        **name != author && online.contains(*name) && info.port != 0 && info.have.contains(&asset) && ip.is_some()
+                    })
+                    .filter_map(|(name, (info, ip, _))| {
+                        let ip = (*ip)?;
+                        // Loopback addresses only help a participant on the same computer.
+                        (!ip.is_loopback() || remote.is_loopback()).then(|| PeerHint {
+                            name: name.clone(),
+                            address: SocketAddr::new(ip, info.port).to_string(),
+                            key: info.key.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (peers, state.asset_info.get(&asset).cloned())
+            };
+            let info = match known {
+                Some(info) => info,
+                None => {
+                    let info = store.describe(&asset)?;
+                    state.lock().unwrap().asset_info.insert(asset.clone(), info.clone());
+                    info
+                }
+            };
+            wire.send(&Response::Located { asset: info, peers })?;
         }
         Request::Download { token, asset } => {
             {
@@ -1510,6 +1598,8 @@ pub struct Guest {
     relay_room: Option<Uuid>,
     /// A Cloudflare quick-tunnel address (`https://…/dubline`).
     tunnel: Option<String>,
+    /// Files received from other participants instead of the host.
+    peer_downloads: Arc<AtomicUsize>,
     key: Vec<u8>,
     token: String,
 }
@@ -1546,6 +1636,7 @@ impl Guest {
             addresses,
             relay_room,
             tunnel,
+            peer_downloads: Arc::new(AtomicUsize::new(0)),
             key,
             token: String::new(),
         };
@@ -1567,6 +1658,20 @@ impl Guest {
         };
         guest.token = token;
         Ok(guest)
+    }
+
+    /// How many files came from other participants.
+    pub fn peer_downloads(&self) -> usize {
+        self.peer_downloads.load(Ordering::Relaxed)
+    }
+
+    fn locate(&self, asset: &str) -> Result<(Asset, Vec<PeerHint>)> {
+        let mut wire = self.connect()?;
+        wire.send(&Request::Locate { token: self.token.clone(), asset: asset.into() })?;
+        match wire.response()? {
+            Response::Located { asset: info, peers } if info.path == asset => Ok((info, peers)),
+            _ => bail!("Unexpected media response"),
+        }
     }
 
     fn connect(&self) -> Result<Wire> {
@@ -1605,6 +1710,18 @@ impl Guest {
         activity: Option<u8>,
         presence: Option<Presence>,
     ) -> Result<(Option<Snapshot>, u64, Vec<(String, Presence)>)> {
+        self.poll_peer(revision, ping, activity, presence, None)
+    }
+
+    /// Polls and also offers this guest's peer server and media to the room.
+    pub fn poll_peer(
+        &self,
+        revision: u64,
+        ping: Option<u32>,
+        activity: Option<u8>,
+        presence: Option<Presence>,
+        peer: Option<PeerInfo>,
+    ) -> Result<(Option<Snapshot>, u64, Vec<(String, Presence)>)> {
         let mut wire = self.connect()?;
         wire.send(&Request::Poll {
             token: self.token.clone(),
@@ -1612,6 +1729,7 @@ impl Guest {
             ping,
             activity,
             presence,
+            peer,
         })?;
         let (snapshot, time, presence) = match wire.response()? {
             Response::Polled { snapshot, time, presence } => (snapshot, time, presence),
@@ -1687,6 +1805,29 @@ impl Guest {
             if store.path(name)?.is_file() {
                 continue;
             }
+            let target = store.path(name)?;
+            let mut file = tempfile::NamedTempFile::new_in(archive::parent(&target))?;
+            // Another participant who already has the file saves the host's upload.
+            let located = self.locate(name).ok();
+            if let Some((info, peers)) = &located
+                && peers.iter().any(|peer| {
+                    let fetched = fetch_from_peer(peer, info, file.as_file_mut()).is_ok();
+                    if !fetched {
+                        let _ = file.as_file_mut().set_len(0);
+                        let _ = std::io::Seek::seek(file.as_file_mut(), std::io::SeekFrom::Start(0));
+                    }
+                    fetched
+                })
+            {
+                progress((index as f32 + 1.0) / count);
+                self.peer_downloads.fetch_add(1, Ordering::Relaxed);
+                match store.commit(name, file) {
+                    Ok(()) => {}
+                    Err(_) if store.describe(name).is_ok_and(|local| local.sha256 == info.sha256 && local.size == info.size) => {}
+                    Err(error) => return Err(error),
+                }
+                continue;
+            }
             let mut wire = self.connect()?;
             wire.send(&Request::Download {
                 token: self.token.clone(),
@@ -1696,8 +1837,6 @@ impl Guest {
                 bail!("Unexpected media response");
             };
             ensure!(info.path == name, "Unexpected asset");
-            let target = store.path(name)?;
-            let mut file = tempfile::NamedTempFile::new_in(archive::parent(&target))?;
             {
                 struct Counting<'a> {
                     inner: &'a mut tempfile::NamedTempFile,
@@ -1760,6 +1899,85 @@ impl Guest {
             "Take upload did not complete"
         );
         Ok(())
+    }
+}
+
+/// Fetches a room file from another participant, verifying its size and hash.
+fn fetch_from_peer(peer: &PeerHint, info: &Asset, target: &mut File) -> Result<()> {
+    let address: SocketAddr = peer.address.parse()?;
+    let key = hex::decode(&peer.key)?;
+    ensure!(key.len() == 32, "Invalid peer key");
+    let socket = TcpStream::connect_timeout(&address, Duration::from_millis(1500))?;
+    let mut wire = Wire::connect(socket, &key, false)?;
+    wire.send(&PeerRequest::Fetch { asset: info.path.clone() })?;
+    match wire.response()? {
+        Response::Asset(offered) => ensure!(offered.path == info.path && offered.size == info.size && offered.sha256 == info.sha256, "The peer has a different file"),
+        _ => bail!("Unexpected peer response"),
+    }
+    wire.receive_file(target, info)?;
+    target.flush()?;
+    Ok(())
+}
+
+/// Serves this participant's copies of room media to other participants (`p2p`).
+pub struct PeerServer {
+    pub port: u16,
+    pub public_key: String,
+    allowed: Arc<Mutex<BTreeSet<String>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl PeerServer {
+    pub fn start(store: Store) -> Result<Self> {
+        let server = TcpListener::bind(("0.0.0.0", 0))?;
+        server.set_nonblocking(true)?;
+        let port = server.local_addr()?.port();
+        let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+        let allowed = Arc::new(Mutex::new(BTreeSet::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (shared, stop) = (allowed.clone(), closed.clone());
+        let active = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match server.accept() {
+                    Ok((socket, _)) if active.load(Ordering::Relaxed) < 8 => {
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let (store, key, allowed, active) = (store.clone(), keys.private.clone(), shared.clone(), active.clone());
+                        std::thread::spawn(move || {
+                            let serve = || -> Result<()> {
+                                let mut wire = Wire::connect(socket, &key, true)?;
+                                let PeerRequest::Fetch { asset } = wire.receive(64 * 1024)?;
+                                ensure!(allowed.lock().unwrap().contains(&asset), "Asset is unavailable");
+                                let info = store.describe(&asset)?;
+                                wire.send(&Response::Asset(info.clone()))?;
+                                wire.send_file(File::open(store.path(&info.path)?)?, info.size)
+                            };
+                            let _ = serve();
+                            active.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(30)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+        Ok(Self { port, public_key: hex::encode(keys.public), allowed, closed })
+    }
+
+    /// The room files this participant may share: those it holds of the current scene.
+    pub fn set_shared(&self, assets: BTreeSet<String>) {
+        *self.allowed.lock().unwrap() = assets;
+    }
+
+    pub fn info(&self) -> PeerInfo {
+        PeerInfo { port: self.port, key: self.public_key.clone(), have: self.allowed.lock().unwrap().iter().cloned().collect() }
+    }
+}
+
+impl Drop for PeerServer {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
@@ -2072,6 +2290,31 @@ mod tests {
         assert!(!synced.playing && synced.position == 4.0 && synced.serial == watch.serial);
         host.apply(Edit::WatchStop)?;
         assert!(guest.poll(0)?.context("snapshot")?.signals.watch.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guests_share_room_media_with_each_other() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let host_store = Store::new(workspace.path().join("host"))?;
+        let source = workspace.path().join("background.wav");
+        std::fs::write(&source, vec![7u8; 300_000])?;
+        let mut scene = Scene::new("Studio".into());
+        scene.media.backing = Some(host_store.add(&source, false)?);
+        let host = Host::start(0, "Alice".into(), scene, host_store)?;
+        let invite = host.invite("127.0.0.1");
+        let (first, second) = (Guest::join(&invite, &host.code, "Bob")?, Guest::join(&invite, &host.code, "Cid")?);
+        let (store_b, store_c) = (Store::new(workspace.path().join("b"))?, Store::new(workspace.path().join("c"))?);
+        let snapshot = first.poll(0)?.context("snapshot")?;
+        first.sync(&store_b, &snapshot.scene)?;
+        assert_eq!(first.peer_downloads(), 0, "The first guest downloads from the host");
+        let server = PeerServer::start(store_b.clone())?;
+        server.set_shared(snapshot.scene.asset_refs().into_iter().map(str::to_owned).collect());
+        first.poll_peer(snapshot.revision, None, None, None, Some(server.info()))?;
+        second.sync(&store_c, &snapshot.scene)?;
+        assert_eq!(second.peer_downloads(), 1, "The second guest gets the file from the first");
+        let name = snapshot.scene.media.backing.clone().context("backing")?;
+        assert_eq!(std::fs::read(store_c.path(&name)?)?, vec![7u8; 300_000]);
         Ok(())
     }
 

@@ -783,6 +783,11 @@ impl Studio {
                 cursors,
                 locks,
             ),
+            format!(
+                "peers: serving {} · files from peers {}",
+                self.peer_server.as_ref().map_or("-".to_owned(), |server| format!("port {} · {} files", server.port, server.info().have.len())),
+                self.guest.as_ref().map_or(0, |guest| guest.peer_downloads()),
+            ),
             format!("cache: {}", self.cache_size.map_or("-".to_owned(), |(_, size)| super::files::file_size(size))),
         ]
         .join("\n")
