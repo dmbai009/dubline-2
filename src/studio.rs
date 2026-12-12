@@ -176,6 +176,7 @@ enum Event {
     Progress(f32),
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
+    Garbage(usize),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -445,6 +446,7 @@ impl Studio {
         } else {
             app.reload_video();
         }
+        app.collect_garbage();
         Ok(app)
     }
 
@@ -526,6 +528,9 @@ impl Studio {
         self.library.save(&id, &scene, &trash)?;
         if let Some(host) = &self.host {
             self.host_revision = host.replace(self.host_revision, scene.clone())?;
+            host.set_trash(trash.clone());
+            let snapshot = host.snapshot();
+            self.host_revision = snapshot.revision;
         }
         self.prefs.active_scene = Some(id);
         self.scene = scene;
@@ -1707,7 +1712,7 @@ impl Studio {
                         }
                     }
                 }
-                Event::Rejoined(..) => {}
+                Event::Rejoined(..) | Event::Garbage(_) => {}
                 Event::Wave(key, result) => {
                     self.waves.states.insert(
                         key,
@@ -1726,6 +1731,24 @@ impl Studio {
             }
         }
     }
+}
+
+/// `dd.mm.yyyy hh:mm` in local time for a millisecond timestamp.
+pub(crate) fn local_date(stamp: u64) -> String {
+    let seconds = (stamp / 1000) as i64 + panels::local_offset();
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{day:02}.{month:02}.{year} {:02}:{:02}", time / 3600, time % 3600 / 60)
 }
 
 fn local_address() -> String {
@@ -2459,51 +2482,79 @@ impl Studio {
     }
 
     fn scene_library(&mut self, ui: &mut Ui) {
+        use widgets::{CssButton, Kind};
         let lang = self.prefs.locale;
-        let mut selected = None;
-        if !self.guest() {
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.scene_title).char_limit(200));
-                if ui.button(lang.t("Rename")).clicked() && !self.scene_title.trim().is_empty() {
-                    let name = self.scene_title.trim().to_owned();
-                    self.edit_scene(|scene| {
-                        scene.title = name;
-                        Ok(())
-                    });
-                    if let Ok(entries) = self.library.list() {
-                        self.library_entries = entries;
-                    }
-                }
-            });
-            if ui.button(lang.t("New scene")).clicked() {
-                let scene = Scene::new(lang.t("Untitled scene").into());
-                match self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new()) {
-                    Ok(()) => self.window = Window::None,
-                    Err(error) => self.failure(error),
-                }
-            }
-            ui.separator();
+        let palette = self.prefs.theme.palette();
+        ui.label(RichText::new(lang.tr("sessions.help")).size(12.0).color(palette.secondary));
+        let can = !self.guest();
+        if !can {
+            ui.label(RichText::new(lang.tr("sessions.onlyHost")).size(11.0).color(palette.muted));
         }
-        egui::ScrollArea::vertical()
-            .max_height(360.)
-            .show(ui, |ui| {
-                for entry in &self.library_entries {
-                    let active = self.prefs.active_scene.as_deref() == Some(&entry.id);
-                    if ui
-                        .add_enabled(
-                            !active
-                                && !self.guest()
-                                && self.task.is_none()
-                                && self.recording.is_none(),
-                            egui::Button::selectable(active, &entry.title),
-                        )
-                        .clicked()
-                    {
-                        selected = Some(entry.id.clone());
-                    }
-                }
-            });
-        if let Some(id) = selected {
+        let busy = self.task.is_some() || self.recording.is_some();
+        if can && ui.add_enabled(!busy, CssButton::new(Kind::Outline, lang.tr("sessions.new"))).clicked() {
+            self.window = Window::Files;
+        }
+        let mut open = None;
+        let mut rename = None;
+        let mut delete = None;
+        if self.library_entries.is_empty() {
+            ui.label(RichText::new(lang.tr("sessions.empty")).color(palette.muted));
+        }
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for entry in &self.library_entries {
+                let active = self.prefs.active_scene.as_deref() == Some(&entry.id);
+                let (fill, stroke) = if active {
+                    (palette.accent_soft, palette.accent.gamma_multiply(0.55))
+                } else {
+                    (palette.raised, palette.border)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, stroke))
+                    .corner_radius(6)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 250.0).max(120.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(&entry.title).font(layout::bold(13.0)).color(palette.text)).truncate());
+                                    if active {
+                                        widgets::tag(ui, lang.tr("sessions.active"), palette.accent_soft, palette.accent_text);
+                                    }
+                                });
+                                let kind = lang.tr(if entry.kind == "pack" { "sessions.kind.pack" } else { "sessions.kind.custom" });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{kind} · {} · {}",
+                                        lang.tf("sessions.progress", &[("recorded", &entry.recorded), ("total", &entry.lines)]),
+                                        lang.tf("sessions.updated", &[("date", &local_date(entry.modified))])
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.secondary),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add_enabled_ui(can && !busy, |ui| {
+                                    if ui.add_enabled(!active, CssButton::new(Kind::Delete, lang.tr("sessions.delete"))).clicked() {
+                                        delete = Some(entry.clone());
+                                    }
+                                    if ui.add(CssButton::new(Kind::Outline, lang.tr("sessions.rename"))).clicked() {
+                                        rename = Some(entry.clone());
+                                    }
+                                    if !active && ui.add(CssButton::new(Kind::Play, lang.tr("sessions.open"))).clicked() {
+                                        open = Some(entry.id.clone());
+                                    }
+                                });
+                            });
+                        });
+                    });
+            }
+        });
+        if let Some(id) = open {
             match self
                 .library
                 .read(&id)
@@ -2513,6 +2564,34 @@ impl Studio {
                 Err(error) => self.failure(error),
             }
         }
+        if let Some(entry) = rename {
+            let mut prompt = prompt::Prompt::confirm(lang.tr("sessions.renamePrompt").into(), prompt::PromptAction::RenameScene(entry.id.clone()));
+            prompt.text = Some(entry.title.clone());
+            prompt.max = 200;
+            self.ask(prompt);
+        }
+        if let Some(entry) = delete {
+            let retained = lang.tr(if entry.kind == "pack" { "sessions.deleteRetained.pack" } else { "sessions.deleteRetained.custom" });
+            let mut prompt = prompt::Prompt::confirm(
+                lang.tf("sessions.deleteConfirm", &[("title", &entry.title), ("takes", &entry.takes), ("retained", &retained)]),
+                prompt::PromptAction::DeleteScene(entry.id),
+            );
+            prompt.danger = true;
+            self.ask(prompt);
+        }
+    }
+
+    /// Removes unreferenced media and recordings in the background.
+    fn collect_garbage(&self) {
+        if self.guest() {
+            return;
+        }
+        let mut keep = workspace::references(&self.scene, &self.trash);
+        if let Some((_, _, take)) = &self.pending_take {
+            keep.extend(take.asset.iter().cloned());
+        }
+        let (store, library) = (self.store.clone(), self.library.clone());
+        self.job(move || Event::Garbage(workspace::collect_garbage(&store, &library, &keep).unwrap_or(0)));
     }
 
     fn choose_workspace(&mut self) {

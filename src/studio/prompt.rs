@@ -20,6 +20,8 @@ pub(super) enum PromptAction {
     TrashTrack(String),
     PurgeTrash(Vec<u64>),
     ForcePause,
+    RenameScene(String),
+    DeleteScene(String),
 }
 
 pub(super) struct Prompt {
@@ -207,6 +209,38 @@ impl Studio {
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ForcePause => self.edit_room(Edit::ForcePause),
+            PromptAction::RenameScene(id) => {
+                let title = text.trim().to_owned();
+                if !title.is_empty() {
+                    if self.prefs.active_scene.as_deref() == Some(id.as_str()) {
+                        self.edit_scene(|scene| {
+                            scene.title = title;
+                            Ok(())
+                        });
+                    } else if let Err(error) = self.library.read(&id).and_then(|mut document| {
+                        document.scene.title = title;
+                        self.library.save(&id, &document.scene, &document.trash)
+                    }) {
+                        self.failure(error);
+                    }
+                    if let Ok(entries) = self.library.list() {
+                        self.library_entries = entries;
+                    }
+                }
+            }
+            PromptAction::DeleteScene(id) => {
+                if self.prefs.active_scene.as_deref() != Some(id.as_str()) {
+                    match self.library.delete(&id) {
+                        Ok(()) => {
+                            if let Ok(entries) = self.library.list() {
+                                self.library_entries = entries;
+                            }
+                            self.collect_garbage();
+                        }
+                        Err(error) => self.failure(error),
+                    }
+                }
+            }
             PromptAction::ResetRoles => self.edit_room(Edit::ResetClaims),
             PromptAction::WatchStart => {
                 self.stop();

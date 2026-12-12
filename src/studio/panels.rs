@@ -703,6 +703,10 @@ fn avatar(ui: &mut Ui, name: &str, online: bool, recording: bool, palette: &Pale
     );
 }
 
+pub(super) fn local_offset() -> i64 {
+    local_offset_seconds()
+}
+
 fn chat_time(stamp: u64) -> String {
     let seconds = stamp / 1000;
     let offset = local_offset_seconds();

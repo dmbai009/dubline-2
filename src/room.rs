@@ -1017,6 +1017,13 @@ impl Host {
         state.edit(&author, edit, true)
     }
 
+    /// Replaces the room trash, used when the host switches scenes.
+    pub fn set_trash(&self, trash: Vec<Line>) {
+        let mut state = self.state.lock().unwrap();
+        state.trash = trash;
+        state.revision += 1;
+    }
+
     pub fn replace(&self, expected: u64, scene: Scene) -> Result<u64> {
         scene.validate()?;
         let mut state = self.state.lock().unwrap();
