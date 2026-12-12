@@ -320,8 +320,17 @@ struct Peer {
     device: String,
 }
 
+/// One undoable step of an author: line patches or structural operations.
+#[derive(Clone, Debug)]
+enum Undo {
+    Patches(Vec<Patch>),
+    Ops(Vec<SceneOp>),
+}
+
 /// Error text a removed guest receives; the studio shows the removal screen for it.
 pub const REMOVED: &str = "You were removed from the room";
+/// Error text when the author has nothing left to undo.
+pub const NOTHING_TO_UNDO: &str = "No recent edits to undo";
 const FAILURE_LIMIT: usize = 20;
 const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 
@@ -331,7 +340,7 @@ struct State {
     host: String,
     clients: BTreeMap<String, Peer>,
     chat: VecDeque<Message>,
-    caption_history: BTreeMap<String, Vec<Vec<Patch>>>,
+    caption_history: BTreeMap<String, Vec<Undo>>,
     moderators: BTreeSet<String>,
     signals: Signals,
     trash: Vec<Line>,
@@ -509,7 +518,16 @@ impl State {
                     allowed,
                     if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
                 );
-                editor::apply_op(&mut self.scene, &mut self.trash, op)?;
+                let before = self.scene.clone();
+                let created = editor::apply_op(&mut self.scene, &mut self.trash, op.clone())?;
+                let steps = editor::inverse(&before, &op, created);
+                if !steps.is_empty() {
+                    let history = self.caption_history.entry(author.to_owned()).or_default();
+                    if history.len() == 40 {
+                        history.remove(0);
+                    }
+                    history.push(Undo::Ops(steps));
+                }
             }
             Edit::RandomCast => {
                 ensure!(moderator, "Only a moderator can cast roles");
@@ -684,16 +702,30 @@ impl State {
                 if history.len() == 40 {
                     history.remove(0);
                 }
-                history.push(patches.iter().map(Patch::inverse).collect());
+                history.push(Undo::Patches(patches.iter().map(Patch::inverse).collect()));
             }
             Edit::UndoCaptionEdit => {
-                let history = self
+                let step = self
                     .caption_history
                     .get_mut(author)
-                    .context("No recent captions to undo")?;
-                let inverse = history.last().context("No recent captions to undo")?;
-                editor::apply(&mut self.scene, inverse)?;
-                history.pop();
+                    .and_then(|history| history.last().cloned())
+                    .context(NOTHING_TO_UNDO)?;
+                match step {
+                    Undo::Patches(inverse) => editor::apply(&mut self.scene, &inverse)?,
+                    Undo::Ops(ops) => {
+                        // Apply what still applies; steps that conflict with later edits are skipped.
+                        let mut applied = 0;
+                        for op in ops {
+                            if editor::apply_op(&mut self.scene, &mut self.trash, op).is_ok() {
+                                applied += 1;
+                            }
+                        }
+                        ensure!(applied > 0, "The scene changed after your edit; nothing was undone");
+                    }
+                }
+                if let Some(history) = self.caption_history.get_mut(author) {
+                    history.pop();
+                }
             }
             Edit::Chat(text) => {
                 ensure!(
@@ -1359,6 +1391,35 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_edits_are_undone_per_author() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.editor_mode = "edit".into();
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Friend")] {
+            scene.lines.push(Line { id, character: role.into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit(Edit::Scene(SceneOp::DeleteLines(vec![1])))?;
+        host.apply(Edit::Scene(SceneOp::RenameTrack { from: "Friend".into(), to: "Buddy".into() }))?;
+        guest.edit(Edit::UndoCaptionEdit)?;
+        let snapshot = host.snapshot();
+        assert!(snapshot.scene.lines.iter().any(|line| line.id == 1), "Bob's deletion is undone");
+        assert!(snapshot.scene.lines.iter().any(|line| line.character == "Buddy"), "Alice's rename stays");
+        host.apply(Edit::UndoCaptionEdit)?;
+        assert!(host.snapshot().scene.lines.iter().any(|line| line.character == "Friend"));
+        assert!(guest.edit(Edit::UndoCaptionEdit).err().is_some_and(|error| format!("{error:#}").contains(NOTHING_TO_UNDO)));
+        guest.edit(Edit::Scene(SceneOp::DeleteTrack { role: "Hero".into(), transfer: Some("Friend".into()) }))?;
+        guest.edit(Edit::UndoCaptionEdit)?;
+        let restored = host.snapshot();
+        assert_eq!(restored.scene.lines.iter().find(|line| line.id == 1).map(|line| line.character.as_str()), Some("Hero"));
+        assert_eq!(editor::track_order(&restored.scene)[0], "Hero");
+        Ok(())
+    }
 
     #[test]
     fn removal_rename_presence_and_retake_notices() -> Result<()> {

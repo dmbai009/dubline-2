@@ -2282,9 +2282,30 @@ impl Studio {
     }
 
     fn undo_edit(&mut self, redo: bool) {
-        if self.guest() || self.host.is_some() && self.scene.editor_mode == "edit" {
-            if !redo {
-                self.edit_room(Edit::UndoCaptionEdit);
+        if self.guest() || self.host.is_some() {
+            if redo {
+                return;
+            }
+            let lang = self.prefs.locale;
+            let (done, nothing) = (lang.tr("editor.undone").to_owned(), lang.tr("editor.undoNothing").to_owned());
+            let localize = move |result: Result<()>| -> Result<String> {
+                match result {
+                    Ok(()) => Ok(done.clone()),
+                    Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => Err(anyhow::anyhow!(nothing.clone())),
+                    Err(error) => Err(error),
+                }
+            };
+            if let Some(guest) = self.guest.clone() {
+                self.job(move || Event::Operation(localize(guest.edit(Edit::UndoCaptionEdit))));
+            } else if let Some(host) = &self.host {
+                let result = localize(host.apply(Edit::UndoCaptionEdit));
+                let snapshot = host.snapshot();
+                self.take_snapshot(snapshot);
+                match result {
+                    Ok(message) => self.overlays.toast(message),
+                    Err(error) => self.overlays.toast(format!("{error:#}")),
+                }
+                self.refresh_draft();
             }
             return;
         }

@@ -184,6 +184,73 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Operations that undo `op`, computed against the scene before it was applied.
+pub fn inverse(before: &Scene, op: &SceneOp, created: Option<u64>) -> Vec<SceneOp> {
+    let order = track_order(before);
+    let index = |role: &str| order.iter().position(|name| name == role).unwrap_or(order.len());
+    let lines_of = |role: &str| -> Vec<u64> {
+        before.lines.iter().filter(|line| line.character == role).map(|line| line.id).collect()
+    };
+    match op {
+        SceneOp::CreateLine(_) => created
+            .map(|id| vec![SceneOp::DeleteLines(vec![id]), SceneOp::PurgeLines(vec![id])])
+            .unwrap_or_default(),
+        SceneOp::DeleteLines(ids) => {
+            let existing: Vec<u64> = ids.iter().copied().filter(|id| before.lines.iter().any(|line| line.id == *id)).collect();
+            vec![SceneOp::RestoreLines(existing)]
+        }
+        SceneOp::RestoreLines(ids) => vec![SceneOp::DeleteLines(ids.clone())],
+        SceneOp::PurgeLines(_) => Vec::new(),
+        SceneOp::AddTrack(name) => vec![SceneOp::DeleteTrack { role: name.trim().to_owned(), transfer: None }],
+        SceneOp::MoveTrack { role, .. } => vec![SceneOp::MoveTrack { role: role.clone(), index: index(role) }],
+        SceneOp::DeleteTrack { role, transfer } => {
+            let ids = lines_of(role);
+            let mut steps = Vec::new();
+            if ids.is_empty() {
+                steps.push(SceneOp::AddTrack(role.clone()));
+            } else if transfer.is_some() {
+                steps.push(SceneOp::SetCharacter { ids, character: role.clone() });
+            } else {
+                steps.push(SceneOp::RestoreLines(ids));
+            }
+            steps.push(SceneOp::MoveTrack { role: role.clone(), index: index(role) });
+            if let Some(chain) = before.role_effects.get(role) {
+                steps.push(SceneOp::RoleEffects { role: role.clone(), chain: chain.clone() });
+            }
+            steps
+        }
+        SceneOp::RenameTrack { from, to } => {
+            let to = to.trim().to_owned();
+            if order.contains(&to) {
+                vec![
+                    SceneOp::SetCharacter { ids: lines_of(from), character: from.clone() },
+                    SceneOp::MoveTrack { role: from.clone(), index: index(from) },
+                ]
+            } else {
+                vec![SceneOp::RenameTrack { from: to, to: from.clone() }]
+            }
+        }
+        SceneOp::SetCharacter { ids, .. } => {
+            let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+            for line in before.lines.iter().filter(|line| ids.contains(&line.id)) {
+                match groups.iter_mut().find(|(role, _)| *role == line.character) {
+                    Some((_, group)) => group.push(line.id),
+                    None => groups.push((line.character.clone(), vec![line.id])),
+                }
+            }
+            groups
+                .into_iter()
+                .map(|(character, ids)| SceneOp::SetCharacter { ids, character })
+                .collect()
+        }
+        SceneOp::ProjectMix(_) => vec![SceneOp::ProjectMix(before.mix.clone())],
+        SceneOp::RoleEffects { role, .. } => vec![SceneOp::RoleEffects {
+            role: role.clone(),
+            chain: before.role_effects.get(role).cloned().unwrap_or_default(),
+        }],
+    }
+}
+
 /// Applies `op` to the scene and the scene trash, all or nothing. Returns the ids it created.
 pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result<Option<u64>> {
     let mut staged = scene.clone();
