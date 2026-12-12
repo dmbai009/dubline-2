@@ -3,7 +3,8 @@
 //! single player edits through the same rules as the room's host, so permissions,
 //! validation and undo are identical alone and in rooms.
 use super::{
-    Edit, Error, Message, Notice, PeerInfo, PeerStatus, Presence, Saver, Signals, Snapshot, WATCH_COUNTDOWN_MS, WATCH_RATES, Watch,
+    Edit, Error, Message, Notice, PEER_TTL, PeerHint, PeerInfo, PeerStatus, Presence, Saver, Signals, Snapshot, WATCH_COUNTDOWN_MS,
+    WATCH_RATES, Watch,
     history::Change,
 };
 use crate::{
@@ -883,6 +884,26 @@ impl State {
         let fresh = self.presence.get(author).is_none_or(|(old, at)| *old != presence || at.elapsed() >= PRESENCE_TTL);
         self.presence.insert(author.to_owned(), (presence, Instant::now()));
         fresh
+    }
+
+    /// Other participants who offer `asset` and whom a participant connecting from
+    /// `remote` can reach (`p2p_find`).
+    pub(super) fn peer_hints(&mut self, author: &str, asset: &str, remote: std::net::IpAddr) -> Vec<PeerHint> {
+        self.peers_info.retain(|_, (_, _, at)| at.elapsed() < PEER_TTL);
+        let online: BTreeSet<&str> = self.clients.values().map(|peer| peer.author.as_str()).collect();
+        self.peers_info
+            .iter()
+            .filter(|(name, (info, _, _))| **name != author && online.contains(name.as_str()) && info.port != 0 && info.have.iter().any(|have| have == asset))
+            .filter_map(|(name, (info, ip, _))| {
+                let ip = (*ip)?;
+                // Loopback addresses only help a participant on the same computer.
+                (!ip.is_loopback() || remote.is_loopback()).then(|| PeerHint {
+                    name: name.clone(),
+                    address: std::net::SocketAddr::new(ip, info.port).to_string(),
+                    key: info.key.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Keeps a guest's ping and download progress; true when the shown values change.

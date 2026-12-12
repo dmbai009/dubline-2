@@ -1074,24 +1074,7 @@ fn answer(
                         && state.scene.asset_refs().contains(asset.as_str()),
                     "Asset is unavailable to guests"
                 );
-                state.peers_info.retain(|_, (_, _, at)| at.elapsed() < PEER_TTL);
-                let online: BTreeSet<String> = state.clients.values().map(|peer| peer.author.clone()).collect();
-                let peers = state
-                    .peers_info
-                    .iter()
-                    .filter(|(name, (info, ip, _))| {
-                        **name != author && online.contains(*name) && info.port != 0 && info.have.contains(&asset) && ip.is_some()
-                    })
-                    .filter_map(|(name, (info, ip, _))| {
-                        let ip = (*ip)?;
-                        // Loopback addresses only help a participant on the same computer.
-                        (!ip.is_loopback() || remote.is_loopback()).then(|| PeerHint {
-                            name: name.clone(),
-                            address: SocketAddr::new(ip, info.port).to_string(),
-                            key: info.key.clone(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let peers = state.peer_hints(&author, &asset, remote);
                 (peers, state.asset_info.get(&asset).cloned())
             };
             let info = match known {
