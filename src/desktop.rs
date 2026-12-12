@@ -163,8 +163,27 @@ pub fn set_association(_: bool) -> Result<()> {
 
 /// The newest published release of Dubline 2, when it is newer than this build.
 pub fn newer_release() -> Result<Option<Release>> {
+    let current = env!("CARGO_PKG_VERSION");
+    // Dev builds follow dev prereleases; `releases/latest` lists stable ones only.
+    if current.contains('-') {
+        let body = https_get("api.github.com", "/repos/dmbai009/dubline-2/releases?per_page=20")?;
+        return newest_release(&serde_json::from_slice(&body)?, current);
+    }
     let body = https_get("api.github.com", "/repos/dmbai009/dubline-2/releases/latest")?;
-    parse_release(&serde_json::from_slice(&body)?, env!("CARGO_PKG_VERSION"))
+    parse_release(&serde_json::from_slice(&body)?, current)
+}
+
+/// The newest published release in a release list that is newer than `current`.
+fn newest_release(list: &serde_json::Value, current: &str) -> Result<Option<Release>> {
+    let mut best: Option<Release> = None;
+    for release in list.as_array().into_iter().flatten().filter(|release| release["draft"].as_bool() != Some(true)) {
+        if let Some(candidate) = parse_release(release, current)?
+            && best.as_ref().is_none_or(|best| newer(&candidate.version, &best.version))
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best)
 }
 
 /// A GitHub release, when it is newer than `current`.
@@ -471,6 +490,12 @@ mod tests {
         let setup = release.setup.context("setup")?;
         assert_eq!((setup.size, setup.sha256.as_deref()), (42, Some("abc")));
         assert!(parse_release(&json, "2.1.0")?.is_none());
+        let list = serde_json::json!([
+            { "tag_name": "v2.0.0-dev.3", "prerelease": true, "assets": [] },
+            { "tag_name": "v2.0.0-dev.5", "draft": true, "assets": [] },
+            { "tag_name": "v2.0.0-dev.4", "prerelease": true, "assets": [] }
+        ]);
+        assert_eq!(newest_release(&list, "2.0.0-dev.2")?.map(|release| release.version).as_deref(), Some("2.0.0-dev.4"));
         Ok(())
     }
 }
