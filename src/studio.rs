@@ -77,6 +77,8 @@ struct Preferences {
     visual_countdown: bool,
     adr_cues: bool,
     hide_my_takes: bool,
+    /// Shows collaborators' pointers on the timeline in Edit mode (`cursor.show`).
+    show_cursors: bool,
     check_recordings: bool,
     monitor_mix: Option<Mix>,
     monitor_volume: f32,
@@ -107,6 +109,7 @@ impl Default for Preferences {
             visual_countdown: true,
             adr_cues: true,
             hide_my_takes: false,
+            show_cursors: true,
             check_recordings: true,
             monitor_mix: None,
             monitor_volume: 1.0,
@@ -163,7 +166,7 @@ enum Event {
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
-    GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32)>),
+    GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32, Vec<(String, crate::room::Presence)>)>),
     Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
     Operation(Result<String>),
@@ -197,6 +200,10 @@ pub struct Studio {
     guest_revision: u64,
     guest_generation: u64,
     last_poll: Instant,
+    /// Other participants' selections and timeline pointers.
+    remote_presence: Vec<(String, crate::room::Presence)>,
+    /// This participant's timeline pointer in Edit mode.
+    pointer: Option<crate::room::Cursor>,
     participants: Vec<String>,
     moderators: BTreeSet<String>,
     messages: Vec<crate::room::Message>,
@@ -375,6 +382,8 @@ impl Studio {
             guest_generation: 0,
             guest_pending: false,
             last_poll: Instant::now(),
+            remote_presence: Vec::new(),
+            pointer: None,
             participants: Vec::new(),
             moderators: BTreeSet::new(),
             messages: Vec::new(),
@@ -468,6 +477,20 @@ impl Studio {
             app.job(|| Event::Release(crate::desktop::newer_release().ok().flatten()));
         }
         Ok(app)
+    }
+
+    /// What others see of this participant: selection and, in Edit mode, the pointer.
+    fn own_presence(&self) -> crate::room::Presence {
+        let mut selection: Vec<u64> = if self.selected.is_empty() {
+            self.draft.as_ref().map(|line| line.id).into_iter().collect()
+        } else {
+            self.selected.iter().copied().collect()
+        };
+        selection.truncate(2_000);
+        crate::room::Presence {
+            selection,
+            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == "edit"),
+        }
     }
 
     fn guest(&self) -> bool {
@@ -1622,9 +1645,18 @@ impl Studio {
         {
             self.take_snapshot(snapshot);
         }
+        let own = self.own_presence();
+        if let Some(host) = &self.host {
+            self.remote_presence = host.presence(Some(own.clone()));
+        }
+        // Edit mode with collaborators polls faster so cursors move smoothly.
+        let interval = if self.scene.editor_mode == "edit" && !self.remote_presence.is_empty() { 150 } else { 450 };
+        if !self.remote_presence.is_empty() {
+            self.ctx.request_repaint_after(Duration::from_millis(interval));
+        }
         if let Some(guest) = self.guest.clone()
             && !self.guest_pending
-            && self.last_poll.elapsed() > Duration::from_millis(450)
+            && self.last_poll.elapsed() > Duration::from_millis(interval)
         {
             self.guest_pending = true;
             self.last_poll = Instant::now();
@@ -1640,7 +1672,7 @@ impl Studio {
                     generation,
                     (|| {
                         let started = Instant::now();
-                        let (snapshot, time) = guest.poll_with(revision, ping, activity)?;
+                        let (snapshot, time, presence) = guest.poll_presence(revision, ping, activity, Some(own))?;
                         let rtt = started.elapsed().as_millis().min(60_000) as u32;
                         if let Some(snapshot) = &snapshot {
                             let report = |fraction: f32| {
@@ -1651,7 +1683,7 @@ impl Studio {
                             let _ = events.send(Event::Download(None));
                             result?;
                         }
-                        Ok((snapshot, time, rtt))
+                        Ok((snapshot, time, rtt, presence))
                     })(),
                 )
             });
@@ -1756,7 +1788,8 @@ impl Studio {
                 Event::GuestSnapshot(generation, result) if generation == self.guest_generation => {
                     self.guest_pending = false;
                     match result {
-                        Ok((snapshot, time, rtt)) => {
+                        Ok((snapshot, time, rtt, presence)) => {
+                            self.remote_presence = presence;
                             if self.offline > 0 {
                                 self.offline = 0;
                                 self.overlays.toast(self.prefs.locale.tr("conn.restored"));
@@ -3077,6 +3110,7 @@ impl Studio {
     /// Closes the hosted room or leaves the joined one.
     pub(super) fn leave_room(&mut self) {
         let guest = self.guest();
+        self.remote_presence.clear();
         self.ping = None;
         self.download = None;
         self.peers.clear();

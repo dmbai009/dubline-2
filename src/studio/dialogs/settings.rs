@@ -95,6 +95,7 @@ impl Studio {
             self.prefs.adr_volume,
             self.prefs.hide_my_takes,
             self.prefs.check_recordings,
+            self.prefs.show_cursors,
         );
         section(
             ui,
@@ -195,6 +196,9 @@ impl Studio {
                 muted(ui, lang.tr("blind.mine.help"));
             });
             section(right, "", |ui| {
+                ui.horizontal(|ui| switch(ui, &mut self.prefs.show_cursors, lang.tr("cursor.show")));
+            });
+            section(right, "", |ui| {
                 ui.horizontal(|ui| { switch(ui, &mut self.prefs.check_recordings, lang.choose(("Check new recordings", "Проверять новые записи", "Перевіряти нові записи"))); });
                 muted(ui, lang.choose(("Show take warnings for clipping, silence, or a short recording.", "Показывать предупреждения о перегрузе, тишине и слишком короткой записи.", "Показувати попередження про перевантаження, тишу й надто короткий запис.")));
             });
@@ -216,6 +220,7 @@ impl Studio {
             self.prefs.adr_volume,
             self.prefs.hide_my_takes,
             self.prefs.check_recordings,
+            self.prefs.show_cursors,
         );
         if before.1 != after.1 {
             self.invalidate_mix();

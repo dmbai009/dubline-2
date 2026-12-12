@@ -147,6 +147,8 @@ enum Request {
         /// Media download progress in percent while the guest fetches assets.
         #[serde(default)]
         activity: Option<u8>,
+        #[serde(default)]
+        presence: Option<Presence>,
     },
     Leave {
         token: String,
@@ -177,6 +179,9 @@ enum Response {
     Polled {
         snapshot: Option<Box<Snapshot>>,
         time: u64,
+        /// Other participants' presence; it never changes the revision.
+        #[serde(default)]
+        presence: Vec<(String, Presence)>,
     },
     Asset(Asset),
     Ready,
@@ -349,6 +354,43 @@ pub struct PeerStatus {
     pub activity: Option<u8>,
 }
 
+/// Where a participant is working: selected lines and the timeline pointer (Edit mode).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Presence {
+    #[serde(default)]
+    pub selection: Vec<u64>,
+    #[serde(default)]
+    pub cursor: Option<Cursor>,
+}
+
+/// A timeline pointer: time, row (`role`, `audio` or `ruler`) and the height within it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub time: f64,
+    pub row_type: String,
+    pub row_key: String,
+    pub y: f32,
+}
+
+impl Presence {
+    fn valid(&self, scene: &Scene) -> bool {
+        self.selection.len() <= 2_000
+            && self.cursor.as_ref().is_none_or(|cursor| {
+                (0.0..=43_200.0).contains(&cursor.time)
+                    && (0.0..=1.0).contains(&cursor.y)
+                    && match cursor.row_type.as_str() {
+                        "role" => editor::track_order(scene).contains(&cursor.row_key),
+                        "audio" => ["original", "backing", "dub"].contains(&cursor.row_key.as_str()),
+                        "ruler" => cursor.row_key == "ruler",
+                        _ => false,
+                    }
+            })
+    }
+}
+
+/// Presence older than this is dropped, healing lost updates.
+const PRESENCE_TTL: Duration = Duration::from_secs(6);
+
 /// One undoable step of an author: line patches or structural operations.
 #[derive(Clone, Debug)]
 enum Undo {
@@ -377,6 +419,7 @@ struct State {
     removed: BTreeSet<String>,
     failures: VecDeque<Instant>,
     recording: BTreeMap<String, (u64, Instant)>,
+    presence: BTreeMap<String, (Presence, Instant)>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -388,6 +431,16 @@ fn shuffle<T>(items: &mut [T]) {
 }
 
 impl State {
+    /// Fresh presence of everyone except `author`.
+    fn presence_for(&mut self, author: &str) -> Vec<(String, Presence)> {
+        self.presence.retain(|_, (_, at)| at.elapsed() < PRESENCE_TTL);
+        self.presence
+            .iter()
+            .filter(|(name, _)| name.as_str() != author)
+            .map(|(name, (presence, _))| (name.clone(), presence.clone()))
+            .collect()
+    }
+
     fn system(&mut self, key: &str, params: &[(&str, &str)], text: String) {
         if self.chat.len() == 100 {
             self.chat.pop_front();
@@ -1029,6 +1082,7 @@ impl Host {
             removed: BTreeSet::new(),
             failures: VecDeque::new(),
             recording: BTreeMap::new(),
+            presence: BTreeMap::new(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1090,6 +1144,21 @@ impl Host {
 
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().snapshot()
+    }
+
+    /// Publishes the host's presence and returns everyone else's.
+    pub fn presence(&self, own: Option<Presence>) -> Vec<(String, Presence)> {
+        let mut state = self.state.lock().unwrap();
+        let host = state.host.clone();
+        match own.filter(|presence| presence.valid(&state.scene)) {
+            Some(presence) => {
+                state.presence.insert(host.clone(), (presence, Instant::now()));
+            }
+            None => {
+                state.presence.remove(&host);
+            }
+        }
+        state.presence_for(&host)
     }
 
     pub fn since(&self, revision: u64) -> Option<Snapshot> {
@@ -1192,10 +1261,14 @@ fn respond(
             }
             wire.send(&Response::Joined(token))?;
         }
-        Request::Poll { token, revision, ping, activity } => {
+        Request::Poll { token, revision, ping, activity, presence } => {
             let response = {
                 let mut state = state.lock().unwrap();
-                state.authorize(&token)?;
+                let author = state.authorize(&token)?;
+                if let Some(presence) = presence.filter(|presence| presence.valid(&state.scene)) {
+                    state.presence.insert(author.clone(), (presence, Instant::now()));
+                }
+                let others = state.presence_for(&author);
                 if let Some(peer) = state.clients.get_mut(&token)
                     && (peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity)
                 {
@@ -1209,7 +1282,7 @@ fn respond(
                     snapshot.scene.media.original_video_name = None;
                     Box::new(snapshot)
                 });
-                Response::Polled { snapshot, time: timestamp_ms() }
+                Response::Polled { snapshot, time: timestamp_ms(), presence: others }
             };
             wire.send(&response)?;
         }
@@ -1389,19 +1462,31 @@ impl Guest {
     /// Polls the room, reporting this guest's ping and download progress, and
     /// returns the host clock with the snapshot.
     pub fn poll_with(&self, revision: u64, ping: Option<u32>, activity: Option<u8>) -> Result<(Option<Snapshot>, u64)> {
+        self.poll_presence(revision, ping, activity, None).map(|(snapshot, time, _)| (snapshot, time))
+    }
+
+    /// Polls and exchanges presence: what this participant selects and points at.
+    pub fn poll_presence(
+        &self,
+        revision: u64,
+        ping: Option<u32>,
+        activity: Option<u8>,
+        presence: Option<Presence>,
+    ) -> Result<(Option<Snapshot>, u64, Vec<(String, Presence)>)> {
         let mut wire = self.connect()?;
         wire.send(&Request::Poll {
             token: self.token.clone(),
             revision,
             ping,
             activity,
+            presence,
         })?;
-        let (snapshot, time) = match wire.response()? {
-            Response::Polled { snapshot, time } => (snapshot, time),
-            Response::Snapshot(snapshot) => (snapshot, timestamp_ms()),
+        let (snapshot, time, presence) = match wire.response()? {
+            Response::Polled { snapshot, time, presence } => (snapshot, time, presence),
+            Response::Snapshot(snapshot) => (snapshot, timestamp_ms(), Vec::new()),
             _ => bail!("Unexpected room snapshot"),
         };
-        Ok((self.check_snapshot(snapshot)?, time))
+        Ok((self.check_snapshot(snapshot)?, time, presence))
     }
 
     fn check_snapshot(&self, snapshot: Option<Box<Snapshot>>) -> Result<Option<Snapshot>> {
@@ -1617,6 +1702,32 @@ mod tests {
         assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 0.0);
         host.apply(Edit::Scene(SceneOp::Preset(PresetOp::Delete { id: "p1".into() })))?;
         assert!(!host.snapshot().scene.voice_presets.contains_key("p1"));
+        Ok(())
+    }
+
+    #[test]
+    fn presence_travels_without_new_revisions() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into()];
+        scene.lines.push(Line { id: 1, character: "Hero".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let revision = host.snapshot().revision;
+        let pointer = Presence {
+            selection: vec![1],
+            cursor: Some(Cursor { time: 1.5, row_type: "role".into(), row_key: "Hero".into(), y: 0.5 }),
+        };
+        let (_, _, others) = guest.poll_presence(revision, None, None, Some(pointer.clone()))?;
+        assert!(others.is_empty());
+        let seen = host.presence(Some(Presence { selection: vec![1], cursor: None }));
+        assert_eq!(seen, vec![("Bob".to_owned(), pointer)]);
+        assert_eq!(host.snapshot().revision, revision, "Presence does not resend the scene");
+        let invalid = Presence { selection: Vec::new(), cursor: Some(Cursor { time: 1.0, row_type: "role".into(), row_key: "Nobody".into(), y: 0.5 }) };
+        let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
+        assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], cursor: None })]);
+        assert_eq!(host.presence(None)[0].1.cursor.as_ref().map(|cursor| cursor.row_key.as_str()), Some("Hero"), "Invalid pointers are ignored");
         Ok(())
     }
 

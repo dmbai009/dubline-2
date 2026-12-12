@@ -1171,6 +1171,7 @@ impl Studio {
                 if !dragging {
                     let hovered = response.hovered();
                     self.draw_clip(&tracks_painter, clip, line, numbers.get(&line.id).copied().unwrap_or(0), hovered, false);
+                    self.remote_selection(&tracks_painter, clip, line.id);
                 }
                 if response.clicked() {
                     let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
@@ -1560,8 +1561,84 @@ impl Studio {
         self.tl.scroll.y = scrollbar(ui, "tl-vscroll", Rect::from_min_max(Pos2::new(container.right() - SCROLLBAR, container.top()), Pos2::new(container.right(), container.bottom() - SCROLLBAR)), self.tl.scroll.y, content_h, view.height(), true);
         painter.rect_filled(Rect::from_min_max(container.max - Vec2::splat(SCROLLBAR), container.max), 0, palette.raised);
 
+        // Collaborators: this participant's pointer out, everyone else's in (Edit mode).
+        let audio_top = AUDIO_HEADER + AUDIO_SOURCES;
+        let row_rect = |kind: &str, key: &str| -> Option<Rect> {
+            let band = |top: f32, height: f32| Rect::from_min_size(Pos2::new(view.left() + label_w, row_y(top)), Vec2::new(view.width() - label_w, height));
+            match kind {
+                "ruler" => Some(Rect::from_min_size(Pos2::new(view.left() + label_w, view.top()), Vec2::new(view.width() - label_w, RULER))),
+                "audio" => audio_rows.iter().position(|(channel, _)| *channel == key).map(|index| band(audio_top + index as f32 * AUDIO_ROW, AUDIO_ROW)),
+                _ => rows.iter().find(|row| row.role == key).map(|row| band(row.top, row.height)),
+            }
+        };
+        self.pointer = None;
+        if edit
+            && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+            && ui.rect_contains_pointer(Rect::from_min_max(Pos2::new(view.left() + label_w, view.top()), view.max))
+        {
+            let found = if pointer.y < body_top {
+                Some(("ruler".to_owned(), "ruler".to_owned()))
+            } else {
+                audio_rows
+                    .iter()
+                    .map(|(channel, _)| ("audio".to_owned(), (*channel).to_owned()))
+                    .chain(rows.iter().map(|row| ("role".to_owned(), row.role.clone())))
+                    .find(|(kind, key)| row_rect(kind, key).is_some_and(|rect| rect.y_range().contains(pointer.y)))
+            };
+            if let Some((row_type, row_key)) = found
+                && let Some(rect) = row_rect(&row_type, &row_key)
+            {
+                self.pointer = Some(crate::room::Cursor {
+                    time: time_at(pointer.x),
+                    y: ((pointer.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+                    row_type,
+                    row_key,
+                });
+            }
+        }
+        if edit && self.prefs.show_cursors {
+            let overlay = ui.painter().with_clip_rect(Rect::from_min_max(Pos2::new(view.left() + label_w, view.top()), view.max));
+            for (name, presence) in &self.remote_presence {
+                let Some(cursor) = &presence.cursor else { continue };
+                let Some(rect) = row_rect(&cursor.row_type, &cursor.row_key) else { continue };
+                let at = Pos2::new(x(cursor.time), rect.top() + rect.height() * cursor.y);
+                let color = panels::player_color(name);
+                let galley = overlay.layout_no_wrap(format!("↖ {name}"), FontId::proportional(11.0), Color32::WHITE);
+                let label = Rect::from_min_size(at, galley.size() + Vec2::new(8.0, 4.0));
+                overlay.rect_filled(label, 3, color);
+                overlay.galley(label.min + Vec2::new(4.0, 2.0), galley, Color32::WHITE);
+            }
+        }
+
         for action in actions {
             self.timeline_action(action);
+        }
+    }
+
+    /// Chips naming the collaborators who have this line selected (`selection-presence`).
+    fn remote_selection(&self, painter: &egui::Painter, clip: Rect, id: u64) {
+        let names: Vec<&str> = self
+            .remote_presence
+            .iter()
+            .filter(|(_, presence)| presence.selection.contains(&id))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let first = panels::player_color(names[0]);
+        painter.rect_stroke(clip, 6, Stroke::new(2.0, first), egui::StrokeKind::Outside);
+        let mut right = clip.right() - 2.0;
+        for name in names {
+            let color = panels::player_color(name);
+            let galley = painter.layout_no_wrap(name.to_owned(), FontId::proportional(9.5), Color32::WHITE);
+            let chip = Rect::from_min_size(Pos2::new(right - galley.size().x - 8.0, clip.bottom() - galley.size().y - 6.0), galley.size() + Vec2::new(8.0, 3.0));
+            if chip.left() < clip.left() + 2.0 {
+                break;
+            }
+            painter.rect_filled(chip, 4, color);
+            painter.galley(chip.min + Vec2::new(4.0, 1.5), galley, Color32::WHITE);
+            right = chip.left() - 3.0;
         }
     }
 
