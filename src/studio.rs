@@ -184,6 +184,71 @@ struct Playback {
     update_position: bool,
 }
 
+/// The playhead, the selected range and what plays: an open output, the mix prepared
+/// for it, or an output being prepared in the background.
+struct Transport {
+    position: f64,
+    range: Option<(f64, f64)>,
+    playback: Option<Playback>,
+    /// The scene's mix, ready to play again without preparing it.
+    prepared: Option<Mixer>,
+    /// Counts starts and stops, so that an output prepared for an earlier start is dropped.
+    serial: u64,
+    /// An output is being prepared.
+    pending: bool,
+    rate: f64,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self { position: 0.0, range: None, playback: None, prepared: None, serial: 0, pending: false, rate: 1.0 }
+    }
+}
+
+impl Transport {
+    fn stop(&mut self) {
+        self.serial += 1;
+        self.playback = None;
+        self.pending = false;
+    }
+
+    fn playing(&self) -> bool {
+        self.playback.is_some() || self.pending
+    }
+
+    /// Forgets the prepared mix after the scene changed; a start being prepared is dropped.
+    fn invalidate(&mut self) {
+        self.prepared = None;
+        if self.pending {
+            self.stop();
+        }
+    }
+
+    /// Where playback starts and stops: the selected range or the playhead to the end.
+    fn span(&self, duration: f64) -> (f64, f64) {
+        match self.range {
+            Some((start, end)) => (if (start..end).contains(&self.position) { self.position } else { start }, end),
+            None => (if self.position < duration { self.position } else { 0.0 }, duration),
+        }
+    }
+
+    /// Moves the playhead of the scene's mix while it plays, on the open device without a
+    /// gap. False when nothing of the kind plays.
+    fn seek_playing(&mut self, time: f64, duration: f64) -> bool {
+        let live = self.prepared.is_some() && self.playback.as_ref().is_some_and(|playback| playback.update_position);
+        if live {
+            self.position = time.clamp(0.0, duration);
+            let (from, until) = self.span(duration);
+            if let Some(playback) = &mut self.playback {
+                playback.output.seek(from, until);
+                playback.start = from;
+                playback.until = until;
+            }
+        }
+        live
+    }
+}
+
 struct RenderTask {
     description: TaskLabel,
     progress: f32,
@@ -295,14 +360,10 @@ pub struct Studio {
     preview_failed: bool,
     /// Codecs that could not be decoded, shown with their Store packages.
     codec_problems: Vec<media::Unsupported>,
-    position: f64,
-    range: Option<(f64, f64)>,
-    playback: Option<Playback>,
-    prepared: Option<Mixer>,
+    /// The playhead and what plays.
+    transport: Transport,
     /// Decoded sources and processed takes shared by playback, previews and exports.
     mix_cache: audio::MixCache,
-    play_serial: u64,
-    playback_pending: bool,
     recording: Option<Recording>,
     /// Takes the room has not accepted yet, oldest first, kept on disk.
     pending: crate::recovery::PendingTakes,
@@ -338,7 +399,6 @@ pub struct Studio {
     prompt: Option<prompt::Prompt>,
     operation: Option<u64>,
     expanded: bool,
-    rate: f64,
     muted: bool,
     pause_serial: Option<u64>,
     notice_serial: Option<u64>,
@@ -498,13 +558,8 @@ impl Studio {
             logo,
             preview_failed: false,
             codec_problems: Vec::new(),
-            position: 0.0,
-            range: None,
-            playback: None,
-            prepared: None,
+            transport: Transport::default(),
             mix_cache: audio::MixCache::default(),
-            play_serial: 0,
-            playback_pending: false,
             recording: None,
             pending: crate::recovery::PendingTakes::open(&data),
             unsent_open: false,
@@ -537,7 +592,6 @@ impl Studio {
             prompt: None,
             operation: None,
             expanded: false,
-            rate: 1.0,
             muted: false,
             pause_serial: None,
             notice_serial: None,
@@ -909,8 +963,8 @@ impl Studio {
 
     fn reload_video(&mut self) {
         self.stop();
-        self.position = 0.0;
-        self.range = None;
+        self.transport.position = 0.0;
+        self.transport.range = None;
         self.preview_failed = false;
         self.texture = None;
         self.info = None;
@@ -1411,7 +1465,7 @@ impl Studio {
         };
         let duration = self.duration();
         let (from, to) = if selected {
-            self.range.unwrap_or((0.0, duration))
+            self.transport.range.unwrap_or((0.0, duration))
         } else {
             (0.0, duration)
         };
@@ -1474,16 +1528,11 @@ impl Studio {
     }
 
     fn stop(&mut self) {
-        self.play_serial += 1;
-        self.playback = None;
-        self.playback_pending = false;
+        self.transport.stop();
     }
 
     fn invalidate_mix(&mut self) {
-        self.prepared = None;
-        if self.playback_pending {
-            self.stop();
-        }
+        self.transport.invalidate();
     }
 
     fn queue_play(
@@ -1494,8 +1543,8 @@ impl Studio {
         setup: impl FnOnce() -> Result<Mixer> + Send + 'static,
     ) {
         self.stop();
-        self.playback_pending = true;
-        let serial = self.play_serial;
+        self.transport.pending = true;
+        let serial = self.transport.serial;
         self.job_or(
             move || Event::Output { serial, mixer: setup(), from, until, update_position },
             move |error| Event::Output { serial, mixer: Err(error), from, until, update_position },
@@ -1504,36 +1553,17 @@ impl Studio {
 
     /// Where playback starts and stops: the selected range or the playhead to the end.
     fn play_span(&self) -> (f64, f64) {
-        self
-            .range
-            .map(|(start, end)| {
-                (
-                    if (start..end).contains(&self.position) {
-                        self.position
-                    } else {
-                        start
-                    },
-                    end,
-                )
-            })
-            .unwrap_or((
-                if self.position < self.duration() {
-                    self.position
-                } else {
-                    0.0
-                },
-                self.duration(),
-            ))
+        self.transport.span(self.duration())
     }
 
     fn play(&mut self) {
         let (from, until) = self.play_span();
-        if let Some(mixer) = self.prepared.clone() {
+        if let Some(mixer) = self.transport.prepared.clone() {
             self.stop();
-            match Output::start_at(mixer, from, until, &self.prefs.output, self.rate) {
+            match Output::start_at(mixer, from, until, &self.prefs.output, self.transport.rate) {
                 Ok(output) => {
                     output.set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
-                    self.playback = Some(Playback {
+                    self.transport.playback = Some(Playback {
                         output,
                         start: from,
                         until,
@@ -1628,7 +1658,7 @@ impl Studio {
             self.stop_recording();
             return;
         }
-        if self.playback.is_some() || self.playback_pending {
+        if self.transport.playing() {
             self.stop();
         } else {
             self.play();
@@ -1655,24 +1685,15 @@ impl Studio {
             return;
         }
         // Playback of the current mix moves on the open device: no gap from reopening it.
-        let live = self.prepared.is_some()
-            && self.playback.as_ref().is_some_and(|playback| playback.update_position);
-        if live {
-            self.position = time.clamp(0.0, self.duration());
-            self.preview.request(self.position);
-            let (from, until) = self.play_span();
-            if let Some(playback) = &mut self.playback {
-                playback.output.seek(from, until);
-                playback.start = from;
-                playback.until = until;
-            }
+        if self.transport.seek_playing(time, self.duration()) {
+            self.preview.request(self.transport.position);
             return;
         }
-        let resume = self.playback.as_ref().is_some_and(|playback| playback.update_position)
-            || self.playback_pending;
+        let resume = self.transport.playback.as_ref().is_some_and(|playback| playback.update_position)
+            || self.transport.pending;
         self.stop();
-        self.position = time.clamp(0.0, self.duration());
-        self.preview.request(self.position);
+        self.transport.position = time.clamp(0.0, self.duration());
+        self.preview.request(self.transport.position);
         if resume {
             self.play();
         }
@@ -1713,8 +1734,8 @@ impl Studio {
                 self.watch_started = None;
                 self.recording = None;
                 self.stop();
-                self.position = watch.position.clamp(0.0, self.duration());
-                self.preview.request(self.position);
+                self.transport.position = watch.position.clamp(0.0, self.duration());
+                self.preview.request(self.transport.position);
             }
             None if previous.is_some() => {
                 if !self.watch_left {
@@ -1752,21 +1773,21 @@ impl Studio {
                 0.0
             })
         .min(self.duration());
-        if self.rate != watch.rate {
-            self.rate = watch.rate;
+        if self.transport.rate != watch.rate {
+            self.transport.rate = watch.rate;
             self.stop();
         }
-        let playing = self.playback.is_some() || self.playback_pending;
+        let playing = self.transport.playing();
         if watch.playing {
             if !playing {
-                self.position = expected;
+                self.transport.position = expected;
                 self.play();
-            } else if !self.playback_pending && (self.position - expected).abs() > 0.75 {
+            } else if !self.transport.pending && (self.transport.position - expected).abs() > 0.75 {
                 self.seek(expected);
             }
         } else if playing {
             self.stop();
-            self.position = expected;
+            self.transport.position = expected;
             self.preview.request(expected);
         }
         self.watch_started = Some(watch.serial);
@@ -1804,7 +1825,7 @@ impl Studio {
                 };
                 let start = (line.start - preroll).max(0.0);
                 let clock = Instant::now();
-                self.position = start;
+                self.transport.position = start;
                 if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
                 {
                     let output = self.prefs.output.clone();
@@ -2136,19 +2157,19 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::Output { serial, mixer, from, until, update_position } if serial == self.play_serial => {
-                    self.playback_pending = false;
+                Event::Output { serial, mixer, from, until, update_position } if serial == self.transport.serial => {
+                    self.transport.pending = false;
                     let output = mixer.and_then(|mixer| {
                         if update_position {
-                            self.prepared = Some(mixer.clone());
+                            self.transport.prepared = Some(mixer.clone());
                         }
-                        let rate = if update_position { self.rate } else { 1.0 };
+                        let rate = if update_position { self.transport.rate } else { 1.0 };
                         Output::start_at(mixer, from, until, &self.prefs.output, rate)
                     });
                     match output {
                         Ok(output) => {
                             output.set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
-                            self.playback = Some(Playback {
+                            self.transport.playback = Some(Playback {
                                 output,
                                 start: from,
                                 until,
@@ -2696,18 +2717,18 @@ impl eframe::App for Studio {
             }
         }
         if let Some(recording) = &mut self.recording {
-            self.position =
+            self.transport.position =
                 (recording.start + recording.clock.elapsed().as_secs_f64()).min(recording.stop);
-            self.preview.request(self.position);
-            if self.position >= recording.stop {
+            self.preview.request(self.transport.position);
+            if self.transport.position >= recording.stop {
                 self.stop_recording();
             }
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if let Some(playback) = &self.playback {
+        } else if let Some(playback) = &self.transport.playback {
             if playback.update_position {
-                self.position =
+                self.transport.position =
                     (playback.start + playback.output.elapsed().as_secs_f64()).min(playback.until);
-                self.preview.request(self.position);
+                self.preview.request(self.transport.position);
             }
             if let Some(error) = playback.output.error() {
                 self.failure(anyhow::anyhow!("{error}"));
@@ -2813,7 +2834,7 @@ impl Studio {
             .or_else(|| editor::track_order(&self.scene).first().cloned())
             .unwrap_or_else(|| "Character".into());
         let duration = self.duration();
-        let start = self.position.min((duration - 0.1).max(0.0));
+        let start = self.transport.position.min((duration - 0.1).max(0.0));
         // `apply_op` gives the line the next free id.
         let line = Line {
             id: 0,
@@ -2842,13 +2863,13 @@ impl Studio {
             self.start_recording();
         }
         if plain(egui::Key::J) {
-            self.seek(self.position - 3.0);
+            self.seek(self.transport.position - 3.0);
         }
         if plain(egui::Key::K) {
             self.stop();
         }
         if plain(egui::Key::L) {
-            self.seek(self.position + 3.0);
+            self.seek(self.transport.position + 3.0);
         }
         if plain(egui::Key::F) {
             self.toggle_fullscreen();
@@ -2870,7 +2891,7 @@ impl Studio {
             if self.fullscreen {
                 self.toggle_fullscreen();
             } else {
-                self.range = None;
+                self.transport.range = None;
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
@@ -2895,7 +2916,7 @@ impl Studio {
                 self.nudge_selection(delta, None);
             } else {
                 // `help.keys`: ← / → seek 3 s like J / L.
-                self.seek(self.position + 3.0_f64.copysign(delta));
+                self.seek(self.transport.position + 3.0_f64.copysign(delta));
             }
         }
         if editing
@@ -2956,8 +2977,8 @@ impl Studio {
         let target = match index {
             Some(index) if forward => lines.get(index + 1),
             Some(index) => index.checked_sub(1).and_then(|index| lines.get(index)),
-            None if forward => lines.iter().find(|line| line.start > self.position + 0.01).or(lines.first()),
-            None => lines.iter().rev().find(|line| line.start < self.position - 0.01).or(lines.last()),
+            None if forward => lines.iter().find(|line| line.start > self.transport.position + 0.01).or(lines.first()),
+            None => lines.iter().rev().find(|line| line.start < self.transport.position - 0.01).or(lines.last()),
         };
         let Some((id, start)) = target.map(|line| (line.id, line.start)) else {
             return;
@@ -3001,7 +3022,7 @@ impl Studio {
         let key = self
             .current_line()
             .map(|line| (line.start, line.id))
-            .unwrap_or((self.position, if forward { 0 } else { u64::MAX }));
+            .unwrap_or((self.transport.position, if forward { 0 } else { u64::MAX }));
         let after = |line: &&&Line| (line.start, line.id) > key;
         let before = |line: &&&Line| (line.start, line.id) < key;
         let target = if forward {

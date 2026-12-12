@@ -401,7 +401,7 @@ impl Studio {
         self.preview_failed = false;
         self.texture = None;
         self.preview.load(effective);
-        self.preview.request(self.position);
+        self.preview.request(self.transport.position);
     }
 
     fn export_tab(&mut self, ui: &mut Ui, idle: bool) {
@@ -417,7 +417,7 @@ impl Studio {
                     lang.tr("files.renderProjectMixWith"),
                 );
                 self.export_metadata(ui);
-                let range = self.range;
+                let range = self.transport.range;
                 ui.horizontal(|ui| {
                     ui.label(lang.tr("files.export2"));
                     let whole = lang.tr("range.all");
