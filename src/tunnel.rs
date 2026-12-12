@@ -659,8 +659,11 @@ mod tests {
         Ok(())
     }
 
+    /// Frames by opcode and payload.
+    type Frames = Vec<(u8, Vec<u8>)>;
+
     /// Reads data frames until `length` bytes arrived; pongs and other control frames are kept apart.
-    fn receive(socket: &mut TcpStream, length: usize) -> Result<(Vec<u8>, Vec<(u8, Vec<u8>)>)> {
+    fn receive(socket: &mut TcpStream, length: usize) -> Result<(Vec<u8>, Frames)> {
         let (mut data, mut control) = (Vec::new(), Vec::new());
         while data.len() < length {
             let (opcode, payload) = read_frame(socket)?;

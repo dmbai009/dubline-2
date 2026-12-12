@@ -350,7 +350,7 @@ fn concurrent_edits_of_several_guests_converge_everywhere() -> Result<()> {
             .enumerate()
             .map(|(seat, (guest, shown))| {
                 scope.spawn(move || -> Result<(Vec<String>, usize)> {
-                    let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (seat as u64 + 1) * 0x2545_F491);
+                    let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ ((seat as u64 + 1) * 0x2545_F491));
                     let (mut said, mut accepted) = (Vec::new(), 0);
                     for step in 0..30 {
                         let view = shown.lock().unwrap().clone().context("snapshot")?;
