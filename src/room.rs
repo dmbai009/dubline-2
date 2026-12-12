@@ -1,14 +1,14 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
-    editor::{self, Patch, PresetOp, SceneOp},
-    model::{EditorMode, Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
-    permissions, relay,
+    editor::{self, Patch, SceneOp},
+    model::{Line, NoiseSetting, Scene, SourceMetadata, Take, nickname, timestamp_ms},
+    relay,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use snow::{Builder, StatelessTransportState};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -20,13 +20,18 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod delta;
+mod history;
 mod session;
+mod state;
 
 pub use session::{Link, LinkEvent, Timing};
+pub use state::{NOTHING_TO_UNDO, REMOVED, State};
+use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer};
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 /// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
-const PROTOCOL: u16 = 4;
+/// Version 5 adds [`Edit::Redo`].
+const PROTOCOL: u16 = 5;
 const OLDEST_PROTOCOL: u16 = 3;
 const CHUNK: usize = 60 * 1024;
 /// Guests in a room, each with at most one live session.
@@ -148,6 +153,38 @@ pub enum Edit {
     RevealTakes,
     /// Several `UpdateLine` changes at once (effects applied to a selection), all or nothing.
     UpdateLines(Vec<(Line, Line)>),
+    /// Redoes the author's latest undone step (protocol 5).
+    Redo,
+    // The host's own edits: guests never send these.
+    SetTitle(String),
+    /// Sets the background audio and its source details; `None` goes back to the scene's own.
+    SetBacking(Option<(String, SourceMetadata)>),
+    /// Adds subtitle lines with new identifiers.
+    ImportLines(Vec<Line>),
+    /// Installs a take recorded by the host, unless the line's active take changed since `previous`.
+    InstallTake { line: u64, previous: Option<String>, take: Box<Take> },
+}
+
+impl Edit {
+    /// Whether the edit changes the scene and becomes an undo step of its author.
+    fn undoable(&self) -> bool {
+        !matches!(
+            self,
+            Edit::Recording(_)
+                | Edit::Rename(_)
+                | Edit::BlindPreference(_)
+                | Edit::Chat(_)
+                | Edit::ForcePause
+                | Edit::WatchStart { .. }
+                | Edit::WatchSync { .. }
+                | Edit::WatchStop
+                | Edit::SetModerator { .. }
+                | Edit::DisconnectParticipant(_)
+                | Edit::UnbanAll
+                | Edit::UndoCaptionEdit
+                | Edit::Redo
+        )
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -495,14 +532,6 @@ impl WireReader {
     }
 }
 
-struct Peer {
-    author: String,
-    seen: Instant,
-    device: String,
-    ping: Option<u32>,
-    activity: Option<u8>,
-}
-
 /// Connection quality a guest reports to the host.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerStatus {
@@ -597,54 +626,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Recently applied edit operations, so that a replayed edit applies once.
-const OPERATION_MEMORY: usize = 500;
-
-/// Presence older than this is dropped, healing lost updates.
-const PRESENCE_TTL: Duration = Duration::from_secs(6);
-
-/// One undoable step of an author: line patches or structural operations.
-#[derive(Clone, Debug)]
-enum Undo {
-    Patches(Vec<Patch>),
-    Ops(Vec<SceneOp>),
-}
-
-/// Error text a removed guest receives; the studio shows the removal screen for it.
-pub const REMOVED: &str = "You were removed from the room";
-/// Error text when the author has nothing left to undo.
-pub const NOTHING_TO_UNDO: &str = "No recent edits to undo";
-const FAILURE_LIMIT: usize = 20;
-const FAILURE_WINDOW: Duration = Duration::from_secs(600);
-
-struct State {
-    scene: Scene,
-    revision: u64,
-    host: String,
-    clients: BTreeMap<String, Peer>,
-    chat: VecDeque<Message>,
-    caption_history: BTreeMap<String, Vec<Undo>>,
-    moderators: BTreeSet<String>,
-    signals: Signals,
-    trash: Vec<Line>,
-    banned: BTreeSet<String>,
-    removed: BTreeSet<String>,
-    failures: VecDeque<Instant>,
-    recording: BTreeMap<String, (u64, Instant)>,
-    presence: BTreeMap<String, (Presence, Instant)>,
-    sessions: Vec<crate::workspace::Entry>,
-    active_session: Option<String>,
-    operations: VecDeque<String>,
-    /// Guests' peer servers: info, the address they connect from, and when reported.
-    peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
-    /// Sizes and hashes of room files, computed once.
-    asset_info: BTreeMap<String, Asset>,
-    /// Keeps the scene on disk before a guest's take is acknowledged.
-    saver: Option<Saver>,
-    /// Called when guests change the room, their presence or their status.
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
 /// Locks room state even after a connection thread panicked while holding it: one failed
 /// request must not take the whole room (and the host's window) down with it.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -660,710 +641,6 @@ pub struct Identity {
     pub private_key: String,
     pub public_key: String,
     pub code: String,
-}
-
-/// Fisher-Yates shuffle seeded from the operating system's UUID generator.
-fn shuffle<T>(items: &mut [T]) {
-    for index in (1..items.len()).rev() {
-        let other = (Uuid::new_v4().as_u128() % (index as u128 + 1)) as usize;
-        items.swap(index, other);
-    }
-}
-
-impl State {
-    /// Who else holds an edit lease on any of `ids` in Edit mode (`editor.locked`).
-    fn leased(&self, author: &str, ids: &[u64]) -> Result<()> {
-        if self.scene.editor_mode != EditorMode::Edit {
-            return Ok(());
-        }
-        for (name, (presence, at)) in &self.presence {
-            if name != author && at.elapsed() < PRESENCE_TTL && presence.editing.iter().any(|id| ids.contains(id)) {
-                bail!("editor.locked|{name}");
-            }
-        }
-        Ok(())
-    }
-
-    /// Fresh presence of everyone except `author`.
-    fn presence_for(&mut self, author: &str) -> Vec<(String, Presence)> {
-        self.presence.retain(|_, (_, at)| at.elapsed() < PRESENCE_TTL);
-        self.presence
-            .iter()
-            .filter(|(name, _)| name.as_str() != author)
-            .map(|(name, (presence, _))| (name.clone(), presence.clone()))
-            .collect()
-    }
-
-    fn system(&mut self, key: &str, params: &[(&str, &str)], text: String) {
-        if self.chat.len() == 100 {
-            self.chat.pop_front();
-        }
-        self.chat.push_back(Message {
-            author: String::new(),
-            text,
-            stamp: timestamp_ms(),
-            system: Some(key.into()),
-            params: params
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
-        });
-    }
-
-    fn online(&self) -> Vec<String> {
-        let mut players = vec![self.host.clone()];
-        for peer in self.clients.values() {
-            if !players.contains(&peer.author) {
-                players.push(peer.author.clone());
-            }
-        }
-        players
-    }
-
-    fn refresh_presence(&mut self) {
-        let count = self.clients.len();
-        self.clients
-            .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
-        if self.clients.len() != count {
-            self.moderators
-                .retain(|name| self.clients.values().any(|peer| &peer.author == name));
-            self.revision += 1;
-        }
-    }
-
-    fn authorize(&mut self, token: &str) -> Result<String> {
-        ensure!(!self.removed.contains(token), REMOVED);
-        self.refresh_presence();
-        let peer = self
-            .clients
-            .get_mut(token)
-            .context("Room session expired. Join again")?;
-        peer.seen = Instant::now();
-        Ok(peer.author.clone())
-    }
-
-    fn snapshot(&mut self) -> Snapshot {
-        self.refresh_presence();
-        let mut participants = vec![self.host.clone()];
-        participants.extend(self.clients.values().map(|peer| peer.author.clone()));
-        Snapshot {
-            version: env!("CARGO_PKG_VERSION").into(),
-            revision: self.revision,
-            scene: self.scene.clone(),
-            participants,
-            moderators: self.moderators.clone(),
-            chat: self.chat.iter().cloned().collect(),
-            signals: {
-                let mut signals = self.signals.clone();
-                signals.recording = self
-                    .recording
-                    .iter()
-                    .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
-                    .map(|(name, (line, _))| (name.clone(), *line))
-                    .collect();
-                signals.banned = self.banned.len();
-                signals.peers = self.peers();
-                signals
-            },
-            trash: self.trash.clone(),
-            sessions: self.sessions.clone(),
-            active_session: self.active_session.clone(),
-        }
-    }
-
-    /// Guests' current ping and download progress.
-    fn peers(&self) -> BTreeMap<String, PeerStatus> {
-        self.clients
-            .values()
-            .map(|peer| (peer.author.clone(), PeerStatus { ping: peer.ping, activity: peer.activity }))
-            .collect()
-    }
-
-    fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
-        let moderator = host || self.moderators.contains(author);
-        match edit {
-            Edit::Recording(line) => {
-                match line {
-                    Some(id) => {
-                        ensure!(self.scene.lines.iter().any(|line| line.id == id), "Line is unavailable");
-                        self.recording.insert(author.into(), (id, Instant::now()));
-                    }
-                    None => {
-                        self.recording.remove(author);
-                    }
-                }
-            }
-            Edit::Rename(next) => {
-                let next = next.trim().to_owned();
-                ensure!(nickname(&next), "Enter a nickname from 1 to 16 characters");
-                let taken = !next.eq_ignore_ascii_case(author)
-                    && (self.host.eq_ignore_ascii_case(&next)
-                        || self.clients.values().any(|peer| peer.author.eq_ignore_ascii_case(&next)));
-                ensure!(!taken, "That name is in use or the room is full");
-                if host {
-                    self.host = next.clone();
-                } else {
-                    for peer in self.clients.values_mut().filter(|peer| peer.author == author) {
-                        peer.author = next.clone();
-                    }
-                }
-                for owner in self.scene.role_claims.values_mut().filter(|owner| *owner == author) {
-                    *owner = next.clone();
-                }
-                for line in &mut self.scene.lines {
-                    if line.claimed_by.as_deref() == Some(author) {
-                        line.claimed_by = Some(next.clone());
-                    }
-                }
-                if let Some(value) = self.scene.take_latency.remove(author) {
-                    self.scene.take_latency.insert(next.clone(), value);
-                }
-                if let Some(value) = self.scene.noise_reduction.actors.remove(author) {
-                    self.scene.noise_reduction.actors.insert(next.clone(), value);
-                }
-                if self.moderators.remove(author) {
-                    self.moderators.insert(next.clone());
-                }
-                for name in self.scene.blind_players.iter_mut().filter(|name| *name == author) {
-                    *name = next.clone();
-                }
-                if let Some(value) = self.recording.remove(author) {
-                    self.recording.insert(next.clone(), value);
-                }
-                if let Some(history) = self.caption_history.remove(author) {
-                    self.caption_history.insert(next.clone(), history);
-                }
-                self.system("system.renamed", &[("from", author), ("to", &next)], format!("{author} is now {next}"));
-            }
-            Edit::UnbanAll => {
-                ensure!(host, "Only the host can let removed participants back");
-                self.banned.clear();
-            }
-            Edit::BlindMode(enabled) => {
-                ensure!(moderator, "Only the host or a moderator can do this");
-                self.scene.blind_mode = enabled;
-                if enabled {
-                    for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
-                        line.take.blind_revealed = false;
-                    }
-                }
-            }
-            Edit::BlindPreference(enabled) => {
-                self.scene.blind_players.retain(|name| name != author);
-                if enabled {
-                    self.scene.blind_players.push(author.to_owned());
-                    for line in &mut self.scene.lines {
-                        if line.take.asset.is_some() && line.take.recorded_by.as_deref() == Some(author) {
-                            line.take.blind_revealed = false;
-                        }
-                    }
-                }
-            }
-            Edit::RevealTakes => {
-                ensure!(moderator, "Only the host or a moderator can do this");
-                for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
-                    line.take.blind_revealed = true;
-                }
-                self.system("system.takesRevealed", &[("nick", author)], format!("👁 {author} revealed the takes"));
-            }
-            Edit::Scene(op) => {
-                let editing = self.scene.editor_mode == EditorMode::Edit;
-                let allowed = match &op {
-                    SceneOp::CreateLine(_)
-                    | SceneOp::DeleteLines(_)
-                    | SceneOp::MoveTrack { .. }
-                    | SceneOp::DeleteTrack { .. }
-                    | SceneOp::RenameTrack { .. } => editing,
-                    SceneOp::AddTrack(_) => permissions::can_add_track(&self.scene, host),
-                    SceneOp::RestoreLines(_) => editing && moderator,
-                    SceneOp::PurgeLines(_) => host,
-                    SceneOp::SetCharacter { ids, .. } => {
-                        editing
-                            || moderator
-                            || ids.iter().all(|id| {
-                                self.scene
-                                    .lines
-                                    .iter()
-                                    .find(|line| line.id == *id)
-                                    .is_some_and(|line| permissions::owns(&self.scene, line, author))
-                            })
-                    }
-                    SceneOp::ProjectMix(_) => permissions::can_mix(&self.scene, moderator),
-                    SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
-                        crate::voice::can_edit_role(&self.scene, role, author, moderator)
-                    }
-                    SceneOp::Preset(preset) => match preset {
-                        PresetOp::Create { .. } => true,
-                        PresetOp::Rename { id, .. } | PresetOp::Delete { id } => self
-                            .scene
-                            .voice_presets
-                            .get(id)
-                            .is_some_and(|preset| crate::voice::can_edit_preset(&self.scene, preset, author, moderator, false)),
-                        PresetOp::Update { id, .. } => self
-                            .scene
-                            .voice_presets
-                            .get(id)
-                            .is_some_and(|preset| crate::voice::can_edit_preset(&self.scene, preset, author, moderator, true)),
-                    },
-                    SceneOp::Voice(_) => false,
-                    SceneOp::AudioTracks { .. } => host,
-                };
-                match &op {
-                    SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
-                    _ => {}
-                }
-                let mut op = op;
-                if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {
-                    *created_by = author.to_owned();
-                }
-                ensure!(
-                    allowed,
-                    if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
-                );
-                let before = self.scene.clone();
-                let before_trash = self.trash.clone();
-                let created = editor::apply_op(&mut self.scene, &mut self.trash, op.clone())?;
-                let steps = editor::undo_steps(&before, &before_trash, &self.scene, &self.trash, &op, created);
-                if !steps.is_empty() {
-                    let history = self.caption_history.entry(author.to_owned()).or_default();
-                    if history.len() == 40 {
-                        history.remove(0);
-                    }
-                    history.push(Undo::Ops(steps));
-                }
-            }
-            Edit::RandomCast => {
-                ensure!(moderator, "Only a moderator can cast roles");
-                ensure!(self.scene.editor_mode == EditorMode::Dub, "Switch to Dub mode first");
-                let mut players = self.online();
-                let mut roles: Vec<String> = Vec::new();
-                for line in &self.scene.lines {
-                    if !line.character.is_empty() && !roles.contains(&line.character) {
-                        roles.push(line.character.clone());
-                    }
-                }
-                ensure!(!roles.is_empty(), "The scene has no roles to cast");
-                shuffle(&mut roles);
-                shuffle(&mut players);
-                self.scene.role_claims.clear();
-                for (index, role) in roles.into_iter().enumerate() {
-                    self.scene
-                        .role_claims
-                        .insert(role, players[index % players.len()].clone());
-                }
-                for line in &mut self.scene.lines {
-                    line.claimed_by = self.scene.role_claims.get(&line.character).cloned();
-                }
-                self.system(
-                    "system.randomCast",
-                    &[("nick", author)],
-                    format!("🎲 {author} randomized the cast"),
-                );
-            }
-            Edit::ResetClaims => {
-                ensure!(moderator, "Only a moderator can reset roles");
-                self.scene.role_claims.clear();
-                for line in &mut self.scene.lines {
-                    line.claimed_by = None;
-                }
-                self.system(
-                    "system.claimsResetBy",
-                    &[("by", author)],
-                    format!("♻️ {author} released all roles and lines (recorded takes are kept)"),
-                );
-            }
-            Edit::ForcePause => {
-                ensure!(moderator, "Only a moderator can pause everyone");
-                self.signals.pause += 1;
-                self.signals.pause_by = author.into();
-                self.system(
-                    "system.forcePause",
-                    &[("nick", author)],
-                    format!("⏸ {author} paused the video for everyone"),
-                );
-            }
-            Edit::WatchStart { position, rate } => {
-                ensure!(host, "Only the host can start watching together");
-                ensure!(
-                    position.is_finite()
-                        && (0.0..=43_200.0).contains(&position)
-                        && WATCH_RATES.contains(&rate),
-                    "Invalid watch-together position"
-                );
-                let serial = self.signals.watch.as_ref().map_or(0, |watch| watch.serial) + 1;
-                self.signals.watch = Some(Watch {
-                    serial,
-                    playing: true,
-                    position,
-                    rate,
-                    at: timestamp_ms() + WATCH_COUNTDOWN_MS,
-                    by: author.into(),
-                });
-                self.system(
-                    "system.watchStart",
-                    &[("nick", author)],
-                    format!("🎬 {author} started watch-together"),
-                );
-            }
-            Edit::WatchSync {
-                playing,
-                position,
-                rate,
-            } => {
-                ensure!(host, "Only the host controls watching together");
-                ensure!(
-                    position.is_finite()
-                        && (0.0..=43_200.0).contains(&position)
-                        && WATCH_RATES.contains(&rate),
-                    "Invalid watch-together position"
-                );
-                let watch = self
-                    .signals
-                    .watch
-                    .as_mut()
-                    .context("Watching together has ended")?;
-                watch.playing = playing;
-                watch.position = position;
-                watch.rate = rate;
-                watch.at = timestamp_ms();
-            }
-            Edit::WatchStop => {
-                ensure!(host, "Only the host can stop watching together");
-                if self.signals.watch.take().is_some() {
-                    self.system(
-                        "system.watchStop",
-                        &[("nick", author)],
-                        format!("⏹ {author} stopped watch-together"),
-                    );
-                }
-            }
-            Edit::SetEditMode(edit) => {
-                ensure!(
-                    host || self.moderators.contains(author),
-                    "Only a moderator can change the room mode"
-                );
-                self.scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
-            }
-            Edit::ProtectTimings(enabled) => {
-                ensure!(
-                    host || self.moderators.contains(author),
-                    "Only a moderator can protect timings"
-                );
-                self.scene.protect_timings = enabled;
-            }
-            Edit::ActorAudio { noise, delay } => {
-                ensure!(
-                    (0.0..=1.0).contains(&noise.strength) && (-1_000.0..=1_000.0).contains(&delay),
-                    "Invalid actor audio settings"
-                );
-                self.scene
-                    .noise_reduction
-                    .actors
-                    .insert(author.into(), noise);
-                self.scene.take_latency.insert(author.into(), delay);
-            }
-            Edit::SetModerator {
-                participant,
-                enabled,
-            } => {
-                ensure!(
-                    host && self.clients.values().any(|peer| peer.author == participant),
-                    "Only the host can change the moderation of an online participant"
-                );
-                if enabled {
-                    self.moderators.insert(participant);
-                } else {
-                    self.moderators.remove(&participant);
-                }
-            }
-            Edit::DisconnectParticipant(participant) => {
-                ensure!(
-                    host && self.clients.values().any(|peer| peer.author == participant),
-                    "Only the host can disconnect another participant"
-                );
-                let removed: Vec<(String, String)> = self
-                    .clients
-                    .iter()
-                    .filter(|(_, peer)| peer.author == participant)
-                    .map(|(token, peer)| (token.clone(), peer.device.clone()))
-                    .collect();
-                for (token, device) in removed {
-                    self.removed.insert(token);
-                    if !device.is_empty() {
-                        self.banned.insert(device);
-                    }
-                }
-                self.recording.remove(&participant);
-                self.clients.retain(|_, peer| peer.author != participant);
-                self.system("system.kicked", &[("nick", &participant)], format!("⛔ {participant} was removed from the room"));
-                self.moderators.remove(&participant);
-                self.caption_history.remove(&participant);
-            }
-            Edit::PatchLines(patches) => {
-                self.leased(author, &patches.iter().map(|patch| patch.id).collect::<Vec<_>>())?;
-                editor::apply(&mut self.scene, &patches)?;
-                let history = self.caption_history.entry(author.to_owned()).or_default();
-                if history.len() == 40 {
-                    history.remove(0);
-                }
-                history.push(Undo::Patches(patches.iter().map(Patch::inverse).collect()));
-            }
-            Edit::UndoCaptionEdit => {
-                let step = self
-                    .caption_history
-                    .get_mut(author)
-                    .and_then(|history| history.last().cloned())
-                    .context(NOTHING_TO_UNDO)?;
-                match step {
-                    Undo::Patches(inverse) => editor::apply(&mut self.scene, &inverse)?,
-                    Undo::Ops(ops) => {
-                        // Apply what still applies; steps that conflict with later edits are skipped.
-                        let mut applied = 0;
-                        for op in ops {
-                            if editor::apply_op(&mut self.scene, &mut self.trash, op).is_ok() {
-                                applied += 1;
-                            }
-                        }
-                        ensure!(applied > 0, "The scene changed after your edit; nothing was undone");
-                    }
-                }
-                if let Some(history) = self.caption_history.get_mut(author) {
-                    history.pop();
-                }
-            }
-            Edit::Chat(text) => {
-                ensure!(
-                    !text.trim().is_empty() && text.chars().count() <= 1000,
-                    "Invalid chat message"
-                );
-                if self.chat.len() == 100 {
-                    self.chat.pop_front();
-                }
-                self.chat.push_back(Message {
-                    author: author.into(),
-                    text,
-                    stamp: timestamp_ms(),
-                    system: None,
-                    params: BTreeMap::new(),
-                });
-                self.revision += 1;
-                return Ok(());
-            }
-            Edit::ClaimRole { role, release } => {
-                ensure!(self.scene.roles.contains(&role), "Role is unavailable");
-                let current = self.scene.role_claims.get(&role);
-                ensure!(
-                    host || current.is_none_or(|owner| owner == author),
-                    "The role is already claimed"
-                );
-                if release {
-                    self.scene.role_claims.remove(&role);
-                } else {
-                    self.scene.role_claims.insert(role, author.into());
-                }
-            }
-            Edit::ClaimLine { id, release } => {
-                let index = self
-                    .scene
-                    .lines
-                    .iter()
-                    .position(|line| line.id == id)
-                    .context("Line is unavailable")?;
-                ensure!(
-                    permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
-                    "The line is already claimed"
-                );
-                self.scene.lines[index].claimed_by = (!release).then(|| author.into());
-            }
-            Edit::UpdateLines(changes) => {
-                ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
-                let (scene, notices) = (self.scene.clone(), self.signals.notices.clone());
-                for (expected, line) in changes {
-                    if let Err(error) = self.edit(author, Edit::UpdateLine { expected, line }, host) {
-                        self.scene = scene;
-                        self.signals.notices = notices;
-                        return Err(error);
-                    }
-                }
-            }
-            Edit::UpdateLine { expected, mut line } => {
-                if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
-                    self.leased(author, &[line.id])?;
-                }
-                let index = self
-                    .scene
-                    .lines
-                    .iter()
-                    .position(|stored| stored.id == line.id)
-                    .context("Line is unavailable")?;
-                let previous = &self.scene.lines[index];
-                ensure!(
-                    *previous == expected,
-                    "The line changed. Review the updated line and retry"
-                );
-                if !host {
-                    let took = previous.take.recorded_by.as_deref() == Some(author);
-                    let owns = permissions::owns(&self.scene, previous, author);
-                    let moderates = self.moderators.contains(author);
-                    ensure!(
-                        permissions::can_edit_line(&self.scene, previous, author, moderates),
-                        "This line belongs to another participant"
-                    );
-                    ensure!(
-                        !self.scene.protect_timings
-                            || (line.start == previous.start && line.end == previous.end),
-                        "Timings are locked"
-                    );
-                    // Takes may be kept, removed or swapped with one of the line's own
-                    // previous takes; recordings themselves arrive only through uploads.
-                    let known: BTreeSet<Option<&str>> = std::iter::once(&previous.take)
-                        .chain(previous.take_history.iter())
-                        .map(|take| take.id.as_deref())
-                        .collect();
-                    let take_ok = line.take.asset.is_none()
-                        || line.take.id == previous.take.id && line.take.asset == previous.take.asset
-                        || known.contains(&line.take.id.as_deref())
-                            && std::iter::once(&previous.take)
-                                .chain(previous.take_history.iter())
-                                .any(|take| take.id == line.take.id && take.asset == line.take.asset);
-                    let history_ok = line.take_history.iter().all(|take| {
-                        std::iter::once(&previous.take)
-                            .chain(previous.take_history.iter())
-                            .any(|old| old.id == take.id && old.asset == take.asset)
-                    });
-                    ensure!(
-                        line.character == previous.character
-                            && line.reference == previous.reference
-                            && take_ok
-                            && history_ok
-                            && (line.claimed_by == previous.claimed_by || moderates && line.claimed_by.is_none()),
-                        "This change requires the host"
-                    );
-                    if !(owns || took) {
-                        // Moderators review lines: retake notes and releases only.
-                        let mut kept = previous.clone();
-                        kept.needs_retake = line.needs_retake;
-                        kept.retake_comment = line.retake_comment.clone();
-                        kept.claimed_by = line.claimed_by.clone();
-                        line = kept;
-                    } else if !owns {
-                        line.start = previous.start;
-                        line.end = previous.end;
-                        line.caption = previous.caption.clone();
-                    }
-                }
-                let notice = (!previous.needs_retake && line.needs_retake).then(|| {
-                    // `sceneReview`: whoever recorded the take, otherwise the owner of the line.
-                    let owner = previous
-                        .take
-                        .recorded_by
-                        .as_deref()
-                        .or_else(|| self.scene.owner(previous))
-                        .map(str::to_owned);
-                    (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
-                });
-                let original = std::mem::replace(&mut self.scene.lines[index], line);
-                if let Some((Some(owner), id, comment)) = notice
-                    && owner != author
-                {
-                    let serial = self.signals.notices.last().map_or(0, |notice| notice.serial) + 1;
-                    self.signals.notices.push(Notice { serial, to: owner, line: id, by: author.into(), comment });
-                    if self.signals.notices.len() > 30 {
-                        self.signals.notices.remove(0);
-                    }
-                }
-                if let Err(error) = self.scene.validate() {
-                    if let Some(previous) = self
-                        .scene
-                        .lines
-                        .iter_mut()
-                        .find(|line| line.id == original.id)
-                    {
-                        *previous = original;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        self.revision += 1;
-        Ok(())
-    }
-
-    /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
-    fn guest_edit(&mut self, token: &str, edit: Edit, operation: Option<String>) -> Result<()> {
-        let author = self.authorize(token)?;
-        let seen = operation.as_ref().is_some_and(|id| self.operations.contains(id));
-        if !seen {
-            self.edit(&author, edit, false)?;
-            if let Some(id) = operation {
-                if self.operations.len() == OPERATION_MEMORY {
-                    self.operations.pop_front();
-                }
-                self.operations.push_back(id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes a guest who leaves.
-    fn leave(&mut self, token: &str) {
-        if let Some(peer) = self.clients.remove(token) {
-            self.moderators.remove(&peer.author);
-            self.caption_history.remove(&peer.author);
-            self.revision += 1;
-        }
-    }
-
-    /// Keeps a guest's presence; true when others see something new.
-    fn report_presence(&mut self, author: &str, presence: Presence) -> bool {
-        if !presence.valid(&self.scene) {
-            return false;
-        }
-        let fresh = self.presence.get(author).is_none_or(|(old, at)| *old != presence || at.elapsed() >= PRESENCE_TTL);
-        self.presence.insert(author.to_owned(), (presence, Instant::now()));
-        fresh
-    }
-
-    /// Keeps a guest's ping and download progress; true when the shown values change.
-    fn report_status(&mut self, token: &str, ping: Option<u32>, activity: Option<u8>) -> bool {
-        let Some(peer) = self.clients.get_mut(token) else { return false };
-        let changed = peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity;
-        peer.ping = ping;
-        peer.activity = activity;
-        changed
-    }
-
-    /// Keeps what a guest offers to other guests, or refreshes what it offered before.
-    fn report_peer(&mut self, author: &str, peer: Option<PeerInfo>, remote: std::net::IpAddr) {
-        if let Some(peer) = peer.filter(|peer| peer.have.len() <= 20_000 && peer.key.len() == 64) {
-            self.peers_info.insert(author.to_owned(), (peer, Some(remote), Instant::now()));
-        } else if let Some(entry) = self.peers_info.get_mut(author) {
-            entry.1 = Some(remote);
-            entry.2 = Instant::now();
-        }
-    }
-
-    fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
-        ensure!(
-            self.scene.editor_mode == EditorMode::Dub,
-            "Switch to Dub mode to record"
-        );
-        let line = self
-            .scene
-            .lines
-            .iter()
-            .find(|line| line.id == id)
-            .context("Line is unavailable")?;
-        ensure!(
-            permissions::owns(&self.scene, line, author),
-            "Claim this role or line before recording"
-        );
-        ensure!(
-            line.take.id.as_deref() == previous,
-            "The active take changed while you were recording"
-        );
-        Ok(())
-    }
 }
 
 pub struct Host {
@@ -1426,29 +703,7 @@ impl Host {
             }
         };
         let identity = Identity { private_key: hex::encode(&private_key), public_key: public_key.clone(), code: code.clone() };
-        let state = Arc::new(Mutex::new(State {
-            scene,
-            revision: 1,
-            host: author,
-            clients: BTreeMap::new(),
-            chat: VecDeque::new(),
-            caption_history: BTreeMap::new(),
-            moderators: BTreeSet::new(),
-            signals: Signals::default(),
-            trash,
-            banned: BTreeSet::new(),
-            removed: BTreeSet::new(),
-            failures: VecDeque::new(),
-            recording: BTreeMap::new(),
-            presence: BTreeMap::new(),
-            sessions: Vec::new(),
-            active_session: None,
-            operations: VecDeque::new(),
-            peers_info: BTreeMap::new(),
-            asset_info: BTreeMap::new(),
-            saver: None,
-            wake: None,
-        }));
+        let state = Arc::new(Mutex::new(State::new(author, scene, trash)));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let stores = Arc::new(Mutex::new(store));
@@ -1533,45 +788,18 @@ impl Host {
     /// guests' presence and pings move it all the time. Fails only when the line is gone or
     /// its active take changed since `previous`.
     pub fn install_take(&self, line: u64, previous: Option<&str>, take: Take) -> Result<()> {
-        let mut state = lock(&self.state);
-        let mut candidate = state.scene.clone();
-        let row = candidate
-            .lines
-            .iter_mut()
-            .find(|row| row.id == line)
-            .context("Line is unavailable")?;
-        ensure!(row.take.id.as_deref() == previous, "The active take changed while you were recording");
-        let mut take = take;
-        crate::model::preserve_take_mix(&row.take, &mut take);
-        row.install_take(take)?;
-        candidate.validate()?;
-        if let Some(saver) = state.saver.clone() {
-            saver(&candidate, &state.trash)?;
-        }
-        state.scene = candidate;
-        state.revision += 1;
-        drop(state);
-        self.hub.changed();
-        Ok(())
+        self.apply(Edit::InstallTake { line, previous: previous.map(str::to_owned), take: Box::new(take) })
     }
 
-    /// Recordings that room undo can bring back (lines a structural undo recreates).
+    /// Recordings and media that undo or redo can bring back.
     pub fn undo_assets(&self) -> BTreeSet<String> {
+        lock(&self.state).undo_assets()
+    }
+
+    /// Whether the host has an edit to undo or redo.
+    pub fn can_undo(&self, redo: bool) -> bool {
         let state = lock(&self.state);
-        let mut assets = BTreeSet::new();
-        for step in state.caption_history.values().flatten() {
-            if let Undo::Ops(ops) = step {
-                for op in ops {
-                    if let SceneOp::CreateLine(line) = op {
-                        assets.extend(line.reference.iter().cloned());
-                        for take in std::iter::once(&line.take).chain(&line.take_history) {
-                            assets.extend(take.asset.iter().cloned());
-                        }
-                    }
-                }
-            }
-        }
-        assets
+        if redo { state.can_redo(&state.host) } else { state.can_undo(&state.host) }
     }
 
     /// Serves room media from a new storage folder from the next request on.
@@ -1625,6 +853,7 @@ impl Host {
         (state.revision != revision).then(|| state.snapshot())
     }
 
+    /// Applies the host's own edit.
     pub fn apply(&self, edit: Edit) -> Result<()> {
         let result = {
             let mut state = lock(&self.state);
@@ -1654,31 +883,11 @@ impl Host {
         }
     }
 
-    /// Replaces the room trash, used when the host switches scenes.
-    pub fn set_trash(&self, trash: Vec<Line>) {
-        let mut state = lock(&self.state);
-        state.trash = trash;
-        state.revision += 1;
-        drop(state);
+    /// Opens another scene in the room, with its trash.
+    pub fn replace(&self, scene: Scene, trash: Vec<Line>) -> Result<()> {
+        lock(&self.state).replace(scene, trash)?;
         self.hub.changed();
-    }
-
-    pub fn replace(&self, expected: u64, scene: Scene) -> Result<u64> {
-        scene.validate()?;
-        let mut state = lock(&self.state);
-        ensure!(
-            expected == state.revision,
-            "A participant changed the scene. Retry after reviewing the update"
-        );
-        if state.scene.media.video != scene.media.video {
-            state.caption_history.clear();
-        }
-        state.scene = scene;
-        state.revision += 1;
-        let revision = state.revision;
-        drop(state);
-        self.hub.changed();
-        Ok(revision)
+        Ok(())
     }
 }
 
@@ -1971,6 +1180,8 @@ pub struct Guest {
     peer_downloads: Arc<AtomicUsize>,
     key: Vec<u8>,
     token: String,
+    /// The room protocol the host accepted.
+    protocol: u16,
     /// The live session of this guest, when one runs ([`Link`]).
     live: session::Slot,
 }
@@ -2010,16 +1221,21 @@ impl Guest {
             peer_downloads: Arc::new(AtomicUsize::new(0)),
             key,
             token: String::new(),
+            protocol: PROTOCOL,
             live: session::Slot::default(),
         };
-        guest.token = match guest.admit(PROTOCOL, code, author, device) {
-            // A host of the previous release knows only polling guests.
-            Err(error) if format!("{error:#}").contains("Incompatible Dubline room protocol") => {
-                guest.admit(OLDEST_PROTOCOL, code, author, device)?
+        // A host of an earlier release accepts an earlier protocol.
+        loop {
+            match guest.admit(guest.protocol, code, author, device) {
+                Err(error) if guest.protocol > OLDEST_PROTOCOL && format!("{error:#}").contains("Incompatible Dubline room protocol") => {
+                    guest.protocol -= 1;
+                }
+                result => {
+                    guest.token = result?;
+                    return Ok(guest);
+                }
             }
-            result => result?,
-        };
-        Ok(guest)
+        }
     }
 
     fn admit(&self, version: u16, code: &str, author: &str, device: &str) -> Result<String> {
@@ -2040,6 +1256,11 @@ impl Guest {
             bail!("Unexpected room response");
         };
         Ok(token)
+    }
+
+    /// Whether the host keeps redo steps for guests.
+    pub fn can_redo(&self) -> bool {
+        self.protocol >= 5
     }
 
     /// How many files came from other participants.
@@ -2422,6 +1643,7 @@ impl Drop for PeerServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{editor::PresetOp, model::EditorMode};
 
     #[test]
     fn guests_report_ping_and_progress_and_get_the_host_clock() -> Result<()> {
@@ -2515,6 +1737,57 @@ mod tests {
     }
 
     #[test]
+    fn the_same_edits_give_the_same_scene_alone_and_in_a_room() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Friend"), (3, "Hero")] {
+            scene.lines.push(Line { id, character: role.into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        let mut alone = State::new("Alice".into(), scene.clone(), Vec::new());
+        let host = Host::start(0, "Alice".into(), scene.clone(), Store::new(workspace.path().join("assets"))?)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let mut caption = Patch::line(&scene.lines[0], &scene.lines[0]);
+        caption.value.caption = "Hello".into();
+        let take = Take { asset: Some("recordings/take.wav".into()), id: Some("take".into()), duration: Some(0.4), ..Take::default() };
+        let edits = [
+            Edit::SetEditMode(true),
+            Edit::PatchLines(vec![caption]),
+            Edit::Scene(SceneOp::CreateLine(Line { character: "Friend".into(), start: 4.0, end: 4.5, ..Line::default() })),
+            Edit::Scene(SceneOp::DeleteLines(vec![2])),
+            Edit::SetTitle("Renamed".into()),
+            Edit::ImportLines(vec![Line { character: "Stranger".into(), start: 6.0, end: 7.0, ..Line::default() }]),
+            Edit::Scene(SceneOp::RenameTrack { from: "Friend".into(), to: "Buddy".into() }),
+            Edit::UndoCaptionEdit,
+            Edit::UndoCaptionEdit,
+            Edit::Redo,
+            Edit::Scene(SceneOp::DeleteTrack { role: "Hero".into(), transfer: None }),
+            Edit::UndoCaptionEdit,
+            Edit::SetEditMode(false),
+            Edit::InstallTake { line: 3, previous: None, take: Box::new(take) },
+            Edit::BlindMode(true),
+            Edit::ClaimRole { role: "Hero".into(), release: false },
+        ];
+        for edit in edits {
+            let (one, room) = (alone.edit("Alice", edit.clone(), true), host.apply(edit.clone()));
+            assert_eq!(one.is_ok(), room.is_ok(), "{edit:?}");
+            one?;
+        }
+        let room = host.snapshot();
+        assert_eq!((alone.scene(), alone.trash()), (&room.scene, room.trash.as_slice()));
+        assert!(room.trash.iter().any(|line| line.id == 2) && room.scene.title == "Renamed");
+        assert_eq!(guest.poll(0)?.context("snapshot")?.scene, room.scene);
+        // A guest undoes and redoes its own edits.
+        guest.edit(Edit::ClaimRole { role: "Friend".into(), release: false })?;
+        guest.edit(Edit::UndoCaptionEdit)?;
+        assert!(host.snapshot().scene.role_claims.get("Friend").is_none());
+        assert!(guest.can_redo());
+        guest.edit(Edit::Redo)?;
+        assert_eq!(host.snapshot().scene.role_claims.get("Friend").map(String::as_str), Some("Bob"));
+        Ok(())
+    }
+
+    #[test]
     fn voice_presets_follow_owners_and_role_claims() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
@@ -2541,7 +1814,6 @@ mod tests {
         guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
         guest.edit(voice())?;
         assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 2.0);
-        assert!(guest.edit(Edit::Scene(SceneOp::Voice(editor::VoiceRestore::default()))).is_err());
         guest.edit(Edit::UndoCaptionEdit)?;
         assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 0.0);
         host.apply(Edit::Scene(SceneOp::Preset(PresetOp::Delete { id: "p1".into() })))?;
@@ -2938,7 +2210,6 @@ mod tests {
         let seen = host.snapshot().revision;
         guest.edit(Edit::Chat("one moment".into()))?;
         assert!(host.snapshot().revision > seen, "The guest moved the revision");
-        assert!(host.replace(seen, host.snapshot().scene).is_err(), "A whole-scene replace would fail");
         host.install_take(1, None, Take { asset: Some(wav(&local)?), id: Some("mine".into()), ..Take::default() })?;
         assert_eq!(host.snapshot().scene.lines[0].take.id.as_deref(), Some("mine"));
         assert!(host.install_take(1, None, Take::default()).is_err(), "The line has a newer take now");

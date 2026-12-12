@@ -431,13 +431,12 @@ impl Studio {
                 }
             });
         }
-        // Undo and redo in both modes; rooms undo your own edits only and cannot redo.
+        // Undo and redo in both modes; rooms undo and redo your own edits only.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let local = self.local();
             let idle = self.recording.is_none();
-            let can_undo = idle && (!local || !self.undo.is_empty());
-            let can_redo = idle && local && !self.redo.is_empty();
+            let can_undo = idle && self.can_undo(false);
+            let can_redo = idle && self.can_undo(true);
             if ui
                 .add_enabled(can_undo, CssButton::new(Kind::Icon, "↶").padding(8.0, 3.0).hint(lang.tr("editor.undoTitle")))
                 .clicked()
@@ -1983,14 +1982,7 @@ impl Studio {
                         Ok(asset) => {
                             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                             let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                            self.edit_scene(|scene| {
-                                scene.media.backing = Some(asset);
-                                scene.audio_metadata.insert(
-                                    "backing".into(),
-                                    model::SourceMetadata { name, duration: 0.0, size },
-                                );
-                                Ok(())
-                            })
+                            self.edit_room(Edit::SetBacking(Some((asset, model::SourceMetadata { name, duration: 0.0, size }))))
                         }
                         Err(error) => self.failure(error),
                     }

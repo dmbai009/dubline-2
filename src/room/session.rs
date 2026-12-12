@@ -1127,7 +1127,7 @@ mod tests {
         until(&events, |event| matches!(event, LinkEvent::Clock { .. }).then_some(()))?;
         assert_eq!(host.snapshot().revision, revision, "Presence and status do not move the revision");
         // Bob's lease on line 2 holds while his heartbeats renew it, longer than its lifetime.
-        std::thread::sleep(super::super::PRESENCE_TTL + Duration::from_millis(500));
+        std::thread::sleep(super::super::state::PRESENCE_TTL + Duration::from_millis(500));
         let line = host.snapshot().scene.lines[1].clone();
         let mut changed = line.clone();
         changed.caption = "Hello".into();

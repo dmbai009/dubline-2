@@ -315,8 +315,9 @@ pub struct Studio {
     selected_role: Option<String>,
     draft: Option<Line>,
     draft_base: Option<Line>,
-    undo: Vec<Scene>,
-    redo: Vec<Scene>,
+    /// The scene's rules and undo history when no room is open (the room's own otherwise),
+    /// with the `scene_generation` it matches.
+    document: Option<(u64, crate::room::State)>,
     filter: String,
     show_search: bool,
     focus_search: bool,
@@ -534,8 +535,7 @@ impl Studio {
             selected_role: None,
             draft: None,
             draft_base: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            document: None,
             filter: String::new(),
             show_search: false,
             focus_search: false,
@@ -910,10 +910,8 @@ impl Studio {
         }
         self.library.save(&id, &scene, &trash)?;
         if let Some(host) = &self.host {
-            self.host_revision = host.replace(self.host_revision, scene.clone())?;
-            host.set_trash(trash.clone());
-            let snapshot = host.snapshot();
-            self.host_revision = snapshot.revision;
+            host.replace(scene.clone(), trash.clone())?;
+            self.host_revision = host.snapshot().revision;
         }
         self.prefs.active_scene = Some(id);
         self.install_saver();
@@ -925,8 +923,6 @@ impl Studio {
         self.selected_role = None;
         self.draft = None;
         self.draft_base = None;
-        self.undo.clear();
-        self.redo.clear();
         self.clip_drag = None;
         self.invalidate_mix();
         self.reload_video();
@@ -955,76 +951,24 @@ impl Studio {
         self.preview.load(self.local_video.clone().or(path));
     }
 
-    fn set_scene(&mut self, scene: Scene, remember: bool) -> Result<()> {
-        scene.validate()?;
-        workspace::validate_trash(&self.trash)?;
-        if let Some(host) = &self.host {
-            self.host_revision = host.replace(self.host_revision, scene.clone())?;
-        }
-        if remember {
-            self.undo.push(self.scene.clone());
-            if self.undo.len() > 40 {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
-        }
-        let video_changed = self.scene.media.video != scene.media.video;
-        if self.scene != scene {
-            self.invalidate_mix();
-        }
-        self.scene = scene;
-        self.scene_generation += 1;
-        self.selected
-            .retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
-        if video_changed {
-            self.local_video = None;
-            self.reload_video();
-        }
-        self.persist_soon();
-        Ok(())
-    }
-
-    fn edit_scene(&mut self, update: impl FnOnce(&mut Scene) -> Result<()>) {
-        let mut scene = self.scene.clone();
-        match update(&mut scene).and_then(|()| self.set_scene(scene, true)) {
-            Ok(()) => {}
-            Err(error) => self.failure(error),
-        }
-    }
-
-    fn take_snapshot(&mut self, snapshot: Snapshot) {
+    /// Shows a new state of the scene and its trash, whoever changed it.
+    fn adopt(&mut self, scene: Scene, trash: Vec<Line>) {
         let current_line = self.draft.as_ref().map(|draft| draft.id);
         let untouched = self
             .draft
             .as_ref()
             .is_some_and(|draft| self.scene.lines.iter().any(|line| line == draft));
-        let video_changed = snapshot.scene.media.video != self.scene.media.video;
-        let changed = snapshot.scene != self.scene;
-        if changed {
+        let video_changed = scene.media.video != self.scene.media.video;
+        let changed = scene != self.scene || trash != self.trash;
+        if scene != self.scene {
             self.invalidate_mix();
         }
-        self.host_revision = if self.host.is_some() {
-            snapshot.revision
-        } else {
-            self.host_revision
-        };
-        self.guest_revision = if self.guest() {
-            snapshot.revision
-        } else {
-            self.guest_revision
-        };
-        self.notice_arrivals(&snapshot);
-        self.scene = snapshot.scene;
+        self.scene = scene;
+        self.trash = trash;
         self.scene_generation += 1;
-        self.participants = snapshot.participants;
-        self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
-        self.moderators = snapshot.moderators;
-        self.messages = snapshot.chat;
-        self.trash = snapshot.trash;
-        self.apply_signals(snapshot.signals);
+        self.selected.retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
         if untouched {
-            self.draft = current_line
-                .and_then(|id| self.scene.lines.iter().find(|line| line.id == id).cloned());
+            self.draft = current_line.and_then(|id| self.scene.lines.iter().find(|line| line.id == id).cloned());
             self.draft_base = self.draft.clone();
         }
         if video_changed {
@@ -1036,125 +980,98 @@ impl Studio {
         }
     }
 
-    fn edit_room(&mut self, edit: Edit) {
+    /// The rules and undo history of the scene when no room is open. It starts afresh when
+    /// the scene changed some other way: another scene opened, a room closed.
+    fn document(&mut self) -> &mut crate::room::State {
+        let generation = self.scene_generation;
+        if self.document.as_ref().is_some_and(|(seen, _)| *seen != generation) {
+            self.document = None;
+        }
+        let (name, scene, trash) = (&self.prefs.name, &self.scene, &self.trash);
+        &mut self.document.get_or_insert_with(|| (generation, crate::room::State::new(name.clone(), scene.clone(), trash.clone()))).1
+    }
+
+    /// Changes the scene with the room's rules: through the room when one is open (a
+    /// guest's edit waits in the queue and reports later), as the host of a room of one
+    /// otherwise. Every change of the scene goes through here.
+    fn apply_edit(&mut self, edit: Edit) -> Result<()> {
         if self.guest.is_some() {
             // Edits wait in order while the connection is down and replay once afterwards.
             self.edit_queue.push_back((Uuid::new_v4().to_string(), edit));
             self.save_edit_queue();
             self.flush_edits();
-            return;
+            return Ok(());
         }
         if let Some(host) = &self.host {
-            match host.apply(edit) {
-                Ok(()) => {
-                    let snapshot = host.snapshot();
-                    self.take_snapshot(snapshot);
-                }
-                Err(error) => self.failure(error),
-            }
-            return;
+            host.apply(edit)?;
+            let snapshot = host.snapshot();
+            self.take_snapshot(snapshot);
+            return Ok(());
         }
-        match edit {
-            Edit::UpdateLine { expected, line } => self.edit_scene(|scene| update_line(scene, expected, line)),
-            Edit::UpdateLines(changes) => self.edit_scene(|scene| {
-                for (expected, line) in changes {
-                    update_line(scene, expected, line)?;
-                }
-                Ok(())
-            }),
-            Edit::ClaimRole { role, release } => {
-                let author = self.prefs.name.clone();
-                self.edit_scene(|scene| {
-                    if release {
-                        scene.role_claims.remove(&role);
-                    } else {
-                        scene.role_claims.insert(role, author);
-                    }
-                    Ok(())
-                });
-            }
-            Edit::ClaimLine { id, release } => {
-                let author = self.prefs.name.clone();
-                self.edit_scene(|scene| {
-                    let row = scene
-                        .lines
-                        .iter_mut()
-                        .find(|row| row.id == id)
-                        .context("Line was deleted")?;
-                    row.claimed_by = (!release).then_some(author);
-                    Ok(())
-                });
-            }
-            Edit::Chat(_) => {}
-            Edit::PatchLines(patches) => self.edit_scene(|scene| editor::apply(scene, &patches)),
-            Edit::UndoCaptionEdit => self.undo_edit(false),
-            Edit::SetEditMode(edit) => self.edit_scene(|scene| {
-                scene.editor_mode = if edit { EditorMode::Edit } else { EditorMode::Dub };
-                Ok(())
-            }),
-            Edit::ProtectTimings(enabled) => self.edit_scene(|scene| {
-                scene.protect_timings = enabled;
-                Ok(())
-            }),
-            Edit::ActorAudio { noise, delay } => {
-                let actor = self.prefs.name.clone();
-                self.edit_scene(|scene| {
-                    scene.noise_reduction.actors.insert(actor.clone(), noise);
-                    scene.take_latency.insert(actor, delay);
-                    Ok(())
-                });
-            }
-            Edit::SetModerator { .. }
-            | Edit::DisconnectParticipant(_)
-            | Edit::RandomCast
-            | Edit::ResetClaims
-            | Edit::ForcePause
-            | Edit::WatchStart { .. }
-            | Edit::WatchSync { .. }
-            | Edit::WatchStop
-            | Edit::Recording(_)
-            | Edit::UnbanAll => {}
-            Edit::BlindMode(enabled) => self.edit_scene(|scene| {
-                scene.blind_mode = enabled;
-                Ok(())
-            }),
-            Edit::BlindPreference(_) => {}
-            Edit::RevealTakes => self.edit_scene(|scene| {
-                for line in scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
-                    line.take.blind_revealed = true;
-                }
-                Ok(())
-            }),
-            Edit::Rename(name) => self.prefs.name = name,
-            Edit::Scene(op) => {
-                self.scene_op(op);
-            }
+        let name = self.prefs.name.clone();
+        let document = self.document();
+        document.edit(&name, edit, true)?;
+        let (scene, trash) = (document.scene().clone(), document.trash().to_vec());
+        self.adopt(scene, trash);
+        if let Some((generation, _)) = &mut self.document {
+            *generation = self.scene_generation;
+        }
+        Ok(())
+    }
+
+    /// Whether the author has a step to undo (or redo). A guest's history lives with the
+    /// host, so the guest may always try.
+    fn can_undo(&self, redo: bool) -> bool {
+        if self.guest() {
+            return !redo || self.guest.as_ref().is_some_and(Guest::can_redo);
+        }
+        if let Some(host) = &self.host {
+            return host.can_undo(redo);
+        }
+        self.document.as_ref().is_some_and(|(generation, document)| {
+            *generation == self.scene_generation
+                && if redo { document.can_redo(&self.prefs.name) } else { document.can_undo(&self.prefs.name) }
+        })
+    }
+
+    fn take_snapshot(&mut self, snapshot: Snapshot) {
+        self.host_revision = if self.host.is_some() {
+            snapshot.revision
+        } else {
+            self.host_revision
+        };
+        self.guest_revision = if self.guest() {
+            snapshot.revision
+        } else {
+            self.guest_revision
+        };
+        self.notice_arrivals(&snapshot);
+        self.participants = snapshot.participants;
+        self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
+        self.moderators = snapshot.moderators;
+        self.messages = snapshot.chat;
+        self.adopt(snapshot.scene, snapshot.trash);
+        self.apply_signals(snapshot.signals);
+    }
+
+    fn edit_room(&mut self, edit: Edit) {
+        if let Err(error) = self.apply_edit(edit) {
+            self.failure(error);
         }
     }
 
-    /// Applies a structural change: through the room when connected, locally otherwise.
-    /// Returns the id of a line created locally.
+    /// Applies a structural change. Returns the id of a line it created, unless a guest's
+    /// change is still on its way to the host.
     fn scene_op(&mut self, op: editor::SceneOp) -> Option<u64> {
-        if self.guest.is_some() || self.host.is_some() {
-            self.edit_room(Edit::Scene(op));
-            return None;
-        }
-        let mut scene = self.scene.clone();
-        let mut trash = self.trash.clone();
-        match editor::apply_op(&mut scene, &mut trash, op) {
-            Ok(created) => {
-                let previous = std::mem::replace(&mut self.trash, trash);
-                match self.set_scene(scene, true) {
-                    Ok(()) => {
-                        self.refresh_draft();
-                        created
-                    }
-                    Err(error) => {
-                        self.trash = previous;
-                        self.failure(error);
-                        None
-                    }
-                }
+        let before: BTreeSet<u64> = match &op {
+            editor::SceneOp::CreateLine(_) if !self.guest() => self.scene.lines.iter().map(|line| line.id).collect(),
+            _ => BTreeSet::new(),
+        };
+        let creates = matches!(op, editor::SceneOp::CreateLine(_)) && !self.guest();
+        match self.apply_edit(Edit::Scene(op)) {
+            Ok(()) => {
+                self.refresh_draft();
+                creates.then(|| self.scene.lines.iter().map(|line| line.id).find(|id| !before.contains(id))).flatten()
             }
             Err(error) => {
                 self.failure(error);
@@ -1235,19 +1152,7 @@ impl Studio {
         if patches.is_empty() {
             return Ok(());
         }
-        if self.guest() {
-            // In order with every other edit, and retried while the connection is down.
-            self.edit_room(Edit::PatchLines(patches));
-        } else if let Some(host) = &self.host {
-            host.apply(Edit::PatchLines(patches))?;
-            let snapshot = host.snapshot();
-            self.take_snapshot(snapshot);
-        } else {
-            let mut scene = self.scene.clone();
-            editor::apply(&mut scene, &patches)?;
-            self.set_scene(scene, true)?;
-        }
-        Ok(())
+        self.apply_edit(Edit::PatchLines(patches))
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -1402,25 +1307,11 @@ impl Studio {
         match result {
             Ok(lines) => {
                 let duration = self.info.map(|info| info.duration);
-                self.edit_scene(|scene| {
-                    let mut next_id = scene.next_id();
-                    if scene.lines.is_empty() && scene.roles == ["Character"] {
-                        scene.roles.clear();
-                    }
-                    for mut line in lines {
-                        ensure!(
-                            duration.is_none_or(|duration| line.end <= duration + 0.25),
-                            "A subtitle extends past the scene video"
-                        );
-                        if !scene.roles.contains(&line.character) {
-                            scene.roles.push(line.character.clone());
-                        }
-                        line.id = next_id;
-                        next_id += 1;
-                        scene.lines.push(line);
-                    }
-                    Ok(())
-                });
+                if lines.iter().any(|line| duration.is_some_and(|duration| line.end > duration + 0.25)) {
+                    self.failure(anyhow::anyhow!("A subtitle extends past the scene video"));
+                } else if !lines.is_empty() {
+                    self.edit_room(Edit::ImportLines(lines));
+                }
             }
             Err(error) => self.failure(error),
         }
@@ -2030,24 +1921,8 @@ impl Studio {
 
     /// Installs a take recorded here on `line` of the local or hosted scene.
     fn place_take(&mut self, line: u64, previous: Option<String>, take: Take) -> Result<()> {
-        if let Some(host) = &self.host {
-            // Through the room, whatever its revision: guests move it all the time.
-            host.install_take(line, previous.as_deref(), take)?;
-            let snapshot = host.snapshot();
-            self.take_snapshot(snapshot);
-            return Ok(());
-        }
-        let mut scene = self.scene.clone();
-        let row = scene
-            .lines
-            .iter_mut()
-            .find(|row| row.id == line)
-            .context("Line was deleted")?;
-        ensure!(row.take.id == previous, "The active take changed during recording");
-        let mut take = take;
-        model::preserve_take_mix(&row.take, &mut take);
-        row.install_take(take)?;
-        self.set_scene(scene, true)
+        // Through the room when hosting, whatever its revision: guests move it all the time.
+        self.apply_edit(Edit::InstallTake { line, previous, take: Box::new(take) })
     }
 
     /// A pending-take record for a take of `line` in the room or scene open now.
@@ -3199,41 +3074,20 @@ impl Studio {
     }
 
     fn undo_edit(&mut self, redo: bool) {
-        if self.guest() || self.host.is_some() {
-            if redo {
-                return;
-            }
-            if self.guest() {
+        let edit = if redo { Edit::Redo } else { Edit::UndoCaptionEdit };
+        if self.guest() {
+            if self.can_undo(redo) {
                 // Queued behind the edits it may undo; the answer arrives as `EditSent`.
-                self.edit_room(Edit::UndoCaptionEdit);
-            } else if let Some(host) = &self.host {
-                let result = host.apply(Edit::UndoCaptionEdit);
-                let snapshot = host.snapshot();
-                self.take_snapshot(snapshot);
-                self.undo_result(result);
-                self.refresh_draft();
+                self.edit_room(edit);
             }
             return;
         }
         let before = self.scene.clone();
-        let mut history = if redo { &mut self.redo } else { &mut self.undo };
-        let Some(next) = history.pop() else {
-            if !redo {
-                self.overlays.toast(self.prefs.locale.tr("editor.undoNothing"));
-            }
-            return;
-        };
-        let what = change_kind(&before, &next);
-        match self.set_scene(next.clone(), false) {
+        match self.apply_edit(edit) {
             Ok(()) => {
-                if redo {
-                    self.undo.push(before);
-                } else {
-                    self.redo.push(before);
-                }
                 self.refresh_draft();
                 let lang = self.prefs.locale;
-                let what = lang.tr(what);
+                let what = lang.tr(change_kind(&before, &self.scene));
                 let (text, label, action) = if redo {
                     (lang.tf("undo.redone", &[("what", &what)]), lang.tr("undo.undo"), overlays::ToastAction::Undo)
                 } else {
@@ -3241,11 +3095,7 @@ impl Studio {
                 };
                 self.overlays.toast_history(text, label.to_owned(), action);
             }
-            Err(error) => {
-                history = if redo { &mut self.redo } else { &mut self.undo };
-                history.push(next);
-                self.failure(error);
-            }
+            Err(error) => self.undo_result(Err(error)),
         }
     }
 
@@ -3490,8 +3340,8 @@ impl Studio {
     /// Media the current scene, its undo steps, the room's undo and the unsent takes need.
     fn active_media(&self) -> BTreeSet<String> {
         let mut keep = workspace::references(&self.scene, &self.trash);
-        for scene in self.undo.iter().chain(&self.redo) {
-            keep.extend(workspace::references(scene, &[]));
+        if let Some((_, document)) = &self.document {
+            keep.extend(document.undo_assets());
         }
         if let Some(host) = &self.host {
             keep.extend(host.undo_assets());
@@ -3632,8 +3482,7 @@ impl Studio {
         self.selected_role = None;
         self.draft = None;
         self.draft_base = None;
-        self.undo.clear();
-        self.redo.clear();
+        self.scene_generation += 1;
         self.invalidate_mix();
         self.reload_video();
         if let Ok(entries) = self.library.list() {
@@ -3822,14 +3671,6 @@ fn change_kind(before: &Scene, after: &Scene) -> &'static str {
     } else {
         "undo.kind.scene"
     }
-}
-
-/// Replaces a line of the scene open alone, provided it is still as `expected`.
-fn update_line(scene: &mut Scene, expected: Line, line: Line) -> Result<()> {
-    let row = scene.lines.iter_mut().find(|row| row.id == line.id).context("Line was deleted")?;
-    ensure!(*row == expected, "The line changed. Review it before saving");
-    *row = line;
-    Ok(())
 }
 
 fn clock(seconds: f64) -> String {
@@ -4423,9 +4264,12 @@ mod reliability_tests {
         for name in [&undone, &unsent, &orphan] {
             fs::File::options().write(true).open(app.store.path(name)?)?.set_modified(old)?;
         }
+        // The take was deleted; undo can bring it back.
         let mut before = scene();
         before.lines[0].take = Take { asset: Some(undone.clone()), id: Some("undone".into()), ..Take::default() };
-        app.undo.push(before);
+        app.adopt(before.clone(), Vec::new());
+        let line = before.lines[0].clone();
+        app.apply_edit(Edit::UpdateLine { expected: line.clone(), line: Line { take: Take::default(), ..line } })?;
         let entry = app.pending_entry(2, None, Take { asset: Some(unsent.clone()), ..Take::default() }, Some("held".into()));
         app.pending.push(entry, None)?;
         // An unreadable scene stops collection altogether.
@@ -4444,6 +4288,30 @@ mod reliability_tests {
         // Deleted recordings wait in the recycle folder.
         let recycled: Vec<_> = fs::read_dir(app.store.root().join(workspace::RECYCLE))?.flatten().collect();
         assert_eq!(recycled.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn single_player_edits_follow_room_rules_and_undo_the_trash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        assert!(!app.can_undo(false));
+        assert_eq!(app.scene_op(editor::SceneOp::DeleteLines(vec![1])), None);
+        assert!(app.error && app.scene.lines.len() == 2, "Lines are deleted in Edit mode only");
+        app.edit_room(Edit::SetEditMode(true));
+        app.delete_lines(BTreeSet::from([1]));
+        assert_eq!((app.scene.lines.len(), app.trash.len()), (1, 1));
+        app.undo_edit(false);
+        assert_eq!((app.scene.lines.len(), app.trash.len()), (2, 0), "Undo takes the line out of the trash");
+        assert!(app.can_undo(true));
+        app.undo_edit(true);
+        assert_eq!((app.scene.lines.len(), app.trash.len()), (1, 1));
+        let created = app.scene_op(editor::SceneOp::CreateLine(Line { character: "Narrator".into(), start: 4.0, end: 5.0, ..Line::default() }));
+        assert_eq!(created, Some(3), "New lines skip the ids in the trash");
+        // Another scene starts with its own history.
+        app.adopt(scene(), Vec::new());
+        assert!(!app.can_undo(false));
         Ok(())
     }
 
@@ -4576,7 +4444,7 @@ mod frame_tests {
                 ..Line::default()
             });
         }
-        studio.set_scene(scene, false)?;
+        studio.adopt(scene, Vec::new());
         studio.prefs.zoom = 30.0;
         let input = || egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),

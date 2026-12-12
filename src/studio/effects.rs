@@ -850,32 +850,34 @@ impl Studio {
                         self.draft_base = Some(line.clone());
                     }
                 }
-                if self.local() {
-                    // One undo step and one save for the whole selection.
-                    if let Err(error) = self.set_scene(scene, true) {
-                        self.failure(error);
-                        return false;
-                    }
-                } else if !changes.is_empty() {
-                    // One room edit for the whole selection, applied all or nothing.
+                if !changes.is_empty() {
+                    // One edit (and one undo step) for the whole selection, all or nothing.
                     let edit = match <[_; 1]>::try_from(changes) {
                         Ok([(expected, line)]) => Edit::UpdateLine { expected, line },
                         Err(changes) => Edit::UpdateLines(changes),
                     };
-                    self.edit_room(edit);
+                    if let Err(error) = self.apply_edit(edit) {
+                        self.failure(error);
+                        return false;
+                    }
                 }
                 true
             }
         }
     }
 
+    /// Applies a voice change; false when it was refused.
     fn fx_commit(&mut self, op: SceneOp) -> bool {
-        let was_error = self.error;
-        self.error = false;
-        self.scene_op(op);
-        let failed = self.local() && self.error;
-        self.error |= was_error;
-        !failed
+        match self.apply_edit(Edit::Scene(op)) {
+            Ok(()) => {
+                self.refresh_draft();
+                true
+            }
+            Err(error) => {
+                self.failure(error);
+                false
+            }
+        }
     }
 
     fn fx_status(&mut self, key: &'static str) {

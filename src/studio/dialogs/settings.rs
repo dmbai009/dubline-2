@@ -616,10 +616,7 @@ impl Studio {
             });
         });
         if mix != self.scene.mix && !self.guest() {
-            self.edit_scene(|scene| {
-                scene.mix = mix;
-                Ok(())
-            });
+            self.edit_room(Edit::Scene(crate::editor::SceneOp::ProjectMix(mix)));
         }
         self.build_card(ui);
     }
