@@ -2278,7 +2278,11 @@ impl Studio {
         ui.label(RichText::new(format!("#{number} · {}", line.character)).font(bold(12.0)).color(palette.text));
         let caption = if line.caption.is_empty() { lang.tr("lineFallback") } else { line.caption.as_str() };
         ui.add(egui::Label::new(RichText::new(caption).size(12.0).color(palette.text)).wrap());
-        let mut facts = vec![format!("{} – {}", range_clock(line.start), range_clock(line.end))];
+        let clock = |seconds: f64| {
+            let tenths = (seconds * 10.0).round().max(0.0) as u64;
+            format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+        };
+        let mut facts = vec![format!("{}–{}", clock(line.start), clock(line.end))];
         if line.take.asset.is_some() {
             if let Some(author) = &line.take.recorded_by {
                 facts.push(lang.tf("recordedBy", &[("owner", author)]));
@@ -2316,11 +2320,13 @@ impl Studio {
         let roles: Vec<String> = characters(&self.scene).into_iter().filter(|role| *role != line.character).collect();
         let audible = self.can_hear(line, &line.take);
         if edit {
-            let structural = !self.scene.protect_timings && idle;
+            // Another participant's edit lease locks the line, as in the inspector.
+            let leased = self.remote_presence.iter().any(|(_, presence)| presence.editing.contains(&id));
+            let structural = !self.scene.protect_timings && idle && !leased;
             menu_item(ui, true, lang.tr("menu.editLine"), ClipCommand::Select(id), out);
             menu_item(ui, self.can_transport(), lang.tr("editor.seek"), ClipCommand::Inspector(id, Command::Seek(line.start)), out);
             menu_item(ui, structural, lang.tr("menu.duplicate"), ClipCommand::Duplicate(id), out);
-            role_submenu(ui, idle, lang.tr("menu.moveTo"), &roles, out, |role| ClipCommand::MoveTo(id, role));
+            role_submenu(ui, idle && !leased, lang.tr("menu.moveTo"), &roles, out, |role| ClipCommand::MoveTo(id, role));
             if recorded {
                 menu_item(ui, audible, lang.tr("playTake"), ClipCommand::Inspector(id, Command::PlayTake(line.take.clone())), out);
             }

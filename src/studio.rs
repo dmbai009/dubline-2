@@ -2539,7 +2539,10 @@ impl eframe::App for Studio {
             self.drop_overlay(&ctx);
             return;
         }
-        if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
+        if !self.workspace_moving
+            && !ctx.egui_wants_keyboard_input()
+            && self.window == Window::None
+            && self.prompt.is_none()
         {
             self.hotkeys(&ctx);
         }
