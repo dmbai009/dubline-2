@@ -185,6 +185,127 @@ fn https_get(_: &str, _: &str) -> Result<Vec<u8>> {
     anyhow::bail!("Release checks require Windows")
 }
 
+/// Whether a connection helper is installed and running (`detectNetworkTools`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tool {
+    pub installed: bool,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NetworkTools {
+    pub porthole: Tool,
+    pub radmin: Tool,
+    pub hamachi: Tool,
+}
+
+/// The Steam app id of Porthole.
+const PORTHOLE_APP: &str = "4963920";
+
+#[cfg(windows)]
+fn quiet(command: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000)
+}
+
+#[cfg(windows)]
+fn program_files(parts: &[&[&str]]) -> Option<std::path::PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|root| parts.iter().map(move |part| part.iter().fold(std::path::PathBuf::from(&root), |path, item| path.join(item))))
+        .find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn steam_roots() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for key in [r"HKCU\Software\Valve\Steam", r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam"] {
+        let Ok(output) = quiet(&mut std::process::Command::new("reg")).args(["query", key]).output() else { continue };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(name), Some(_)) = (fields.next(), fields.next())
+                && (name.eq_ignore_ascii_case("SteamPath") || name.eq_ignore_ascii_case("InstallPath"))
+            {
+                let value = line.split("REG_SZ").nth(1).unwrap_or_default().trim().replace('/', "\\");
+                roots.push(value.into());
+            }
+        }
+    }
+    for root in roots.clone() {
+        let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) else { continue };
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("\"path\"") {
+                let path = rest.trim().trim_matches('"').replace("\\\\", "\\");
+                roots.push(path.into());
+            }
+        }
+    }
+    roots
+}
+
+/// Finds Porthole, Radmin VPN and Hamachi: installed programs, running processes and VPN addresses.
+pub fn network_tools(radmin_ip: bool, hamachi_ip: bool) -> NetworkTools {
+    #[cfg(windows)]
+    {
+        let processes = quiet(&mut std::process::Command::new("tasklist"))
+            .args(["/fo", "csv", "/nh"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_lowercase())
+            .unwrap_or_default();
+        let porthole_installed = steam_roots()
+            .iter()
+            .any(|root| root.join("steamapps").join(format!("appmanifest_{PORTHOLE_APP}.acf")).is_file());
+        let radmin_running = radmin_ip || processes.contains("rvrvpn");
+        let hamachi_running = hamachi_ip || processes.contains("hamachi-2");
+        NetworkTools {
+            porthole: Tool { installed: porthole_installed || processes.contains("porthole"), running: processes.contains("porthole") },
+            radmin: Tool {
+                installed: radmin_running || program_files(&[&["Radmin VPN", "RvRvpnGui.exe"], &["Famatech", "Radmin VPN", "RvRvpnGui.exe"]]).is_some(),
+                running: radmin_running,
+            },
+            hamachi: Tool {
+                installed: hamachi_running
+                    || program_files(&[&["LogMeIn Hamachi", "hamachi-2-ui.exe"], &["LogMeIn Hamachi", "x64", "hamachi-2.exe"]]).is_some(),
+                running: hamachi_running,
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (radmin_ip, hamachi_ip);
+        NetworkTools::default()
+    }
+}
+
+/// Opens a connection helper, or its download page when it is not installed.
+pub fn open_tool(tool: &str) {
+    #[cfg(windows)]
+    {
+        let executable = match tool {
+            "radmin" => program_files(&[&["Radmin VPN", "RvRvpnGui.exe"], &["Famatech", "Radmin VPN", "RvRvpnGui.exe"]]),
+            "hamachi" => program_files(&[&["LogMeIn Hamachi", "hamachi-2-ui.exe"]]),
+            _ => None,
+        };
+        if let Some(path) = executable
+            && std::process::Command::new(path).spawn().is_ok()
+        {
+            return;
+        }
+        let target = match tool {
+            "porthole" => format!("steam://run/{PORTHOLE_APP}"),
+            "radmin" => "https://www.radmin-vpn.com/".into(),
+            _ => "https://vpn.net/".into(),
+        };
+        let _ = quiet(&mut std::process::Command::new("rundll32")).args(["url.dll,FileProtocolHandler", &target]).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tool;
+    }
+}
+
 /// Shows a file selected in Windows Explorer (`background.reveal`).
 pub fn reveal(path: &std::path::Path) {
     #[cfg(windows)]

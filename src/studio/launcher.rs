@@ -24,6 +24,8 @@ pub(super) struct LauncherState {
     pub error: String,
     pub vpn: Option<(String, String)>,
     pub checked: bool,
+    /// Porthole, Radmin VPN and Hamachi as found on this computer.
+    pub tools: Option<crate::desktop::NetworkTools>,
 }
 
 type Copy3 = (&'static str, &'static str, &'static str);
@@ -38,13 +40,6 @@ const CONTINUE: Copy3 = ("Continue: {title}", "Продолжить: {title}", "
 const OPEN: Copy3 = ("Open Dubline Project", "Открыть проект Dubline", "Відкрити проєкт Dubline");
 const OPEN_SINGLE: Copy3 = ("Open in Single Player", "Открыть в одиночку", "Відкрити самостійно");
 const OPEN_MULTI: Copy3 = ("Open as Multiplayer host", "Открыть для совместной работы", "Відкрити для спільної роботи");
-const STORAGE_TITLE: Copy3 = ("Project storage folder", "Папка хранения проектов", "Папка зберігання проєктів");
-const STORAGE_HELP: Copy3 = (
-    "Originals, working videos, recordings, library and temporary exports. Existing data is copied to the new folder and the original folder is kept.",
-    "Исходники, рабочие видео, записи, библиотека и временные экспорты. Данные копируются в новую папку, исходная папка сохраняется.",
-    "Оригінали, робочі відео, записи, бібліотека й тимчасові експорти. Дані копіюються в нову папку, початкова папка зберігається.",
-);
-const STORAGE_CHANGE: Copy3 = ("Change folder", "Изменить папку", "Змінити папку");
 const CREATE: Copy3 = ("Create a room", "Создать комнату", "Створити кімнату");
 const JOIN: Copy3 = ("Join as a guest", "Войти гостем", "Увійти гостем");
 const HOST_LEAD: Copy3 = (
@@ -73,7 +68,13 @@ const BUILT_IN: Copy3 = ("Built in", "Встроено", "Вбудовано");
 const ADVANCED: Copy3 = ("For advanced users", "Для опытных пользователей", "Для досвідчених користувачів");
 const RUNNING: Copy3 = ("Running · {ip}", "Запущено · {ip}", "Запущено · {ip}");
 const NOT_FOUND: Copy3 = ("No VPN address", "Нет VPN-адреса", "Немає VPN-адреси");
-const MANUAL: Copy3 = ("Manual", "Вручную", "Вручну");
+const TOOL_RUNNING: Copy3 = ("Running", "Запущено", "Запущено");
+const TOOL_STOPPED: Copy3 = ("Not running", "Не запущено", "Не запущено");
+const TOOL_MISSING: Copy3 = ("Not found", "Не найдено", "Не знайдено");
+const TOOL_CHECKING: Copy3 = ("Checking…", "Проверка…", "Перевірка…");
+const TOOL_OPEN: Copy3 = ("Open / install", "Открыть / установить", "Відкрити / встановити");
+const OPEN_RADMIN: Copy3 = ("Open Radmin", "Открыть Radmin", "Відкрити Radmin");
+const OPEN_HAMACHI: Copy3 = ("Open Hamachi", "Открыть Hamachi", "Відкрити Hamachi");
 
 struct ModeCopy {
     title: Copy3,
@@ -187,6 +188,7 @@ impl Studio {
         if !self.launch.checked {
             self.launch.checked = true;
             self.launch.vpn = detect_vpn();
+            self.detect_tools();
         }
         let width = (rect.width() - 48.0).min(1000.0);
         let column = Rect::from_min_size(Pos2::new(rect.center().x - width / 2.0, rect.top()), Vec2::new(width, rect.height()));
@@ -247,11 +249,11 @@ impl Studio {
             }
             // Storage folder.
             card(ui, &palette, |ui| {
-                ui.label(RichText::new(text(lang, STORAGE_TITLE)).font(bold(18.0)).color(palette.text));
-                ui.add(egui::Label::new(RichText::new(text(lang, STORAGE_HELP)).size(13.0).color(palette.secondary)).wrap());
+                ui.label(RichText::new(lang.tr("storage.title")).font(bold(18.0)).color(palette.text));
+                ui.add(egui::Label::new(RichText::new(lang.tr("storage.help")).size(13.0).color(palette.secondary)).wrap());
                 ui.add(egui::Label::new(RichText::new(self.store.root().display().to_string()).size(13.0).color(palette.text)).wrap());
                 if ui
-                    .add_enabled(!self.workspace_moving, CssButton::new(Kind::Outline, text(lang, STORAGE_CHANGE)).padding(15.0, 9.0).size(13.0))
+                    .add_enabled(!self.workspace_moving, CssButton::new(Kind::Outline, lang.tr("storage.change")).padding(15.0, 9.0).size(13.0))
                     .clicked()
                 {
                     self.choose_workspace();
@@ -323,9 +325,15 @@ impl Studio {
                         HostMode::Direct | HostMode::Relay => (text(lang, BUILT_IN).to_owned(), rgb(0x34d399)),
                         HostMode::Vpn => match &self.launch.vpn {
                             Some((name, ip)) => (format!("{name} · {}", text(lang, RUNNING).replace("{ip}", ip)), rgb(0x34d399)),
-                            None => (text(lang, NOT_FOUND).to_owned(), rgb(0xfbbf24)),
+                            None => tool_badge(
+                                lang,
+                                self.launch.tools.map(|tools| crate::desktop::Tool {
+                                    installed: tools.radmin.installed || tools.hamachi.installed,
+                                    running: false,
+                                }),
+                            ),
                         },
-                        HostMode::Porthole => (text(lang, MANUAL).to_owned(), rgb(0xfbbf24)),
+                        HostMode::Porthole => tool_badge(lang, self.launch.tools.map(|tools| tools.porthole)),
                         HostMode::Custom => (text(lang, ADVANCED).to_owned(), palette.secondary),
                     };
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 122.0), Sense::click());
@@ -355,10 +363,23 @@ impl Studio {
             for (index, step) in text(lang, copy.steps).split('|').enumerate() {
                 ui.add(egui::Label::new(RichText::new(format!("{}. {step}", index + 1)).size(13.0).color(palette.text)).wrap());
             }
-            if self.launch.mode == HostMode::Vpn
-                && ui.add(CssButton::new(Kind::Outline, lang.choose(("Check again", "Проверить снова", "Перевірити знову")))).clicked()
-            {
-                self.launch.vpn = detect_vpn();
+            let tools: &[(&str, Copy3)] = match self.launch.mode {
+                HostMode::Vpn => &[("radmin", OPEN_RADMIN), ("hamachi", OPEN_HAMACHI)],
+                HostMode::Porthole => &[("porthole", TOOL_OPEN)],
+                _ => &[],
+            };
+            if !tools.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (tool, label) in tools {
+                        if ui.add(CssButton::new(Kind::Outline, text(lang, *label))).clicked() {
+                            crate::desktop::open_tool(tool);
+                        }
+                    }
+                    if ui.add(CssButton::new(Kind::Outline, lang.choose(("Check again", "Проверить снова", "Перевірити знову")))).clicked() {
+                        self.launch.vpn = detect_vpn();
+                        self.detect_tools();
+                    }
+                });
             }
         });
         ui.horizontal(|ui| {
@@ -462,4 +483,25 @@ fn card(ui: &mut Ui, palette: &Palette, body: impl FnOnce(&mut Ui)) {
             ui.spacing_mut().item_spacing.y = 8.0;
             body(ui);
         });
+}
+
+/// `toolBadge`: running, installed but stopped, or missing.
+fn tool_badge(lang: Locale, tool: Option<crate::desktop::Tool>) -> (String, Color32) {
+    match tool {
+        None => (text(lang, TOOL_CHECKING).to_owned(), rgb(0x9ca3af)),
+        Some(tool) if tool.running => (text(lang, TOOL_RUNNING).to_owned(), rgb(0x34d399)),
+        Some(tool) if tool.installed => (text(lang, TOOL_STOPPED).to_owned(), rgb(0xfbbf24)),
+        Some(_) => (text(lang, TOOL_MISSING).to_owned(), rgb(0xfb7185)),
+    }
+}
+
+impl Studio {
+    /// Looks for Porthole, Radmin VPN and Hamachi in the background.
+    pub(super) fn detect_tools(&mut self) {
+        let vpn = self.launch.vpn.clone();
+        self.job(move || {
+            let name = vpn.as_ref().map(|(name, _)| name.as_str()).unwrap_or_default();
+            Event::Tools(crate::desktop::network_tools(name == "Radmin VPN", name == "Hamachi"))
+        });
+    }
 }

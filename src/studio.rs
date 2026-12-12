@@ -187,6 +187,7 @@ enum Event {
     Release(Option<String>),
     Uploaded(Result<()>),
     FxPreview(u64, Result<Mixer>),
+    Tools(crate::desktop::NetworkTools),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -1130,7 +1131,7 @@ impl Studio {
         self.export_media_with(video, stems, selected, true);
     }
 
-    pub(super) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
+    pub(in crate::studio) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
         let (ext, label) = if video.is_some() {
             ("mp4", "Video")
         } else if stems {
@@ -1935,6 +1936,7 @@ impl Studio {
                 Event::Rejoined(..) | Event::Garbage(_) => {}
                 Event::Download(fraction) => self.download = fraction,
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
+                Event::Tools(tools) => self.launch.tools = Some(tools),
                 Event::Uploaded(result) => {
                     self.upload_in_flight = false;
                     let lang = self.prefs.locale;
