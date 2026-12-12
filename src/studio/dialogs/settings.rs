@@ -686,9 +686,9 @@ impl Studio {
     }
 
     fn listen_sample(&mut self, scene: Scene, line: Line) {
-        let store = self.store.clone();
+        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
         self.queue_play(line.start, line.end + 0.5, false, move || {
-            Mixer::take(&scene, &store, &line, &line.take)
+            Mixer::take_cached(&scene, &store, &line, &line.take, &cache)
         });
     }
 

@@ -254,6 +254,8 @@ pub struct Studio {
     range: Option<(f64, f64)>,
     playback: Option<Playback>,
     prepared: Option<Mixer>,
+    /// Decoded sources and processed takes shared by playback, previews and exports.
+    mix_cache: audio::MixCache,
     play_serial: u64,
     playback_pending: bool,
     recording: Option<Recording>,
@@ -455,6 +457,7 @@ impl Studio {
             range: None,
             playback: None,
             prepared: None,
+            mix_cache: audio::MixCache::default(),
             play_serial: 0,
             playback_pending: false,
             recording: None,
@@ -1315,6 +1318,7 @@ impl Studio {
             self.listening_scene()
         };
         let store = self.store.clone();
+        let cache = self.mix_cache.clone();
         let acceleration = self.prefs.acceleration;
         let cancel = self.begin(&format!("Exporting {label}"));
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -1327,9 +1331,9 @@ impl Studio {
             };
             let result = (|| {
                 if stems {
-                    export_stems(&path, &scene, &store, duration, progress)?;
+                    export_stems(&path, &scene, &store, &cache, duration, progress)?;
                 } else {
-                    let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+                    let mut mixer = Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
                     if let Some(video) = video {
                         let asset = if video.quality == VideoQuality::Original {
                             scene
@@ -1391,13 +1395,9 @@ impl Studio {
         self.job(move || Event::Output(serial, setup(), from, until, update));
     }
 
-    fn play(&mut self) {
-        let (scene, store, monitor) = (
-            self.listening_scene(),
-            self.store.clone(),
-            self.monitor.clone(),
-        );
-        let (from, until) = self
+    /// Where playback starts and stops: the selected range or the playhead to the end.
+    fn play_span(&self) -> (f64, f64) {
+        self
             .range
             .map(|(start, end)| {
                 (
@@ -1416,7 +1416,11 @@ impl Studio {
                     0.0
                 },
                 self.duration(),
-            ));
+            ))
+    }
+
+    fn play(&mut self) {
+        let (from, until) = self.play_span();
         if let Some(mixer) = self.prepared.clone() {
             self.stop();
             match Output::start_at(mixer, from, until, &self.prefs.output, self.rate) {
@@ -1432,21 +1436,27 @@ impl Studio {
                 Err(error) => self.failure(error),
             }
         } else {
+            let (scene, store, monitor, cache) = (
+                self.listening_scene(),
+                self.store.clone(),
+                self.monitor.clone(),
+                self.mix_cache.clone(),
+            );
             self.queue_play(from, until, true, move || {
-                Mixer::prepare(&scene, &store, monitor.as_ref(), None)
+                Mixer::prepare_cached(&scene, &store, monitor.as_ref(), None, &cache)
             });
         }
     }
 
     fn reference(&mut self, line: &Line) {
-        let store = self.store.clone();
+        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
         if let Some(asset) = &line.reference {
             let asset = asset.clone();
             self.queue_play(
                 0.0,
                 (line.end - line.start + 0.5).max(0.5),
                 false,
-                move || Mixer::reference(&store.path(&asset)?, 0.0),
+                move || Mixer::reference_cached(&store.path(&asset)?, 0.0, &cache),
             );
             return;
         }
@@ -1466,7 +1476,7 @@ impl Studio {
         let asset = asset.to_owned();
         let end = (line.end + 0.5).min(self.duration());
         self.queue_play((line.start - 0.5).max(0.0), end, false, move || {
-            Mixer::reference(&store.path(&asset)?, offset)
+            Mixer::reference_cached(&store.path(&asset)?, offset, &cache)
         });
     }
 
@@ -1508,10 +1518,10 @@ impl Studio {
             )));
             return;
         }
-        let (scene, store) = (self.scene.clone(), self.store.clone());
+        let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
         let length = take.duration.unwrap_or(line.end - line.start).max(0.1) + 1.0;
         self.queue_play(0.0, length, false, move || {
-            Mixer::take(&scene, &store, &line, &take)
+            Mixer::take_cached(&scene, &store, &line, &take, &cache)
         });
     }
 
@@ -1722,13 +1732,13 @@ impl Studio {
                 self.position = start;
                 if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
                 {
-                    let (store, output) = (self.store.clone(), self.prefs.output.clone());
+                    let output = self.prefs.output.clone();
                     let cue_len = line.start - start;
                     let volume = self.prefs.adr_volume;
                     // Native callback playback is opened on its own thread because cpal streams
                     // are thread-local. Capture uses the independent input clock.
                     std::thread::spawn(move || {
-                        let _ = play_cues(&store, &output, cue_len, volume);
+                        let _ = play_cues(&output, cue_len, volume);
                     });
                 }
                 self.recording = Some(Recording {
@@ -1943,10 +1953,9 @@ impl Studio {
                     match result {
                         Ok(message) => {
                             if signal {
-                                let (store, output) =
-                                    (self.store.clone(), self.prefs.output.clone());
+                                let output = self.prefs.output.clone();
                                 std::thread::spawn(move || {
-                                    let _ = play_cues(&store, &output, 0.4, 0.3);
+                                    let _ = play_cues(&output, 0.4, 0.3);
                                 });
                             }
                             self.status(message);
@@ -2287,38 +2296,25 @@ fn read_subtitles(path: &Path) -> Result<Vec<Line>> {
     subtitles::parse(&fs::read_to_string(path)?, format)
 }
 
-fn play_cues(store: &Store, output: &str, length: f64, gain: f32) -> Result<()> {
-    let (key, mut temp) = store.allocate("wav", false)?;
-    let mut writer = hound::WavWriter::new(
-        temp.as_file_mut(),
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: audio::RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for i in 0..(length * f64::from(audio::RATE)) as u64 {
-        let t = i as f64 / f64::from(audio::RATE);
-        let pulse = [3.0, 2.0, 1.0]
-            .map(|before: f64| before.min(length))
-            .iter()
-            .map(|before| t - (length - before))
-            .find(|phase| (0.0..0.065).contains(phase));
-        let value = pulse
-            .map(|p| {
-                (p as f32 * 880.0 * std::f32::consts::TAU).sin() * gain * (1.0 - p as f32 / 0.065)
-            })
-            .unwrap_or(0.0);
-        writer.write_sample(audio::pcm16(value))?;
-    }
-    writer.finalize()?;
-    let path = store.path(&key)?;
-    store.commit(&key, temp)?;
-    let result =
-        Mixer::reference(&path, 0.0).and_then(|mixer| Output::start(mixer, 0.0, length, output));
-    let _ = fs::remove_file(path);
-    let playback = result?;
+fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
+    // The beeps are generated in memory and played directly.
+    let samples = (0..(length * f64::from(audio::RATE)) as u64)
+        .map(|i| {
+            let t = i as f64 / f64::from(audio::RATE);
+            let pulse = [3.0, 2.0, 1.0]
+                .map(|before: f64| before.min(length))
+                .iter()
+                .map(|before| t - (length - before))
+                .find(|phase| (0.0..0.065).contains(phase));
+            let value = pulse
+                .map(|p| {
+                    (p as f32 * 880.0 * std::f32::consts::TAU).sin() * gain * (1.0 - p as f32 / 0.065)
+                })
+                .unwrap_or(0.0);
+            [value, value]
+        })
+        .collect();
+    let playback = Output::start(Mixer::samples(samples)?, 0.0, length, output)?;
     let deadline = Instant::now() + Duration::from_secs_f64(length + 1.0);
     while !playback.done() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(15));
@@ -2330,6 +2326,7 @@ fn export_stems(
     path: &Path,
     scene: &Scene,
     store: &Store,
+    cache: &audio::MixCache,
     duration: f64,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
@@ -2348,7 +2345,7 @@ fn export_stems(
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
-            let mut mixer = Mixer::prepare(scene, store, None, Some(role))?;
+            let mut mixer = Mixer::prepare_cached(scene, store, None, Some(role), cache)?;
             mixer.output_wav(&mut temp, 0.0, duration, |p| {
                 progress((index as f32 + p) / roles.len() as f32)
             })?;

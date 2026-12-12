@@ -963,7 +963,8 @@ impl Studio {
         preview.pending = true;
         draft.status = "fx.processing";
         let serial = preview.serial;
-        self.job(move || Event::FxPreview(serial, Mixer::take(&scene, &store, &test, &test.take)));
+        let cache = self.mix_cache.clone();
+        self.job(move || Event::FxPreview(serial, Mixer::take_cached(&scene, &store, &test, &test.take, &cache)));
     }
 
     fn fx_toggle_play(&mut self) {
