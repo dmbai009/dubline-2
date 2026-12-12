@@ -3943,3 +3943,74 @@ fn working_video(
     ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
     store.add(&out, false)
 }
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// Times studio frames of a 1000-line scene without a window:
+    /// `cargo test --release --lib studio_frame_time -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn studio_frame_time() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        fs::write(data.path().join("settings.json"), br#"{"check_updates":false}"#)?;
+        let ctx = Context::default();
+        let mut studio = Studio::new_at(ctx.clone(), String::new(), None, data.path().to_path_buf())?;
+        studio.launching = false;
+        let mut scene = Scene::new("Benchmark".into());
+        scene.roles = (0..8).map(|index| format!("Role {index}")).collect();
+        for index in 0..1000u64 {
+            let start = index as f64 * 1.7;
+            scene.lines.push(Line {
+                id: index + 1,
+                character: format!("Role {}", index % 8),
+                start,
+                end: start + 1.2 + (index % 3) as f64,
+                caption: format!("Caption number {index} with a few words"),
+                ..Line::default()
+            });
+        }
+        studio.set_scene(scene, false)?;
+        studio.prefs.zoom = 30.0;
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+            ..Default::default()
+        };
+        let mut frame = |studio: &mut Studio| {
+            let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+            ctx.tessellate(output.shapes, output.pixels_per_point).len()
+        };
+        for _ in 0..10 {
+            frame(&mut studio);
+        }
+        let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+        let vertices: usize = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .map(|primitive| match &primitive.primitive {
+                epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                _ => 0,
+            })
+            .sum();
+        println!("vertices per frame: {vertices}");
+        // Median and fastest frame: the median is robust against other load on the machine.
+        let mut measure = |studio: &mut Studio, label: &str| {
+            let mut times: Vec<Duration> = (0..300)
+                .map(|_| {
+                    let started = Instant::now();
+                    frame(studio);
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!("{label}: median {:?}, fastest {:?}", times[times.len() / 2], times[0]);
+        };
+        measure(&mut studio, "studio frame with 1000 lines");
+        studio.select(500, false);
+        measure(&mut studio, "studio frame with a selected line");
+        studio.selected = (1..=400).collect();
+        measure(&mut studio, "studio frame with 400 selected lines");
+        Ok(())
+    }
+}
