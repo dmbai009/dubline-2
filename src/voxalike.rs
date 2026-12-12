@@ -109,6 +109,7 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
     if scene.media.backing.is_some() {
         scene.mix.original.volume = 0.0;
     }
+    let mut open_ended = Vec::new();
     let mut entries: Vec<_> = text_files.into_iter().collect();
     entries.sort_by_key(|(stem, _)| numeric_id(stem).unwrap_or(u64::MAX));
     for (stem, raw) in entries {
@@ -120,7 +121,8 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
             .split(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'))
             .filter_map(|token| token.parse::<f64>().ok());
         let start = times.next().context("Missing pack start time")?;
-        let end = times.next().unwrap_or(start + 3.0);
+        let given_end = times.next();
+        let end = given_end.unwrap_or(start + 3.0);
         let character = fields
             .get("dub_characters")
             .and_then(|field| {
@@ -157,6 +159,9 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
         if !scene.roles.contains(&character) {
             scene.roles.push(character.clone());
         }
+        if given_end.is_none() && reference.is_some() {
+            open_ended.push(id);
+        }
         ensure!(scene.lines.len() < MAX_LINES, "Too many Voxalike lines");
         scene.lines.push(Line {
             id,
@@ -180,6 +185,21 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
                 return Err(error);
             }
             committed.push(store.path(&asset)?);
+        }
+    }
+    // A line given only a start lasts as long as its original voice (`readPack`).
+    for line in scene.lines.iter_mut().filter(|line| open_ended.contains(&line.id)) {
+        let seconds = line
+            .reference
+            .as_deref()
+            .and_then(|asset| store.path(asset).ok())
+            .and_then(|path| crate::audio::decode(&path, |_| Ok(())).ok())
+            .map(|frames| frames as f64 / f64::from(crate::audio::RATE));
+        if let Some(end) = seconds.map(|seconds| ((line.start + seconds) * 1000.0).round() / 1000.0)
+            && end > line.start
+            && end <= crate::model::MAX_DURATION
+        {
+            line.end = end;
         }
     }
     Ok(scene)
