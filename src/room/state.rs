@@ -1159,4 +1159,204 @@ mod tests {
         state.edit("Daniel", recaption(&line), false)?;
         Ok(())
     }
+
+    #[test]
+    fn peer_hints_offer_only_online_holders_reachable_from_the_asker() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), Vec::new());
+        for (token, name) in [("1", "Bob"), ("2", "Cid"), ("3", "Dan"), ("4", "Eve"), ("5", "Fay")] {
+            guest(&mut state, token, name);
+        }
+        offer(&mut state, "Bob", 4001, "192.0.2.1");
+        offer(&mut state, "Cid", 4002, "127.0.0.1");
+        offer(&mut state, "Dan", 0, "192.0.2.3");
+        offer(&mut state, "Eve", 4004, "192.0.2.4");
+        offer(&mut state, "Gus", 4005, "192.0.2.5");
+        // A forged key or an oversized list is not an offer.
+        state.report_peer("Fay", Some(PeerInfo { port: 4006, key: "not hex".into(), have: vec!["media/backing.wav".into()] }), "192.0.2.6".parse()?);
+        state.peers_info.get_mut("Eve").context("Eve")?.2 = Instant::now() - PEER_TTL;
+        let names = |state: &mut State, asker: &str, from: &str| -> Result<Vec<String>> {
+            Ok(state.peer_hints(asker, "media/backing.wav", from.parse()?).into_iter().map(|hint| hint.name).collect())
+        };
+        // Cid shares from this computer only; Dan serves nothing; Eve stopped reporting; Gus is
+        // not in the room; Fay's offer was malformed; nobody is offered to themselves.
+        assert_eq!(names(&mut state, "Ann", "198.51.100.1")?, ["Bob"]);
+        assert_eq!(names(&mut state, "Ann", "127.0.0.1")?, ["Bob", "Cid"]);
+        assert_eq!(names(&mut state, "Bob", "127.0.0.1")?, ["Cid"]);
+        let hint = state.peer_hints("Ann", "media/backing.wav", "198.51.100.1".parse()?).remove(0);
+        assert_eq!((hint.address.as_str(), hint.key.len()), ("192.0.2.1:4001", 64));
+        assert!(names(&mut state, "Ann", "198.51.100.1")?.len() == 1 && state.peer_hints("Ann", "media/other.wav", "127.0.0.1".parse()?).is_empty());
+        Ok(())
+    }
+
+    /// What an edit does for the host, a moderator, the owner of the Hero role and another
+    /// guest, in Dub and in Edit mode.
+    #[test]
+    fn permissions_by_participant_and_mode() -> Result<()> {
+        const ACTORS: [&str; 4] = ["Ann", "Mod", "Own", "Oth"];
+        let base = |edit_mode: bool| -> State {
+            let mut scene = scene();
+            scene.editor_mode = if edit_mode { EditorMode::Edit } else { EditorMode::Dub };
+            scene.role_claims.insert("Hero".into(), "Own".into());
+            scene.lines[0].take = Take { recorded_by: Some("Own".into()), ..take("own") };
+            scene.media.audio_tracks = vec![crate::model::AudioTrack { index: 0, asset: "media/track.m4a".into(), label: "Main".into(), language: String::new(), codec: String::new() }];
+            scene.voice_presets.insert(
+                "p1".into(),
+                crate::model::Preset { id: "p1".into(), name: "Radio".into(), effects: Vec::new(), pitch: None, created_by: "Oth".into(), revision: 1, icon: None, role: None },
+            );
+            let trash = vec![Line { id: 9, character: "Friend".into(), caption: "Gone".into(), start: 9.0, end: 9.5, ..Line::default() }];
+            let mut state = State::new("Ann".into(), scene, trash);
+            for (token, name) in [("t-mod", "Mod"), ("t-own", "Own"), ("t-oth", "Oth")] {
+                guest(&mut state, token, name);
+            }
+            state.moderators.insert("Mod".into());
+            state
+        };
+        let first = line(&base(false), 1);
+        let second = line(&base(false), 2);
+        let changed = |line: &Line, change: &dyn Fn(&mut Line)| {
+            let mut next = line.clone();
+            change(&mut next);
+            (line.clone(), next)
+        };
+        let update = |line: &Line, change: &dyn Fn(&mut Line)| {
+            let (expected, line) = changed(line, change);
+            Edit::UpdateLine { expected, line }
+        };
+        let mut patch = Patch::line(&second, &second);
+        patch.value.caption = "Patched".into();
+        let preset = |op| Edit::Scene(SceneOp::Preset(op));
+        let voice = |role: &str| Edit::Scene(SceneOp::RoleVoice { role: role.into(), effects: Vec::new(), pitch: 1.0, icon: None });
+        // Outcomes for Ann, Mod, Own and Oth in Dub mode, then in Edit mode (Y: applied).
+        let cases: Vec<(&str, Edit, &str)> = vec![
+            ("claim a free role", Edit::ClaimRole { role: "Friend".into(), release: false }, "YYYY YYYY"),
+            ("claim a taken role", Edit::ClaimRole { role: "Hero".into(), release: false }, "YNYN YNYN"),
+            ("release a taken role", Edit::ClaimRole { role: "Hero".into(), release: true }, "YNYN YNYN"),
+            ("claim a missing role", Edit::ClaimRole { role: "Nobody".into(), release: false }, "NNNN NNNN"),
+            ("claim a free line", Edit::ClaimLine { id: 2, release: false }, "YYYY YYYY"),
+            ("claim a line of a taken role", Edit::ClaimLine { id: 1, release: false }, "YNYN YNYN"),
+            ("claim a missing line", Edit::ClaimLine { id: 99, release: false }, "NNNN NNNN"),
+            ("switch the mode", Edit::SetEditMode(true), "YYNN YYNN"),
+            ("protect timings", Edit::ProtectTimings(true), "YYNN YYNN"),
+            ("create a line", Edit::Scene(SceneOp::CreateLine(Line { character: "Friend".into(), start: 20.0, end: 21.0, ..Line::default() })), "NNNN YYYY"),
+            ("delete a line", Edit::Scene(SceneOp::DeleteLines(vec![2])), "NNNN YYYY"),
+            ("move a track", Edit::Scene(SceneOp::MoveTrack { role: "Friend".into(), index: 0 }), "NNNN YYYY"),
+            ("rename a track", Edit::Scene(SceneOp::RenameTrack { from: "Friend".into(), to: "Buddy".into() }), "NNNN YYYY"),
+            ("delete a track", Edit::Scene(SceneOp::DeleteTrack { role: "Friend".into(), transfer: Some("Hero".into()) }), "NNNN YYYY"),
+            ("restore from the trash", Edit::Scene(SceneOp::RestoreLines(vec![9])), "NNNN YYNN"),
+            ("purge the trash", Edit::Scene(SceneOp::PurgeLines(vec![9])), "YNNN YNNN"),
+            ("recast an owned line", Edit::Scene(SceneOp::SetCharacter { ids: vec![1], character: "Friend".into() }), "YYYN YYYY"),
+            ("recast a free line", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), "YYNN YYYY"),
+            ("add a track", Edit::Scene(SceneOp::AddTrack("Extra".into())), "YNNN YYYY"),
+            ("change the mix", Edit::Scene(SceneOp::ProjectMix(crate::model::Mix { auto_duck_amount: 0.5, ..crate::model::Mix::default() })), "YYNN YYYY"),
+            ("voice a claimed role", voice("Hero"), "YYYN YYYN"),
+            ("voice a free role", voice("Friend"), "YYNN YYNN"),
+            ("pick video audio tracks", Edit::Scene(SceneOp::AudioTracks { original: 0, backing: -1 }), "YNNN YNNN"),
+            ("create a preset", preset(PresetOp::Create { id: "p2".into(), name: "Phone".into(), icon: None, effects: Vec::new(), pitch: None, created_by: "Ann".into() }), "YYYY YYYY"),
+            ("rename someone's preset", preset(PresetOp::Rename { id: "p1".into(), name: "Walkie".into() }), "YYNY YYNY"),
+            ("delete someone's preset", preset(PresetOp::Delete { id: "p1".into() }), "YYNY YYNY"),
+            ("cast at random", Edit::RandomCast, "YYNN NNNN"),
+            ("reset claims", Edit::ResetClaims, "YYNN YYNN"),
+            ("pause everyone", Edit::ForcePause, "YYNN YYNN"),
+            ("start a screening", Edit::WatchStart { position: 1.0, rate: 1.0 }, "YNNN YNNN"),
+            ("start at an invalid rate", Edit::WatchStart { position: 1.0, rate: 0.5 }, "NNNN NNNN"),
+            ("start beyond 12 hours", Edit::WatchStart { position: 50_000.0, rate: 1.0 }, "NNNN NNNN"),
+            ("sync without a screening", Edit::WatchSync { playing: true, position: 1.0, rate: 1.0 }, "NNNN NNNN"),
+            ("stop a screening", Edit::WatchStop, "YNNN YNNN"),
+            ("switch Blind Mode", Edit::BlindMode(true), "YYNN YYNN"),
+            ("reveal takes", Edit::RevealTakes, "YYNN YYNN"),
+            ("hide one's own takes", Edit::BlindPreference(true), "YYYY YYYY"),
+            ("make a moderator", Edit::SetModerator { participant: "Oth".into(), enabled: true }, "YNNN YNNN"),
+            ("make an absent moderator", Edit::SetModerator { participant: "Gone".into(), enabled: true }, "NNNN NNNN"),
+            ("remove a participant", Edit::DisconnectParticipant("Oth".into()), "YNNN YNNN"),
+            ("let removed devices back", Edit::UnbanAll, "YNNN YNNN"),
+            ("retitle the scene", Edit::SetTitle("Another".into()), "YNNN YNNN"),
+            ("reset the background", Edit::SetBacking(None), "YNNN YNNN"),
+            ("import lines", Edit::ImportLines(vec![Line { character: "Friend".into(), start: 30.0, end: 31.0, ..Line::default() }]), "YNNN YNNN"),
+            ("install a take directly", Edit::InstallTake { line: 2, previous: None, take: Box::new(take("direct")) }, "YNNN YNNN"),
+            ("chat", Edit::Chat("Hello".into()), "YYYY YYYY"),
+            ("chat blanks", Edit::Chat(" \n ".into()), "NNNN NNNN"),
+            ("chat 1000 characters", Edit::Chat("я".repeat(1000)), "YYYY YYYY"),
+            ("chat 1001 characters", Edit::Chat("я".repeat(1001)), "NNNN NNNN"),
+            ("set one's microphone", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 120.0 }, "YYYY YYYY"),
+            ("set an absurd delay", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 5_000.0 }, "NNNN NNNN"),
+            ("mark a line as recording", Edit::Recording(Some(1)), "YYYY YYYY"),
+            ("mark a missing line", Edit::Recording(Some(99)), "NNNN NNNN"),
+            ("patch a caption", Edit::PatchLines(vec![patch]), "NNNN YYYY"),
+            ("recaption an owned line", update(&first, &|line| line.caption = "Mine".into()), "YYYN YYYN"),
+            ("ask for a retake", update(&first, &|line| line.needs_retake = true), "YYYN YYYN"),
+            ("remove the take", update(&first, &|line| line.take = Take::default()), "YYYN YYYN"),
+            ("smuggle in a recording", update(&first, &|line| line.take = take("forged")), "YNNN YNNN"),
+            ("recast through an update", update(&first, &|line| line.character = "Friend".into()), "YNNN YNNN"),
+            ("update a stale copy", Edit::UpdateLine { expected: Line { caption: "Old".into(), ..first.clone() }, line: first.clone() }, "NNNN NNNN"),
+            ("update lines in a batch", Edit::UpdateLines(vec![changed(&second, &|line| line.caption = "A".into()), changed(&first, &|line| line.caption = "B".into())]), "YYNN YYNN"),
+            ("undo without edits", Edit::UndoCaptionEdit, "NNNN NNNN"),
+            ("redo without undo", Edit::Redo, "NNNN NNNN"),
+        ];
+        let mut mismatches = Vec::new();
+        for (name, edit, expected) in cases {
+            let expected: Vec<bool> = expected.chars().filter(|mark| !mark.is_whitespace()).map(|mark| mark == 'Y').collect();
+            assert_eq!(expected.len(), 8, "{name}");
+            for (index, allowed) in expected.into_iter().enumerate() {
+                let (edit_mode, actor) = (index >= 4, ACTORS[index % 4]);
+                let mut state = base(edit_mode);
+                let before = state.snapshot();
+                let result = state.edit(actor, edit.clone(), actor == "Ann");
+                let after = state.snapshot();
+                if result.is_ok() != allowed {
+                    mismatches.push(format!("{name}: {actor} in {} mode {} ({:?})", if edit_mode { "Edit" } else { "Dub" }, if allowed { "refused" } else { "allowed" }, result.err()));
+                } else if result.is_err() {
+                    assert_eq!(before, after, "A refusal changes nothing: {name}, {actor}");
+                } else {
+                    assert!(after.revision > before.revision, "{name}, {actor}");
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        // A moderator who owns nothing reviews lines: retake notes only, the caption stays.
+        let mut state = base(true);
+        state.edit("Mod", update(&first, &|line| { line.caption = "Hijack".into(); line.needs_retake = true; }), false)?;
+        assert_eq!((line(&state, 1).caption.as_str(), line(&state, 1).needs_retake), ("Line 1", true));
+        Ok(())
+    }
+
+    #[test]
+    fn edit_leases_bind_others_in_edit_mode_until_they_expire() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), Vec::new());
+        state.scene.editor_mode = EditorMode::Edit;
+        state.scene.lines[0].take = take("one");
+        guest(&mut state, "t-bob", "Bob");
+        guest(&mut state, "t-cid", "Cid");
+        state.report_presence("Bob", Presence { editing: vec![1, 2], ..Presence::default() });
+        let locked = |result: Result<()>| result.err().and_then(|error| Error::find(&error).cloned());
+        let bob = Some(Error::Locked { by: "Bob".into() });
+        let recaption = |state: &State, id: u64| {
+            let line = line(state, id);
+            let mut patch = Patch::line(&line, &line);
+            patch.value.caption = "Changed".into();
+            Edit::PatchLines(vec![patch])
+        };
+        // Text, timing, role and deletion of a leased line wait for Bob, the host's too.
+        assert_eq!(locked(state.edit("Cid", recaption(&state, 2), false)), bob);
+        assert_eq!(locked(state.edit("Ann", recaption(&state, 2), true)), bob);
+        assert_eq!(locked(state.edit("Ann", Edit::Scene(SceneOp::DeleteLines(vec![3, 2])), true)), bob);
+        assert_eq!(locked(state.edit("Ann", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), true)), bob);
+        let first = line(&state, 1);
+        let moved = Line { start: first.start + 0.1, end: first.end + 0.1, ..first.clone() };
+        assert_eq!(locked(state.edit("Ann", Edit::UpdateLine { expected: first.clone(), line: moved }, true)), bob);
+        // A retake note is not a text change, other lines are free, and Bob edits his own.
+        state.edit("Ann", Edit::UpdateLine { expected: first.clone(), line: Line { needs_retake: true, ..first } }, true)?;
+        state.edit("Cid", recaption(&state, 3), false)?;
+        state.edit("Bob", recaption(&state, 2), false)?;
+        // Dub mode has no leases.
+        state.scene.editor_mode = EditorMode::Dub;
+        state.edit("Ann", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), true)?;
+        state.scene.editor_mode = EditorMode::Edit;
+        // A lease Bob stops renewing lapses.
+        state.presence.get_mut("Bob").context("lease")?.1 = Instant::now() - PRESENCE_TTL;
+        state.edit("Cid", recaption(&state, 2), false)?;
+        // Invalid presence does not take a lease.
+        assert!(!state.report_presence("Cid", Presence { editing: (0..2_001).collect(), ..Presence::default() }));
+        state.edit("Bob", recaption(&state, 1), false)?;
+        Ok(())
+    }
 }
