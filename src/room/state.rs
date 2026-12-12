@@ -264,14 +264,30 @@ impl State {
     }
 
     pub(super) fn refresh_presence(&mut self) {
-        let count = self.clients.len();
-        self.clients
-            .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
-        if self.clients.len() != count {
+        let gone: Vec<String> = self
+            .clients
+            .values()
+            .filter(|peer| peer.seen.elapsed() >= Duration::from_secs(60))
+            .map(|peer| peer.author.clone())
+            .collect();
+        if !gone.is_empty() {
+            self.clients
+                .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
             self.moderators
                 .retain(|name| self.clients.values().any(|peer| &peer.author == name));
+            for author in &gone {
+                self.forget_marks(author);
+            }
             self.revision += 1;
         }
+    }
+
+    /// Drops what a participant who left still showed: a line being recorded, an edit
+    /// lease and the media it offered.
+    fn forget_marks(&mut self, author: &str) {
+        self.recording.remove(author);
+        self.presence.remove(author);
+        self.peers_info.remove(author);
     }
 
     pub(super) fn authorize(&mut self, token: &str) -> Result<String> {
@@ -371,6 +387,13 @@ impl State {
                 }
                 if let Some(value) = self.recording.remove(author) {
                     self.recording.insert(next.clone(), value);
+                }
+                // An edit lease and offered media move with the name.
+                if let Some(value) = self.presence.remove(author) {
+                    self.presence.insert(next.clone(), value);
+                }
+                if let Some(value) = self.peers_info.remove(author) {
+                    self.peers_info.insert(next.clone(), value);
                 }
                 self.rename_history(author, &next);
                 self.system("system.renamed", &[("from", author), ("to", &next)], format!("{author} is now {next}"));
@@ -622,7 +645,7 @@ impl State {
                         self.banned.insert(device);
                     }
                 }
-                self.recording.remove(&participant);
+                self.forget_marks(&participant);
                 self.clients.retain(|_, peer| peer.author != participant);
                 self.system("system.kicked", &[("nick", &participant)], format!("⛔ {participant} was removed from the room"));
                 self.moderators.remove(&participant);
@@ -872,6 +895,7 @@ impl State {
         if let Some(peer) = self.clients.remove(token) {
             self.moderators.remove(&peer.author);
             self.forget_history(&peer.author);
+            self.forget_marks(&peer.author);
             self.revision += 1;
         }
     }
@@ -1084,6 +1108,55 @@ mod tests {
         for edit in [Edit::SetTitle("Mine".into()), Edit::SetBacking(None), Edit::ImportLines(vec![Line::default()])] {
             assert!(state.edit("Bob", edit, false).is_err());
         }
+        Ok(())
+    }
+
+    /// Adds an online guest the way a join does.
+    fn guest(state: &mut State, token: &str, author: &str) {
+        let peer = Peer { author: author.into(), protocol: 5, seen: Instant::now(), device: format!("device-{token}"), ping: None, activity: None };
+        state.clients.insert(token.into(), peer);
+    }
+
+    fn offer(state: &mut State, author: &str, port: u16, ip: &str) {
+        let info = PeerInfo { port, key: "ab".repeat(32), have: vec!["media/backing.wav".into()] };
+        state.report_peer(author, Some(info), ip.parse().expect("address"));
+    }
+
+    #[test]
+    fn departed_and_silent_guests_leave_no_marks_behind() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), Vec::new());
+        state.scene.editor_mode = EditorMode::Edit;
+        for (token, name) in [("t-bob", "Bob"), ("t-cid", "Cid"), ("t-dan", "Dan")] {
+            guest(&mut state, token, name);
+            state.edit(name, Edit::Recording(Some(1)), false)?;
+            offer(&mut state, name, 4000, "192.0.2.7");
+        }
+        state.moderators.insert("Cid".into());
+        state.report_presence("Bob", Presence { editing: vec![2], ..Presence::default() });
+        state.report_presence("Cid", Presence { editing: vec![3], ..Presence::default() });
+        state.report_presence("Dan", Presence { editing: vec![1], ..Presence::default() });
+        // Bob leaves: his lease no longer locks line 2 and nobody sees him recording.
+        state.leave("t-bob");
+        state.edit("Ann", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), true)?;
+        assert!(!state.snapshot().signals.recording.contains_key("Bob"));
+        assert!(state.peer_hints("Dan", "media/backing.wav", "192.0.2.9".parse()?).iter().all(|hint| hint.name != "Bob"));
+        // Cid goes silent for a minute: the host forgets him with his marks and his role.
+        state.clients.get_mut("t-cid").context("Cid")?.seen = Instant::now() - Duration::from_secs(61);
+        let revision = state.revision;
+        let snapshot = state.snapshot();
+        assert!(snapshot.revision > revision && !snapshot.participants.contains(&"Cid".to_owned()));
+        assert!(!snapshot.moderators.contains("Cid") && !snapshot.signals.recording.contains_key("Cid"));
+        assert!(state.edit("Ann", Edit::Scene(SceneOp::DeleteLines(vec![3])), true).is_ok(), "Cid's lease went with him");
+        assert_eq!(Error::find(&state.guest_edit("t-cid", Edit::Chat("late".into()), None).unwrap_err()), Some(&Error::Expired));
+        // Dan renames himself: his lease moves with him, so it binds others and not him.
+        state.edit("Dan", Edit::Rename("Daniel".into()), false)?;
+        let line = line(&state, 1);
+        let recaption = |line: &Line| Edit::UpdateLine { expected: line.clone(), line: Line { caption: "Mine".into(), ..line.clone() } };
+        let refused = state.edit("Ann", recaption(&line), true).unwrap_err();
+        assert_eq!(Error::find(&refused), Some(&Error::Locked { by: "Daniel".into() }));
+        assert_eq!(state.peer_hints("Ann", "media/backing.wav", "192.0.2.9".parse()?).iter().map(|hint| hint.name.as_str()).collect::<Vec<_>>(), ["Daniel"]);
+        state.moderators.insert("Daniel".into());
+        state.edit("Daniel", recaption(&line), false)?;
         Ok(())
     }
 }
