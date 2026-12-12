@@ -120,7 +120,13 @@ fn merge(own: Vec<AudioStream>, windows: Vec<AudioStream>) -> Vec<AudioStream> {
         .zip(windows)
         .map(|(own, windows)| AudioStream {
             stream: windows.stream,
-            language: if own.language.is_empty() { windows.language } else { own.language },
+            language: if !own.language.is_empty() {
+                own.language
+            } else if windows.language.eq_ignore_ascii_case("und") {
+                String::new()
+            } else {
+                windows.language
+            },
             label: windows.label,
             // Windows names a few codecs Symphonia only knows as numbers.
             codec: if own.codec == "audio" { windows.codec } else { own.codec },
