@@ -110,10 +110,6 @@ pub(super) enum Kind {
     Claim,
     /// `.btn-delete`: red gradient.
     Delete,
-    /// `.btn-prep`: amber gradient.
-    Prep,
-    /// `.btn-stop`.
-    Stop,
     /// `.btn-outline`.
     Outline,
     /// `.btn-icon`.
@@ -132,8 +128,6 @@ pub(super) enum Kind {
     Accent,
     /// Solid green success button (e.g. Open pack, Launch).
     Success,
-    /// Transparent close icon of modals.
-    Close,
     /// Plain text without a frame.
     Plain,
 }
@@ -323,22 +317,6 @@ impl CssButton {
                 sm,
                 base,
             ),
-            Kind::Prep => (
-                Fill::Diagonal(rgb(0xf59e0b), rgb(0xd97706)),
-                None,
-                white,
-                Vec2::new(12.0, 7.0),
-                sm,
-                base,
-            ),
-            Kind::Stop => (
-                Fill::Solid(rgb(0x52525b)),
-                None,
-                white,
-                Vec2::new(12.0, 7.0),
-                sm,
-                base,
-            ),
             Kind::Outline => (
                 Fill::None,
                 Some(palette.border_strong),
@@ -427,14 +405,6 @@ impl CssButton {
                 sm,
                 base,
             ),
-            Kind::Close => (
-                Fill::None,
-                None,
-                palette.secondary,
-                Vec2::new(8.0, 2.0),
-                sm,
-                FontId::proportional(18.0),
-            ),
             Kind::Plain => (
                 Fill::None,
                 None,
@@ -487,7 +457,7 @@ impl Widget for CssButton {
             let radius = radius.min(rect.height() / 2.0);
             let mut fill = if hovered { brighten_fill(fill) } else { fill };
             let mut stroke = stroke;
-            let mut text_color = color;
+            let text_color = color;
             if hovered {
                 match self.kind {
                     Kind::Outline => fill = Fill::Solid(palette.control),
@@ -495,10 +465,6 @@ impl Widget for CssButton {
                     Kind::Header => {
                         fill = Fill::Solid(palette.control);
                         stroke = Some(palette.border_strong);
-                    }
-                    Kind::Close => {
-                        fill = Fill::Solid(palette.control);
-                        text_color = palette.text;
                     }
                     _ => {}
                 }

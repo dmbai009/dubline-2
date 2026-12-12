@@ -254,7 +254,6 @@ struct Row {
 enum Action {
     Select(u64, bool, bool),
     Seek(f64),
-    SeekAndCenter(f64),
     Range(Option<(f64, f64)>),
     BeginDrag(Line, Edge, Pos2),
     CreateLine(String, f64),
@@ -1872,10 +1871,6 @@ impl Studio {
                 self.tl.reveal = self.tl.reveal.filter(|reveal| *reveal == id);
             }
             Action::Seek(time) => self.seek(time),
-            Action::SeekAndCenter(time) => {
-                self.seek(time);
-                self.tl.follow = true;
-            }
             Action::Range(range) => self.range = range,
             Action::BeginDrag(line, edge, origin) => {
                 if !self.selected.contains(&line.id) || edge != Edge::Move {

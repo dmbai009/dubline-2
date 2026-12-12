@@ -407,16 +407,3 @@ pub(super) fn set_palette(ctx: &Context, theme: Theme) {
     ctx.set_visuals(visuals);
 }
 
-pub(super) fn progress_strip(ui: &mut Ui, width: f32, fraction: f32) {
-    let palette = Palette::of(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 5.), Sense::hover());
-    ui.painter().rect_filled(rect, 3, palette.control);
-    let fill = width * fraction.clamp(0., 1.);
-    if fill > 0. {
-        ui.painter().rect_filled(
-            Rect::from_min_size(rect.min, Vec2::new(fill, rect.height())),
-            3,
-            palette.accent,
-        );
-    }
-}

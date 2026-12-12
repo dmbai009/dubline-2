@@ -68,7 +68,6 @@ const AUTHOR: Copy3 = ("by dmbai009", "автор: dmbai009", "автор: dmbai
 const BUILT_IN: Copy3 = ("Built in", "Встроено", "Вбудовано");
 const ADVANCED: Copy3 = ("For advanced users", "Для опытных пользователей", "Для досвідчених користувачів");
 const RUNNING: Copy3 = ("Running · {ip}", "Запущено · {ip}", "Запущено · {ip}");
-const NOT_FOUND: Copy3 = ("No VPN address", "Нет VPN-адреса", "Немає VPN-адреси");
 const AUTOMATIC: Copy3 = ("Built in", "Встроено", "Вбудовано");
 const TOOL_RUNNING: Copy3 = ("Running", "Запущено", "Запущено");
 const TOOL_STOPPED: Copy3 = ("Not running", "Не запущено", "Не запущено");
