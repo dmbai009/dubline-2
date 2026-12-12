@@ -19,6 +19,56 @@ pub(super) enum WaveState {
 #[derive(Default)]
 pub(super) struct Waves {
     pub states: HashMap<String, WaveState>,
+    queue: Option<Arc<Queue>>,
+}
+
+/// Decodes waiting for a worker, the most recently requested first.
+#[derive(Default)]
+struct Queue {
+    waiting: std::sync::Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+    ready: std::sync::Condvar,
+}
+
+/// Decoding threads shared by all waveforms.
+const WORKERS: usize = 3;
+
+impl Queue {
+    fn start(events: Sender<Event>, ctx: Context) -> Arc<Self> {
+        let queue = Arc::new(Self::default());
+        for _ in 0..WORKERS {
+            let (queue, events, ctx) = (Arc::downgrade(&queue), events.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let Some(shared) = queue.upgrade() else { return };
+                    let next = {
+                        let waiting = shared.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let (mut waiting, _) = shared
+                            .ready
+                            .wait_timeout_while(waiting, Duration::from_secs(5), |waiting| waiting.is_empty())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        waiting.pop_back()
+                    };
+                    // Holding no reference while decoding lets the queue go with the studio.
+                    drop(shared);
+                    if let Some((key, path)) = next {
+                        if events.send(Event::Wave(key, compute(&path))).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
+        queue
+    }
+
+    fn push(&self, key: String, path: PathBuf) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((key, path));
+        self.ready.notify_one();
+    }
 }
 
 /// Decodes an asset and reduces it to normalized peaks.
@@ -68,9 +118,10 @@ impl Studio {
             None => {}
         }
         if self.waves.states.len() > 600 {
+            // Forget finished peaks only: waiting and failed entries are not requested again.
             self.waves
                 .states
-                .retain(|_, state| matches!(state, WaveState::Ready(_)));
+                .retain(|_, state| !matches!(state, WaveState::Ready(_)));
         }
         let path = match self.store.path(asset) {
             Ok(path) => path,
@@ -80,8 +131,11 @@ impl Studio {
             }
         };
         self.waves.states.insert(asset.to_owned(), WaveState::Loading);
-        let key = asset.to_owned();
-        self.job(move || Event::Wave(key, compute(&path)));
+        let (events, ctx) = (self.events.clone(), self.ctx.clone());
+        self.waves
+            .queue
+            .get_or_insert_with(|| Queue::start(events, ctx))
+            .push(asset.to_owned(), path);
         None
     }
 
