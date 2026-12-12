@@ -105,7 +105,10 @@ impl Studio {
                 {
                     operation.progress = Some(task.progress);
                     let percent = (task.progress * 100.0).round();
-                    operation.text = if task.progress <= 0.0 {
+                    let moving: Vec<&str> = task.description.strip_prefix("storage.moving|").map(|rest| rest.split('|').collect()).unwrap_or_default();
+                    operation.text = if let [done, total] = moving[..] {
+                        lang.tf("storage.moving", &[("done", &done), ("total", &total)])
+                    } else if task.progress <= 0.0 {
                         String::new()
                     } else if task.description == "Importing scene" {
                         lang.tf("proxy.compressing", &[("percent", &percent)])

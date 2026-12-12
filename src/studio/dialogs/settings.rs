@@ -375,9 +375,15 @@ impl Studio {
         let lang = self.prefs.locale;
         ui.columns(2, |columns| {
             section(&mut columns[0], lang.choose(("Project storage folder", "Папка хранения проектов", "Папка зберігання проєктів")), |ui| {
-                muted(ui, lang.choose(("Stores your scene library, media and recordings. Existing projects are copied when you choose a new location.", "Здесь хранятся библиотека сцен, медиа и записи. При смене папки существующие проекты копируются.", "Тут зберігаються бібліотека сцен, медіа й записи. Після зміни папки наявні проєкти копіюються.")));
+                muted(ui, lang.tr("storage.help"));
                 ui.label(self.store.root().display().to_string());
-                if ui.add_enabled(self.local() && self.task.is_none() && self.recording.is_none(), Button::new(lang.choose(("Change folder", "Изменить папку", "Змінити папку")))).clicked() {
+                if let Some(pending) = &self.prefs.pending_workspace {
+                    muted(ui, lang.tf("storage.pending", &[("path", &pending.join("Dubline").display())]));
+                }
+                if !self.local() {
+                    muted(ui, lang.tr("storage.hostHelp"));
+                }
+                if ui.add_enabled(self.task.is_none() && self.recording.is_none(), Button::new(lang.tr("storage.change"))).clicked() {
                     self.choose_workspace();
                 }
             });

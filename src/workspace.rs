@@ -235,45 +235,100 @@ pub fn read_legacy(store: &Store) -> Result<Scene> {
     Ok(scene)
 }
 
-pub fn copy_workspace(source: &Store, destination: &Path) -> Result<()> {
-    let source_root = fs::canonicalize(source.root())?;
-    fs::create_dir_all(destination)?;
-    let destination = fs::canonicalize(destination)?;
-    ensure!(
-        !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
-        "Choose a folder outside the current workspace"
-    );
+/// Bytes free for this user on the drive holding `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut available = 0u64;
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                Some(&mut available),
+                None,
+                None,
+            )
+            .ok()?;
+        }
+        Some(available)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The project files of a workspace: media, recordings and the scene library.
+fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
+    let mut files = Vec::new();
     for subdir in ["media", "recordings", LIBRARY] {
-        let from = source_root.join(subdir);
-        let to = destination.join(subdir);
-        fs::create_dir_all(&to)?;
+        let from = root.join(subdir);
         if !from.is_dir() {
             continue;
         }
         for entry in fs::read_dir(from)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
+            if entry.file_type()?.is_file() {
+                files.push((entry.path(), subdir.to_owned(), entry.metadata()?.len()));
             }
-            let output = to.join(entry.file_name());
-            let mut input = File::open(entry.path())?;
-            if output.exists() {
-                let expected = archive::copy_hash(&mut input, &mut std::io::sink())?;
-                let actual = archive::copy_hash(&mut File::open(&output)?, &mut std::io::sink())?;
-                ensure!(
-                    expected == actual,
-                    "Different file already exists at {}",
-                    output.display()
-                );
-                continue;
-            }
-            let mut file = tempfile::NamedTempFile::new_in(&to)?;
-            std::io::copy(&mut input, file.as_file_mut())?;
-            file.as_file().sync_all()?;
-            file.persist_noclobber(output)?;
         }
     }
-    Ok(())
+    Ok(files)
+}
+
+/// Copies a workspace into `<parent>/Dubline` (`storage.*`): the destination must be
+/// empty, outside the current folder and large enough. Reports copied and total bytes.
+pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64) -> Result<()>) -> Result<PathBuf> {
+    let source_root = fs::canonicalize(source.root()).map_err(|_| anyhow::anyhow!("storage.error.missing"))?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let destination = if parent.file_name().is_some_and(|name| name == "Dubline") { parent.clone() } else { parent.join("Dubline") };
+    ensure!(
+        !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
+        "storage.error.overlap"
+    );
+    if destination.exists() {
+        ensure!(fs::read_dir(&destination)?.next().is_none(), "storage.error.occupied");
+    }
+    let files = workspace_files(&source_root)?;
+    let total: u64 = files.iter().map(|(_, _, size)| size).sum();
+    if let Some(free) = free_space(&parent) {
+        ensure!(free > total + 64 * 1024 * 1024, "storage.error.space");
+    }
+    fs::create_dir_all(&destination)?;
+    let mut done = 0u64;
+    progress(0, total)?;
+    for (path, subdir, size) in files {
+        let to = destination.join(&subdir);
+        fs::create_dir_all(&to)?;
+        let mut file = tempfile::NamedTempFile::new_in(&to)?;
+        std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(to.join(path.file_name().context("Unnamed file")?))?;
+        done += size;
+        progress(done, total)?;
+    }
+    for subdir in ["media", "recordings", LIBRARY] {
+        fs::create_dir_all(destination.join(subdir))?;
+    }
+    Ok(destination)
+}
+
+/// Removes the project files of a workspace that moved; returns what could not be removed.
+pub fn remove_workspace_files(root: &Path) -> Vec<PathBuf> {
+    let mut leftovers = Vec::new();
+    for (path, _, _) in workspace_files(root).unwrap_or_default() {
+        if fs::remove_file(&path).is_err() {
+            leftovers.push(path);
+        }
+    }
+    for subdir in ["media", "recordings", LIBRARY] {
+        let _ = fs::remove_dir(root.join(subdir));
+    }
+    let _ = fs::remove_dir(root);
+    leftovers
 }
 
 #[cfg(test)]
@@ -325,11 +380,16 @@ mod tests {
             &[],
         )?;
         let target = temp.path().join("destination");
-        copy_workspace(&source, &target)?;
+        let moved = copy_workspace(&source, &target, &|_, _| Ok(()))?;
+        assert_eq!(moved, fs::canonicalize(&target)?.join("Dubline"));
         assert_eq!(library.list()?.len(), 2);
-        let migrated = Library::open(&Store::new(target)?)?;
+        let migrated = Library::open(&Store::new(moved.clone())?)?;
         assert_eq!(migrated.list()?.len(), 2);
         assert_eq!(migrated.read(&id)?.scene, scene);
+        let again = copy_workspace(&source, &target, &|_, _| Ok(())).err().map(|error| error.to_string());
+        assert_eq!(again.as_deref(), Some("storage.error.occupied"));
+        assert!(remove_workspace_files(source.root()).is_empty());
+        assert!(!source.root().join(LIBRARY).exists());
         Ok(())
     }
 }

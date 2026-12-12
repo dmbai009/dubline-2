@@ -67,6 +67,8 @@ struct Preferences {
     adr_volume: f32,
     zoom: f32,
     workspace: Option<PathBuf>,
+    /// A storage move chosen during a room, applied at the next launch.
+    pending_workspace: Option<PathBuf>,
     active_scene: Option<String>,
     locale: Locale,
     layout: StudioLayout,
@@ -99,6 +101,7 @@ impl Default for Preferences {
             adr_volume: 0.25,
             zoom: timeline::ZOOM_DEFAULT,
             workspace: None,
+            pending_workspace: None,
             active_scene: None,
             locale: Locale::Russian,
             layout: StudioLayout::new(),
@@ -169,6 +172,7 @@ enum Event {
     GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32, Vec<(String, crate::room::Presence)>)>),
     Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
+    MoveProgress(u64, u64),
     Operation(Result<String>),
     Progress(f32),
     Wave(String, Result<waves::Wave>),
@@ -472,7 +476,12 @@ impl Studio {
         } else {
             app.reload_video();
         }
-        app.collect_garbage();
+        // A storage move chosen during a room runs now that no room is open.
+        if let Some(parent) = app.prefs.pending_workspace.clone() {
+            app.move_workspace(parent);
+        } else {
+            app.collect_garbage();
+        }
         if app.prefs.check_updates {
             app.job(|| Event::Release(crate::desktop::newer_release().ok().flatten()));
         }
@@ -1829,13 +1838,22 @@ impl Studio {
                         }
                     }
                 }
+                Event::MoveProgress(done, total) => {
+                    if let Some(task) = &mut self.task {
+                        task.progress = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+                        task.description = format!("storage.moving|{}|{}", done >> 20, total >> 20);
+                    }
+                }
                 Event::WorkspaceCopied(result) => {
                     self.workspace_moving = false;
                     self.task = None;
+                    let lang = self.prefs.locale;
+                    let old_root = self.store.root().to_path_buf();
                     match result.and_then(|path| {
                         let store = Store::new(path.clone())?;
                         let library = Library::open(&store)?;
                         let previous = self.prefs.workspace.replace(path);
+                        self.prefs.pending_workspace = None;
                         if let Err(error) = self.save_prefs() {
                             self.prefs.workspace = previous;
                             return Err(error);
@@ -1846,8 +1864,22 @@ impl Studio {
                         self.reload_video();
                         Ok(())
                     }) {
-                        Ok(()) => self.status(self.prefs.locale.t("Workspace moved")),
-                        Err(error) => self.failure(error),
+                        Ok(()) => {
+                            let leftovers = workspace::remove_workspace_files(&old_root);
+                            if leftovers.is_empty() {
+                                self.status(lang.t("Workspace moved"));
+                            } else {
+                                let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
+                                self.overlays.toast(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            match message.split(':').next().filter(|key| key.starts_with("storage.error.")) {
+                                Some(key) => self.failure(anyhow::anyhow!(lang.tr(key))),
+                                None => self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &message)]))),
+                            }
+                        }
                     }
                 }
                 Event::Operation(result) => {
@@ -2859,19 +2891,43 @@ impl Studio {
     }
 
     fn choose_workspace(&mut self) {
+        let lang = self.prefs.locale;
+        if self.task.is_some() || self.recording.is_some() || self.workspace_moving {
+            self.overlays.toast(lang.tr("storage.error.busy"));
+            return;
+        }
         let Some(path) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
+        // In a room the move waits for the next launch (`storage.hostHelp`).
+        if !self.local() {
+            self.prefs.pending_workspace = Some(path);
+            let _ = self.save_prefs();
+            self.overlays.toast(lang.tr("storage.hostHelp"));
+            return;
+        }
+        self.move_workspace(path);
+    }
+
+    /// Moves project data to `<parent>/Dubline`, then removes it from the old folder.
+    fn move_workspace(&mut self, parent: PathBuf) {
         if let Err(error) = self.persist() {
             self.failure(error);
             return;
         }
         self.workspace_moving = true;
-        self.begin(self.prefs.locale.t("Copying workspace"));
+        let cancel = self.begin("Moving project data");
         self.stop();
         let source = self.store.clone();
+        let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
-            Event::WorkspaceCopied(workspace::copy_workspace(&source, &path).map(|()| path))
+            let progress = |done: u64, total: u64| {
+                ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+                let _ = tx.send(Event::MoveProgress(done, total));
+                ctx.request_repaint();
+                Ok(())
+            };
+            Event::WorkspaceCopied(workspace::copy_workspace(&source, &parent, &progress))
         });
     }
 
