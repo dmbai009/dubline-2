@@ -295,4 +295,89 @@ mod tests {
         assert!(report(false, &["aac"]).needs_working_copy());
         assert!(report(true, &["aac", "ac3"]).needs_working_copy());
     }
+
+    #[cfg(windows)]
+    fn tone(level: f32) -> Vec<audio::Stereo> {
+        (0..48_000).map(|i| [(i as f32 * 0.06).sin() * level; 2]).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn imports_portable_videos_as_they_are_and_separates_their_languages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let notes = std::cell::RefCell::new(Vec::new());
+        let import = |path: &Path, form: VideoImport| {
+            import_video(&store, path, form, media::Acceleration::Off, &|_| Ok(()), &|problem| notes.borrow_mut().push(problem))
+        };
+        let clip = dir.path().join("Episode 1.mp4");
+        media::write_test_clip(&clip, 160, 90, 24, 24, &[&tone(0.2), &tone(0.6)])?;
+        let scene = import(&clip, VideoImport::default())?;
+        assert_eq!((scene.title.as_str(), scene.roles.as_slice(), scene.lines.len()), ("Episode 1", &["Character".to_owned()][..], 0));
+        // A small H.264/AAC video is shared unchanged, with no working copy.
+        assert!(scene.media.original_video.is_none());
+        assert_eq!(fs::read(store.path(scene.media.video.as_deref().unwrap())?)?, fs::read(&clip)?);
+        assert_eq!(scene.media.video_has_audio, Some(true));
+        let tracks: Vec<(usize, &str)> = scene.media.audio_tracks.iter().map(|track| (track.index, track.codec.as_str())).collect();
+        assert_eq!(tracks, [(0, "aac"), (1, "aac")]);
+        assert!(notes.borrow().is_empty());
+        // A single-track video plays its sound itself; a silent one says so.
+        let single = dir.path().join("one track.mp4");
+        media::write_test_clip(&single, 160, 90, 24, 24, &[&tone(0.2)])?;
+        let scene = import(&single, VideoImport::default())?;
+        assert_eq!((scene.media.video_has_audio, scene.media.audio_tracks.len()), (Some(true), 0));
+        let silent = dir.path().join("silent.mp4");
+        media::write_test_clip(&silent, 160, 90, 24, 24, &[])?;
+        let scene = import(&silent, VideoImport { title: Some("  Quiet  ".into()), ..VideoImport::default() })?;
+        assert_eq!((scene.title.as_str(), scene.media.video_has_audio), ("Quiet", Some(false)));
+        // Subtitles become numbered lines with their roles.
+        let line = |character: &str, start: f64, end: f64| Line { character: character.into(), caption: "Hi".into(), start, end, ..Line::default() };
+        let form = VideoImport { lines: Some(vec![line("Hero", 0.1, 0.5), line("Villain", 0.4, 0.9), line("Hero", 0.6, 1.1)]), ..VideoImport::default() };
+        let scene = import(&silent, form)?;
+        assert_eq!(scene.lines.iter().map(|line| line.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(scene.roles, ["Hero", "Villain"]);
+        // A subtitle past the end of the video is refused before anything is stored.
+        let stored = fs::read_dir(store.root().join("media"))?.count();
+        let form = VideoImport { lines: Some(vec![line("Hero", 0.5, 3.0)]), ..VideoImport::default() };
+        assert!(import(&silent, form).is_err());
+        assert_eq!(fs::read_dir(store.root().join("media"))?.count(), stored);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn working_copies_fit_720p_and_keep_the_timing_and_sound() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let clip = dir.path().join("wide.mp4");
+        media::write_test_clip(&clip, 1600, 900, 12, 12, &[&tone(0.4)])?;
+        let info = media::probe(&clip)?;
+        for audio in [Some(media::Pick::First), None] {
+            let reports = std::cell::RefCell::new(Vec::new());
+            let asset = working_video(&store, &clip, info, audio, media::Acceleration::Off, &|value| {
+                reports.borrow_mut().push(value);
+                Ok(())
+            })?;
+            let copy = store.path(&asset)?;
+            let probed = media::probe(&copy)?;
+            assert_eq!((probed.width, probed.height), (1280, 720));
+            assert!((probed.duration - info.duration).abs() < 0.06, "{} vs {}", probed.duration, info.duration);
+            assert_eq!(reports.borrow().last(), Some(&1.0));
+            let mut peak = 0.0f32;
+            media::decode_audio(&copy, |[left, _]| {
+                peak = peak.max(left.abs());
+                Ok(())
+            })?;
+            assert_eq!(peak > 0.3, audio.is_some(), "Peak {peak}");
+        }
+        // A cancelled working copy stores nothing.
+        let stored = fs::read_dir(store.root().join("media"))?.count();
+        let cancelled = working_video(&store, &clip, info, Some(media::Pick::First), media::Acceleration::Off, &|value| {
+            ensure!(value < 0.3, "Import canceled");
+            Ok(())
+        });
+        assert!(cancelled.is_err());
+        assert_eq!(fs::read_dir(store.root().join("media"))?.count(), stored);
+        Ok(())
+    }
 }

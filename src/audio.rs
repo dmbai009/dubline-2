@@ -492,9 +492,13 @@ impl MixCache {
 
     /// Drops the least recently used entries over the size limit, except those in `keep`.
     fn trim(&self, keep: &std::collections::HashSet<String>) {
+        self.trim_to(keep, CACHE_BYTES);
+    }
+
+    fn trim_to(&self, keep: &std::collections::HashSet<String>, limit: u64) {
         let mut state = self.state();
         let mut total: u64 = state.entries.values().map(|entry| entry.frames * 8).sum();
-        if total <= CACHE_BYTES {
+        if total <= limit {
             return;
         }
         let mut old: Vec<(u64, String, u64)> = state
@@ -505,7 +509,7 @@ impl MixCache {
             .collect();
         old.sort();
         for (_, key, bytes) in old {
-            if total <= CACHE_BYTES {
+            if total <= limit {
                 break;
             }
             state.entries.remove(&key);
@@ -1012,6 +1016,116 @@ mod cache_tests {
         let started = Instant::now();
         Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
         println!("prepare after a caption edit: {:?}", started.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn each_processing_setting_keys_its_own_cached_take() -> Result<()> {
+        use crate::model::{NoiseSetting, PitchMode};
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = scene(&store, 1)?;
+        scene.lines[0].take.effects = None;
+        let cache = MixCache::default();
+        // Prepares the mix through the cache, checks it against an uncached one and
+        // returns the number of processed takes kept.
+        let mix = |scene: &Scene| -> Result<usize> {
+            let cached = render(&mut Mixer::prepare_cached(scene, &store, None, None, &cache)?)?;
+            assert!(cached == render(&mut Mixer::prepare(scene, &store, None, None)?)?, "A cached take sounds different");
+            Ok(cache.state().entries.len())
+        };
+        assert_eq!(mix(&scene)?, 1);
+        // Placement and level reuse the processed take.
+        let take = &mut scene.lines[0].take;
+        take.volume = 0.5;
+        take.pan = -0.4;
+        take.audio_start = Some(2.0);
+        take.recorded_by = Some("Ann".into());
+        scene.take_latency.insert("Ann".into(), 120.0);
+        scene.lines[0].caption = "Edited".into();
+        assert_eq!(mix(&scene)?, 1);
+        let changes: [(&str, fn(&mut Scene)); 7] = [
+            ("trim", |scene| {
+                scene.lines[0].take.trim_start = Some(0.1);
+                scene.lines[0].take.trim_end = Some(0.6);
+            }),
+            ("trim end", |scene| scene.lines[0].take.trim_end = Some(0.8)),
+            ("noise reduction", |scene| {
+                scene.noise_reduction.actors.insert("Ann".into(), NoiseSetting { enabled: true, strength: 0.8 });
+            }),
+            ("noise strength", |scene| scene.noise_reduction.actors.get_mut("Ann").unwrap().strength = 0.3),
+            ("effect", |scene| {
+                scene.lines[0].take.effects = Some(vec![Effect {
+                    id: "robot".into(),
+                    kind: EffectKind::Robot,
+                    enabled: true,
+                    amount: 1.0,
+                    parameters: Default::default(),
+                }]);
+            }),
+            ("pitch", |scene| {
+                scene.lines[0].take.pitch_mode = PitchMode::Override;
+                scene.lines[0].take.pitch = 3.0;
+            }),
+            ("voice leveling", |scene| scene.mix.normalize_voices = true),
+        ];
+        let mut expected = 1;
+        let mut states = vec![scene.clone()];
+        for (name, change) in changes {
+            change(&mut scene);
+            expected += 1;
+            assert_eq!(mix(&scene)?, expected, "{name} must process the take again");
+            states.push(scene.clone());
+        }
+        // Going back to any earlier setting finds its take again.
+        for state in states.iter().rev() {
+            assert_eq!(mix(state)?, expected);
+        }
+        // A disabled trim plays the whole recording, as before trimming.
+        let mut untrimmed = states[0].clone();
+        untrimmed.lines[0].take.trim_start = Some(0.2);
+        untrimmed.lines[0].take.trim_end = Some(0.4);
+        untrimmed.lines[0].take.trim_enabled = false;
+        assert_eq!(mix(&untrimmed)?, expected);
+        // Another role's effects reach this take only when they are active.
+        let mut inherited = states[0].clone();
+        inherited.role_effects.entry("Hero".into()).or_default().effects.push(Effect {
+            id: "off".into(),
+            kind: EffectKind::Echo,
+            enabled: false,
+            amount: 1.0,
+            parameters: Default::default(),
+        });
+        assert_eq!(mix(&inherited)?, expected, "A disabled role effect changes nothing");
+        inherited.role_effects.get_mut("Hero").unwrap().effects[0].enabled = true;
+        assert_eq!(mix(&inherited)?, expected + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_cache_forgets_the_least_recently_used_takes_first() -> Result<()> {
+        let cache = MixCache::default();
+        let add = |key: &str, frames: u64| -> Result<()> {
+            cache.insert(key.into(), Arc::new(Mutex::new(tempfile::tempfile()?)), frames, 1.0);
+            Ok(())
+        };
+        // Four entries of 800 bytes each.
+        for key in ["a", "b", "c", "d"] {
+            add(key, 100)?;
+        }
+        assert_eq!(cache.bytes(), 3_200);
+        // Using "a" makes "b" the oldest; the current mix needs "b" and "c".
+        assert!(cache.get("a").is_some());
+        let keep: std::collections::HashSet<String> = ["b".into(), "c".into()].into();
+        cache.trim_to(&keep, 3_200);
+        assert_eq!(cache.bytes(), 3_200, "Nothing goes while within the limit");
+        cache.trim_to(&keep, 2_400);
+        assert!(cache.get("d").is_none() && cache.get("a").is_some(), "The oldest unused entry goes first");
+        assert_eq!(cache.bytes(), 2_400);
+        // What the current mix needs stays even over the limit.
+        cache.trim_to(&keep, 0);
+        assert!(cache.get("a").is_none() && cache.get("b").is_some() && cache.get("c").is_some());
+        assert_eq!(cache.bytes(), 1_600);
         Ok(())
     }
 }

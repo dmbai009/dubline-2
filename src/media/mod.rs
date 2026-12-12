@@ -1732,4 +1732,85 @@ mod native {
         }
         Ok(())
     }
+
+    /// Writes an H.264 clip for tests: `frames` frames at `fps` whose left
+    /// half is grey at luma `16 + 8 × frame` (see `test_clip_frame`), with
+    /// each of `sounds` as an AAC track.
+    #[cfg(test)]
+    pub(crate) fn write_test_clip(path: &Path, width: u32, height: u32, fps: u32, frames: u32, sounds: &[&[Stereo]]) -> Result<()> {
+        let _mf = Mf::new()?;
+        let url = wide(path);
+        let settings = VideoOptions {
+            from: 0.0,
+            to: 1.0,
+            width,
+            height,
+            fps,
+            bitrate: 2_000_000,
+            acceleration: Acceleration::Off,
+            copy_video: false,
+        };
+        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, None)? };
+        let h264 = video_type(MFVideoFormat_H264, settings)?;
+        let nv12 = video_type(MFVideoFormat_NV12, settings)?;
+        let (video, audio) = unsafe {
+            h264.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
+            let video = writer.AddStream(&h264)?;
+            writer.SetInputMediaType(video, &nv12, None)?;
+            let audio = sounds.iter().map(|_| add_aac(&writer)).collect::<Result<Vec<_>>>()?;
+            writer.BeginWriting()?;
+            (video, audio)
+        };
+        let (w, h) = (width as usize, height as usize);
+        let mut image = vec![128u8; w * h * 3 / 2];
+        let mut sent = 0usize;
+        let mut send_audio = |until: usize| -> Result<()> {
+            for (stream, sound) in audio.iter().zip(sounds) {
+                let until = until.min(sound.len());
+                if until > sent {
+                    let bytes: Vec<u8> = sound[sent..until].iter().flatten().flat_map(|value| pcm16(*value).to_le_bytes()).collect();
+                    let at = audio_ticks(sent as u64);
+                    unsafe { writer.WriteSample(*stream, &sink_sample(&bytes, at, audio_ticks(until as u64) - at)?)? };
+                }
+            }
+            sent = until.min(sounds.iter().map(|sound| sound.len()).max().unwrap_or(0));
+            Ok(())
+        };
+        for frame in 0..frames {
+            let level = (16 + 8 * frame).min(235) as u8;
+            for y in 0..h {
+                image[y * w..y * w + w / 2].fill(level);
+                image[y * w + w / 2..(y + 1) * w].fill(if y < h / 2 { 200 } else { 60 });
+            }
+            let at = ticks(f64::from(frame) / f64::from(fps));
+            let end = ticks(f64::from(frame + 1) / f64::from(fps));
+            unsafe { writer.WriteSample(video, &sink_sample(&image, at, end - at)?)? };
+            send_audio(((u64::from(frame) + 1) * u64::from(RATE) / u64::from(fps)) as usize)?;
+        }
+        send_audio(usize::MAX)?;
+        unsafe { writer.Finalize()? };
+        Ok(())
+    }
+
+    /// The compressed video samples of a file, in order.
+    #[cfg(test)]
+    pub(crate) fn video_packets(path: &Path) -> Result<Vec<Vec<u8>>> {
+        let _mf = Mf::new()?;
+        let reader = source(path, false, false)?;
+        let mut samples = Vec::new();
+        while let Some((sample, _)) = read(&reader, VIDEO)? {
+            samples.push(with_sample(&sample, |bytes| Ok(bytes.to_vec()))?);
+        }
+        Ok(samples)
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) use native::{video_packets, write_test_clip};
+
+/// The frame number a frame of [`write_test_clip`] shows.
+#[cfg(all(test, windows))]
+pub(crate) fn test_clip_frame(frame: &Frame) -> f64 {
+    let red = f64::from(frame.rgba[(frame.height / 2 * frame.width + frame.width / 4) * 4]);
+    (red * 219.0 / 255.0) / 8.0
 }

@@ -2557,7 +2557,7 @@ fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
     Ok(())
 }
 
-fn export_stems(
+pub(crate) fn export_stems(
     path: &Path,
     scene: &Scene,
     store: &Store,

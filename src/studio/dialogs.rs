@@ -993,3 +993,70 @@ pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Respon
     super::widgets::focus_ring(ui, &response, rect, 11.0);
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(width: u32, height: u32, fps: f32) -> VideoInfo {
+        VideoInfo { duration: 10.0, width, height, fps, has_audio: true }
+    }
+
+    fn custom(height: u32, fps: u32, bitrate: Option<f32>) -> VideoExport {
+        VideoExport {
+            quality: VideoQuality::Custom,
+            height,
+            fps,
+            bitrate_mbps: bitrate.unwrap_or(4.0),
+            manual_bitrate: bitrate.is_some(),
+            ..VideoExport::default()
+        }
+    }
+
+    #[test]
+    fn video_export_settings_stay_within_the_source_and_the_encoder() {
+        let working = VideoExport::default();
+        let original = VideoExport { quality: VideoQuality::Original, ..working };
+        let hd = info(1920, 1080, 23.976);
+        // The whole scene at the source size copies the video; a range never does.
+        let whole = working.options(hd, 0.0, 10.0, false, Acceleration::Auto);
+        assert_eq!((whole.width, whole.height, whole.fps, whole.copy_video), (1920, 1080, 24, true));
+        assert_eq!((whole.from, whole.to, whole.bitrate), (0.0, 10.0, 1920 * 1080 * 3));
+        let range = working.options(hd, 2.5, 14.0, true, Acceleration::Off);
+        assert_eq!((range.from, range.to, range.copy_video, range.acceleration), (2.5, 10.0, false, Acceleration::Off));
+        // Custom settings never enlarge the picture or raise the frame rate.
+        let smaller = custom(720, 60, None).options(hd, 0.0, 10.0, false, Acceleration::Auto);
+        assert_eq!((smaller.width, smaller.height, smaller.fps, smaller.copy_video), (1280, 720, 24, false));
+        let larger = custom(2160, 12, None).options(hd, 0.0, 10.0, false, Acceleration::Auto);
+        assert_eq!((larger.width, larger.height, larger.fps), (1920, 1080, 12));
+        // A manual bitrate is bounded; the automatic one follows the picture size.
+        assert_eq!(custom(720, 0, Some(500.0)).options(hd, 0.0, 10.0, false, Acceleration::Auto).bitrate, 80_000_000);
+        assert_eq!(custom(720, 0, Some(0.01)).options(hd, 0.0, 10.0, false, Acceleration::Auto).bitrate, 250_000);
+        assert_eq!(custom(144, 0, None).options(hd, 0.0, 10.0, false, Acceleration::Auto).bitrate, 1_000_000);
+        // Odd sizes become even, which only the original quality copies as is.
+        let odd = info(1001, 421, 25.0);
+        let even = working.options(odd, 0.0, 10.0, false, Acceleration::Auto);
+        assert_eq!((even.width, even.height, even.copy_video), (1000, 420, false));
+        assert!(original.options(odd, 0.0, 10.0, false, Acceleration::Auto).copy_video);
+        // Portrait keeps its aspect ratio when made smaller.
+        let portrait = custom(360, 0, None).options(info(1080, 1920, 30.0), 0.0, 10.0, false, Acceleration::Auto);
+        assert_eq!(portrait.height, 360);
+        assert!((f64::from(portrait.width) / 360.0 - 1080.0 / 1920.0).abs() < 2.0 / 360.0, "{portrait:?}");
+        // Every source, however large or strange, yields settings the encoder accepts.
+        for source in [info(7680, 4320, 120.0), info(3840, 16, 24.0), info(16, 4000, 24.0), info(1, 1, 0.0), info(2160, 3840, 59.94)] {
+            for export in [working, original, custom(480, 30, Some(4.0))] {
+                let settings = export.options(source, 0.0, 10.0, false, Acceleration::Auto);
+                assert!(
+                    (2..=3840).contains(&settings.width)
+                        && (2..=2160).contains(&settings.height)
+                        && settings.width % 2 == 0
+                        && settings.height % 2 == 0
+                        && (1..=60).contains(&settings.fps)
+                        && (100_000..=100_000_000).contains(&settings.bitrate),
+                    "{source:?} → {settings:?}"
+                );
+                assert!(settings.width <= source.width.max(2) && settings.height <= source.height.max(2), "{source:?} → {settings:?}");
+            }
+        }
+    }
+}
