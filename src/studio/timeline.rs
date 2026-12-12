@@ -1056,7 +1056,7 @@ impl Studio {
                 if let Some(pointer) = pointer {
                     let factor = if factor > 1.0 { 1.15 } else { 1.0 / 1.15 };
                     self.set_zoom(container, zoom * factor, pointer.x - container.left(), None);
-                    let _ = self.save_prefs();
+                    self.save_prefs_later();
                 }
             } else if delta != Vec2::ZERO {
                 if shift {

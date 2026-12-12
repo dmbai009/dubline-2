@@ -264,18 +264,14 @@ impl Studio {
                     }) {
                         self.failure(error);
                     }
-                    if let Ok(entries) = self.library.list() {
-                        self.library_entries = entries;
-                    }
+                    self.refresh_library();
                 }
             }
             PromptAction::DeleteScene(id) => {
                 if self.prefs.active_scene.as_deref() != Some(id.as_str()) {
                     match self.library.delete(&id) {
                         Ok(()) => {
-                            if let Ok(entries) = self.library.list() {
-                                self.library_entries = entries;
-                            }
+                            self.refresh_library();
                             self.collect_garbage();
                         }
                         Err(error) => self.failure(error),

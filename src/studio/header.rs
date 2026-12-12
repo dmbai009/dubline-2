@@ -109,10 +109,7 @@ impl Studio {
             )
             .clicked()
         {
-            match self.library.list() {
-                Ok(entries) => self.library_entries = entries,
-                Err(error) => self.failure(error),
-            }
+            self.refresh_library();
             self.scene_title = self.scene.title.clone();
             self.window = Window::Scenes;
         }

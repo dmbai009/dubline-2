@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -138,17 +138,13 @@ impl Library {
             trash: &'a [Line],
             modified: u64,
         }
-        archive::atomic_write(&self.path(id)?, |file| {
-            serde_json::to_writer(
-                file,
-                &Snapshot {
-                    scene,
-                    trash,
-                    modified: timestamp_ms(),
-                },
-            )?;
-            Ok(())
-        })
+        // One write of the whole document rather than one per JSON token.
+        let bytes = serde_json::to_vec(&Snapshot {
+            scene,
+            trash,
+            modified: timestamp_ms(),
+        })?;
+        archive::atomic_write(&self.path(id)?, |file| Ok(file.write_all(&bytes)?))
     }
 }
 
@@ -219,6 +215,28 @@ pub fn collect_garbage(
         }
     }
     Ok(removed)
+}
+
+/// The checks [`Library::save`] makes of a scene's trash, for callers that save later.
+pub fn validate_trash(trash: &[Line]) -> Result<()> {
+    ensure!(
+        trash.len() <= crate::model::MAX_LINES,
+        "Scene trash is too large"
+    );
+    ensure!(
+        trash
+            .iter()
+            .flat_map(|line| {
+                line.reference.iter().chain(
+                    std::iter::once(&line.take)
+                        .chain(&line.take_history)
+                        .filter_map(|take| take.asset.as_ref()),
+                )
+            })
+            .all(|name| archive::safe_asset(name)),
+        "Invalid stored media path"
+    );
+    Ok(())
 }
 
 fn validate(scene: &Scene, trash: &[Line]) -> Result<()> {
