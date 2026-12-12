@@ -26,6 +26,13 @@ pub(super) struct Operation {
     pub finished: Option<Instant>,
     pub progress: Option<f32>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// When the progress last moved (`background.quiet`).
+    pub moved: Instant,
+    /// The full error, shown on request (`background.details`).
+    pub details: Option<String>,
+    pub expanded: bool,
+    /// A saved file to show in its folder (`background.reveal`).
+    pub reveal: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -67,6 +74,10 @@ impl Overlays {
             finished: None,
             progress: Some(0.0),
             cancel: Some(cancel),
+            moved: Instant::now(),
+            details: None,
+            expanded: false,
+            reveal: None,
         });
         self.next
     }
@@ -78,7 +89,15 @@ impl Overlays {
             } else {
                 OperationState::Error
             };
-            operation.text = text;
+            if let Some(path) = text.strip_prefix("Saved ") {
+                operation.reveal = Some(path.into());
+            }
+            if !ok && text.chars().count() > 90 {
+                operation.details = Some(text.clone());
+                operation.text = text.chars().take(90).collect::<String>() + "…";
+            } else {
+                operation.text = text;
+            }
             operation.finished = Some(Instant::now());
             operation.cancel = None;
         }
@@ -103,6 +122,9 @@ impl Studio {
                     .iter_mut()
                     .find(|operation| operation.id == id)
                 {
+                    if operation.progress != Some(task.progress) {
+                        operation.moved = Instant::now();
+                    }
                     operation.progress = Some(task.progress);
                     let percent = (task.progress * 100.0).round();
                     let moving: Vec<&str> = task.description.strip_prefix("storage.moving|").map(|rest| rest.split('|').collect()).unwrap_or_default();
@@ -142,6 +164,7 @@ impl Studio {
         if !self.overlays.operations.is_empty() {
             let width = 320.0_f32.min(screen.width() - 24.0);
             let mut close = None;
+            let mut expand = None;
             egui::Area::new(egui::Id::unique("background-operations"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(screen.right() - width - 12.0, screen.top() + panels::HEADER + 8.0))
@@ -207,23 +230,43 @@ impl Studio {
                                     .unwrap_or_else(Instant::now)
                                     .duration_since(operation.started)
                                     .as_secs();
-                                ui.label(
-                                    RichText::new(lang.tf("exportProgress.elapsed", &[("time", &clock(elapsed))]))
-                                        .size(11.0)
-                                        .color(palette.secondary),
-                                );
-                                if let Some(cancel) = &operation.cancel
-                                    && ui
-                                        .add(CssButton::new(Kind::Outline, lang.tr("background.cancel")).padding(8.0, 4.0).size(11.0))
-                                        .clicked()
-                                {
-                                    cancel.store(true, Ordering::Relaxed);
+                                let quiet = operation.moved.elapsed().as_secs();
+                                let mut time = lang.tf("exportProgress.elapsed", &[("time", &clock(elapsed))]);
+                                if operation.state == OperationState::Running && quiet >= 15 {
+                                    time = format!("{time} · {}", lang.tf("background.quiet", &[("seconds", &quiet)]));
                                 }
+                                ui.label(RichText::new(time).size(11.0).color(palette.secondary));
+                                if operation.expanded
+                                    && let Some(details) = &operation.details
+                                {
+                                    ui.add(egui::Label::new(RichText::new(details).size(11.0).color(palette.secondary)).wrap().selectable(true));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let button = |text: &str| CssButton::new(Kind::Outline, text).padding(8.0, 4.0).size(11.0);
+                                    if operation.details.is_some() && ui.add(button(lang.tr("background.details"))).clicked() {
+                                        expand = Some(operation.id);
+                                    }
+                                    if let Some(cancel) = &operation.cancel
+                                        && ui.add(button(lang.tr("background.cancel"))).clicked()
+                                    {
+                                        cancel.store(true, Ordering::Relaxed);
+                                    }
+                                    if let Some(path) = &operation.reveal
+                                        && ui.add(button(lang.tr("background.reveal"))).clicked()
+                                    {
+                                        crate::desktop::reveal(path);
+                                    }
+                                });
                             });
                     }
                 });
             if let Some(id) = close {
                 self.overlays.operations.retain(|operation| operation.id != id);
+            }
+            if let Some(id) = expand
+                && let Some(operation) = self.overlays.operations.iter_mut().find(|operation| operation.id == id)
+            {
+                operation.expanded = !operation.expanded;
             }
             if self.task.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(250));

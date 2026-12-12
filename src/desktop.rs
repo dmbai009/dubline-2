@@ -185,6 +185,18 @@ fn https_get(_: &str, _: &str) -> Result<Vec<u8>> {
     anyhow::bail!("Release checks require Windows")
 }
 
+/// Shows a file selected in Windows Explorer (`background.reveal`).
+pub fn reveal(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
