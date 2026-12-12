@@ -21,3 +21,6 @@ pub mod tunnel;
 pub mod voice;
 pub mod voxalike;
 pub mod workspace;
+
+#[cfg(test)]
+mod tests;
