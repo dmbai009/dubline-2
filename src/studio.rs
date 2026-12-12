@@ -1793,6 +1793,13 @@ impl Studio {
                         self.restore_pending_take();
                         self.guest_generation += 1;
                         let hidden = snapshot.scene.blind_players.contains(&self.prefs.name);
+                        if !snapshot.version.is_empty() && snapshot.version != env!("CARGO_PKG_VERSION") {
+                            let lang = self.prefs.locale;
+                            self.overlays.toast(lang.tf(
+                                "guestVersion.message",
+                                &[("guest", &env!("CARGO_PKG_VERSION")), ("host", &snapshot.version)],
+                            ));
+                        }
                         self.take_snapshot(snapshot);
                         if hidden != self.prefs.hide_my_takes {
                             self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
@@ -1804,7 +1811,13 @@ impl Studio {
                         if self.launching {
                             let message = format!("{error:#}");
                             self.launch.error = if message.contains("Incompatible Dubline room protocol") {
-                                self.prefs.locale.tr("guestVersion.title").to_owned()
+                                let lang = self.prefs.locale;
+                                let host = message.split("(host ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or("?");
+                                format!(
+                                    "{}. {}",
+                                    lang.tr("guestVersion.title"),
+                                    lang.tf("guestVersion.message", &[("guest", &env!("CARGO_PKG_VERSION")), ("host", &host)])
+                                )
                             } else {
                                 message
                             };

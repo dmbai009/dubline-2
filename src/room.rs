@@ -38,6 +38,9 @@ pub struct Snapshot {
     /// Deleted lines of the room, restorable by moderators.
     #[serde(default)]
     pub trash: Vec<Line>,
+    /// The host's Dubline version (`guestVersion`).
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -513,6 +516,7 @@ impl State {
         let mut participants = vec![self.host.clone()];
         participants.extend(self.clients.values().map(|peer| peer.author.clone()));
         Snapshot {
+            version: env!("CARGO_PKG_VERSION").into(),
             revision: self.revision,
             scene: self.scene.clone(),
             participants,
@@ -1237,7 +1241,7 @@ fn respond(
             author,
             device,
         } => {
-            ensure!(version == PROTOCOL, "Incompatible Dubline room protocol");
+            ensure!(version == PROTOCOL, "Incompatible Dubline room protocol (host {})", env!("CARGO_PKG_VERSION"));
             let token = Uuid::new_v4().simple().to_string();
             {
                 let mut state = state.lock().unwrap();
