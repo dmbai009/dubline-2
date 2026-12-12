@@ -80,3 +80,27 @@ fn guessing_the_code_locks_out_new_devices_but_not_admitted_ones() -> Result<()>
     assert!(refusal(Guest::join_as(&invite, &host.code, "Dave", "")).contains("Too many"));
     Ok(())
 }
+
+#[test]
+fn a_device_that_returns_takes_its_name_back_and_nobody_else_can() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let before = Guest::join_as(&invite, &host.code, "Bob", "device-bob")?;
+    before.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    host.apply(Edit::SetModerator { participant: "Bob".into(), enabled: true })?;
+    // Another device cannot take the name while Bob is in the room.
+    assert!(refusal(Guest::join_as(&invite, &host.code, "bob", "device-mallory")).contains("in use"));
+    // Bob's app restarts and joins again before the host forgot the first visit.
+    let after = Guest::join_as(&invite, &host.code, "Bob", "device-bob")?;
+    let snapshot = host.snapshot();
+    assert_eq!(snapshot.participants.iter().filter(|name| *name == "Bob").count(), 1, "One Bob in the room");
+    assert!(snapshot.moderators.contains("Bob"), "Bob keeps the role the host gave him");
+    assert_eq!(snapshot.scene.role_claims["Hero"], "Bob");
+    after.edit(Edit::Chat("back".into()))?;
+    assert_eq!(Error::find(&before.poll(0).err().context("The first visit ended")?), Some(&Error::Expired));
+    // A device that was removed stays out under any name.
+    host.apply(Edit::DisconnectParticipant("Bob".into()))?;
+    assert_eq!(Error::find(&Guest::join_as(&invite, &host.code, "Bob", "device-bob").err().context("Removed")?), Some(&Error::Removed));
+    Ok(())
+}

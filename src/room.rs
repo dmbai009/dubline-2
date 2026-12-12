@@ -1005,6 +1005,11 @@ fn answer(
                 );
                 ensure!(device.is_empty() || !state.banned.contains(&device), Error::Removed);
                 state.refresh_presence();
+                // A device that comes back under its name (its app restarted) replaces its
+                // earlier place instead of waiting for the host to forget it.
+                if !device.is_empty() {
+                    state.clients.retain(|_, peer| !(peer.device == device && same_name(&peer.author, &author)));
+                }
                 ensure!(
                     state.clients.len() < MAX_SESSIONS
                         && !same_name(&state.host, &author)
