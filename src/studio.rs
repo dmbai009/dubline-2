@@ -440,6 +440,25 @@ pub fn adapter_description(cc: &eframe::CreationContext<'_>) -> String {
         .unwrap_or_else(|| "GPU adapter unavailable".into())
 }
 
+/// Reads saved preferences. A value this version cannot read (written by a newer version, or
+/// damaged) falls back to its default alone, so that the rest is kept: the chosen storage
+/// folder above all.
+fn read_preferences(bytes: &[u8]) -> Option<Preferences> {
+    let saved: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if let Ok(prefs) = Preferences::deserialize(&saved) {
+        return Some(prefs);
+    }
+    let mut merged = serde_json::to_value(Preferences::default()).ok()?;
+    for (key, value) in saved.as_object()? {
+        let mut candidate = merged.clone();
+        candidate[key] = value.clone();
+        if Preferences::deserialize(&candidate).is_ok() {
+            merged = candidate;
+        }
+    }
+    Preferences::deserialize(&merged).ok()
+}
+
 /// Where settings, the crash log and unsent takes live.
 pub fn data_dir() -> Result<PathBuf> {
     Ok(match std::env::var_os("DUBLINE_DATA_DIR") {
@@ -467,7 +486,7 @@ impl Studio {
         let settings_path = data.join("settings.json");
         // A settings file cut off by a crash falls back to the copy made before the last save,
         // so the chosen storage folder is not forgotten.
-        let read = |path: &Path| fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok());
+        let read = |path: &Path| fs::read(path).ok().and_then(|bytes| read_preferences(&bytes));
         let mut prefs: Preferences = read(&settings_path)
             .or_else(|| read(&settings_path.with_extension("json.bak")))
             .unwrap_or_default();
@@ -825,7 +844,7 @@ impl Studio {
             return Ok(());
         }
         // The last readable settings stay next to the new ones.
-        if fs::read(&self.settings_path).ok().is_some_and(|bytes| serde_json::from_slice::<Preferences>(&bytes).is_ok()) {
+        if fs::read(&self.settings_path).ok().is_some_and(|bytes| read_preferences(&bytes).is_some()) {
             let _ = fs::copy(&self.settings_path, self.settings_path.with_extension("json.bak"));
         }
         archive::atomic_write(&self.settings_path, |file| Ok(file.write_all(&bytes)?))?;
