@@ -863,8 +863,11 @@ impl Shared {
             }
             Down::Delta(delta) => {
                 let mut state = lock(&self.state);
-                match state.snapshot.take() {
-                    Some(mut snapshot) if snapshot.revision == delta.from => {
+                match state.snapshot.as_ref() {
+                    Some(held) if held.revision == delta.from => {
+                        // The held room stays in place while the update applies to a copy: a
+                        // reconnect meanwhile resumes from it instead of asking for the whole room.
+                        let mut snapshot = held.clone();
                         drop(state);
                         let applied = delta::apply(&mut snapshot, &delta)
                             .and_then(|()| {
@@ -873,7 +876,9 @@ impl Shared {
                             })
                             .and_then(|()| verify(&snapshot));
                         let mut state = lock(&self.state);
-                        if applied.is_ok() {
+                        if state.snapshot.as_ref().is_none_or(|held| held.revision != delta.from) {
+                            // Another connection brought a newer room meanwhile: this update is old.
+                        } else if applied.is_ok() {
                             state.snapshot = Some(snapshot.clone());
                             drop(state);
                             (self.sink)(LinkEvent::Snapshot(snapshot));
@@ -884,9 +889,8 @@ impl Shared {
                         }
                     }
                     // An update this guest already has.
-                    Some(snapshot) if delta.to <= snapshot.revision => state.snapshot = Some(snapshot),
-                    other => {
-                        state.snapshot = other;
+                    Some(held) if delta.to <= held.revision => {}
+                    _ => {
                         state.resync = true;
                         self.wake.notify_all();
                     }
@@ -1421,5 +1425,77 @@ mod tests {
             let _ = lock(&sender).send(event);
         });
         (link, events)
+    }
+
+    #[test]
+    fn a_delta_that_does_not_add_up_makes_the_guest_fetch_the_whole_room() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let (link, events) = listen(&guest);
+        let first = snapshot_at(&events, 0)?;
+        let wait_fulls = |count: usize| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fulls(&link) < count {
+                anyhow::ensure!(Instant::now() < deadline, "no whole snapshot came");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        let mut forged = first.clone();
+        forged.revision += 1;
+        forged.scene.title = "Forged".into();
+        // A delta whose result does not match its digest: the guest drifted.
+        let mut drift = delta::diff(&first, &forged)?;
+        drift.digest ^= 1;
+        assert!(link.shared.handle(Down::Delta(Box::new(drift))).is_ok());
+        wait_fulls(2)?;
+        // A delta that skips revisions the guest never had.
+        let mut gap = delta::diff(&first, &forged)?;
+        (gap.from, gap.to) = (first.revision + 50, first.revision + 51);
+        assert!(link.shared.handle(Down::Delta(Box::new(gap))).is_ok());
+        wait_fulls(3)?;
+        // A delta the guest already holds changes nothing and asks for nothing.
+        let held = lock(&link.shared.state).snapshot.clone().context("snapshot")?;
+        let mut old = delta::diff(&first, &forged)?;
+        (old.from, old.to) = (0, held.revision);
+        assert!(link.shared.handle(Down::Delta(Box::new(old))).is_ok());
+        assert!(!lock(&link.shared.state).resync && lock(&link.shared.state).snapshot.as_ref() == Some(&held));
+        // The guest never showed the forged room, and ends up with the host's.
+        let shown: Vec<Snapshot> = events.try_iter().filter_map(|event| if let LinkEvent::Snapshot(snapshot) = event { Some(snapshot) } else { None }).collect();
+        assert!(shown.iter().all(|snapshot| snapshot.scene.title == "Studio"));
+        assert_eq!(settled(held), settled(stripped(host.snapshot())));
+        Ok(())
+    }
+
+    #[test]
+    fn the_ring_of_recent_deltas_keeps_to_its_byte_budget() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let hub = &host.hub;
+        let start = lock(&hub.inner).latest.snapshot.revision;
+        // Large updates: the byte budget binds long before the count of deltas does.
+        for round in 0..40 {
+            let mut next = lock(&hub.inner).latest.snapshot.clone();
+            next.revision += 1;
+            next.chat.push(crate::room::Message { author: "Alice".into(), text: format!("{round}{}", "x".repeat(200_000)), stamp: 1, system: None, params: BTreeMap::new() });
+            hub.publish(next);
+        }
+        let (kept, oldest) = {
+            let inner = lock(&hub.inner);
+            assert!(inner.ring_bytes <= RING_BYTES, "{} bytes kept", inner.ring_bytes);
+            assert_eq!(inner.ring_bytes, inner.ring.iter().map(|event| event.bytes.len()).sum::<usize>());
+            (inner.ring.len(), inner.ring.front().context("ring")?.from)
+        };
+        assert!(kept < 40 && kept > 5, "{kept} deltas kept");
+        // A guest that holds an evicted revision gets the room whole; one inside gets deltas.
+        let evicted = detached("evicted");
+        hub.attach(&evicted, hub.epoch, start + 1);
+        assert!(matches!(decode(&evicted.next(hub).context("snapshot")?)?, Down::Snapshot { .. }));
+        let recent = detached("recent");
+        hub.attach(&recent, hub.epoch, oldest);
+        let Down::Delta(delta) = decode(&recent.next(hub).context("delta")?)? else { bail!("expected a delta") };
+        assert_eq!(delta.from, oldest);
+        Ok(())
     }
 }

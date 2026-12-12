@@ -3897,6 +3897,8 @@ impl Studio {
 
     /// Opens a room for the current scene on `self.port`.
     pub(super) fn start_host(&mut self) -> bool {
+        // The room knows participants by their trimmed names.
+        self.prefs.name = self.prefs.name.trim().to_owned();
         // Soon after a restart the room keeps its invitation, so guests can come back.
         let now = model::timestamp_ms();
         let recent = now.saturating_sub(self.prefs.room_identity_used) < 24 * 3_600_000;
@@ -3935,6 +3937,7 @@ impl Studio {
 
     /// Joins the room in `invite_input` with `invite_code` in the background.
     pub(super) fn join_room(&mut self) {
+        self.prefs.name = self.prefs.name.trim().to_owned();
         let (invite, code, name, store) = (
             self.invite_input.trim().to_owned(),
             self.invite_code.trim().to_owned(),

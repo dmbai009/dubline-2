@@ -28,7 +28,7 @@ mod state;
 pub use session::{Link, LinkEvent, Timing};
 pub use error::Error;
 pub use state::State;
-use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer};
+use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer, same_name};
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 /// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
@@ -701,6 +701,7 @@ impl Host {
         store: Store,
         identity: Option<&Identity>,
     ) -> Result<Self> {
+        let author = author.trim().to_owned();
         ensure!(
             nickname(&author),
             "Enter a nickname from 1 to 16 characters"
@@ -983,13 +984,16 @@ fn answer(
                 Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
             );
             let token = Uuid::new_v4().simple().to_string();
+            let author = author.trim().to_owned();
             {
                 let mut state = lock(state);
                 while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
                     state.failures.pop_front();
                 }
+                // Guessing locks out new devices only: those already admitted keep coming back.
+                let returning = candidate == code && !device.is_empty() && state.admitted.contains(&device);
                 ensure!(
-                    state.failures.len() < FAILURE_LIMIT,
+                    returning || state.failures.len() < FAILURE_LIMIT,
                     "Too many wrong room codes. Try again in a few minutes"
                 );
                 if candidate != code {
@@ -1001,15 +1005,20 @@ fn answer(
                 );
                 ensure!(device.is_empty() || !state.banned.contains(&device), Error::Removed);
                 state.refresh_presence();
+                // A device that comes back under its name (its app restarted) replaces its
+                // earlier place instead of waiting for the host to forget it.
+                if !device.is_empty() {
+                    state.clients.retain(|_, peer| !(peer.device == device && same_name(&peer.author, &author)));
+                }
                 ensure!(
                     state.clients.len() < MAX_SESSIONS
-                        && !state.host.eq_ignore_ascii_case(&author)
-                        && !state
-                            .clients
-                            .values()
-                            .any(|peer| peer.author.to_lowercase() == author.to_lowercase()),
+                        && !same_name(&state.host, &author)
+                        && !state.clients.values().any(|peer| same_name(&peer.author, &author)),
                     "That name is in use or the room is full"
                 );
+                if !device.is_empty() {
+                    state.admitted.insert(device.clone());
+                }
                 state.clients.insert(
                     token.clone(),
                     Peer {
@@ -1065,24 +1074,7 @@ fn answer(
                         && state.scene.asset_refs().contains(asset.as_str()),
                     "Asset is unavailable to guests"
                 );
-                state.peers_info.retain(|_, (_, _, at)| at.elapsed() < PEER_TTL);
-                let online: BTreeSet<String> = state.clients.values().map(|peer| peer.author.clone()).collect();
-                let peers = state
-                    .peers_info
-                    .iter()
-                    .filter(|(name, (info, ip, _))| {
-                        **name != author && online.contains(*name) && info.port != 0 && info.have.contains(&asset) && ip.is_some()
-                    })
-                    .filter_map(|(name, (info, ip, _))| {
-                        let ip = (*ip)?;
-                        // Loopback addresses only help a participant on the same computer.
-                        (!ip.is_loopback() || remote.is_loopback()).then(|| PeerHint {
-                            name: name.clone(),
-                            address: SocketAddr::new(ip, info.port).to_string(),
-                            key: info.key.clone(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let peers = state.peer_hints(&author, &asset, remote);
                 (peers, state.asset_info.get(&asset).cloned())
             };
             let info = match known {
@@ -1225,6 +1217,7 @@ impl Guest {
 
     /// Joins speaking at most `protocol`, as a guest of that release would.
     fn join_at(invite: &str, code: &str, author: &str, device: &str, protocol: u16) -> Result<Self> {
+        let author = author.trim();
         ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
         let (address, key) = invite
             .trim()
@@ -2370,6 +2363,188 @@ mod tests {
         let mut timing = Patch::line(&bob_line, &bob_line);
         timing.value.end += 1.;
         assert!(carla.edit(Edit::PatchLines(vec![timing])).is_err());
+        Ok(())
+    }
+
+    /// An encrypted connection to `host`, as any program that has the invitation opens it.
+    fn raw(host: &Host) -> Result<Wire> {
+        Wire::connect(TcpStream::connect(("127.0.0.1", host.port))?, &hex::decode(&host.public_key)?, false)
+    }
+
+    /// The text of the host's answer to a request that should be refused.
+    fn refused(host: &Host, request: &Request) -> Result<String> {
+        let mut wire = raw(host)?;
+        wire.send(request)?;
+        Ok(format!("{:#}", wire.response().err().context("The host accepted the request")?))
+    }
+
+    #[test]
+    fn malformed_and_hostile_requests_are_refused_and_the_room_keeps_serving() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let store = lock(&host.store).clone();
+        let folder = archive::parent(&store.path("recordings/x.wav")?).to_path_buf();
+        let recordings = || std::fs::read_dir(&folder).map_or(0, |entries| entries.count());
+        let before = recordings();
+        // Not the room's protocol at all, and an empty packet.
+        let mut socket = TcpStream::connect(("127.0.0.1", host.port))?;
+        socket.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        let mut socket = TcpStream::connect(("127.0.0.1", host.port))?;
+        socket.write_all(&[0, 0])?;
+        // Messages over the limit, invalid UTF-8 and unknown requests.
+        let mut wire = raw(&host)?;
+        wire.writer.write(&(u32::MAX).to_be_bytes())?;
+        assert!(format!("{:#}", wire.response().unwrap_err()).contains("limit"));
+        let mut wire = raw(&host)?;
+        wire.writer.send_bytes(b"{\"Poll\":{\"token\":\"\xff\xfe\",\"revision\":0}}")?;
+        assert!(wire.response().is_err());
+        let mut wire = raw(&host)?;
+        wire.writer.send_bytes(br#"{"Shell":{"command":"format c:"}}"#)?;
+        assert_eq!(Error::find(&wire.response().unwrap_err()), Some(&Error::Unsupported));
+        // Requests with a made-up token.
+        let forged = Request::Poll { token: "0".repeat(32), revision: 0, ping: None, activity: None, presence: None, peer: None };
+        assert!(refused(&host, &forged)?.contains("expired"));
+        // Room files outside the scene, outside the storage folder, or the host's own video.
+        for asset in ["media/../../secret.wav", "..\\..\\Windows\\win.ini", "media/unlisted.wav", "C:/Windows/win.ini"] {
+            let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into() })?;
+            assert!(text.contains("unavailable"), "{asset}: {text}");
+            assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into() })?.contains("unavailable"));
+        }
+        // Take uploads that are not room recordings, too large, or not what they claim.
+        let take = wav(&local)?;
+        let asset = local.describe(&take)?;
+        let stranger = Request::Record { token: "0".repeat(32), line: 1, previous: None, take: Box::new(Take::default()), asset: asset.clone() };
+        assert!(refused(&host, &stranger)?.contains("expired"), "Takes come only from participants");
+        let record = |asset: Asset| Request::Record { token: guest.token.clone(), line: 1, previous: None, take: Box::new(Take::default()), asset };
+        for bad in [
+            Asset { path: "media/take.wav".into(), ..asset.clone() },
+            Asset { path: "recordings/take.exe".into(), ..asset.clone() },
+            Asset { path: "recordings/../take.wav".into(), ..asset.clone() },
+            Asset { size: MAX_TAKE_BYTES + 1, ..asset.clone() },
+            Asset { sha256: "0".repeat(63), ..asset.clone() },
+        ] {
+            let mut wire = raw(&host)?;
+            wire.send(&record(bad.clone()))?;
+            assert_eq!(Error::find(&wire.response().unwrap_err()), Some(&Error::InvalidTake), "{bad:?}");
+        }
+        // The declared hash does not match the bytes that arrive.
+        let mut wire = raw(&host)?;
+        wire.send(&record(Asset { sha256: "a".repeat(64), ..asset.clone() }))?;
+        assert!(matches!(wire.response()?, Response::Ready));
+        wire.send_file(File::open(local.path(&take)?)?, asset.size)?;
+        assert!(format!("{:#}", wire.response().unwrap_err()).contains("hash"));
+        // A file that is not 16-bit mono audio.
+        let (name, mut temp) = local.allocate("wav", true)?;
+        {
+            let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+            for _ in 0..960 {
+                writer.write_sample(1000i16)?;
+            }
+            writer.finalize()?;
+        }
+        local.commit(&name, temp)?;
+        let stereo = Take { asset: Some(name), ..Take::default() };
+        assert_eq!(Error::find(&guest.upload(&local, 1, None, stereo).unwrap_err()), Some(&Error::InvalidTake));
+        // Nothing was installed or kept, and the room still serves its guests.
+        let snapshot = host.snapshot();
+        assert!(snapshot.scene.lines[0].take.asset.is_none());
+        assert_eq!(recordings(), before, "Refused uploads leave no files in the room storage");
+        guest.edit(Edit::Chat("still fine".into()))?;
+        assert!(guest.poll(0)?.is_some_and(|snapshot| snapshot.chat.iter().any(|message| message.text == "still fine")));
+        Ok(())
+    }
+
+    #[test]
+    fn guests_settle_on_a_protocol_both_sides_speak() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), Store::new(workspace.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        // A guest of a later release steps down until this host accepts it.
+        let later = Guest::join_at(&invite, &host.code, "Later", "device-l", PROTOCOL + 3)?;
+        assert_eq!(later.protocol, PROTOCOL);
+        // One older than any this host speaks learns which version the host runs.
+        let error = Guest::join_at(&invite, &host.code, "Ancient", "device-a", OLDEST_PROTOCOL - 1).err().context("Too old")?;
+        assert_eq!(Error::find(&error), Some(&Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }));
+        // Every supported version gets in and follows the room.
+        for (index, version) in (OLDEST_PROTOCOL..=PROTOCOL).enumerate() {
+            let guest = Guest::join_at(&invite, &host.code, &format!("Guest{index}"), &format!("device-{index}"), version)?;
+            guest.edit(Edit::Chat(format!("v{version}")))?;
+            assert!(guest.poll(0)?.is_some_and(|snapshot| snapshot.chat.iter().any(|message| message.text == format!("v{version}"))));
+            let refused = guest.edit(Edit::UndoCaptionEdit).err().context("Nothing to undo")?;
+            assert_eq!(Error::find(&refused), Some(&Error::NothingToUndo), "v{version} reads the reason");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guests_refuse_snapshots_that_reach_outside_the_room_storage() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), Store::new(workspace.path().join("host"))?)?;
+        let snapshot = host.snapshot();
+        verify(&snapshot)?;
+        for path in ["../evil.wav", "media/../../evil.wav", "C:/Windows/evil.wav", "media/.hidden.wav", "recordings/run.exe", "media\\..\\evil.wav", "media/"] {
+            let mut hostile = snapshot.clone();
+            hostile.scene.media.backing = Some(path.into());
+            assert!(verify(&hostile).is_err(), "{path}");
+        }
+        let mut hostile = snapshot.clone();
+        hostile.scene.roles.push(String::new());
+        assert!(verify(&hostile).is_err(), "An invalid scene is refused too");
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_that_sends_other_bytes_is_caught_and_the_host_serves_the_file() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let host_store = Store::new(workspace.path().join("host"))?;
+        let source = workspace.path().join("background.wav");
+        std::fs::write(&source, vec![7u8; 150_000])?;
+        let mut scene = Scene::new("Studio".into());
+        scene.media.backing = Some(host_store.add(&source, false)?);
+        let name = scene.media.backing.clone().context("backing")?;
+        let info = host_store.describe(&name)?;
+        let host = Host::start(0, "Alice".into(), scene, host_store)?;
+        let invite = host.invite("127.0.0.1");
+        // A participant claims the file, then sends something else or stops halfway.
+        let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let served = Arc::new(AtomicUsize::new(0));
+        {
+            let (info, served) = (info.clone(), served.clone());
+            std::thread::spawn(move || {
+                for socket in listener.incoming().flatten() {
+                    let round = served.fetch_add(1, Ordering::Relaxed);
+                    let Ok(mut wire) = Wire::connect(socket, &keys.private, true) else { continue };
+                    if wire.receive::<PeerRequest>(64 * 1024).is_err() || wire.send(&Response::Asset(info.clone())).is_err() {
+                        continue;
+                    }
+                    let length = if round == 0 { info.size as usize } else { info.size as usize / 2 };
+                    for chunk in vec![9u8; length].chunks(CHUNK) {
+                        let _ = wire.writer.write(chunk);
+                    }
+                }
+            });
+        }
+        let liar = Guest::join(&invite, &host.code, "Liar")?;
+        liar.poll_peer(0, None, None, None, Some(PeerInfo { port, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
+        // Another one offers the file from a port where nothing answers.
+        let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+        ghost.poll_peer(0, None, None, None, Some(PeerInfo { port: closed, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
+        for (index, guest) in ["Bob", "Cid"].into_iter().enumerate() {
+            let guest = Guest::join(&invite, &host.code, guest)?;
+            let store = Store::new(workspace.path().join(format!("guest{index}")))?;
+            let snapshot = guest.poll(0)?.context("snapshot")?;
+            assert_eq!(guest.locate(&name)?.1.len(), 2, "Both are offered");
+            let started = Instant::now();
+            guest.sync(&store, &snapshot.scene)?;
+            assert!(started.elapsed() < Duration::from_secs(5), "Unreachable peers do not hold the download up");
+            assert_eq!(guest.peer_downloads(), 0, "Nothing from the liar is kept");
+            assert_eq!(std::fs::read(store.path(&name)?)?, vec![7u8; 150_000]);
+        }
+        assert_eq!(served.load(Ordering::Relaxed), 2, "Both guests tried the liar before the host");
         Ok(())
     }
 }
