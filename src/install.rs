@@ -290,9 +290,10 @@ fn remove_tree(dir: &Path, left: &mut Vec<PathBuf>) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Removes files a previous update set aside next to `exe`.
+/// Removes files a previous update set aside next to `exe`. Only updates of an installation
+/// set files aside: next to a portable copy, `.old` files are the person's own.
 pub fn clean_old_files(exe: &Path) {
-    let Some(dir) = exe.parent() else { return };
+    let Some(dir) = exe.parent().filter(|_| is_installed(exe)) else { return };
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().ends_with(".old") {
