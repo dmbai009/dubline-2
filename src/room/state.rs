@@ -933,6 +933,8 @@ impl State {
     /// Keeps a guest's ping and download progress; true when the shown values change.
     pub(super) fn report_status(&mut self, token: &str, ping: Option<u32>, activity: Option<u8>) -> bool {
         let Some(peer) = self.clients.get_mut(token) else { return false };
+        // Values no real connection reports are not shown to the room.
+        let (ping, activity) = (ping.filter(|ping| *ping <= 60_000), activity.filter(|percent| *percent <= 100));
         let changed = peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity;
         peer.ping = ping;
         peer.activity = activity;

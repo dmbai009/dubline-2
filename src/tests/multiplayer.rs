@@ -553,3 +553,23 @@ fn chat_keeps_the_newest_hundred_messages_on_every_guest() -> Result<()> {
     assert!(chat.iter().filter(|message| message.system.is_none()).all(|message| message.author == "Bob"));
     Ok(())
 }
+
+#[test]
+fn guests_report_only_plausible_ping_and_progress() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    let revision = host.snapshot().revision;
+    for (ping, activity, shown) in [
+        (Some(35), Some(100), (Some(35), Some(100))),
+        (Some(u32::MAX), Some(250), (None, None)),
+        (Some(60_000), Some(0), (Some(60_000), Some(0))),
+        (None, Some(101), (None, None)),
+    ] {
+        let answer = guest.poll_full(revision, ping, activity, None, None)?;
+        let bob = answer.peers.get("Bob").context("Bob's status")?;
+        assert_eq!((bob.ping, bob.activity), shown, "reported {ping:?} {activity:?}");
+        assert!(answer.snapshot.is_none(), "Status never moves the room revision");
+    }
+    Ok(())
+}
