@@ -427,7 +427,8 @@ impl Studio {
                             .on_hover_text(lang.tr("studio.done"));
                     }
                     let tags_width = 90.0;
-                    ui.add_sized(
+                    widgets::label_in(
+                        ui,
                         [(ui.available_width() - tags_width).max(30.0), 18.0],
                         egui::Label::new(
                             RichText::new(name)

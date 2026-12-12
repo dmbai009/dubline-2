@@ -36,6 +36,7 @@ mod overlays;
 mod panels;
 mod prompt;
 mod viewer;
+mod waves;
 mod theme;
 mod timeline;
 mod widgets;
@@ -87,7 +88,7 @@ impl Default for Preferences {
             mic_gain: 1.0,
             preroll: 1.0,
             adr_volume: 0.25,
-            zoom: 45.0,
+            zoom: timeline::ZOOM_DEFAULT,
             workspace: None,
             active_scene: None,
             locale: Locale::Russian,
@@ -120,6 +121,7 @@ enum Window {
     Files,
     Connection,
     Help,
+    Review,
 }
 
 struct EffectDraft {
@@ -168,6 +170,7 @@ enum Event {
     WorkspaceCopied(Result<PathBuf>),
     Operation(Result<String>),
     Progress(f32),
+    Wave(String, Result<waves::Wave>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -242,6 +245,8 @@ pub struct Studio {
     error: bool,
     task: Option<RenderTask>,
     overlays: overlays::Overlays,
+    tl: timeline::TimelineView,
+    waves: waves::Waves,
     prompt: Option<prompt::Prompt>,
     operation: Option<u64>,
     expanded: bool,
@@ -398,6 +403,8 @@ impl Studio {
             error: false,
             task: None,
             overlays: overlays::Overlays::default(),
+            tl: timeline::TimelineView::default(),
+            waves: waves::Waves::default(),
             prompt: None,
             operation: None,
             expanded: false,
@@ -1544,6 +1551,15 @@ impl Studio {
                         }
                         Err(error) => self.failure(error),
                     }
+                }
+                Event::Wave(key, result) => {
+                    self.waves.states.insert(
+                        key,
+                        match result {
+                            Ok(wave) => waves::WaveState::Ready(Arc::new(wave)),
+                            Err(_) => waves::WaveState::Failed,
+                        },
+                    );
                 }
                 Event::Progress(progress) => {
                     if let Some(task) = &mut self.task {

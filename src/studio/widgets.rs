@@ -686,3 +686,13 @@ pub(super) fn select(
         });
     chosen
 }
+
+/// A left-aligned label in a fixed-size slot (CSS text-overflow: ellipsis).
+pub(super) fn label_in(ui: &mut Ui, size: impl Into<Vec2>, label: egui::Label) -> Response {
+    ui.allocate_ui_with_layout(
+        size.into(),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| ui.add(label),
+    )
+    .inner
+}

@@ -295,6 +295,11 @@ pub(super) fn apply_style(ctx: &Context, theme: Theme) {
         let bold = load("segoeuib.ttf");
         let mut fallbacks: Vec<String> = Vec::new();
         let emoji = load("seguiemj.ttf");
+        // CJK captions and full-width symbols, as Chromium falls back on Windows.
+        let cjk: Vec<String> = ["YuGothR.ttc", "malgun.ttf"]
+            .into_iter()
+            .filter_map(&mut load)
+            .collect();
         if let Some(symbols) = fs::read(directory.join("seguisym.ttf"))
             .ok()
             .and_then(|data| super::fonts::without_emoji(&data))
@@ -306,6 +311,7 @@ pub(super) fn apply_style(ctx: &Context, theme: Theme) {
             fallbacks.push("seguisym.ttf".into());
         }
         fallbacks.extend(emoji);
+        fallbacks.extend(cjk);
         let defaults = fonts
             .families
             .get(&egui::FontFamily::Proportional)

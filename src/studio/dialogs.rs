@@ -155,6 +155,14 @@ pub(super) struct DialogState {
     actor_audio: Option<(model::NoiseSetting, f64)>,
 }
 
+impl DialogState {
+    /// Opens the Files dialog on Export with the timeline range preselected.
+    pub(super) fn open_export_range(&mut self) {
+        self.files = FilesTab::Export;
+        self.export_range = true;
+    }
+}
+
 impl Studio {
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         let view = self.window;
@@ -176,6 +184,7 @@ impl Studio {
             ),
             Window::Room => (lang.t("Multiplayer room"), 600.0),
             Window::Audio => (lang.t("Audio mixer"), 690.0),
+            Window::Review => (lang.tr("review.title"), 620.0),
             Window::Effects => (lang.t("Voice effects"), 720.0),
             Window::Characters => (lang.t("Characters"), 510.0),
             Window::Trash => (lang.t("Trash"), 650.0),
@@ -236,6 +245,7 @@ impl Studio {
                         Window::Connection => self.connection_dialog(ui),
                         Window::Room => self.room_dialog(ui),
                         Window::Audio => self.audio_dialog(ui),
+                        Window::Review => self.review_dialog(ui),
                         Window::Effects => self.effects(ui),
                         Window::Characters => self.roles(ui),
                         Window::Trash => self.trash_dialog(ui),
@@ -354,6 +364,79 @@ impl Studio {
                         }
                     });
             });
+        }
+    }
+
+    /// "Check scene" (`scene-review-model.js`): recordings, retakes and file problems.
+    fn review_dialog(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let numbers = super::timeline::numbers(&self.scene.lines);
+        let recorded = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
+        let retakes = self
+            .scene
+            .lines
+            .iter()
+            .filter(|line| line.take.asset.is_some() && line.needs_retake)
+            .count();
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                lang.tf("review.summary", &[("n", &recorded), ("total", &self.scene.lines.len())]),
+                lang.tf("review.retakes", &[("n", &retakes)])
+            ))
+            .color(palette.secondary),
+        );
+        muted(ui, lang.tr("review.help"));
+        let mut issues: Vec<(String, Option<u64>)> = Vec::new();
+        if self.scene.media.video.is_none() || self.info.is_none() {
+            issues.push((lang.tr("review.noVideo").into(), None));
+        }
+        let pending = usize::from(self.recording.is_some()) + usize::from(self.pending_take.is_some());
+        if pending > 0 {
+            issues.push((lang.tf("review.pending", &[("n", &pending)]), None));
+        }
+        if recorded < self.scene.lines.len() {
+            issues.push((lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]), None));
+        }
+        let mut lines: Vec<&Line> = self.scene.lines.iter().collect();
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        for line in lines {
+            let Some(asset) = &line.take.asset else {
+                continue;
+            };
+            if line.needs_retake {
+                issues.push((lang.tr("review.retake").into(), Some(line.id)));
+            }
+            if self.store.path(asset).map(|path| !path.exists()).unwrap_or(true) {
+                issues.push((lang.tr("review.missingTake").into(), Some(line.id)));
+            }
+            for warning in line.take.quality.iter().flat_map(|quality| quality.warnings.iter()) {
+                issues.push((lang.tr(&format!("quality.{warning}")).into(), Some(line.id)));
+            }
+        }
+        let mut go = None;
+        if issues.is_empty() {
+            ui.label(lang.tr("review.ready"));
+        }
+        for (text, line) in issues {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text);
+                if let Some(id) = line
+                    && ui
+                        .add(super::widgets::CssButton::new(
+                            super::widgets::Kind::Outline,
+                            format!("#{} · {}", numbers.get(&id).copied().unwrap_or(0), lang.tr("review.go")),
+                        ))
+                        .clicked()
+                {
+                    go = Some(id);
+                }
+            });
+        }
+        if let Some(id) = go {
+            self.window = Window::None;
+            self.reveal_line(id);
         }
     }
 
@@ -581,7 +664,7 @@ fn tabs<T: Copy + PartialEq>(ui: &mut Ui, id: &str, active: &mut T, choices: &[(
     ui.add_space(6.0);
 }
 
-fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Response {
+pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Response {
     let palette = Palette::of(ui.ctx());
     let text = ui.add(egui::Label::new(RichText::new(label).strong()).sense(Sense::click()));
     let (rect, knob) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());

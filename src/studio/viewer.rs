@@ -50,7 +50,7 @@ impl Studio {
         }
     }
 
-    fn can_transport(&self) -> bool {
+    pub(super) fn can_transport(&self) -> bool {
         self.info.is_some() && self.recording.is_none() && (!self.watching() || self.host.is_some())
     }
 

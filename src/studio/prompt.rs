@@ -9,6 +9,10 @@ pub(super) enum PromptAction {
     RandomCast,
     ResetRoles,
     WatchStart,
+    RenameRole(String),
+    DeleteRole(String),
+    AddRole,
+    RemoveBacking,
 }
 
 pub(super) struct Prompt {
@@ -109,7 +113,48 @@ impl Studio {
         if !accepted {
             return;
         }
+        let text = prompt.text.clone().unwrap_or_default();
+        let name = text.trim().chars().take(40).collect::<String>();
         match prompt.action {
+            PromptAction::RenameRole(role) => {
+                let mut scene = self.scene.clone();
+                match editor::rename_role(&mut scene, &role, &name).and_then(|()| self.set_scene(scene, true)) {
+                    Ok(()) => {
+                        for line in self.trash.iter_mut().filter(|line| line.character == role) {
+                            line.character = name.clone();
+                        }
+                        let _ = self.persist();
+                        if self.selected_role.as_deref() == Some(role.as_str()) {
+                            self.selected_role = Some(name);
+                        }
+                        self.refresh_draft();
+                    }
+                    Err(error) => self.failure(error),
+                }
+            }
+            PromptAction::DeleteRole(role) => self.edit_scene(|scene| {
+                scene.roles.retain(|name| *name != role);
+                scene.role_claims.remove(&role);
+                scene.role_effects.remove(&role);
+                Ok(())
+            }),
+            PromptAction::AddRole => {
+                if !name.is_empty() {
+                    self.edit_scene(|scene| {
+                        let mut order = timeline::characters(scene);
+                        if !order.contains(&name) {
+                            order.push(name.clone());
+                        }
+                        scene.roles = order;
+                        Ok(())
+                    });
+                }
+            }
+            PromptAction::RemoveBacking => self.edit_scene(|scene| {
+                scene.media.backing = scene.media.base_backing.clone();
+                scene.audio_metadata.remove("backing");
+                Ok(())
+            }),
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
             PromptAction::ResetRoles => self.edit_room(Edit::ResetClaims),
             PromptAction::WatchStart => {
