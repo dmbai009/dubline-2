@@ -4424,6 +4424,76 @@ mod reliability_tests {
     fn studio_keep(dir: &Path) -> Result<Studio> {
         Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())
     }
+
+    fn saved_workspace(dir: &Path) -> Result<Option<PathBuf>> {
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("settings.json"))?)?;
+        Ok(saved["workspace"].as_str().map(PathBuf::from))
+    }
+
+    #[test]
+    fn settings_keep_the_storage_folder_when_one_value_is_unreadable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chosen = dir.path().join("Projects");
+        // A newer version wrote a theme and a limit this one does not know, and a new option.
+        let settings = serde_json::json!({
+            "workspace": chosen, "name": "Bob", "check_updates": false, "cache_gb": 7.5,
+            "theme": "midnight", "upload_limit": -1, "future_option": { "x": 1 },
+        });
+        fs::write(dir.path().join("settings.json"), settings.to_string())?;
+        fs::write(dir.path().join("settings.json").with_extension("json.bak"), br#"{"check_updates":false}"#)?;
+        let app = studio_keep(dir.path())?;
+        assert_eq!(app.prefs.workspace.as_deref(), Some(chosen.as_path()));
+        assert_eq!(app.store.root(), chosen.as_path());
+        assert_eq!((app.prefs.name.as_str(), app.prefs.cache_gb, app.prefs.upload_limit), ("Bob", 7.5, 0));
+        assert!(app.storage_problem.is_none());
+        app.save_prefs()?;
+        assert_eq!(saved_workspace(dir.path())?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unavailable_storage_folder_is_reported_and_remembered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("Blocker");
+        fs::write(&blocked, b"not a folder")?;
+        let chosen = blocked.join("Projects");
+        let settings = serde_json::json!({ "workspace": chosen, "check_updates": false });
+        fs::write(dir.path().join("settings.json"), settings.to_string())?;
+        let app = studio_keep(dir.path())?;
+        assert!(app.storage_problem.as_deref().is_some_and(|problem| problem.contains("Blocker")));
+        assert_eq!(app.store.root(), dir.path().join("workspace").as_path(), "Work goes on in the default folder");
+        // Once the folder is back, the next start uses it again.
+        app.save_prefs()?;
+        assert_eq!(saved_workspace(dir.path())?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn one_unreadable_room_queue_never_costs_the_others_their_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest.clone())));
+        app.invite_input = invite;
+        app.take_snapshot(guest.poll(0)?.context("snapshot")?);
+        // Another room's queue holds an edit a newer version wrote, which this one cannot read.
+        let other = serde_json::json!([["op-other", Edit::Chat("later".into())]]);
+        let future = serde_json::json!([["op-future", { "FutureEdit": { "x": 1 } }]]);
+        let mut queues = serde_json::Map::new();
+        queues.insert(app.room_key(), serde_json::json!([["op-claim", Edit::ClaimRole { role: "Narrator".into(), release: false }]]));
+        queues.insert("other:1#key".into(), other.clone());
+        queues.insert("future:2#key".into(), future.clone());
+        fs::write(app.edit_queue_path(), serde_json::Value::Object(queues).to_string())?;
+        app.restore_edit_queue();
+        wait(&mut app, |app| app.session.queued_edits() == 0 && !app.session.joined().is_some_and(|session| session.edit_in_flight));
+        assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(app.edit_queue_path())?)?;
+        assert_eq!((&saved["other:1#key"], &saved["future:2#key"]), (&other, &future));
+        assert!(saved.get(app.room_key()).is_none(), "The sent edit is no longer queued");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
