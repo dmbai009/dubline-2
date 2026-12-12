@@ -11,9 +11,10 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 cpal = "0.15"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "links", "wgpu", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu", "x11"] }
 hex = "0.4"
 hound = "3"
+raw-window-handle = "0.6"
 rfd = "0.15"
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +40,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_Globalization",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Time",

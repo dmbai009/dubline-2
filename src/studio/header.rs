@@ -117,10 +117,11 @@ impl Studio {
             .add(
                 CssButton::new(Kind::Header, "❓")
                     .padding(11.0, 7.0)
-                    .hint(lang.tr("help.title")),
+                    .hint(format!("{} (F1 — {})", lang.tr("help.title"), lang.tr("keys.title"))),
             )
             .clicked()
         {
+            self.dialogs.help = super::dialogs::HelpTab::Guide;
             self.window = Window::Help;
         }
         let right_start = right.min_rect().left();

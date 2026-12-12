@@ -189,9 +189,9 @@ impl eframe::App for Setup {
         });
         let logo = logo.clone();
         let panel = |margin: i8| egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(24, margin));
-        let mut footer_ui = |ui: &mut egui::Ui, this: &mut Self| this.buttons(ui, &ctx);
-        egui::Panel::bottom("setup-buttons").frame(panel(16)).show_separator_line(false).show_inside(ui, |ui| footer_ui(ui, self));
-        egui::CentralPanel::default().frame(panel(20)).show_inside(ui, |ui| {
+        let footer_ui = |ui: &mut egui::Ui, this: &mut Self| this.buttons(ui, &ctx);
+        egui::Panel::bottom("setup-buttons").frame(panel(16)).show_separator_line(false).show(ui, |ui| footer_ui(ui, self));
+        egui::CentralPanel::default().frame(panel(20)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(logo) = &logo {
                     ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(44.0)));
@@ -207,12 +207,32 @@ impl eframe::App for Setup {
                 Page::License => {
                     ui.label(lang.t(WELCOME));
                     ui.add_space(6.0);
-                    egui::Frame::new().fill(Color32::from_gray(24)).corner_radius(6).inner_margin(10).show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(body - 90.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(include_str!("../LICENSE")).size(11.0).monospace());
-                        });
+                    let frame = egui::Frame::new().fill(Color32::from_gray(24)).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                        // A solid, always visible scroll bar shows that the license goes on.
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                        egui::ScrollArea::vertical()
+                            .max_height(body - 90.0)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(include_str!("../LICENSE")).size(11.0).monospace());
+                            })
                     });
+                    let scroll = frame.inner;
+                    if scroll.state.clamped_offset().y + scroll.inner_rect.height() < scroll.content_size.y - 1.0 {
+                        // Fade the last visible lines so a cut line reads as "more below".
+                        let rect = scroll.inner_rect;
+                        let fade = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 28.0), egui::pos2(rect.right() - 12.0, rect.bottom()));
+                        let mut mesh = egui::Mesh::default();
+                        let clear = Color32::from_gray(24).gamma_multiply(0.0);
+                        mesh.colored_vertex(fade.left_top(), clear);
+                        mesh.colored_vertex(fade.right_top(), clear);
+                        mesh.colored_vertex(fade.left_bottom(), Color32::from_gray(24));
+                        mesh.colored_vertex(fade.right_bottom(), Color32::from_gray(24));
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(1, 3, 2);
+                        ui.painter().add(egui::Shape::mesh(mesh));
+                    }
                     ui.checkbox(&mut self.accepted, lang.t(ACCEPT));
                 }
                 Page::Options => {

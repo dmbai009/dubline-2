@@ -354,6 +354,31 @@ impl Studio {
                     });
                 });
             });
+            section(right, lang.tr("interface.zoom"), |ui| {
+                muted(ui, lang.tr("interface.zoomHelp"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(64.0);
+                    // Applied when the drag ends, so the slider does not run away under the pointer.
+                    let dragging = egui::Id::unique("interface-zoom-drag");
+                    let mut percent = ui.data(|data| data.get_temp::<f32>(dragging)).unwrap_or((self.prefs.ui_zoom * 100.0).round());
+                    let range = (super::super::native::ZOOM.start() * 100.0)..=(super::super::native::ZOOM.end() * 100.0);
+                    let response = super::super::widgets::slider(ui, &mut percent, range, 0, "%");
+                    if response.dragged() {
+                        ui.data_mut(|data| data.insert_temp(dragging, percent));
+                    } else if response.changed() || response.drag_stopped() {
+                        ui.data_mut(|data| data.remove::<f32>(dragging));
+                        self.prefs.ui_zoom = ((percent / 5.0).round() * 5.0) / 100.0;
+                        self.persist_settings();
+                    }
+                    if ui
+                        .add_enabled((self.prefs.ui_zoom - 1.0).abs() > 0.001, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET)).hint("Ctrl+0"))
+                        .clicked()
+                    {
+                        self.prefs.ui_zoom = 1.0;
+                        self.persist_settings();
+                    }
+                });
+            });
             section(right, lang.choose(("Panel layout", "Раскладка панелей", "Розкладка панелей")), |ui| {
                 muted(ui, lang.choose(("Drag dividers to resize panels. Double-click a divider to reset it.", "Перетаскивайте разделители. Двойной щелчок сбрасывает размер панели.", "Перетягуйте роздільники. Подвійне натискання скидає розмір панелі.")));
                 if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET))).clicked() {
@@ -383,14 +408,24 @@ impl Studio {
         ui.columns(2, |columns| {
             section(&mut columns[0], lang.choose(("Project storage folder", "Папка хранения проектов", "Папка зберігання проєктів")), |ui| {
                 muted(ui, lang.tr("storage.help"));
-                ui.label(self.store.root().display().to_string());
+                // The whole path, selectable, with a way to open it.
+                let root = std::path::absolute(self.store.root()).unwrap_or_else(|_| self.store.root().to_owned());
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let color = Palette::of(ui.ctx()).text;
+                    ui.add(egui::Label::new(RichText::new(root.display().to_string()).size(12.0).color(color)).wrap().selectable(true));
+                });
                 if let Some(problem) = &self.storage_problem {
                     let danger = Palette::of(ui.ctx()).danger;
                     ui.add(egui::Label::new(RichText::new(lang.tf("storage.error.unavailable", &[("message", problem)])).color(danger)).wrap());
                 }
-                if ui.add_enabled(self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.change"))).clicked() {
-                    self.choose_workspace();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.change"))).clicked() {
+                        self.choose_workspace();
+                    }
+                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.openFolder"))).clicked() {
+                        crate::shell::open_folder(&root);
+                    }
+                });
             });
             section(&mut columns[0], lang.tr("cache.title"), |ui| {
                 let before = (self.prefs.cache_gb, self.prefs.upload_limit);

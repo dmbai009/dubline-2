@@ -152,6 +152,53 @@ pub(super) struct CssButton {
     stroke: Option<Color32>,
     hint: Option<String>,
     full_width: bool,
+    glyph: Option<Glyph>,
+}
+
+/// Vector icons drawn in the button's text color, so they stay crisp and visible on
+/// every theme where emoji glyphs on a colored fill do not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Glyph {
+    Trash,
+    Pin,
+    PopOut,
+    Dock,
+}
+
+const GLYPH: f32 = 14.0;
+
+/// Paints `glyph` in a 14 × 14 box at `origin`.
+pub(super) fn paint_glyph(painter: &egui::Painter, glyph: Glyph, origin: Pos2, color: Color32, filled: bool) {
+    let point = |x: f32, y: f32| origin + Vec2::new(x, y);
+    let line = Stroke::new(1.5, color);
+    match glyph {
+        Glyph::Trash => {
+            painter.line_segment([point(1.5, 3.5), point(12.5, 3.5)], line);
+            painter.add(Shape::line(vec![point(5.0, 3.5), point(5.5, 1.5), point(8.5, 1.5), point(9.0, 3.5)], line));
+            painter.add(Shape::closed_line(vec![point(3.0, 3.5), point(11.0, 3.5), point(10.2, 12.8), point(3.8, 12.8)], line));
+            painter.line_segment([point(5.8, 6.0), point(6.0, 10.6)], Stroke::new(1.2, color));
+            painter.line_segment([point(8.2, 6.0), point(8.0, 10.6)], Stroke::new(1.2, color));
+        }
+        Glyph::Pin => {
+            let head = vec![point(4.5, 1.5), point(9.5, 1.5), point(9.0, 6.5), point(5.0, 6.5)];
+            if filled {
+                painter.add(Shape::convex_polygon(head.clone(), color, Stroke::NONE));
+            }
+            painter.add(Shape::closed_line(head, line));
+            painter.line_segment([point(2.5, 7.5), point(11.5, 7.5)], line);
+            painter.line_segment([point(7.0, 7.5), point(7.0, 13.0)], line);
+        }
+        Glyph::PopOut | Glyph::Dock => {
+            painter.add(Shape::line(vec![point(6.0, 2.5), point(1.5, 2.5), point(1.5, 12.5), point(11.5, 12.5), point(11.5, 8.0)], line));
+            if glyph == Glyph::PopOut {
+                painter.line_segment([point(6.5, 7.5), point(12.5, 1.5)], line);
+                painter.add(Shape::line(vec![point(8.5, 1.5), point(12.5, 1.5), point(12.5, 5.5)], line));
+            } else {
+                painter.line_segment([point(12.5, 1.5), point(6.5, 7.5)], line);
+                painter.add(Shape::line(vec![point(6.5, 3.5), point(6.5, 7.5), point(10.5, 7.5)], line));
+            }
+        }
+    }
 }
 
 impl CssButton {
@@ -169,7 +216,13 @@ impl CssButton {
             stroke: None,
             hint: None,
             full_width: false,
+            glyph: None,
         }
+    }
+    /// Draws a vector icon before the text (or alone when the text is empty).
+    pub(super) fn glyph(mut self, glyph: Glyph) -> Self {
+        self.glyph = Some(glyph);
+        self
     }
     pub(super) fn font(mut self, font: FontId) -> Self {
         self.font = Some(font);
@@ -221,7 +274,15 @@ impl CssButton {
     pub(super) fn natural_width(&self, ui: &Ui) -> f32 {
         let palette = Palette::of(ui.ctx());
         let (_, _, color, padding, _, font) = self.style(&palette);
-        ui.painter().layout_no_wrap(self.text.clone(), font, color).size().x + padding.x * 2.0
+        ui.painter().layout_no_wrap(self.text.clone(), font, color).size().x + padding.x * 2.0 + self.glyph_width()
+    }
+
+    fn glyph_width(&self) -> f32 {
+        match (self.glyph, self.text.is_empty()) {
+            (None, _) => 0.0,
+            (Some(_), true) => GLYPH,
+            (Some(_), false) => GLYPH + 6.0,
+        }
     }
 
     fn style(&self, palette: &Palette) -> (Fill, Option<Color32>, Color32, Vec2, f32, FontId) {
@@ -402,6 +463,10 @@ impl Widget for CssButton {
             .painter()
             .layout_no_wrap(self.text.clone(), font, color);
         let mut size = galley.size() + padding * 2.0;
+        size.x += self.glyph_width();
+        if self.glyph.is_some() {
+            size.y = size.y.max(GLYPH + padding.y * 2.0);
+        }
         if self.full_width {
             size.x = size.x.max(ui.available_width());
         }
@@ -409,9 +474,8 @@ impl Widget for CssButton {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let enabled = ui.is_enabled();
         let selected = self.selected;
-        response.widget_info(|| {
-            WidgetInfo::selected(egui::Role::Button, enabled, selected, &self.text)
-        });
+        let name = if self.text.trim().is_empty() { self.hint.clone().unwrap_or_default() } else { self.text.clone() };
+        response.widget_info(|| WidgetInfo::selected(egui::Role::Button, enabled, selected, &name));
         if ui.is_rect_visible(rect) {
             let hovered = enabled && response.hovered();
             let pressed = enabled && response.is_pointer_button_down_on();
@@ -456,12 +520,18 @@ impl Widget for CssButton {
                     StrokeKind::Inside,
                 );
             }
+            let extra = self.glyph_width();
             let text_pos = Pos2::new(
-                rect.center().x - galley.size().x / 2.0,
+                rect.center().x - (galley.size().x + extra) / 2.0 + extra,
                 rect.center().y - galley.size().y / 2.0,
             );
+            if let Some(glyph) = self.glyph {
+                let origin = Pos2::new(rect.center().x - (galley.size().x + extra) / 2.0, rect.center().y - GLYPH / 2.0);
+                paint_glyph(ui.painter(), glyph, origin, text_color.gamma_multiply(opacity), selected);
+            }
             ui.painter()
                 .galley(text_pos, galley, text_color.gamma_multiply(opacity));
+            focus_ring(ui, &response, rect, radius);
             if enabled && (hovered || pressed) && self.kind != Kind::Plain {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -486,6 +556,67 @@ pub(super) fn tag(ui: &mut Ui, text: &str, fill: Color32, color: Color32) -> Res
         color,
     );
     response
+}
+
+/// A key of the shortcut sheet, drawn as a small raised keycap.
+pub(super) fn keycap(ui: &mut Ui, text: &str) -> Response {
+    let palette = Palette::of(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), semibold(11.0), palette.text);
+    let size = Vec2::new((galley.size().x + 12.0).max(22.0), galley.size().y + 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(5), palette.border_strong);
+    painter.rect(rect, CornerRadius::same(5), palette.control, Stroke::new(1.0, palette.border_strong), StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, palette.text);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, text));
+    response
+}
+
+/// Keeps arrow keys on a focused widget instead of moving the focus.
+pub(super) fn lock_arrows(ui: &Ui, response: &Response, horizontal: bool) {
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            response.id,
+            egui::EventFilter { horizontal_arrows: horizontal, vertical_arrows: !horizontal, ..Default::default() },
+        )
+    });
+}
+
+/// The keyboard focus ring of custom widgets (Tab navigation).
+pub(super) fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
+    if response.has_focus() && ui.is_rect_visible(rect) {
+        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("focus-ring-drawn"), response.id));
+        let palette = Palette::of(ui.ctx());
+        ui.painter().rect_stroke(
+            rect.expand(2.5),
+            CornerRadius::same((radius + 2.5).round().min(255.0) as u8),
+            Stroke::new(2.0, palette.accent),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// The same ring around a focused stock egui control, which draws none of its own.
+/// Text fields show their caret instead.
+pub(super) fn stock_focus_ring(ctx: &egui::Context) {
+    let drawn = egui::Id::unique("focus-ring-drawn");
+    let Some(id) = ctx.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let own = ctx.data_mut(|data| {
+        let own = data.get_temp::<egui::Id>(drawn);
+        data.remove::<egui::Id>(drawn);
+        own
+    }) == Some(id);
+    if own || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    if let Some(response) = ctx.read_response(id) {
+        let palette = Palette::of(ctx);
+        let layer = egui::LayerId::new(response.layer_id.order, egui::Id::unique("stock-focus-ring"));
+        let painter = ctx.layer_painter(layer).with_clip_rect(response.interact_rect.expand(4.0));
+        painter.rect_stroke(response.rect.expand(2.5), CornerRadius::same(7), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
+    }
 }
 
 /// `.progress` bar: 6 px track with a violet-to-green gradient.
@@ -569,6 +700,18 @@ pub(super) fn range(
     if response.double_clicked() {
         response.mark_changed();
     }
+    if enabled && response.has_focus() {
+        lock_arrows(ui, &response, true);
+        // Arrow keys move by a hundredth of the span, like the native range input.
+        let step = (max - min) / 100.0;
+        let delta = ui.input(|input| {
+            f64::from(i8::from(input.key_pressed(egui::Key::ArrowRight)) - i8::from(input.key_pressed(egui::Key::ArrowLeft)))
+        });
+        if delta != 0.0 {
+            *value = (*value + delta * step).clamp(min, max);
+            response.mark_changed();
+        }
+    }
     response.widget_info(|| {
         let mut info = WidgetInfo::slider(enabled, *value, label);
         info.label = Some(label.to_owned());
@@ -586,6 +729,9 @@ pub(super) fn range(
         palette.accent.gamma_multiply(opacity),
     );
     let hovered = response.hovered() || response.dragged();
+    if response.has_focus() {
+        painter.circle_filled(Pos2::new(x, track.center().y), 12.0, palette.accent.gamma_multiply(0.3));
+    }
     painter.circle_filled(
         Pos2::new(x, track.center().y),
         8.0,
@@ -594,7 +740,20 @@ pub(super) fn range(
     response
 }
 
+/// Keyboard state of an open dropdown: the highlighted option, the search query
+/// and the type-ahead buffer (`dropdown.js`).
+#[derive(Clone, Default)]
+struct SelectState {
+    active: usize,
+    query: String,
+    typed: String,
+    typed_at: f64,
+    scroll: bool,
+}
+
 /// The `dub-select-button` dropdown with its listbox popup.
+/// Keys like the original: ↑/↓/Enter/Space open it; ↑/↓, Home/End, Enter/Space,
+/// Escape and Tab work inside; long lists get a search field, short ones type-ahead.
 pub(super) fn select(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -606,20 +765,39 @@ pub(super) fn select(
     let palette = Palette::of(ui.ctx());
     let text = options.get(current).cloned().unwrap_or_default();
     let font = FontId::proportional(12.0);
-    let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), palette.text);
+    let mut galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), palette.text);
     let arrow = ui.painter().layout_no_wrap("⌄".into(), font.clone(), palette.text);
     let natural = galley.size().x + arrow.size().x + 12.0 + 20.0;
     let size = Vec2::new(width.unwrap_or(natural).max(40.0), 32.0);
+    // A long choice is elided with an ellipsis and shown whole in the tooltip.
+    let room = size.x - 20.0 - arrow.size().x - 8.0;
+    let clipped = galley.size().x > room;
+    if clipped {
+        let mut job = egui::text::LayoutJob::single_section(
+            text.clone(),
+            egui::TextFormat { font_id: font.clone(), color: palette.text, ..Default::default() },
+        );
+        job.wrap = egui::text::TextWrapping { max_width: room.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        galley = ui.painter().layout_job(job);
+    }
+    let searchable = options.len() >= 10;
+    let popup_id = egui::Id::unique(("dub-select", ui.scope_id(), id));
+    let state_id = popup_id.with("keys");
+    let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(egui::Role::ComboBox, enabled, label);
+        info.current_text_value = Some(text.clone());
+        info
+    });
     let opacity = if enabled { 1.0 } else { 0.5 };
     let painter = ui.painter();
     painter.rect(
         rect,
         CornerRadius::same(7),
         palette.panel.gamma_multiply(opacity),
-        Stroke::new(1.0, if response.hovered() { palette.border_strong } else { palette.border }),
+        Stroke::new(1.0, if response.hovered() || was_open { palette.border_strong } else { palette.border }),
         StrokeKind::Inside,
     );
     let inner = rect.shrink2(Vec2::new(10.0, 0.0));
@@ -629,14 +807,96 @@ pub(super) fn select(
         galley,
         palette.text.gamma_multiply(opacity),
     );
-    painter.galley(
+    ui.painter().galley(
         Pos2::new(inner.right() - arrow.size().x, rect.center().y - arrow.size().y / 2.0 - 3.0),
         arrow,
         palette.text.gamma_multiply(opacity),
     );
+    focus_ring(ui, &response, rect, 7.0);
+    let response = if clipped && !was_open { response.on_hover_text(&text) } else { response };
+
     let mut chosen = None;
-    egui::Popup::from_toggle_button_response(&response)
-        .id(egui::Id::unique(("dub-select", ui.scope_id(), id)))
+    let mut state: SelectState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
+    if !was_open {
+        state = SelectState { active: current.min(options.len().saturating_sub(1)), ..SelectState::default() };
+    }
+    let visible: Vec<usize> = (0..options.len())
+        .filter(|&index| state.query.is_empty() || options[index].to_lowercase().contains(&state.query.to_lowercase()))
+        .collect();
+    // Keys reach a focused dropdown, and an open one whichever way it was opened.
+    if (response.has_focus() || was_open) && enabled {
+        if response.has_focus() {
+            lock_arrows(ui, &response, false);
+        }
+        let (down, up, home, end, tab, enter) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::Home),
+                input.key_pressed(egui::Key::End),
+                input.key_pressed(egui::Key::Tab),
+                input.key_pressed(egui::Key::Enter) || !searchable && input.key_pressed(egui::Key::Space),
+            )
+        });
+        if !was_open {
+            if down || up {
+                egui::Popup::open_id(ui.ctx(), popup_id);
+                state.scroll = true;
+            }
+        } else {
+            let at = visible.iter().position(|&index| index == state.active);
+            let last = visible.len().saturating_sub(1);
+            let next = if home {
+                Some(0)
+            } else if end {
+                Some(last)
+            } else if down {
+                Some(at.map_or(0, |at| if at >= last { 0 } else { at + 1 }))
+            } else if up {
+                Some(at.map_or(last, |at| if at == 0 { last } else { at - 1 }))
+            } else {
+                None
+            };
+            if let Some(next) = next.and_then(|next| visible.get(next)) {
+                state.active = *next;
+                state.scroll = true;
+            }
+            // Enter or Space on the focused button "clicks" it, which closes the popup.
+            let pressed = if response.has_focus() { response.clicked() } else { enter && !searchable };
+            if pressed && visible.contains(&state.active) {
+                chosen = Some(state.active);
+            }
+            if tab {
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
+            if !searchable {
+                let now = ui.input(|input| input.time);
+                let typed: String = ui.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::Text(text) if text.trim() != "" => Some(text.to_lowercase()),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                if !typed.is_empty() {
+                    if now - state.typed_at > 0.7 {
+                        state.typed.clear();
+                    }
+                    state.typed += &typed;
+                    state.typed_at = now;
+                    if let Some(index) = (0..options.len()).find(|&index| options[index].to_lowercase().starts_with(&state.typed)) {
+                        state.active = index;
+                        state.scroll = true;
+                    }
+                }
+            }
+        }
+    }
+    let shown = egui::Popup::from_toggle_button_response(&response)
+        .id(popup_id)
         .width(rect.width().max(180.0))
         .frame(
             egui::Frame::new()
@@ -653,44 +913,95 @@ pub(super) fn select(
         )
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, option) in options.iter().enumerate() {
-                let selected = index == current;
-                let galley = ui.painter().layout(
-                    option.clone(),
-                    if selected { semibold(12.0) } else { FontId::proportional(12.0) },
-                    palette.text,
-                    ui.available_width() - 18.0,
+            if searchable {
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .hint_text(super::layout::Locale::of(ui.ctx()).tr("dropdown.search"))
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(8.0, 5.0)),
                 );
-                let height = (galley.size().y + 14.0).max(30.0);
-                let (row, item) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-                item.widget_info(|| WidgetInfo::selected(egui::Role::ListItem, true, selected, option));
-                if item.hovered() {
-                    ui.painter().rect(
-                        row,
-                        CornerRadius::same(5),
-                        palette.bg,
-                        Stroke::new(1.0, palette.accent),
-                        StrokeKind::Inside,
-                    );
+                if !was_open {
+                    search.request_focus();
                 }
-                if selected {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(row.min, Vec2::new(3.0, row.height())),
-                        CornerRadius::same(2),
-                        palette.accent,
-                    );
+                if search.has_focus() {
+                    ui.memory_mut(|memory| memory.set_focus_lock_filter(search.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+                    let (down, up, enter) = ui.input(|input| (input.key_pressed(egui::Key::ArrowDown), input.key_pressed(egui::Key::ArrowUp), input.key_pressed(egui::Key::Enter)));
+                    let at = visible.iter().position(|&index| index == state.active);
+                    let last = visible.len().saturating_sub(1);
+                    if down || up {
+                        let next = if down { at.map_or(0, |at| (at + 1).min(last)) } else { at.map_or(0, |at| at.saturating_sub(1)) };
+                        if let Some(next) = visible.get(next) {
+                            state.active = *next;
+                            state.scroll = true;
+                        }
+                    }
+                    if enter && visible.contains(&state.active) {
+                        chosen = Some(state.active);
+                        ui.close();
+                    }
                 }
-                ui.painter().galley(
-                    Pos2::new(row.left() + 9.0, row.center().y - galley.size().y / 2.0),
-                    galley,
-                    palette.text,
-                );
-                if item.clicked() {
-                    chosen = Some(index);
-                    ui.close();
-                }
+                ui.add_space(5.0);
             }
+            egui::ScrollArea::vertical().max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                for &index in &visible {
+                    let option = &options[index];
+                    let selected = index == current;
+                    let galley = ui.painter().layout(
+                        option.clone(),
+                        if selected { semibold(12.0) } else { FontId::proportional(12.0) },
+                        palette.text,
+                        ui.available_width() - 18.0,
+                    );
+                    let height = (galley.size().y + 14.0).max(30.0);
+                    let (row, item) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+                    item.widget_info(|| WidgetInfo::selected(egui::Role::ListItem, true, selected, option));
+                    if item.hovered() && ui.input(|input| input.pointer.delta() != Vec2::ZERO) {
+                        state.active = index;
+                    }
+                    if index == state.active {
+                        ui.painter().rect(
+                            row,
+                            CornerRadius::same(5),
+                            palette.bg,
+                            Stroke::new(1.0, palette.accent),
+                            StrokeKind::Inside,
+                        );
+                        if state.scroll {
+                            item.scroll_to_me(None);
+                            state.scroll = false;
+                        }
+                    }
+                    if selected {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(row.min, Vec2::new(3.0, row.height())),
+                            CornerRadius::same(2),
+                            palette.accent,
+                        );
+                    }
+                    ui.painter().galley(
+                        Pos2::new(row.left() + 9.0, row.center().y - galley.size().y / 2.0),
+                        galley,
+                        palette.text,
+                    );
+                    if item.clicked() {
+                        chosen = Some(index);
+                        ui.close();
+                    }
+                }
+            });
         });
+    if was_open {
+        // Escape closed the list: it must not also close the dialog around it.
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
+    if shown.is_some() {
+        ui.data_mut(|data| data.insert_temp(state_id, state));
+    } else {
+        ui.data_mut(|data| data.remove::<SelectState>(state_id));
+    }
+    if chosen.is_some() {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
     chosen
 }
 
@@ -723,6 +1034,7 @@ pub(super) fn toggle(ui: &mut Ui, value: &mut bool, label: &str, small: bool) ->
     let knob = Rect::from_min_size(Pos2::new(rect.left(), rect.center().y - size.y / 2.0), size);
     let (fill, stroke) = if *value { (palette.accent, palette.accent) } else { (palette.control, palette.border_strong) };
     ui.painter().rect(knob, CornerRadius::same(99), fill.gamma_multiply(opacity), Stroke::new(1.0, stroke.gamma_multiply(opacity)), StrokeKind::Inside);
+    focus_ring(ui, &response, knob, size.y / 2.0);
     let radius = (size.y - 6.0) / 2.0;
     let x = if *value { knob.right() - 3.0 - radius } else { knob.left() + 3.0 + radius };
     ui.painter().circle_filled(Pos2::new(x, knob.center().y), radius, Color32::WHITE.gamma_multiply(opacity));
@@ -772,6 +1084,7 @@ pub(super) fn slider<N: egui::emath::Numeric>(
             changed |= set(&mut current, low + t * (high - low));
         }
         if response.has_focus() {
+            lock_arrows(ui, &response, true);
             let (left, right) = ui.input(|input| (input.key_pressed(egui::Key::ArrowLeft), input.key_pressed(egui::Key::ArrowRight)));
             if left {
                 let target = current - step;

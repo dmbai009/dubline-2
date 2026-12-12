@@ -1,7 +1,7 @@
 //! Line inspector after the original `#inspector` (ui.js `showInspector`,
 //! editor.js `showEditorInspector`, inspector-layout.js and inspector.css).
 use super::layout::{bold, semibold};
-use super::widgets::{CssButton, Fill, Kind, label_in, range, rgba, select};
+use super::widgets::{CssButton, Fill, Glyph, Kind, keycap, label_in, range, rgba, select};
 use super::*;
 use egui::{Align, Layout};
 
@@ -115,8 +115,7 @@ impl Studio {
             .cloned();
         let Some(line) = current else {
             self.draft = None;
-            ui.label(RichText::new(lang.tr("inspector.title")).font(bold(14.0)).color(palette.text));
-            ui.add(egui::Label::new(RichText::new(lang.tr("inspector.empty")).size(13.0).color(palette.secondary)).wrap());
+            self.empty_inspector(ui);
             return;
         };
         let numbers = self.line_numbers();
@@ -162,7 +161,7 @@ impl Studio {
                     caption_box(ui, if line.caption.is_empty() { "…" } else { &line.caption }, &palette);
                 }
                 let width = ui.available_width();
-                let columns = if width >= 760.0 { 3 } else if width >= 460.0 { 2 } else { 1 };
+                let columns = if width >= 860.0 { 3 } else if width >= 520.0 { 2 } else { 1 };
                 let order: &[Group] = if edit {
                     &[Group::Editing, Group::Voice, Group::Mix, Group::History]
                 } else {
@@ -244,17 +243,124 @@ impl Studio {
     }
 
     fn inspector_group(&mut self, ui: &mut Ui, group: Group, line: &Line, commands: &mut Vec<Command>) {
-        let palette = self.prefs.theme.palette();
-        match group {
-            Group::Editing => self.editing_group(ui, line, commands),
-            Group::Recording => {
-                let title = self.prefs.locale.tr("inspector.recording");
-                Self::section(&palette, ui, Some(title), |ui| self.recording_group(ui, line, commands));
+        let lang = self.prefs.locale;
+        let (key, title) = match group {
+            Group::Editing => return self.editing_group(ui, line, commands),
+            Group::Recording => ("recording", lang.tr("inspector.recording")),
+            Group::Voice => ("voice", lang.tr("voice")),
+            Group::Mix => ("mix", lang.tr("clip.title")),
+            Group::History => ("review", lang.tr("inspector.review")),
+        };
+        let action = (group == Group::Voice).then(|| {
+            (CssButton::new(Kind::Outline, lang.tr("preset.quick.editor")).padding(7.0, 4.0).size(10.0), self.can_edit_voice(line))
+        });
+        ui.vertical(|ui| {
+            let (open, clicked) = self.section_header(ui, key, title, action);
+            if clicked {
+                commands.push(Command::Effects);
             }
-            Group::Voice => Self::section(&palette, ui, None, |ui| self.voice_group(ui, line, commands)),
-            Group::Mix => Self::section(&palette, ui, None, |ui| self.mix_group(ui, line, commands)),
-            Group::History => Self::section(&palette, ui, None, |ui| self.history_group(ui, line, commands)),
-        }
+            if open {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                match group {
+                    Group::Recording => self.recording_group(ui, line, commands),
+                    Group::Voice => self.voice_group(ui, line, commands),
+                    Group::Mix => self.mix_group(ui, line, commands),
+                    _ => self.history_group(ui, line, commands),
+                }
+            }
+            ui.add_space(2.0);
+        });
+    }
+
+    /// A section title that folds the section; what is folded is kept in the preferences.
+    /// Returns whether the section is open and whether its action button was pressed.
+    fn section_header(&mut self, ui: &mut Ui, key: &str, title: &str, action: Option<(CssButton, bool)>) -> (bool, bool) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let top = ui.cursor().top();
+        ui.painter().hline(ui.available_rect_before_wrap().x_range(), top, Stroke::new(1.0, palette.border));
+        ui.add_space(6.0);
+        let mut folded = self.prefs.folded.contains(key);
+        let mut pressed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let reserved = action.as_ref().map_or(0.0, |(button, _)| button.natural_width(ui) + 6.0);
+            let (rect, response) = ui.allocate_exact_size(Vec2::new((ui.available_width() - reserved).max(40.0), 24.0), Sense::click());
+            let color = if response.hovered() { palette.text } else { palette.secondary };
+            let center = Pos2::new(rect.left() + 5.0, rect.center().y);
+            let points = if folded {
+                vec![center + Vec2::new(-2.5, -4.0), center + Vec2::new(2.5, 0.0), center + Vec2::new(-2.5, 4.0)]
+            } else {
+                vec![center + Vec2::new(-4.0, -2.0), center + Vec2::new(4.0, -2.0), center + Vec2::new(0.0, 2.5)]
+            };
+            ui.painter().add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+            let galley = ui.painter().layout_no_wrap(title.to_owned(), bold(11.0), color);
+            ui.painter().galley(Pos2::new(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0), galley, color);
+            widgets::focus_ring(ui, &response, rect, 5.0);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, !folded, title));
+            let response = response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(lang.tr(if folded { "inspector.unfold" } else { "inspector.fold" }));
+            if response.clicked() {
+                folded = !folded;
+                if folded {
+                    self.prefs.folded.insert(key.to_owned());
+                } else {
+                    self.prefs.folded.remove(key);
+                }
+                let _ = self.save_prefs();
+            }
+            if let Some((button, enabled)) = action {
+                pressed = ui.add_enabled(enabled, button).clicked();
+            }
+        });
+        (!folded, pressed)
+    }
+
+    /// No line selected: what to do, the main keys and the way to the whole sheet,
+    /// centred so a background operation card in the corner never hides it.
+    fn empty_inspector(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let space = lang.tr("keys.space");
+        let keys: [(&[&str], &str); 4] = [
+            (&[space], "keys.playPause"),
+            (&["R"], "inspector.recording"),
+            (&["N", "Shift+N"], "keys.nextLine"),
+            (&["J", "L"], "keys.seek"),
+        ];
+        let height = 210.0;
+        ui.add_space(((ui.available_height() - height) / 2.0).max(0.0));
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(lang.tr("inspector.title")).font(bold(14.0)).color(palette.text));
+            ui.add(egui::Label::new(RichText::new(lang.tr("inspector.empty")).size(13.0).color(palette.secondary)).wrap());
+            ui.add_space(4.0);
+        });
+        let width = ui.available_width().min(300.0);
+        let left = (ui.available_width() - width) / 2.0;
+        ui.horizontal(|ui| {
+            ui.add_space(left);
+            egui::Grid::new("empty-inspector-keys").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                for (combo, action) in keys {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for key in combo {
+                            keycap(ui, key);
+                        }
+                    });
+                    ui.label(RichText::new(lang.tr(action)).size(12.0).color(palette.secondary));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            if ui.add(CssButton::new(Kind::Outline, format!("⌨  {}", lang.tr("keys.open"))).padding(10.0, 5.0).size(11.0)).clicked() {
+                self.dialogs.help = super::dialogs::HelpTab::Keys;
+                self.window = Window::Help;
+            }
+        });
     }
 
     fn recording_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
@@ -317,25 +423,19 @@ impl Studio {
         }
         let recording = self.recording.as_ref().is_some_and(|recording| recording.line == line.id);
         let recorded = line.take.asset.is_some();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-            let small = |kind, text: &str| CssButton::new(kind, text).padding(8.0, 6.0).size(11.0).min_size(Vec2::new(0.0, 28.0));
+        // One row of equally tall actions; labels shrink to their icons when the inspector is narrow.
+        ui.horizontal(|ui| {
+            const GAP: f32 = 5.0;
+            const HEIGHT: f32 = 30.0;
+            ui.spacing_mut().item_spacing = Vec2::new(GAP, GAP);
+            let button = |kind, text: &str| CssButton::new(kind, text).padding(10.0, 6.0).size(11.0).min_size(Vec2::new(0.0, HEIGHT));
+            let icon = |glyph| CssButton::new(Kind::Outline, "").glyph(glyph).padding(8.0, 6.0).min_size(Vec2::new(HEIGHT, HEIGHT));
             let reference = self.has_reference(line);
+            let take_label = (lang.tr("playTake").to_owned(), "▶".to_owned());
+            let original_label = (lang.tr("insp.original").to_owned(), "🎧".to_owned());
+            let available = ui.available_width();
+            let width_of = |text: &str, ui: &Ui| button(Kind::Outline, text).natural_width(ui);
             if mine {
-                if recorded && ui.add(small(Kind::Play, lang.tr("playTake"))).clicked() {
-                    commands.push(Command::PlayTake(line.take.clone()));
-                }
-                if recorded {
-                    let pinned = line.take.pinned;
-                    if ui
-                        .add(small(Kind::Outline, "📌").selected(pinned).hint(lang.tr(if pinned { "takeHistory.unpin" } else { "takeHistory.pin" })))
-                        .clicked()
-                    {
-                        let mut next = line.clone();
-                        next.take.pinned = !pinned;
-                        commands.push(Command::Update(next));
-                    }
-                }
                 let label = if recording {
                     lang.t("Stop recording").to_owned()
                 } else if recorded {
@@ -343,57 +443,90 @@ impl Studio {
                 } else {
                     lang.tr("record").to_owned()
                 };
-                let original = small(Kind::Outline, lang.tr("insp.original")).hint(lang.tr("reference.help"));
-                let delete = small(Kind::Delete, "🗑").hint(lang.tr("confirm.delete"));
-                let reserved = if reference { original.natural_width(ui) + 5.0 } else { 0.0 }
-                    + if recorded { delete.natural_width(ui) + 5.0 } else { 0.0 };
-                let record = small(Kind::Record, &label);
-                let natural = record.natural_width(ui);
-                let width = if natural <= ui.available_width() - reserved {
-                    ui.available_width() - reserved
-                } else {
-                    natural.max(ui.available_width())
+                let record_natural = width_of(&label, ui);
+                let icons = if recorded { 2.0 * (HEIGHT + GAP) } else { 0.0 };
+                let fixed = |take: &str, original: &str, ui: &Ui| {
+                    icons
+                        + if recorded { width_of(take, ui) + GAP } else { 0.0 }
+                        + if reference { width_of(original, ui) + GAP } else { 0.0 }
                 };
-                let mut button = record.min_size(Vec2::new(width, 28.0));
+                let (mut take_text, mut original_text) = (take_label.0.as_str(), original_label.0.as_str());
+                if available - fixed(take_text, original_text, ui) < record_natural {
+                    original_text = &original_label.1;
+                }
+                if available - fixed(take_text, original_text, ui) < record_natural {
+                    take_text = &take_label.1;
+                }
+                let record_width = (available - fixed(take_text, original_text, ui)).max(40.0);
+                if recorded
+                    && ui
+                        .add(button(Kind::Play, take_text).hint(lang.tr("inspector.playTakeKey")))
+                        .clicked()
+                {
+                    commands.push(Command::PlayTake(line.take.clone()));
+                }
+                let mut record = button(Kind::Record, &label).min_size(Vec2::new(record_width, HEIGHT));
                 if recording {
-                    button = button.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
+                    record = record.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
                 }
                 if ui
-                    .add_enabled(self.task.is_none() && self.scene.editor_mode == "dub", button)
+                    .add_enabled(self.task.is_none() && self.scene.editor_mode == "dub", record)
                     .clicked()
                 {
                     commands.push(Command::Record);
                 }
-                if reference && ui.add(original).clicked() {
+                if reference
+                    && ui
+                        .add(button(Kind::Outline, original_text).hint(format!("{}\n\n{}", lang.tr("inspector.originalKey"), lang.tr("reference.help"))))
+                        .clicked()
+                {
                     commands.push(Command::Reference);
                 }
-                if recorded && ui.add(delete).clicked() {
-                    commands.push(Command::DeleteTake);
+                if recorded {
+                    let pinned = line.take.pinned;
+                    if ui
+                        .add(icon(Glyph::Pin).selected(pinned).hint(lang.tr(if pinned { "takeHistory.unpin" } else { "takeHistory.pin" })))
+                        .clicked()
+                    {
+                        let mut next = line.clone();
+                        next.take.pinned = !pinned;
+                        commands.push(Command::Update(next));
+                    }
+                    if ui
+                        .add(icon(Glyph::Trash).color(palette.danger).stroke(palette.danger.gamma_multiply(0.55)).hint(lang.tr("inspector.deleteTake")))
+                        .clicked()
+                    {
+                        commands.push(Command::DeleteTake);
+                    }
                 }
             } else {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if reference && ui.add(small(Kind::Outline, lang.tr("insp.original")).hint(lang.tr("reference.help"))).clicked() {
-                        commands.push(Command::Reference);
-                    }
-                    let grow = |ui: &Ui, count: usize| Vec2::new(((ui.available_width() - 5.0 * (count as f32 - 1.0)) / count as f32).max(40.0), 28.0);
-                    let count = usize::from(free) + usize::from(recorded);
-                    let audible = self.can_hear(line, &line.take);
-                    if recorded
-                        && ui
-                            .add_enabled(audible, small(Kind::Play, lang.tr("playTake")).min_size(grow(ui, count)))
-                            .on_disabled_hover_text(lang.tr("blind.hidden"))
-                            .clicked()
-                    {
-                        commands.push(Command::PlayTake(line.take.clone()));
-                    }
-                    if free
-                        && ui
-                            .add(small(Kind::Claim, lang.tr("claim.line")).min_size(grow(ui, 1)))
-                            .clicked()
-                    {
-                        commands.push(Command::Claim { role: None, line: line.id, release: false });
-                    }
-                });
+                let audible = self.can_hear(line, &line.take);
+                let original_text = if reference && available < 260.0 { &original_label.1 } else { &original_label.0 };
+                let fixed = if reference { width_of(original_text, ui) + GAP } else { 0.0 };
+                let count = usize::from(free) + usize::from(recorded);
+                let grow = ((available - fixed - GAP * (count.max(1) as f32 - 1.0)) / count.max(1) as f32).max(40.0);
+                if recorded
+                    && ui
+                        .add_enabled(audible, button(Kind::Play, &take_label.0).min_size(Vec2::new(grow, HEIGHT)).hint(lang.tr("inspector.playTakeKey")))
+                        .on_disabled_hover_text(lang.tr("blind.hidden"))
+                        .clicked()
+                {
+                    commands.push(Command::PlayTake(line.take.clone()));
+                }
+                if free
+                    && ui
+                        .add(button(Kind::Claim, lang.tr("claim.line")).min_size(Vec2::new(grow, HEIGHT)))
+                        .clicked()
+                {
+                    commands.push(Command::Claim { role: None, line: line.id, release: false });
+                }
+                if reference
+                    && ui
+                        .add(button(Kind::Outline, original_text).hint(format!("{}\n\n{}", lang.tr("inspector.originalKey"), lang.tr("reference.help"))))
+                        .clicked()
+                {
+                    commands.push(Command::Reference);
+                }
             }
         });
         if recorded && !self.can_hear(line, &line.take) {
@@ -531,7 +664,7 @@ impl Studio {
                                 }
                             });
                             ui.add_enabled_ui(editable, |ui| {
-                                if ui.add(icon("📌", palette.text).selected(take.pinned).hint(lang.tr(if take.pinned { "takeHistory.unpin" } else { "takeHistory.pin" }))).clicked() {
+                                if ui.add(icon("", palette.text).glyph(Glyph::Pin).selected(take.pinned).hint(lang.tr(if take.pinned { "takeHistory.unpin" } else { "takeHistory.pin" }))).clicked() {
                                     let mut next = line.clone();
                                     next.take_history[index].pinned = !take.pinned;
                                     commands.push(Command::Update(next));
@@ -543,7 +676,7 @@ impl Studio {
                                         Err(error) => self.failure(error),
                                     }
                                 }
-                                if ui.add(icon("🗑", palette.danger).hint(lang.tr("takeHistory.delete"))).clicked() {
+                                if ui.add(icon("", palette.danger).glyph(Glyph::Trash).stroke(palette.danger.gamma_multiply(0.55)).hint(lang.tr("takeHistory.delete"))).clicked() {
                                     let mut next = line.clone();
                                     next.take_history.remove(index);
                                     commands.push(Command::Update(next));
@@ -559,16 +692,6 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let editable = self.can_edit_take(line);
-        ui.horizontal(|ui| {
-            let title = ui.label(RichText::new(lang.tr("voice")).font(bold(11.0)).color(palette.secondary));
-            let button = CssButton::new(Kind::Outline, lang.tr("preset.quick.editor")).padding(7.0, 5.0).size(10.0);
-            let gap = (ui.available_width() - button.natural_width(ui)).max(0.0);
-            ui.add_space(gap - ui.spacing().item_spacing.x);
-            let _ = title;
-            if ui.add_enabled(self.can_edit_voice(line), button).clicked() {
-                commands.push(Command::Effects);
-            }
-        });
         // Line preset: detach (own chain) or link one of the scene presets.
         ui.label(RichText::new(lang.tr("preset.quick.title")).size(11.0).color(palette.secondary));
         let mut presets: Vec<&Preset> = self.scene.voice_presets.values().filter(|preset| preset.role.is_none()).collect();
@@ -638,21 +761,21 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let editable = self.can_edit_take(line);
-        ui.label(RichText::new(lang.tr("clip.title")).size(11.0).font(bold(11.0)).color(palette.secondary));
         let key = egui::Id::unique(("insp-mix", line.id));
         let mut take = ui.data(|data| data.get_temp::<Option<Take>>(key)).flatten().unwrap_or_else(|| line.take.clone());
         let mut commit = false;
         ui.add_enabled_ui(editable, |ui| {
             for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
-                ui.label(RichText::new(lang.tr(label)).size(12.0).color(palette.text));
+                // Name, slider and value on one row.
                 ui.horizontal(|ui| {
+                    label_in(ui, [MIX_LABEL, 18.0], egui::Label::new(RichText::new(lang.tr(label)).size(12.0).color(palette.text)).truncate());
                     let (value, span, reset) = if field == 0 {
                         (f64::from(take.volume), 0.0..=3.0, 1.0)
                     } else {
                         (f64::from(take.pan), -1.0..=1.0, 0.0)
                     };
                     let mut next = value;
-                    let width = (ui.available_width() - 63.0).max(40.0);
+                    let width = (ui.available_width() - MIX_VALUE - 8.0).max(40.0);
                     let response = range(ui, &mut next, span, width, lang.tr(label));
                     let response = response;
                     if response.double_clicked() {
@@ -667,16 +790,7 @@ impl Studio {
                         }
                     }
                     commit |= response.drag_stopped() || response.clicked() || response.double_clicked();
-                    let text = if field == 0 {
-                        format!("{}%", (take.volume * 100.0).round())
-                    } else {
-                        let pan = (take.pan * 100.0).round() as i32;
-                        if pan == 0 {
-                            lang.tr("clip.center").to_owned()
-                        } else {
-                            lang.tf(if pan < 0 { "clip.left" } else { "clip.right" }, &[("n", &pan.abs())])
-                        }
-                    };
+                    let text = mix_value(lang, field, if field == 0 { take.volume } else { take.pan });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(text).size(11.0).color(palette.text));
                     });
@@ -856,7 +970,7 @@ impl Studio {
                         commands.push(Command::Seek(line.start));
                     }
                     if ui
-                        .add_enabled(!timing, CssButton::new(Kind::Delete, lang.tr("editor.delete")))
+                        .add_enabled(!timing, CssButton::new(Kind::Delete, lang.tr("editor.delete")).hint(lang.tr("inspector.deleteLineKey")))
                         .clicked()
                     {
                         commands.push(Command::DeleteLine);
@@ -924,21 +1038,23 @@ impl Studio {
                 });
             }
             self.bulk_mix(ui, &lines, &mut commands);
+            // The same size as the other actions of the panel.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                let button = |kind, text: &str| CssButton::new(kind, text).padding(12.0, 6.0).size(12.0).min_size(Vec2::new(0.0, 30.0));
                 if self.can_moderate() && !self.local()
-                    && ui.add(CssButton::new(Kind::Host, lang.tr("multi.release")).padding(6.0, 4.0).size(10.0)).clicked()
+                    && ui.add(button(Kind::Host, lang.tr("multi.release"))).clicked()
                 {
                     commands.push(Command::ReleaseSelected);
                 }
                 if edit
                     && ui
-                        .add_enabled(!self.scene.protect_timings, CssButton::new(Kind::Delete, lang.tr("multi.delete")).padding(6.0, 4.0).size(10.0))
+                        .add_enabled(!self.scene.protect_timings, button(Kind::Delete, lang.tr("multi.delete")).hint(lang.tr("keys.delete")))
                         .clicked()
                 {
                     commands.push(Command::DeleteSelected);
                 }
-                if ui.add(CssButton::new(Kind::Outline, lang.tr("multi.clear")).padding(6.0, 4.0).size(10.0)).clicked() {
+                if ui.add(button(Kind::Outline, lang.tr("multi.clear")).hint("Esc")).clicked() {
                     commands.push(Command::Clear);
                 }
             });
@@ -968,15 +1084,18 @@ impl Studio {
                     let mixed = editable.iter().any(|line| (value(line) - first).abs() > 0.001);
                     let key = egui::Id::unique(("bulk-mix", field));
                     let mut current = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(f64::from(first));
-                    ui.label(RichText::new(lang.tr(label)).size(12.0).color(palette.text));
                     ui.horizontal(|ui| {
+                        label_in(ui, [MIX_LABEL, 18.0], egui::Label::new(RichText::new(lang.tr(label)).size(12.0).color(palette.text)).truncate());
                         let span = if field == 0 { 0.0..=3.0 } else { -1.0..=1.0 };
-                        let response = range(ui, &mut current, span, (ui.available_width() - 63.0).max(40.0), lang.tr(label));
+                        let response = range(ui, &mut current, span, (ui.available_width() - MIX_VALUE - 8.0).max(40.0), lang.tr(label));
                         if response.changed() {
                             ui.data_mut(|data| data.insert_temp(key, current));
                         }
-                        let text = if mixed && !response.dragged() { lang.tr("clip.mixed").to_owned() } else { format!("{}", (current * 100.0).round()) };
-                        ui.label(RichText::new(text).size(11.0).color(palette.text));
+                        // The same units as a single clip: percent and Left/Center/Right.
+                        let text = if mixed && !response.dragged() { lang.tr("clip.mixed").to_owned() } else { mix_value(lang, field, current as f32) };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(text).size(11.0).color(palette.text));
+                        });
                         if response.drag_stopped() || response.clicked() {
                             ui.data_mut(|data| data.remove::<f64>(key));
                             let rounded = ((current * 100.0).round() / 100.0) as f32;
@@ -1042,7 +1161,7 @@ impl Studio {
                 };
                 ui.add(egui::Label::new(RichText::new(summary).size(11.0).color(palette.muted)).wrap());
                 if ui
-                    .add_enabled(!editable.is_empty(), CssButton::new(Kind::Outline, lang.tf("fx.configureBulk", &[("n", &editable.len())])).min_size(Vec2::new(0.0, 30.0)))
+                    .add_enabled(!editable.is_empty(), CssButton::new(Kind::Outline, lang.tf("fx.configureBulk", &[("n", &editable.len())])).padding(12.0, 6.0).size(12.0).min_size(Vec2::new(0.0, 30.0)))
                     .clicked()
                 {
                     commands.push(Command::BulkEffects);
@@ -1116,6 +1235,24 @@ impl Studio {
                 self.scene_op(editor::SceneOp::SetCharacter { ids: ids.iter().copied().collect(), character: name.clone() });
                 self.overlays.toast(self.prefs.locale.tf("multi.done", &[("moved", &ids.len()), ("name", &name)]));
             }
+        }
+    }
+}
+
+/// Width of the name and value columns of the volume and pan rows.
+const MIX_LABEL: f32 = 72.0;
+const MIX_VALUE: f32 = 56.0;
+
+/// `100%` for volume, `Center` / `L 20` / `R 20` for pan.
+fn mix_value(lang: Locale, field: u8, value: f32) -> String {
+    if field == 0 {
+        format!("{}%", (value * 100.0).round())
+    } else {
+        let pan = (value * 100.0).round() as i32;
+        if pan == 0 {
+            lang.tr("clip.center").to_owned()
+        } else {
+            lang.tf(if pan < 0 { "clip.left" } else { "clip.right" }, &[("n", &pan.abs())])
         }
     }
 }

@@ -35,6 +35,7 @@ mod i18n;
 mod inspector;
 mod launcher;
 mod layout;
+mod native;
 mod overlays;
 mod panels;
 mod prompt;
@@ -101,6 +102,12 @@ struct Preferences {
     lane_height: f32,
     /// Whether the timeline's Audio group is expanded.
     audio_open: bool,
+    /// Interface zoom (Ctrl+= / Ctrl+- / Ctrl+0 and Settings → Interface).
+    ui_zoom: f32,
+    /// Inspector sections the user folded.
+    folded: BTreeSet<String>,
+    /// Position and size of the popped-out video window: x, y, width, height in points.
+    video_window: Option<[f32; 4]>,
 }
 
 impl Default for Preferences {
@@ -139,6 +146,9 @@ impl Default for Preferences {
             room_identity_used: 0,
             lane_height: timeline::LANE_DEFAULT,
             audio_open: false,
+            ui_zoom: 1.0,
+            folded: BTreeSet::new(),
+            video_window: None,
         }
     }
 }
@@ -355,6 +365,7 @@ pub struct Studio {
     watch: Option<crate::room::Watch>,
     watch_left: bool,
     watch_started: Option<u64>,
+    native: native::Native,
     events: Sender<Event>,
     queue: Receiver<Event>,
 }
@@ -571,6 +582,7 @@ impl Studio {
             watch: None,
             watch_left: false,
             watch_started: None,
+            native: native::Native::default(),
             events,
             queue,
         };
@@ -998,6 +1010,7 @@ impl Studio {
         } else {
             self.guest_revision
         };
+        self.notice_arrivals(&snapshot);
         self.scene = snapshot.scene;
         self.scene_generation += 1;
         self.participants = snapshot.participants;
@@ -2755,7 +2768,8 @@ impl eframe::App for Studio {
         self.save_pending(true);
     }
 
-    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.native_logic(ctx, frame);
         self.process_events();
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             input.raw.dropped_files.iter().map(|file| file.path().to_owned()).collect()
@@ -2876,16 +2890,18 @@ impl eframe::App for Studio {
             self.launcher(ui);
             self.overlays(&ctx);
             self.drop_overlay(&ctx);
+            widgets::stock_focus_ring(&ctx);
             return;
         }
+        self.shortcut_key(&ctx);
         if !self.workspace_moving
             && !ctx.egui_wants_keyboard_input()
             && self.window == Window::None
             && self.prompt.is_none()
         {
-            self.hotkeys(&ctx);
+            self.guarded_hotkeys(&ctx);
         }
-        if self.fullscreen {
+        if self.fullscreen && !self.native.popped {
             let rect = ui.max_rect();
             self.video(ui, rect);
             return;
@@ -2899,6 +2915,8 @@ impl eframe::App for Studio {
         }
         self.overlays(&ctx);
         self.drop_overlay(&ctx);
+        self.video_window(&ctx);
+        widgets::stock_focus_ring(&ctx);
     }
 }
 
@@ -3909,8 +3927,9 @@ impl Studio {
 
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
+        let window = if self.native.popped { native::video_viewport() } else { egui::ViewportId::ROOT };
         self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            .send_viewport_cmd_to(window, egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 }
 
@@ -4123,8 +4142,7 @@ impl Studio {
     fn room_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         if self.host.is_some() {
-            self.connection_tabs(ui);
-            self.connection_details(ui);
+            self.connection_card(ui);
         } else if !self.guest() {
             ui.horizontal(|ui| {
                 ui.label(lang.t("Nickname"));
@@ -4177,7 +4195,7 @@ impl Studio {
                     .char_limit(1000),
             );
             if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button(lang.t("Send")).clicked()
+                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Send"))).clicked()
             {
                 let text = std::mem::take(&mut self.message);
                 if !text.trim().is_empty() {
@@ -4189,11 +4207,10 @@ impl Studio {
         if ui
             .add_enabled(
                 self.recording.is_none(),
-                egui::Button::new(if guest {
-                    lang.t("Leave room")
-                } else {
-                    lang.t("Close room")
-                }),
+                widgets::CssButton::new(
+                    widgets::Kind::Delete,
+                    if guest { lang.t("Leave room") } else { lang.t("Close room") },
+                ),
             )
             .clicked()
         {
@@ -4379,7 +4396,7 @@ impl Studio {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
-                    ui.add(egui::Slider::new(&mut channel.volume, 0.0..=1.5));
+                    widgets::slider(ui, &mut channel.volume, 0.0..=1.5, 2, "");
                     ui.checkbox(&mut channel.muted, lang.t("Mute"));
                     ui.checkbox(&mut channel.solo, lang.t("Solo"));
                     if offset {
@@ -4393,10 +4410,12 @@ impl Studio {
                 });
             }
             ui.checkbox(&mut mix.auto_duck_enabled, lang.t("Auto-duck source audio"));
-            ui.add_enabled(
-                mix.auto_duck_enabled,
-                egui::Slider::new(&mut mix.auto_duck_amount, 0.0..=0.8).text(lang.t("Depth")),
-            );
+            ui.add_enabled_ui(mix.auto_duck_enabled, |ui| {
+                ui.horizontal(|ui| {
+                    widgets::slider(ui, &mut mix.auto_duck_amount, 0.0..=0.8, 2, "");
+                    ui.label(lang.t("Depth"));
+                });
+            });
             ui.checkbox(&mut mix.normalize_voices, lang.t("Level voices"));
             if ui.button(lang.t("Apply mix")).clicked() {
                 applied = true;
