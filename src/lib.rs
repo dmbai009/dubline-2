@@ -10,6 +10,7 @@ pub mod mkv;
 pub mod model;
 pub mod recovery;
 pub mod relay;
+pub mod rnnoise;
 pub mod room;
 pub mod setup_ui;
 pub mod studio;
