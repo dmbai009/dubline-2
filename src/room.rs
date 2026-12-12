@@ -1336,6 +1336,17 @@ fn respond(
             let author = {
                 let mut state = state.lock().unwrap();
                 let author = state.authorize(&token)?;
+                // A retried upload that already arrived is accepted once, never installed twice.
+                let duplicate = take.upload_id.as_ref().is_some_and(|id| {
+                    state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
+                        std::iter::once(&row.take).chain(&row.take_history).any(|existing| existing.upload_id.as_ref() == Some(id))
+                    })
+                });
+                if duplicate {
+                    drop(state);
+                    wire.send(&Response::Ok)?;
+                    return Ok(());
+                }
                 state.can_record(line, &author, previous.as_deref())?;
                 author
             };
@@ -1610,10 +1621,12 @@ impl Guest {
             take: Box::new(take),
             asset: asset.clone(),
         })?;
-        ensure!(
-            matches!(wire.response()?, Response::Ready),
-            "Host refused take upload"
-        );
+        match wire.response()? {
+            Response::Ready => {}
+            // The host already has this upload.
+            Response::Ok => return Ok(()),
+            _ => bail!("Host refused take upload"),
+        }
         wire.send_file(File::open(store.path(&asset.path)?)?, asset.size)?;
         ensure!(
             matches!(wire.response()?, Response::Ok),
@@ -1887,6 +1900,40 @@ mod tests {
         assert!(!synced.playing && synced.position == 4.0 && synced.serial == watch.serial);
         host.apply(Edit::WatchStop)?;
         assert!(guest.poll(0)?.context("snapshot")?.signals.watch.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retried_take_uploads_install_once() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("host"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles.push("Narrator".into());
+        scene.lines.push(Line { id: 1, character: "Narrator".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        let local = Store::new(workspace.path().join("guest"))?;
+        let (name, mut temp) = local.allocate("wav", true)?;
+        {
+            let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+            for index in 0..4_800 {
+                writer.write_sample(((index % 100) as i16 - 50) * 100)?;
+            }
+            writer.finalize()?;
+        }
+        local.commit(&name, temp)?;
+        let take = Take { asset: Some(name), upload_id: Some("upload-1".into()), ..Take::default() };
+        guest.upload(&local, 1, None, take.clone())?;
+        // The answer was lost: the queue sends the same upload again.
+        guest.upload(&local, 1, None, take)?;
+        let line = host.snapshot().scene.lines[0].clone();
+        assert_eq!(line.take.upload_id.as_deref(), Some("upload-1"));
+        assert!(line.take_history.is_empty(), "The retry did not install a second take");
+        host.apply(Edit::SetEditMode(true))?;
+        let next = Take { asset: line.take.asset.clone(), upload_id: Some("upload-2".into()), ..Take::default() };
+        assert!(guest.upload(&local, 1, line.take.id.clone(), next).is_err(), "Edit mode holds new takes");
         Ok(())
     }
 

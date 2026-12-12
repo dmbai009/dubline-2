@@ -89,6 +89,9 @@ pub struct Take {
     /// Revealed to everyone by the host despite Blind Mode (`blindRevealed`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blind_revealed: bool,
+    /// Identifies one recorded upload so that a retried send is accepted once (`uploadId`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
     pub created_at: Option<u64>,
     pub archived_at: Option<u64>,
     pub duration: Option<f64>,
@@ -134,6 +137,7 @@ impl Default for Take {
             pinned: false,
             hidden: false,
             blind_revealed: false,
+            upload_id: None,
             created_at: None,
             archived_at: None,
             duration: None,

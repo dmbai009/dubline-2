@@ -1581,6 +1581,7 @@ impl Studio {
             recording.clock,
         ) {
             Ok((mut take, partial)) => {
+                take.upload_id = Some(Uuid::new_v4().to_string());
                 if !self.prefs.check_recordings {
                     take.quality = None;
                 }
@@ -1628,7 +1629,14 @@ impl Studio {
     }
 
     fn poll(&mut self) {
+        // Edit mode holds a finished take locally until the room is back in Dub mode.
+        let held = self.scene.editor_mode == "edit";
+        if held && self.pending_take.is_some() && self.upload_failures == 0 {
+            self.upload_failures = 1;
+            self.overlays.toast(self.prefs.locale.tr("toast.takeQueued"));
+        }
         if let (Some(guest), Some((line, previous, take))) = (self.guest.clone(), self.pending_take.clone())
+            && !held
             && !self.upload_in_flight
             && self.recording.is_none()
             && self.last_upload.elapsed() > Duration::from_secs(5)
@@ -1889,7 +1897,7 @@ impl Studio {
                         Err(error) => {
                             let message = format!("{error:#}");
                             // Rejections by the room will not succeed on a retry.
-                            let permanent = ["changed while you were recording", "Claim this role", "Switch to Dub mode", "Line is unavailable", "Invalid take", "Invalid recording", crate::room::REMOVED]
+                            let permanent = ["changed while you were recording", "Claim this role", "Line is unavailable", "Invalid take", "Invalid recording", crate::room::REMOVED]
                                 .iter()
                                 .any(|reason| message.contains(reason));
                             if permanent {
