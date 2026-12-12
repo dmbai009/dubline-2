@@ -720,7 +720,8 @@ impl Studio {
             input.request_focus();
         }
         if ui.add(CssButton::new(Kind::Icon, "×").hint(lang.tr("find.close"))).clicked()
-            || input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            // egui takes the focus from the field as Escape arrives.
+            || (input.has_focus() || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.show_search = false;
             self.filter.clear();
