@@ -484,6 +484,34 @@ impl Studio {
                 if compact {
                     return;
                 }
+                // `.player-network`: ping to the host and download progress.
+                let (ping, activity) = if me && self.guest() {
+                    (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8))
+                } else {
+                    self.peers.get(name).map_or((None, None), |peer| (peer.ping, peer.activity))
+                };
+                if online && !self.local() && (ping.is_some() || !is_host) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (text, color) = match ping {
+                            Some(ms) if ms < 80 => (format!("● {ms} ms"), if palette.light { rgb(0x166534) } else { rgb(0x6ee7b7) }),
+                            Some(ms) if ms < 150 => (format!("● {ms} ms"), palette.warning_text),
+                            Some(ms) if ms < 300 => (format!("● {ms} ms"), if palette.light { rgb(0x9a3412) } else { rgb(0xfdba74) }),
+                            Some(ms) => (format!("● {ms} ms"), if palette.light { rgb(0x991b1b) } else { rgb(0xfca5a5) }),
+                            None => ("● — ms".to_owned(), palette.secondary),
+                        };
+                        egui::Frame::new()
+                            .fill(color.gamma_multiply(0.12))
+                            .stroke(Stroke::new(1.0, color.gamma_multiply(0.2)))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| ui.label(RichText::new(text).size(10.0).color(color)));
+                    });
+                }
+                if let Some(pct) = activity {
+                    tag(ui, &lang.tf("lobby.downloading", &[("pct", &pct)]), rgba(0x22d3ee, 0.14), rgb(0x67e8f9));
+                    progress(ui, ui.available_width(), f32::from(pct) / 100.0, Some(Fill::Solid(palette.accent)));
+                }
                 ui.horizontal(|ui| {
                     let small = |text: String| {
                         RichText::new(text)

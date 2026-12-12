@@ -481,7 +481,7 @@ impl Studio {
         if self.watch_left {
             return;
         }
-        let now = crate::model::timestamp_ms();
+        let now = self.host_now();
         if watch.at <= now {
             return;
         }

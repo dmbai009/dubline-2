@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
-const PROTOCOL: u16 = 2;
+const PROTOCOL: u16 = 3;
 const CHUNK: usize = 60 * 1024;
 const MAX_CONNECTIONS: usize = 24;
 const MAX_TAKE_BYTES: u64 = 20 * 1024 * 1024;
@@ -67,6 +67,9 @@ pub struct Signals {
     /// Devices removed from the room by the host.
     #[serde(default)]
     pub banned: usize,
+    /// Guests' ping and download progress.
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,6 +135,12 @@ enum Request {
     Poll {
         token: String,
         revision: u64,
+        /// Round trip of the previous poll in milliseconds.
+        #[serde(default)]
+        ping: Option<u32>,
+        /// Media download progress in percent while the guest fetches assets.
+        #[serde(default)]
+        activity: Option<u8>,
     },
     Leave {
         token: String,
@@ -158,6 +167,11 @@ enum Response {
     Error(String),
     Joined(String),
     Snapshot(Option<Box<Snapshot>>),
+    /// A poll answer with the host clock, used to synchronize watch-together.
+    Polled {
+        snapshot: Option<Box<Snapshot>>,
+        time: u64,
+    },
     Asset(Asset),
     Ready,
     Ok,
@@ -318,6 +332,15 @@ struct Peer {
     author: String,
     seen: Instant,
     device: String,
+    ping: Option<u32>,
+    activity: Option<u8>,
+}
+
+/// Connection quality a guest reports to the host.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub ping: Option<u32>,
+    pub activity: Option<u8>,
 }
 
 /// One undoable step of an author: line patches or structural operations.
@@ -426,6 +449,11 @@ impl State {
                     .map(|(name, (line, _))| (name.clone(), *line))
                     .collect();
                 signals.banned = self.banned.len();
+                signals.peers = self
+                    .clients
+                    .values()
+                    .map(|peer| (peer.author.clone(), PeerStatus { ping: peer.ping, activity: peer.activity }))
+                    .collect();
                 signals
             },
             trash: self.trash.clone(),
@@ -1097,22 +1125,32 @@ fn respond(
                         author,
                         seen: Instant::now(),
                         device,
+                        ping: None,
+                        activity: None,
                     },
                 );
                 state.revision += 1;
             }
             wire.send(&Response::Joined(token))?;
         }
-        Request::Poll { token, revision } => {
+        Request::Poll { token, revision, ping, activity } => {
             let response = {
                 let mut state = state.lock().unwrap();
                 state.authorize(&token)?;
-                Response::Snapshot((state.revision != revision).then(|| {
+                if let Some(peer) = state.clients.get_mut(&token)
+                    && (peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity)
+                {
+                    peer.ping = ping;
+                    peer.activity = activity;
+                    state.revision += 1;
+                }
+                let snapshot = (state.revision != revision).then(|| {
                     let mut snapshot = state.snapshot();
                     snapshot.scene.media.original_video = None;
                     snapshot.scene.media.original_video_name = None;
                     Box::new(snapshot)
-                }))
+                });
+                Response::Polled { snapshot, time: timestamp_ms() }
             };
             wire.send(&response)?;
         }
@@ -1286,14 +1324,28 @@ impl Guest {
     }
 
     pub fn poll(&self, revision: u64) -> Result<Option<Snapshot>> {
+        self.poll_with(revision, None, None).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Polls the room, reporting this guest's ping and download progress, and
+    /// returns the host clock with the snapshot.
+    pub fn poll_with(&self, revision: u64, ping: Option<u32>, activity: Option<u8>) -> Result<(Option<Snapshot>, u64)> {
         let mut wire = self.connect()?;
         wire.send(&Request::Poll {
             token: self.token.clone(),
             revision,
+            ping,
+            activity,
         })?;
-        let Response::Snapshot(snapshot) = wire.response()? else {
-            bail!("Unexpected room snapshot");
+        let (snapshot, time) = match wire.response()? {
+            Response::Polled { snapshot, time } => (snapshot, time),
+            Response::Snapshot(snapshot) => (snapshot, timestamp_ms()),
+            _ => bail!("Unexpected room snapshot"),
         };
+        Ok((self.check_snapshot(snapshot)?, time))
+    }
+
+    fn check_snapshot(&self, snapshot: Option<Box<Snapshot>>) -> Result<Option<Snapshot>> {
         if let Some(mut snapshot) = snapshot {
             snapshot.scene.media.original_video = None;
             snapshot.scene.media.original_video_name = None;
@@ -1338,7 +1390,18 @@ impl Guest {
     }
 
     pub fn sync(&self, store: &Store, scene: &Scene) -> Result<()> {
-        for name in scene.asset_refs() {
+        self.sync_progress(store, scene, &|_| {})
+    }
+
+    /// Downloads missing scene media, reporting overall progress from 0 to 1.
+    pub fn sync_progress(&self, store: &Store, scene: &Scene, progress: &dyn Fn(f32)) -> Result<()> {
+        let missing: Vec<&str> = scene
+            .asset_refs()
+            .into_iter()
+            .filter(|name| store.path(name).is_ok_and(|path| !path.is_file()))
+            .collect();
+        let count = missing.len().max(1) as f32;
+        for (index, name) in missing.into_iter().enumerate() {
             if store.path(name)?.is_file() {
                 continue;
             }
@@ -1353,7 +1416,28 @@ impl Guest {
             ensure!(info.path == name, "Unexpected asset");
             let target = store.path(name)?;
             let mut file = tempfile::NamedTempFile::new_in(archive::parent(&target))?;
-            wire.receive_file(&mut file, &info)?;
+            {
+                struct Counting<'a> {
+                    inner: &'a mut tempfile::NamedTempFile,
+                    done: u64,
+                    size: u64,
+                    report: &'a dyn Fn(f64),
+                }
+                impl Write for Counting<'_> {
+                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        let written = self.inner.write(data)?;
+                        self.done += written as u64;
+                        (self.report)(self.done as f64 / self.size.max(1) as f64);
+                        Ok(written)
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        self.inner.flush()
+                    }
+                }
+                let report = |fraction: f64| progress(((index as f64 + fraction) / f64::from(count)) as f32);
+                let mut counting = Counting { inner: &mut file, done: 0, size: info.size, report: &report };
+                wire.receive_file(&mut counting, &info)?;
+            }
             match store.commit(name, file) {
                 Ok(()) => {}
                 Err(_)
@@ -1398,6 +1482,20 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guests_report_ping_and_progress_and_get_the_host_clock() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let before = timestamp_ms();
+        let (_, time) = guest.poll_with(0, Some(42), Some(55))?;
+        assert!(time >= before && time <= timestamp_ms() + 1);
+        let peer = host.snapshot().signals.peers.get("Bob").cloned().context("peer")?;
+        assert_eq!((peer.ping, peer.activity), (Some(42), Some(55)));
+        Ok(())
+    }
 
     #[test]
     fn structural_edits_are_undone_per_author() -> Result<()> {

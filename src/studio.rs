@@ -174,7 +174,8 @@ enum Event {
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
-    GuestSnapshot(u64, Result<Option<Snapshot>>),
+    GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32)>),
+    Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
     Operation(Result<String>),
     Progress(f32),
@@ -280,6 +281,10 @@ pub struct Studio {
     upload_in_flight: bool,
     last_upload: Instant,
     upload_failures: u32,
+    ping: Option<u32>,
+    download: Option<f32>,
+    clock_offset: i64,
+    peers: BTreeMap<String, crate::room::PeerStatus>,
     data_dir: PathBuf,
     watch: Option<crate::room::Watch>,
     watch_left: bool,
@@ -454,6 +459,10 @@ impl Studio {
             upload_in_flight: false,
             last_upload: Instant::now(),
             upload_failures: 0,
+            ping: None,
+            download: None,
+            clock_offset: 0,
+            peers: BTreeMap::new(),
             data_dir: data.clone(),
             watch: None,
             watch_left: false,
@@ -807,6 +816,12 @@ impl Studio {
         if modal.inner || modal.should_close() {
             self.removed = false;
         }
+    }
+
+    /// The host's clock in epoch milliseconds (local clock plus the measured offset).
+    fn host_now(&self) -> u64 {
+        let local = crate::model::timestamp_ms() as i64;
+        if self.guest() { (local + self.clock_offset).max(0) as u64 } else { local as u64 }
     }
 
     fn watching(&self) -> bool {
@@ -1316,6 +1331,7 @@ impl Studio {
         }
         self.notice_serial = Some(signals.notices.last().map_or(0, |notice| notice.serial).max(seen.unwrap_or(0)));
         self.live = signals.recording.clone();
+        self.peers = signals.peers.clone();
         self.banned = signals.banned;
         let previous = self.watch.as_ref().map(|watch| watch.serial);
         match &signals.watch {
@@ -1347,7 +1363,7 @@ impl Studio {
         if self.watch_left {
             return;
         }
-        let now = crate::model::timestamp_ms();
+        let now = self.host_now();
         if now < watch.at {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
@@ -1564,15 +1580,25 @@ impl Studio {
                 self.guest_revision,
                 self.store.clone(),
             );
+            let (ping, activity) = (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8));
+            let (events, ctx) = (self.events.clone(), self.ctx.clone());
             self.job(move || {
                 Event::GuestSnapshot(
                     generation,
                     (|| {
-                        let snapshot = guest.poll(revision)?;
+                        let started = Instant::now();
+                        let (snapshot, time) = guest.poll_with(revision, ping, activity)?;
+                        let rtt = started.elapsed().as_millis().min(60_000) as u32;
                         if let Some(snapshot) = &snapshot {
-                            guest.sync(&store, &snapshot.scene)?;
+                            let report = |fraction: f32| {
+                                let _ = events.send(Event::Download(Some(fraction)));
+                                ctx.request_repaint();
+                            };
+                            let result = guest.sync_progress(&store, &snapshot.scene, &report);
+                            let _ = events.send(Event::Download(None));
+                            result?;
                         }
-                        Ok(snapshot)
+                        Ok((snapshot, time, rtt))
                     })(),
                 )
             });
@@ -1660,7 +1686,12 @@ impl Studio {
                     Err(error) => {
                         self.task = None;
                         if self.launching {
-                            self.launch.error = format!("{error:#}");
+                            let message = format!("{error:#}");
+                            self.launch.error = if message.contains("Incompatible Dubline room protocol") {
+                                self.prefs.locale.tr("guestVersion.title").to_owned()
+                            } else {
+                                message
+                            };
                         }
                         self.failure(error);
                     }
@@ -1668,11 +1699,16 @@ impl Studio {
                 Event::GuestSnapshot(generation, result) if generation == self.guest_generation => {
                     self.guest_pending = false;
                     match result {
-                        Ok(snapshot) => {
+                        Ok((snapshot, time, rtt)) => {
                             if self.offline > 0 {
                                 self.offline = 0;
                                 self.overlays.toast(self.prefs.locale.tr("conn.restored"));
                             }
+                            // Host clock offset, assuming a symmetric round trip.
+                            let local = crate::model::timestamp_ms() as i64;
+                            let offset = time as i64 + i64::from(rtt / 2) - local;
+                            self.clock_offset = if self.ping.is_none() { offset } else { (self.clock_offset * 3 + offset) / 4 };
+                            self.ping = Some(rtt);
                             if let Some(snapshot) = snapshot {
                                 self.take_snapshot(snapshot);
                             }
@@ -1744,6 +1780,7 @@ impl Studio {
                     }
                 }
                 Event::Rejoined(..) | Event::Garbage(_) => {}
+                Event::Download(fraction) => self.download = fraction,
                 Event::Uploaded(result) => {
                     self.upload_in_flight = false;
                     let lang = self.prefs.locale;
@@ -2979,6 +3016,9 @@ impl Studio {
     /// Closes the hosted room or leaves the joined one.
     pub(super) fn leave_room(&mut self) {
         let guest = self.guest();
+        self.ping = None;
+        self.download = None;
+        self.peers.clear();
             self.host = None;
             self.published = None;
             if let Some(guest) = self.guest.take() {
