@@ -8,5 +8,6 @@ pub mod relay;
 pub mod room;
 pub mod studio;
 pub mod subtitles;
+pub mod voice;
 pub mod voxalike;
 pub mod workspace;

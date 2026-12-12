@@ -181,6 +181,10 @@ impl Studio {
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         let view = self.window;
         let lang = self.prefs.locale;
+        if view == Window::Effects {
+            self.effects_dialog(ctx);
+            return;
+        }
         let (title, max_width): (&str, f32) = match view {
             Window::None => return,
             Window::Files => (lang.t("Files"), 810.0),
@@ -199,7 +203,7 @@ impl Studio {
             Window::Room => (lang.t("Multiplayer room"), 600.0),
             Window::Audio => (lang.t("Audio mixer"), 690.0),
             Window::Review => (lang.tr("review.title"), 620.0),
-            Window::Effects => (lang.t("Voice effects"), 720.0),
+            Window::Effects => return,
             Window::Characters => (lang.t("Characters"), 510.0),
             Window::Trash => (lang.t("Trash"), 650.0),
             Window::Scenes => (lang.t("Scene library"), 640.0),
@@ -260,7 +264,7 @@ impl Studio {
                         Window::Room => self.room_dialog(ui),
                         Window::Audio => self.audio_dialog(ui),
                         Window::Review => self.review_dialog(ui),
-                        Window::Effects => self.effects(ui),
+                        Window::Effects => {}
                         Window::Characters => self.roles(ui),
                         Window::Trash => self.trash_dialog(ui),
                         Window::Scenes => self.scene_library(ui),

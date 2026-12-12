@@ -1,6 +1,6 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
-    editor::{self, Patch, SceneOp},
+    editor::{self, Patch, PresetOp, SceneOp},
     model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
     relay,
 };
@@ -540,15 +540,37 @@ impl State {
                                 })
                             })
                     }
-                    SceneOp::ProjectMix(_) | SceneOp::RoleEffects { .. } => editing || moderator,
+                    SceneOp::ProjectMix(_) => editing || moderator,
+                    SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
+                        crate::voice::can_edit_role(&self.scene, role, author, moderator)
+                    }
+                    SceneOp::Preset(preset) => match preset {
+                        PresetOp::Create { .. } => true,
+                        PresetOp::Rename { id, .. } | PresetOp::Delete { id } => self
+                            .scene
+                            .voice_presets
+                            .get(id)
+                            .is_some_and(|preset| crate::voice::can_edit_preset(&self.scene, preset, author, moderator, false)),
+                        PresetOp::Update { id, .. } => self
+                            .scene
+                            .voice_presets
+                            .get(id)
+                            .is_some_and(|preset| crate::voice::can_edit_preset(&self.scene, preset, author, moderator, true)),
+                    },
+                    SceneOp::Voice(_) => false,
                 };
+                let mut op = op;
+                if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {
+                    *created_by = author.to_owned();
+                }
                 ensure!(
                     allowed,
                     if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
                 );
                 let before = self.scene.clone();
+                let before_trash = self.trash.clone();
                 let created = editor::apply_op(&mut self.scene, &mut self.trash, op.clone())?;
-                let steps = editor::inverse(&before, &op, created);
+                let steps = editor::undo_steps(&before, &before_trash, &self.scene, &self.trash, &op, created);
                 if !steps.is_empty() {
                     let history = self.caption_history.entry(author.to_owned()).or_default();
                     if history.len() == 40 {
@@ -1523,6 +1545,41 @@ mod tests {
         let restored = host.snapshot();
         assert_eq!(restored.scene.lines.iter().find(|line| line.id == 1).map(|line| line.character.as_str()), Some("Hero"));
         assert_eq!(editor::track_order(&restored.scene)[0], "Hero");
+        Ok(())
+    }
+
+    #[test]
+    fn voice_presets_follow_owners_and_role_claims() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        scene.lines.push(Line { id: 1, character: "Hero".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let create = PresetOp::Create {
+            id: "p1".into(),
+            name: "Radio voice".into(),
+            icon: None,
+            effects: vec![crate::model::Effect::new(crate::model::EffectKind::Radio)],
+            pitch: None,
+            created_by: "Alice".into(),
+        };
+        guest.edit(Edit::Scene(SceneOp::Preset(create)))?;
+        assert_eq!(host.snapshot().scene.voice_presets["p1"].created_by, "Bob", "The host records the real author");
+        let named = |name: &str| Edit::Scene(SceneOp::Preset(PresetOp::Rename { id: "p1".into(), name: name.into() }));
+        guest.edit(named("Walkie"))?;
+        assert!(guest.edit(named("Hero")).is_err(), "Role names are reserved");
+        let voice = || Edit::Scene(SceneOp::RoleVoice { role: "Hero".into(), effects: Vec::new(), pitch: 2.0, icon: None });
+        assert!(guest.edit(voice()).is_err(), "Only the role's owner or a moderator");
+        guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+        guest.edit(voice())?;
+        assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 2.0);
+        assert!(guest.edit(Edit::Scene(SceneOp::Voice(editor::VoiceRestore::default()))).is_err());
+        guest.edit(Edit::UndoCaptionEdit)?;
+        assert_eq!(crate::voice::role_voice(&host.snapshot().scene, "Hero").0, 0.0);
+        host.apply(Edit::Scene(SceneOp::Preset(PresetOp::Delete { id: "p1".into() })))?;
+        assert!(!host.snapshot().scene.voice_presets.contains_key("p1"));
         Ok(())
     }
 

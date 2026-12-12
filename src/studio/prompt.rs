@@ -24,6 +24,7 @@ pub(super) enum PromptAction {
     DeleteScene(String),
     CloseAnyway,
     ClearData,
+    Fx(super::effects::FxPrompt),
 }
 
 pub(super) struct Prompt {
@@ -33,6 +34,9 @@ pub(super) struct Prompt {
     pub max: usize,
     pub danger: bool,
     pub confirm_key: &'static str,
+    pub cancel_key: &'static str,
+    /// An extra answer between cancel and confirm (e.g. "Do not save").
+    pub third: Option<&'static str>,
     pub action: PromptAction,
     /// Destination choices for track deletion; the last entry creates a new track.
     pub choices: Option<(Vec<String>, usize)>,
@@ -46,6 +50,8 @@ impl Prompt {
             max: 40,
             danger: false,
             confirm_key: "dialog.confirm",
+            cancel_key: "dialog.cancel",
+            third: None,
             action,
             choices: None,
         }
@@ -66,6 +72,7 @@ impl Studio {
         let width = 420.0_f32.min(ctx.content_rect().width() * 0.9);
         let mut result = None;
         let mut trash_track: Option<String> = None;
+        let mut third = false;
         let modal = egui::Modal::new(egui::Id::unique("text-prompt"))
             .backdrop_color(Color32::from_black_alpha(153))
             .frame(
@@ -111,7 +118,13 @@ impl Studio {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if ui.add(CssButton::new(Kind::Outline, lang.tr("dialog.cancel"))).clicked() {
+                    if ui.add(CssButton::new(Kind::Outline, lang.tr(prompt.cancel_key))).clicked() {
+                        result = Some(false);
+                    }
+                    if let Some(key) = prompt.third
+                        && ui.add(CssButton::new(Kind::Outline, lang.tr(key))).clicked()
+                    {
+                        third = true;
                         result = Some(false);
                     }
                     let kind = if prompt.danger { Kind::Delete } else { Kind::Play };
@@ -152,6 +165,11 @@ impl Studio {
             return;
         };
         let prompt = self.prompt.take().expect("prompt is open");
+        if let PromptAction::Fx(action) = prompt.action {
+            let choice = if accepted { 1 } else if third { 2 } else { 0 };
+            self.fx_prompt(action, choice, prompt.text.unwrap_or_default());
+            return;
+        }
         if !accepted {
             return;
         }
@@ -217,6 +235,7 @@ impl Studio {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PromptAction::ClearData => self.clear_all_data(),
+            PromptAction::Fx(_) => {}
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {

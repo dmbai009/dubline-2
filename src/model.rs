@@ -615,6 +615,8 @@ impl Scene {
                 "Invalid role preset reference"
             );
             validate_effects(&chain.effects)?;
+            let (pitch, effects) = crate::voice::role_voice(self, role);
+            ensure!(crate::voice::safe(pitch, &effects), "Role {role} exceeds the effect limits");
         }
         let mut line_ids = BTreeSet::new();
         let mut take_ids = BTreeSet::new();
@@ -699,25 +701,10 @@ impl Scene {
                 if let Some(effects) = &take.effects {
                     validate_effects(effects)?;
                 }
-                let chain = self.effects_for(line, take);
-                let active: Vec<_> = chain
-                    .iter()
-                    .filter(|effect| effect.enabled && effect.amount > 0.0)
-                    .collect();
+                let (pitch, chain) = crate::voice::resolve(self, line, take);
                 ensure!(
-                    active.len() <= 8
-                        && active
-                            .iter()
-                            .filter(|effect| matches!(
-                                effect.kind,
-                                EffectKind::Pitch
-                                    | EffectKind::Monster
-                                    | EffectKind::Thoughts
-                                    | EffectKind::Cave
-                            ))
-                            .count()
-                            <= 4,
-                    "Too many active effects on line {}",
+                    crate::voice::safe(pitch, &chain),
+"Too many active effects on line {}",
                     line.id
                 );
             }
@@ -734,45 +721,12 @@ impl Scene {
     }
 
     pub fn role_fx(&self, character: &str) -> (f32, Vec<Effect>) {
-        let Some(role) = self.role_effects.get(character) else {
-            return (0.0, Vec::new());
-        };
-        let linked = role
-            .voice_preset_id
-            .as_ref()
-            .and_then(|id| self.voice_presets.get(id))
-            .filter(|_| role.preset_modified != Some(true));
-        let pitch = if role.use_preset_pitch {
-            linked.and_then(|p| p.pitch).unwrap_or(role.pitch)
-        } else {
-            role.pitch
-        };
-        let mut effects = linked
-            .map(|preset| preset.effects.clone())
-            .unwrap_or_default();
-        effects.extend(role.effects.clone());
-        (pitch, effects)
+        crate::voice::role_voice(self, character)
     }
 
+    /// The processed chain of a take, its pitch first as a pitch stage.
     pub fn effects_for(&self, line: &Line, take: &Take) -> Vec<Effect> {
-        let (role_pitch, mut effects) = if take.inherit_role_effects {
-            self.role_fx(&line.character)
-        } else {
-            (0.0, Vec::new())
-        };
-        effects.retain(|effect| !take.excluded_role_effect_ids.contains(&effect.id));
-        let linked = take
-            .voice_preset_id
-            .as_ref()
-            .and_then(|id| self.voice_presets.get(id))
-            .filter(|_| take.preset_modified != Some(true));
-        let pitch = if take.use_preset_pitch && linked.and_then(|preset| preset.pitch).is_some() {
-            linked.and_then(|preset| preset.pitch).unwrap_or_default()
-        } else if take.pitch_mode == PitchMode::Override {
-            take.pitch
-        } else {
-            role_pitch
-        };
+        let (pitch, mut effects) = crate::voice::resolve(self, line, take);
         if pitch != 0.0 {
             effects.insert(
                 0,
@@ -787,14 +741,6 @@ impl Scene {
                     },
                 },
             );
-        }
-        if let Some(preset) = linked {
-            effects.extend(preset.effects.clone());
-        }
-        if let Some(own) = &take.effects {
-            effects.extend(own.clone());
-        } else {
-            effects.extend(take.legacy_effects());
         }
         effects
     }

@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod dialogs;
+mod effects;
 mod fonts;
 mod header;
 mod i18n;
@@ -43,6 +44,7 @@ mod theme;
 mod timeline;
 mod widgets;
 use dialogs::{DialogState, VideoExport, VideoQuality};
+use effects::FxScope;
 use layout::Locale;
 use panels::StudioLayout;
 use theme::{Palette, Theme};
@@ -132,19 +134,6 @@ enum Window {
     Review,
 }
 
-struct EffectDraft {
-    target: FxTarget,
-    effects: Vec<Effect>,
-    preset: Option<String>,
-    author_name: String,
-}
-
-#[derive(Clone)]
-enum FxTarget {
-    Role(String),
-    Line(u64),
-}
-
 struct Recording {
     key: String,
     input: Capture,
@@ -184,6 +173,7 @@ enum Event {
     Garbage(usize),
     Release(Option<String>),
     Uploaded(Result<()>),
+    FxPreview(u64, Result<Mixer>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -245,8 +235,7 @@ pub struct Studio {
     window: Window,
     dialogs: DialogState,
     local_video: Option<PathBuf>,
-    effect_draft: Option<EffectDraft>,
-    effect_add: EffectKind,
+    effect_draft: Option<effects::FxDraft>,
     monitor: Option<Mix>,
     mix_draft: Option<(bool, Mix)>,
     input_devices: Vec<String>,
@@ -425,7 +414,6 @@ impl Studio {
             dialogs: DialogState::default(),
             local_video: None,
             effect_draft: None,
-            effect_add: EffectKind::Pitch,
             mix_draft: None,
             input_devices: Vec::new(),
             output_devices: Vec::new(),
@@ -1781,6 +1769,7 @@ impl Studio {
                 }
                 Event::Rejoined(..) | Event::Garbage(_) => {}
                 Event::Download(fraction) => self.download = fraction,
+                Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Uploaded(result) => {
                     self.upload_in_flight = false;
                     let lang = self.prefs.locale;
@@ -2232,7 +2221,7 @@ impl Studio {
                     response.context_menu(|ui| {
                         if ui.button(lang.t("Role effects…")).clicked() {
                             ui.close();
-                            self.open_effects(FxTarget::Role(role.clone()));
+                            self.open_effects(FxScope::Role(role.clone()));
                         }
                         if !self.guest() && ui.button(lang.t("Rename")).clicked() {
                             ui.close();
@@ -3183,305 +3172,5 @@ impl Studio {
     fn refresh_devices(&mut self) {
         self.input_devices = audio::audio_devices(true);
         self.output_devices = audio::audio_devices(false);
-    }
-
-    fn open_effects(&mut self, target: FxTarget) {
-        let (effects, preset) = match &target {
-            FxTarget::Role(role) => {
-                if !(self.can_moderate() || self.scene.editor_mode == "edit") {
-                    self.overlays.toast(self.prefs.locale.tr("studio.mixLocked"));
-                    return;
-                }
-                let (pitch, mut effects) = self.scene.role_fx(role);
-                if pitch != 0.0 {
-                    let mut stage = Effect::new(EffectKind::Pitch);
-                    stage.parameters.semitones = Some(pitch);
-                    effects.insert(0, stage);
-                }
-                (
-                    effects,
-                    self.scene
-                        .role_effects
-                        .get(role)
-                        .and_then(|chain| chain.voice_preset_id.clone()),
-                )
-            }
-            FxTarget::Line(id) => {
-                let Some(line) = self.scene.lines.iter().find(|line| line.id == *id) else {
-                    return;
-                };
-                let mut own = line.clone();
-                own.take.inherit_role_effects = false;
-                (
-                    self.scene.effects_for(&own, &own.take),
-                    line.take.voice_preset_id.clone(),
-                )
-            }
-        };
-        self.effect_draft = Some(EffectDraft {
-            target,
-            effects,
-            preset,
-            author_name: String::new(),
-        });
-        self.window = Window::Effects;
-    }
-
-    fn effects(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        let Some(mut draft) = self.effect_draft.take() else {
-            return;
-        };
-        let role = match &draft.target {
-            FxTarget::Role(role) => Some(role.clone()),
-            FxTarget::Line(_) => None,
-        };
-        if let Some(role) = &role {
-            ui.label(RichText::new(role).strong());
-        }
-        let presets: Vec<_> = self
-            .scene
-            .voice_presets
-            .values()
-            .filter(|preset| preset.role.is_none() || preset.role == role)
-            .cloned()
-            .collect();
-        egui::ComboBox::from_id_salt("presets")
-            .selected_text(
-                presets
-                    .iter()
-                    .find(|item| Some(&item.id) == draft.preset.as_ref())
-                    .map(|preset| preset.name.as_str())
-                    .unwrap_or(lang.t("Choose a preset")),
-            )
-            .show_ui(ui, |ui| {
-                for preset in presets {
-                    if ui
-                        .selectable_label(Some(&preset.id) == draft.preset.as_ref(), &preset.name)
-                        .clicked()
-                    {
-                        draft.preset = Some(preset.id);
-                        draft.effects = preset.effects;
-                        if let Some(pitch) = preset.pitch.filter(|pitch| *pitch != 0.0) {
-                            let mut stage = Effect::new(EffectKind::Pitch);
-                            stage.parameters.semitones = Some(pitch);
-                            draft.effects.insert(0, stage);
-                        }
-                    }
-                }
-            });
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
-            .id_salt("chain")
-            .show(ui, |ui| {
-                let count = draft.effects.len();
-                let mut movement = None;
-                for (index, effect) in draft.effects.iter_mut().enumerate() {
-                    ui.push_id(&effect.id, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut effect.enabled, effect.kind.label());
-                            if index > 0 && ui.small_button("↑").clicked() {
-                                movement = Some((index, Some(index - 1)));
-                            }
-                            if index + 1 < count && ui.small_button("↓").clicked() {
-                                movement = Some((index, Some(index + 1)));
-                            }
-                            if ui.small_button(lang.t("Remove")).clicked() {
-                                movement = Some((index, None));
-                            }
-                        });
-                        match effect.kind {
-                            EffectKind::Pitch => {
-                                ui.add(
-                                    egui::Slider::new(
-                                        effect.parameters.semitones.get_or_insert(0.0),
-                                        -12.0..=12.0,
-                                    )
-                                    .text(lang.t("Semitones")),
-                                );
-                            }
-                            EffectKind::Equalizer => {
-                                let gains = effect.parameters.gains.get_or_insert([0.0; 5]);
-                                for (gain, name) in gains
-                                    .iter_mut()
-                                    .zip(["120 Hz", "400 Hz", "1.2 kHz", "3.5 kHz", "9 kHz"])
-                                {
-                                    ui.add(
-                                        egui::Slider::new(gain, -12.0..=12.0)
-                                            .text(name)
-                                            .suffix(" dB"),
-                                    );
-                                }
-                            }
-                            _ => {
-                                ui.add(
-                                    egui::Slider::new(&mut effect.amount, 0.0..=1.0)
-                                        .text(lang.t("Dry / wet")),
-                                );
-                                if effect.kind == EffectKind::Echo {
-                                    ui.add(
-                                        egui::Slider::new(
-                                            effect.parameters.delay.get_or_insert(0.22),
-                                            0.03..=0.8,
-                                        )
-                                        .text(lang.t("Delay"))
-                                        .suffix(" s"),
-                                    );
-                                    ui.add(
-                                        egui::Slider::new(
-                                            effect.parameters.feedback.get_or_insert(0.35),
-                                            0.0..=0.7,
-                                        )
-                                        .text(lang.t("Feedback")),
-                                    );
-                                }
-                            }
-                        }
-                        ui.separator();
-                    });
-                }
-                if let Some((from, to)) = movement {
-                    if let Some(to) = to {
-                        draft.effects.swap(from, to);
-                    } else {
-                        draft.effects.remove(from);
-                    }
-                }
-            });
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("effect-kind")
-                .selected_text(self.effect_add.label())
-                .show_ui(ui, |ui| {
-                    for kind in EffectKind::ALL {
-                        ui.selectable_value(&mut self.effect_add, kind, kind.label());
-                    }
-                });
-            if ui
-                .add_enabled(
-                    draft.effects.len() < 8,
-                    egui::Button::new(lang.t("Add effect")),
-                )
-                .clicked()
-            {
-                draft.effects.push(Effect::new(self.effect_add));
-            }
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(lang.t("Apply chain")).clicked() {
-                self.apply_effects(&draft, false);
-                self.window = Window::None;
-            }
-            if ui
-                .add_enabled(
-                    draft.preset.is_some(),
-                    egui::Button::new(lang.t("Link preset")),
-                )
-                .clicked()
-            {
-                self.apply_effects(&draft, true);
-                self.window = Window::None;
-            }
-            if let FxTarget::Line(id) = draft.target
-                && let Some(mut line) = self
-                    .scene
-                    .lines
-                    .iter()
-                    .find(|line| line.id == id && line.take.asset.is_some())
-                    .cloned()
-                && ui.button(lang.t("Preview chain")).clicked()
-            {
-                line.take.effects = Some(draft.effects.clone());
-                line.take.pitch = 0.0;
-                line.take.voice_preset_id = None;
-                line.take.pitch_mode = model::PitchMode::Inherit;
-                self.audition(line.clone(), line.take.clone());
-            }
-        });
-        if !self.guest() {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.author_name)
-                        .hint_text(lang.t("Preset name"))
-                        .char_limit(80),
-                );
-                if ui.button(lang.t("Save preset")).clicked()
-                    && !draft.author_name.trim().is_empty()
-                {
-                    let id = Uuid::new_v4().to_string();
-                    let preset = Preset {
-                        id: id.clone(),
-                        name: draft.author_name.trim().into(),
-                        effects: draft.effects.clone(),
-                        pitch: None,
-                        created_by: self.prefs.name.clone(),
-                        revision: 1,
-                        icon: None,
-                        role: role.clone(),
-                    };
-                    self.edit_scene(|scene| {
-                        scene.voice_presets.insert(id.clone(), preset);
-                        Ok(())
-                    });
-                    draft.preset = Some(id);
-                }
-                if let Some(id) = draft.preset.clone()
-                    && ui.small_button(lang.t("Update linked preset")).clicked()
-                {
-                    let effects = draft.effects.clone();
-                    self.edit_scene(|scene| {
-                        let preset = scene
-                            .voice_presets
-                            .get_mut(&id)
-                            .context("Preset is unavailable")?;
-                        preset.effects = effects;
-                        preset.pitch = None;
-                        preset.revision += 1;
-                        Ok(())
-                    });
-                }
-            });
-        }
-        self.effect_draft = Some(draft);
-    }
-
-    fn apply_effects(&mut self, draft: &EffectDraft, linked: bool) {
-        match &draft.target {
-            FxTarget::Role(role) => {
-                self.scene_op(editor::SceneOp::RoleEffects {
-                    role: role.clone(),
-                    chain: Chain {
-                        effects: if linked { Vec::new() } else { draft.effects.clone() },
-                        voice_preset_id: draft.preset.clone(),
-                        use_preset_pitch: linked,
-                        preset_modified: Some(!linked),
-                        pitch: 0.0,
-                    },
-                });
-            }
-            FxTarget::Line(id) => {
-                let Some(expected) = self.scene.lines.iter().find(|line| line.id == *id).cloned()
-                else {
-                    return;
-                };
-                let mut line = expected.clone();
-                line.take.effects = Some(if linked {
-                    Vec::new()
-                } else {
-                    draft.effects.clone()
-                });
-                line.take.effect = "none".into();
-                line.take.pitch = 0.0;
-                line.take.pitch_mode = model::PitchMode::Inherit;
-                line.take.voice_preset_id = draft.preset.clone();
-                line.take.preset_modified = Some(!linked);
-                line.take.use_preset_pitch = linked;
-                self.edit_room(Edit::UpdateLine {
-                    expected,
-                    line: line.clone(),
-                });
-                self.draft = Some(line);
-            }
-        }
     }
 }

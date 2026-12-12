@@ -1606,7 +1606,7 @@ impl Studio {
                 self.position = time;
                 self.add_line();
             }
-            Action::RoleEffects(role) => self.open_effects(FxTarget::Role(role)),
+            Action::RoleEffects(role) => self.open_effects(FxScope::Role(role)),
             Action::ClaimRole(role, release) => self.edit_room(Edit::ClaimRole { role, release }),
             Action::RenameRole(role) => {
                 let mut prompt = prompt::Prompt::confirm(

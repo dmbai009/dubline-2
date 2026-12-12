@@ -457,6 +457,14 @@ impl Mixer {
         })
     }
 
+    /// Seconds until the last source ends.
+    pub fn length(&self) -> f64 {
+        self.sources
+            .iter()
+            .map(|source| (source.offset + source.frames as i64).max(0) as f64 / f64::from(RATE))
+            .fold(0.0, f64::max)
+    }
+
     pub fn take(scene: &Scene, store: &Store, line: &Line, take: &Take) -> Result<Self> {
         let mut source = prepare_take(scene, store, line, take, 1.0, scene.mix.normalize_voices)?
             .context("No take")?;

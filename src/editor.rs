@@ -1,4 +1,5 @@
-use crate::model::{Chain, Line, Mix, Scene};
+use crate::model::{Chain, Effect, Line, Mix, PitchMode, Preset, Scene, Take};
+use crate::voice;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -163,6 +164,257 @@ pub enum SceneOp {
     SetCharacter { ids: Vec<u64>, character: String },
     ProjectMix(Mix),
     RoleEffects { role: String, chain: Chain },
+    /// Saves a role's shared chain into its role preset and links the role to it.
+    RoleVoice { role: String, effects: Vec<Effect>, pitch: f32, icon: Option<String> },
+    /// Changes the scene preset library.
+    Preset(PresetOp),
+    /// Restores earlier voice settings; produced only by undo.
+    Voice(VoiceRestore),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PresetOp {
+    Create { id: String, name: String, icon: Option<String>, effects: Vec<Effect>, pitch: Option<f32>, created_by: String },
+    Rename { id: String, name: String },
+    /// `icon: None` keeps the current icon; `"voice"` clears it.
+    Update { id: String, icon: Option<String>, effects: Vec<Effect>, pitch: Option<f32> },
+    /// Deletes a preset; every link to it becomes a private copy of its sound.
+    Delete { id: String },
+}
+
+/// The voice settings of one take, addressed by line and take id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TakeVoice {
+    pub line: u64,
+    pub take: Option<String>,
+    pub effects: Option<Vec<Effect>>,
+    pub effect: String,
+    pub pitch: f32,
+    pub pitch_mode: PitchMode,
+    pub inherit_role_effects: bool,
+    pub excluded_role_effect_ids: Vec<String>,
+    pub voice_preset_id: Option<String>,
+    pub use_preset_pitch: bool,
+    pub preset_modified: Option<bool>,
+}
+
+impl TakeVoice {
+    fn of(line: u64, take: &Take) -> Self {
+        Self {
+            line,
+            take: take.id.clone(),
+            effects: take.effects.clone(),
+            effect: take.effect.clone(),
+            pitch: take.pitch,
+            pitch_mode: take.pitch_mode,
+            inherit_role_effects: take.inherit_role_effects,
+            excluded_role_effect_ids: take.excluded_role_effect_ids.clone(),
+            voice_preset_id: take.voice_preset_id.clone(),
+            use_preset_pitch: take.use_preset_pitch,
+            preset_modified: take.preset_modified,
+        }
+    }
+
+    fn write(&self, take: &mut Take) {
+        take.effects = self.effects.clone();
+        take.effect = self.effect.clone();
+        take.pitch = self.pitch;
+        take.pitch_mode = self.pitch_mode;
+        take.inherit_role_effects = self.inherit_role_effects;
+        take.excluded_role_effect_ids = self.excluded_role_effect_ids.clone();
+        take.voice_preset_id = self.voice_preset_id.clone();
+        take.use_preset_pitch = self.use_preset_pitch;
+        take.preset_modified = self.preset_modified;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoiceRestore {
+    pub roles: Vec<(String, Option<Chain>)>,
+    pub presets: Vec<(String, Option<Preset>)>,
+    pub takes: Vec<TakeVoice>,
+}
+
+fn voice_takes(lines: &[Line]) -> Vec<TakeVoice> {
+    lines
+        .iter()
+        .flat_map(|line| std::iter::once(&line.take).chain(&line.take_history).map(|take| TakeVoice::of(line.id, take)))
+        .collect()
+}
+
+/// The voice settings that differ between two scenes, as they were in `before`.
+pub fn voice_difference(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line]) -> VoiceRestore {
+    let mut restore = VoiceRestore::default();
+    let names: BTreeSet<&String> = before.role_effects.keys().chain(after.role_effects.keys()).collect();
+    for name in names {
+        if before.role_effects.get(name) != after.role_effects.get(name) {
+            restore.roles.push((name.clone(), before.role_effects.get(name).cloned()));
+        }
+    }
+    let ids: BTreeSet<&String> = before.voice_presets.keys().chain(after.voice_presets.keys()).collect();
+    for id in ids {
+        if before.voice_presets.get(id) != after.voice_presets.get(id) {
+            restore.presets.push((id.clone(), before.voice_presets.get(id).cloned()));
+        }
+    }
+    let mut old = voice_takes(&before.lines);
+    old.extend(voice_takes(before_trash));
+    let mut new = voice_takes(&after.lines);
+    new.extend(voice_takes(after_trash));
+    for take in old {
+        let current = new.iter().find(|item| item.line == take.line && item.take == take.take);
+        if current.is_some_and(|current| *current != take) {
+            restore.takes.push(take);
+        }
+    }
+    restore
+}
+
+/// Undo steps for `op`, given the scene before and after it.
+pub fn undo_steps(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line], op: &SceneOp, created: Option<u64>) -> Vec<SceneOp> {
+    match op {
+        SceneOp::RoleVoice { .. } | SceneOp::Preset(_) | SceneOp::Voice(_) => {
+            let restore = voice_difference(before, before_trash, after, after_trash);
+            if restore == VoiceRestore::default() { Vec::new() } else { vec![SceneOp::Voice(restore)] }
+        }
+        _ => inverse(before, op, created),
+    }
+}
+
+fn preset_name(scene: &Scene, id: &str, name: &str) -> Result<String> {
+    let name = name.trim();
+    ensure!(voice::valid_name(name), "preset.invalid");
+    ensure!(!track_order(scene).iter().any(|role| role == name), "preset.roleName");
+    ensure!(!scene.voice_presets.values().any(|preset| preset.id != id && preset.name == name), "preset.invalid");
+    Ok(name.to_owned())
+}
+
+fn preset_settings(effects: &[Effect], pitch: Option<f32>) -> Result<()> {
+    ensure!(effects.len() <= voice::MAX_STORED && voice::safe(pitch.unwrap_or(0.0), effects), "preset.limit");
+    Ok(())
+}
+
+fn detach_everywhere(scene: &mut Scene, trash: &mut [Line], id: &str) {
+    let reference = scene.clone();
+    for chain in scene.role_effects.values_mut() {
+        if chain.voice_preset_id.as_deref() == Some(id) {
+            voice::detach_role(&reference, chain);
+        }
+    }
+    for line in scene.lines.iter_mut().chain(trash.iter_mut()) {
+        for take in std::iter::once(&mut line.take).chain(line.take_history.iter_mut()) {
+            if take.voice_preset_id.as_deref() == Some(id) {
+                voice::detach(&reference, take);
+            }
+        }
+    }
+}
+
+fn apply_preset(staged: &mut Scene, bin: &mut [Line], op: PresetOp) -> Result<()> {
+    match op {
+        PresetOp::Create { id, name, icon, effects, pitch, created_by } => {
+            ensure!(!id.is_empty() && id.len() <= 64 && !staged.voice_presets.contains_key(&id), "preset.conflict");
+            ensure!(staged.voice_presets.len() < voice::MAX_PRESETS, "preset.capacity");
+            let name = preset_name(staged, &id, &name)?;
+            preset_settings(&effects, pitch)?;
+            let icon = icon.filter(|icon| icon != "voice");
+            ensure!(icon.as_deref().is_none_or(voice::valid_icon), "preset.invalid");
+            staged.voice_presets.insert(id.clone(), Preset { id, name, effects, pitch, created_by, revision: 1, icon, role: None });
+        }
+        PresetOp::Rename { id, name } => {
+            let name = preset_name(staged, &id, &name)?;
+            let preset = staged.voice_presets.get_mut(&id).context("preset.missing")?;
+            ensure!(preset.role.is_none(), "preset.roleOnly");
+            preset.name = name;
+            preset.revision += 1;
+        }
+        PresetOp::Update { id, icon, effects, pitch } => {
+            preset_settings(&effects, pitch)?;
+            ensure!(icon.as_deref().is_none_or(voice::valid_icon), "preset.invalid");
+            let preset = staged.voice_presets.get_mut(&id).context("preset.missing")?;
+            ensure!(preset.role.is_none(), "preset.roleOnly");
+            preset.effects = effects;
+            preset.pitch = pitch;
+            if let Some(icon) = icon {
+                preset.icon = (icon != "voice").then_some(icon);
+            }
+            preset.revision += 1;
+        }
+        PresetOp::Delete { id } => {
+            let preset = staged.voice_presets.get(&id).context("preset.missing")?;
+            ensure!(preset.role.is_none(), "preset.roleOnly");
+            detach_everywhere(staged, bin, &id);
+            staged.voice_presets.remove(&id);
+        }
+    }
+    Ok(())
+}
+
+fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitch: f32, icon: Option<String>) -> Result<()> {
+    ensure!(track_order(staged).contains(&role), "fx.missing");
+    ensure!(effects.len() <= voice::MAX_STORED && voice::safe(pitch, &effects), "fx.limit");
+    ensure!(icon.as_deref().is_none_or(voice::valid_icon), "fx.invalid");
+    let existing = voice::role_preset(staged, &role).cloned();
+    let id = existing.as_ref().map_or_else(voice::new_id, |preset| preset.id.clone());
+    if existing.is_none() {
+        ensure!(staged.voice_presets.len() < voice::MAX_PRESETS, "preset.capacity");
+    }
+    let mut preset = existing.unwrap_or(Preset {
+        id: id.clone(),
+        name: role.clone(),
+        effects: Vec::new(),
+        pitch: None,
+        created_by: staged.role_claims.get(&role).cloned().unwrap_or_else(|| "Dubline".into()),
+        revision: 0,
+        icon: None,
+        role: Some(role.clone()),
+    });
+    preset.name = role.clone();
+    preset.role = Some(role.clone());
+    preset.effects = effects;
+    preset.pitch = Some(pitch);
+    if let Some(icon) = icon {
+        preset.icon = (icon != "voice").then_some(icon);
+    }
+    preset.revision += 1;
+    staged.voice_presets.insert(id.clone(), preset);
+    staged.role_effects.insert(
+        role,
+        Chain { pitch: 0.0, effects: Vec::new(), voice_preset_id: Some(id), use_preset_pitch: true, preset_modified: Some(false) },
+    );
+    Ok(())
+}
+
+fn apply_restore(staged: &mut Scene, bin: &mut [Line], restore: VoiceRestore) {
+    for (name, chain) in restore.roles {
+        match chain {
+            Some(chain) => {
+                staged.role_effects.insert(name, chain);
+            }
+            None => {
+                staged.role_effects.remove(&name);
+            }
+        }
+    }
+    for (id, preset) in restore.presets {
+        match preset {
+            Some(preset) => {
+                staged.voice_presets.insert(id, preset);
+            }
+            None => {
+                staged.voice_presets.remove(&id);
+            }
+        }
+    }
+    for voice in restore.takes {
+        for line in staged.lines.iter_mut().chain(bin.iter_mut()).filter(|line| line.id == voice.line) {
+            for take in std::iter::once(&mut line.take).chain(line.take_history.iter_mut()) {
+                if take.id == voice.take {
+                    voice.write(take);
+                }
+            }
+        }
+    }
 }
 
 /// Track order: declared roles first, then characters that only appear on lines.
@@ -248,6 +500,7 @@ pub fn inverse(before: &Scene, op: &SceneOp, created: Option<u64>) -> Vec<SceneO
             role: role.clone(),
             chain: before.role_effects.get(role).cloned().unwrap_or_default(),
         }],
+        SceneOp::RoleVoice { .. } | SceneOp::Preset(_) | SceneOp::Voice(_) => Vec::new(),
     }
 }
 
@@ -391,6 +644,9 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
             ensure!(track_order(&staged).contains(&role), "Role not found");
             staged.role_effects.insert(role, chain);
         }
+        SceneOp::RoleVoice { role, effects, pitch, icon } => apply_role_voice(&mut staged, role, effects, pitch, icon)?,
+        SceneOp::Preset(op) => apply_preset(&mut staged, &mut bin, op)?,
+        SceneOp::Voice(restore) => apply_restore(&mut staged, &mut bin, restore),
     }
     staged.validate()?;
     if bin.len() > crate::model::MAX_LINES {
@@ -461,5 +717,49 @@ mod tests {
         second.expected.caption = "Outdated".into();
         assert!(apply(&mut scene, &[first, second]).is_err());
         assert_eq!(scene, snapshot);
+    }
+
+    #[test]
+    fn preset_library_role_voices_and_voice_undo() -> Result<()> {
+        let mut scene = sample();
+        scene.lines[0].take = Take { asset: Some("a".into()), id: Some("t1".into()), ..Take::default() };
+        let mut trash = Vec::new();
+        let robot = Effect::new(crate::model::EffectKind::Robot);
+        let create = SceneOp::Preset(PresetOp::Create {
+            id: "p1".into(),
+            name: "Bot".into(),
+            icon: Some("robot".into()),
+            effects: vec![robot],
+            pitch: Some(2.0),
+            created_by: "Ann".into(),
+        });
+        apply_op(&mut scene, &mut trash, create)?;
+        assert!(apply_op(&mut scene, &mut trash, SceneOp::Preset(PresetOp::Rename { id: "p1".into(), name: "A".into() })).is_err());
+        voice::link(&mut scene.lines[0].take, "p1", true);
+        scene.validate()?;
+        let line = scene.lines[0].clone();
+        let sound = voice::resolve(&scene, &line, &line.take);
+        let before = scene.clone();
+        apply_op(&mut scene, &mut trash, SceneOp::Preset(PresetOp::Delete { id: "p1".into() }))?;
+        assert!(scene.voice_presets.is_empty());
+        let detached = voice::resolve(&scene, &scene.lines[0], &scene.lines[0].take);
+        assert_eq!(detached.0, sound.0);
+        assert_eq!(detached.1.len(), sound.1.len());
+        let undo = undo_steps(&before, &[], &scene, &trash, &SceneOp::Preset(PresetOp::Delete { id: "p1".into() }), None);
+        for step in undo {
+            apply_op(&mut scene, &mut trash, step)?;
+        }
+        assert_eq!(scene.voice_presets, before.voice_presets);
+        assert_eq!(scene.lines[0].take, before.lines[0].take);
+
+        let echo = Effect::new(crate::model::EffectKind::Echo);
+        apply_op(&mut scene, &mut trash, SceneOp::RoleVoice { role: "A".into(), effects: vec![echo.clone()], pitch: -3.0, icon: None })?;
+        let preset = voice::role_preset(&scene, "A").context("role preset")?.clone();
+        assert_eq!(preset.role.as_deref(), Some("A"));
+        assert_eq!(voice::role_voice(&scene, "A"), (-3.0, vec![echo]));
+        apply_op(&mut scene, &mut trash, SceneOp::RoleVoice { role: "A".into(), effects: Vec::new(), pitch: 0.0, icon: Some("music".into()) })?;
+        assert_eq!(voice::role_preset(&scene, "A").map(|preset| preset.id.clone()), Some(preset.id));
+        assert_eq!(scene.voice_presets.len(), 2);
+        Ok(())
     }
 }

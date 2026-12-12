@@ -23,6 +23,7 @@ enum Command {
     Reference,
     DeleteTake,
     Effects,
+    BulkEffects,
     Seek(f64),
     DeleteLine,
     Reassign(String),
@@ -47,7 +48,8 @@ pub(super) fn chain_label(lang: Locale, effects: &[Effect]) -> String {
         .iter()
         .take(3)
         .map(|effect| {
-            let name = lang.tr(&format!("effect.{}", effect_key(effect.kind)));
+            // U+1FAA8 is missing from older Windows emoji fonts.
+            let name = lang.tr(&format!("effect.{}", effect_key(effect.kind))).replace('🪨', "⛰");
             let value = if effect.kind == EffectKind::Pitch {
                 signed(f64::from(effect.parameters.semitones.unwrap_or(0.0)), 0)
             } else {
@@ -78,7 +80,7 @@ pub(super) fn effect_key(kind: EffectKind) -> &'static str {
 }
 
 impl Studio {
-    fn line_owner(&self, line: &Line) -> Option<String> {
+    pub(super) fn line_owner(&self, line: &Line) -> Option<String> {
         if self.local() {
             return Some(self.prefs.name.clone());
         }
@@ -552,7 +554,7 @@ impl Studio {
             let gap = (ui.available_width() - button.natural_width(ui)).max(0.0);
             ui.add_space(gap - ui.spacing().item_spacing.x);
             let _ = title;
-            if ui.add_enabled(editable || line.take.asset.is_none(), button).clicked() {
+            if ui.add_enabled(self.can_edit_voice(line), button).clicked() {
                 commands.push(Command::Effects);
             }
         });
@@ -584,18 +586,9 @@ impl Studio {
                 {
                     let mut next = line.clone();
                     if chosen == 0 {
-                        next.take.effects = Some(self.scene.effects_for(line, &line.take));
-                        next.take.voice_preset_id = None;
-                        next.take.preset_modified = None;
-                        next.take.use_preset_pitch = false;
-                    } else {
-                        next.take.effects = Some(Vec::new());
-                        next.take.effect = "none".into();
-                        next.take.pitch = 0.0;
-                        next.take.pitch_mode = model::PitchMode::Inherit;
-                        next.take.voice_preset_id = preset_ids.get(chosen - 1).cloned();
-                        next.take.preset_modified = Some(false);
-                        next.take.use_preset_pitch = true;
+                        crate::voice::detach(&self.scene, &mut next.take);
+                    } else if let Some(id) = preset_ids.get(chosen - 1) {
+                        crate::voice::link(&mut next.take, id, true);
                     }
                     commands.push(Command::Update(next));
                     ui.data_mut(|data| data.remove::<usize>(key));
@@ -617,6 +610,17 @@ impl Studio {
         let effects = self.scene.effects_for(line, &line.take);
         ui.add(egui::Label::new(RichText::new(chain_label(lang, &effects)).size(11.0).color(palette.text)).wrap())
             .on_hover_text(chain_label(lang, &effects));
+        // How the role's shared preset reaches this line.
+        let role = self.scene.role_effects.get(&line.character).cloned().unwrap_or_default();
+        if let Some(preset) = role.voice_preset_id.as_ref().and_then(|id| self.scene.voice_presets.get(id)) {
+            let text = format!(
+                "{} · {}{}",
+                lang.tr(if line.take.inherit_role_effects { "chain.roleOn" } else { "chain.roleOff" }),
+                preset.name,
+                if role.preset_modified == Some(true) { format!(" {}", lang.tr("chain.modified")) } else { String::new() }
+            );
+            ui.add(egui::Label::new(RichText::new(text).size(10.0).color(palette.muted)).wrap());
+        }
     }
 
     fn mix_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
@@ -988,14 +992,9 @@ impl Studio {
                                 .cloned()
                                 .map(|mut line| {
                                     if let Some(id) = &preset {
-                                        line.take.effects = Some(Vec::new());
-                                        line.take.voice_preset_id = Some(id.clone());
-                                        line.take.preset_modified = Some(false);
-                                        line.take.use_preset_pitch = true;
+                                        crate::voice::link(&mut line.take, id, true);
                                     } else {
-                                        line.take.effects = Some(self.scene.effects_for(&line, &line.take));
-                                        line.take.voice_preset_id = None;
-                                        line.take.preset_modified = None;
+                                        crate::voice::detach(&self.scene, &mut line.take);
                                     }
                                     line
                                 })
@@ -1004,6 +1003,27 @@ impl Studio {
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(lang.tr("preset.bulk.help")).size(10.0).color(palette.muted)).wrap());
+                }
+                // One effects workspace for every editable selected clip.
+                ui.label(RichText::new(lang.tr("fx.take")).font(bold(11.0)).color(palette.secondary));
+                let chains: Vec<String> = editable
+                    .iter()
+                    .map(|line| format!("{:?}", crate::voice::Voice::of_take(&line.take)))
+                    .collect();
+                let summary = if chains.windows(2).all(|pair| pair[0] == pair[1]) {
+                    editable
+                        .first()
+                        .map(|line| chain_label(lang, &crate::voice::own_effects(&self.scene, &crate::voice::Voice::of_take(&line.take))))
+                        .unwrap_or_default()
+                } else {
+                    lang.tr("clip.mixed").to_owned()
+                };
+                ui.add(egui::Label::new(RichText::new(summary).size(11.0).color(palette.muted)).wrap());
+                if ui
+                    .add_enabled(!editable.is_empty(), CssButton::new(Kind::Outline, lang.tf("fx.configureBulk", &[("n", &editable.len())])).min_size(Vec2::new(0.0, 30.0)))
+                    .clicked()
+                {
+                    commands.push(Command::BulkEffects);
                 }
             });
         });
@@ -1026,7 +1046,8 @@ impl Studio {
                 prompt.danger = true;
                 self.ask(prompt);
             }
-            Command::Effects => self.open_effects(FxTarget::Line(line.id)),
+            Command::Effects => self.open_effects(FxScope::Takes(vec![line.id])),
+            Command::BulkEffects => self.open_bulk_effects(),
             Command::Seek(time) => {
                 self.seek(time);
                 self.tl.follow = true;
