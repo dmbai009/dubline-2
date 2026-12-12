@@ -652,6 +652,8 @@ impl Studio {
         ];
         let recommended = lang.choose(("Recommended", "Рекомендуется", "Рекомендовано"));
         ui.push_id("connection-methods", |ui| {
+            // Room for the selected row's outline at the top of a scrolled dialog.
+            ui.add_space(2.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             for (method, name, help) in methods {
                 let selected = self.dialogs.connection == method;
@@ -705,6 +707,7 @@ impl Studio {
                     rect.right() - text_left - 8.0,
                 );
                 painter.galley(egui::pos2(text_left, rect.top() + 22.0), help_galley, palette.secondary);
+                super::widgets::focus_ring(ui, &response, rect, 8.0);
                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, name));
                 if response.clicked() {
@@ -716,6 +719,15 @@ impl Studio {
     }
 
     fn connection_dialog(&mut self, ui: &mut Ui) {
+        self.connection_card(ui);
+        let lang = self.prefs.locale;
+        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
+            self.window = Window::Room;
+        }
+    }
+
+    /// The connection methods and the invitation of the chosen one, in a card.
+    pub(super) fn connection_card(&mut self, ui: &mut Ui) {
         self.connection_tabs(ui);
         let lang = self.prefs.locale;
         section(
@@ -729,9 +741,6 @@ impl Studio {
                 self.connection_details(ui);
             },
         );
-        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
-            self.window = Window::Room;
-        }
     }
 
     pub(super) fn connection_details(&mut self, ui: &mut Ui) {
@@ -955,5 +964,6 @@ pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Respon
     };
     ui.painter()
         .circle_filled(Pos2::new(x, rect.center().y), 8.0, Color32::WHITE);
+    super::widgets::focus_ring(ui, &response, rect, 11.0);
     response
 }

@@ -2498,6 +2498,7 @@ impl eframe::App for Studio {
         if self.launching {
             self.launcher(ui);
             self.overlays(&ctx);
+            widgets::stock_focus_ring(&ctx);
             return;
         }
         self.shortcut_key(&ctx);
@@ -2519,6 +2520,7 @@ impl eframe::App for Studio {
         }
         self.overlays(&ctx);
         self.video_window(&ctx);
+        widgets::stock_focus_ring(&ctx);
     }
 }
 
@@ -3409,8 +3411,7 @@ impl Studio {
     fn room_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         if self.host.is_some() {
-            self.connection_tabs(ui);
-            self.connection_details(ui);
+            self.connection_card(ui);
         } else if !self.guest() {
             ui.horizontal(|ui| {
                 ui.label(lang.t("Nickname"));
@@ -3463,7 +3464,7 @@ impl Studio {
                     .char_limit(1000),
             );
             if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button(lang.t("Send")).clicked()
+                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.t("Send"))).clicked()
             {
                 let text = std::mem::take(&mut self.message);
                 if !text.trim().is_empty() {
@@ -3475,11 +3476,10 @@ impl Studio {
         if ui
             .add_enabled(
                 self.recording.is_none(),
-                egui::Button::new(if guest {
-                    lang.t("Leave room")
-                } else {
-                    lang.t("Close room")
-                }),
+                widgets::CssButton::new(
+                    widgets::Kind::Delete,
+                    if guest { lang.t("Leave room") } else { lang.t("Close room") },
+                ),
             )
             .clicked()
         {

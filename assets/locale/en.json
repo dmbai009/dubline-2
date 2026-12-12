@@ -1431,7 +1431,6 @@
  "keys.focus": "Move between buttons and fields",
  "keys.activate": "Press the focused button",
  "keys.editOnly": "Edit Mode, with lines selected",
- "inspector.emptyKeys": "Space — play/pause · R — record · N — next line · J / L — seek 3 s",
  "video.popOut": "Pop out the video into a separate window",
  "video.dock": "Return the video to the studio window",
  "video.window": "Video — Dubline 2",

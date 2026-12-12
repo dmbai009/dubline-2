@@ -585,6 +585,7 @@ pub(super) fn lock_arrows(ui: &Ui, response: &Response, horizontal: bool) {
 /// The keyboard focus ring of custom widgets (Tab navigation).
 pub(super) fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
     if response.has_focus() && ui.is_rect_visible(rect) {
+        ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("focus-ring-drawn"), response.id));
         let palette = Palette::of(ui.ctx());
         ui.painter().rect_stroke(
             rect.expand(2.5),
@@ -592,6 +593,29 @@ pub(super) fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) 
             Stroke::new(2.0, palette.accent),
             StrokeKind::Outside,
         );
+    }
+}
+
+/// The same ring around a focused stock egui control, which draws none of its own.
+/// Text fields show their caret instead.
+pub(super) fn stock_focus_ring(ctx: &egui::Context) {
+    let drawn = egui::Id::unique("focus-ring-drawn");
+    let Some(id) = ctx.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let own = ctx.data_mut(|data| {
+        let own = data.get_temp::<egui::Id>(drawn);
+        data.remove::<egui::Id>(drawn);
+        own
+    }) == Some(id);
+    if own || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    if let Some(response) = ctx.read_response(id) {
+        let palette = Palette::of(ctx);
+        let layer = egui::LayerId::new(response.layer_id.order, egui::Id::unique("stock-focus-ring"));
+        let painter = ctx.layer_painter(layer).with_clip_rect(response.interact_rect.expand(4.0));
+        painter.rect_stroke(response.rect.expand(2.5), CornerRadius::same(7), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
     }
 }
 
@@ -756,6 +780,7 @@ pub(super) fn select(
         job.wrap = egui::text::TextWrapping { max_width: room.max(8.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         galley = ui.painter().layout_job(job);
     }
+    let searchable = options.len() >= 10;
     let popup_id = egui::Id::unique(("dub-select", ui.scope_id(), id));
     let state_id = popup_id.with("keys");
     let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
@@ -791,7 +816,6 @@ pub(super) fn select(
     let response = if clipped && !was_open { response.on_hover_text(&text) } else { response };
 
     let mut chosen = None;
-    let searchable = options.len() >= 10;
     let mut state: SelectState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
     if !was_open {
         state = SelectState { active: current.min(options.len().saturating_sub(1)), ..SelectState::default() };
@@ -799,15 +823,19 @@ pub(super) fn select(
     let visible: Vec<usize> = (0..options.len())
         .filter(|&index| state.query.is_empty() || options[index].to_lowercase().contains(&state.query.to_lowercase()))
         .collect();
-    if response.has_focus() && enabled {
-        lock_arrows(ui, &response, false);
-        let (down, up, home, end, tab) = ui.input(|input| {
+    // Keys reach a focused dropdown, and an open one whichever way it was opened.
+    if (response.has_focus() || was_open) && enabled {
+        if response.has_focus() {
+            lock_arrows(ui, &response, false);
+        }
+        let (down, up, home, end, tab, enter) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::ArrowDown),
                 input.key_pressed(egui::Key::ArrowUp),
                 input.key_pressed(egui::Key::Home),
                 input.key_pressed(egui::Key::End),
                 input.key_pressed(egui::Key::Tab),
+                input.key_pressed(egui::Key::Enter) || !searchable && input.key_pressed(egui::Key::Space),
             )
         });
         if !was_open {
@@ -834,7 +862,8 @@ pub(super) fn select(
                 state.scroll = true;
             }
             // Enter or Space on the focused button "clicks" it, which closes the popup.
-            if response.clicked() && visible.contains(&state.active) {
+            let pressed = if response.has_focus() { response.clicked() } else { enter && !searchable };
+            if pressed && visible.contains(&state.active) {
                 chosen = Some(state.active);
             }
             if tab {
@@ -961,6 +990,10 @@ pub(super) fn select(
                 }
             });
         });
+    if was_open {
+        // Escape closed the list: it must not also close the dialog around it.
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
     if shown.is_some() {
         ui.data_mut(|data| data.insert_temp(state_id, state));
     } else {

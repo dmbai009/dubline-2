@@ -95,7 +95,8 @@ impl Studio {
     /// The studio hotkeys, except that Space, Enter and the arrows stay with a control
     /// reached with Tab (a focused button presses on Space and Enter).
     pub(super) fn guarded_hotkeys(&mut self, ctx: &Context) {
-        if ctx.memory(|memory| memory.focused()).is_none() {
+        let popup = egui::Popup::is_any_open(ctx);
+        if ctx.memory(|memory| memory.focused()).is_none() && !popup {
             self.hotkeys(ctx);
             return;
         }
@@ -110,10 +111,12 @@ impl Studio {
                             | egui::Key::ArrowLeft
                             | egui::Key::ArrowRight
                             | egui::Key::ArrowUp
-                            | egui::Key::ArrowDown,
+                            | egui::Key::ArrowDown
+                            | egui::Key::Home
+                            | egui::Key::End,
                         ..
                     }
-                )
+                ) && !(popup && matches!(event, egui::Event::Key { key: egui::Key::Escape, .. }))
             });
             saved
         });
@@ -166,6 +169,9 @@ impl Studio {
             });
             self.native.placed = None;
         } else {
+            if let Some((position, size, _)) = self.native.placed {
+                self.prefs.video_window = Some([position.x, position.y, size.x, size.y]);
+            }
             let _ = self.save_prefs();
         }
     }
