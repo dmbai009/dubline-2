@@ -729,14 +729,63 @@ impl Studio {
         });
     }
 
+    /// `Advanced diagnostics`: a read-only snapshot of existing counters, refreshed live.
     fn build_info(&self, ui: &mut Ui) {
-        ui.monospace(format!(
-            "Dubline {} · {}/{}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-        ui.monospace(&self.gpu);
+        let lang = self.prefs.locale;
+        let report = self.diagnostics(ui.ctx());
+        ui.add(egui::Label::new(RichText::new(&report).monospace().size(11.0)).wrap().selectable(true));
+        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(("Copy", "Скопировать", "Скопіювати")))).clicked() {
+            ui.ctx().copy_text(report);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
+    fn diagnostics(&self, ctx: &egui::Context) -> String {
+        use super::super::waves::WaveState;
+        let media = &self.scene.media;
+        let (zoom, scroll) = (self.prefs.zoom.max(0.01), self.tl.scroll.x);
+        let begin = f64::from((scroll / zoom).max(0.0));
+        let end = begin + f64::from(ctx.content_rect().width() / zoom);
+        let visible = self.scene.lines.iter().filter(|line| line.end >= begin && line.start <= end).count();
+        let waves = &self.waves.states;
+        let ready = waves.values().filter(|state| matches!(state, WaveState::Ready(_))).count();
+        let failed = waves.values().filter(|state| matches!(state, WaveState::Failed)).count();
+        let video = self.info.map_or_else(
+            || "none".to_owned(),
+            |info| format!("{}x{} · {:.2} fps · {:.1} s · audio {}", info.width, info.height, info.fps, info.duration, info.has_audio),
+        );
+        let role = if self.host.is_some() { "host" } else if self.guest.is_some() { "guest" } else { "single" };
+        let locks: usize = self.remote_presence.iter().map(|(_, presence)| presence.editing.len()).sum();
+        let cursors = self.remote_presence.iter().filter(|(_, presence)| presence.cursor.is_some()).count();
+        [
+            format!("build: Dubline {} · {}/{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+            format!("gpu: {}", self.gpu),
+            format!("frame: {:.1} ms", ctx.input(|input| input.stable_dt) * 1000.0),
+            format!("timeline: {} cues · {} visible · zoom {:.0} px/s", self.scene.lines.len(), visible, zoom),
+            format!("media: video {video}"),
+            format!(
+                "media: working copy {} · original {} · audio tracks {} (original {}, background {}) · separate original {} · background {}",
+                media.original_video.is_some(),
+                media.original_video_name.as_deref().unwrap_or("-"),
+                media.audio_tracks.len(),
+                media.original_track,
+                media.backing_track,
+                media.original.is_some(),
+                self.scene.backing_audio().is_some(),
+            ),
+            format!("waveforms: {} cached · {} ready · {} failed", waves.len(), ready, failed),
+            format!(
+                "collaboration: {role} · ping {} · offline polls {} · pending edits {} · peers {} · cursors {} · locks {}",
+                self.ping.map_or("-".to_owned(), |ping| format!("{ping} ms")),
+                self.offline,
+                self.edit_queue.len(),
+                self.remote_presence.len(),
+                cursors,
+                locks,
+            ),
+            format!("cache: {}", self.cache_size.map_or("-".to_owned(), |(_, size)| super::files::file_size(size))),
+        ]
+        .join("\n")
     }
 
     fn persist_settings(&mut self) {
