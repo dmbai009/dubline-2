@@ -257,6 +257,8 @@ pub struct Studio {
     info: Option<VideoInfo>,
     preview: Preview,
     texture: Option<TextureHandle>,
+    /// Pixels of the frame last uploaded to `texture`.
+    uploaded: Option<Arc<[u8]>>,
     logo: Option<TextureHandle>,
     preview_failed: bool,
     position: f64,
@@ -464,6 +466,7 @@ impl Studio {
             info: None,
             preview,
             texture: None,
+            uploaded: None,
             logo,
             preview_failed: false,
             position: 0.0,
@@ -1653,6 +1656,20 @@ impl Studio {
         if self.recording.is_some() {
             return;
         }
+        // Playback of the current mix moves on the open device: no gap from reopening it.
+        let live = self.prepared.is_some()
+            && self.playback.as_ref().is_some_and(|playback| playback.update_position);
+        if live {
+            self.position = time.clamp(0.0, self.duration());
+            self.preview.request(self.position);
+            let (from, until) = self.play_span();
+            if let Some(playback) = &mut self.playback {
+                playback.output.seek(from, until);
+                playback.start = from;
+                playback.until = until;
+            }
+            return;
+        }
         let resume = self.playback.as_ref().is_some_and(|playback| playback.update_position)
             || self.playback_pending;
         self.stop();
@@ -2566,11 +2583,16 @@ impl eframe::App for Studio {
         self.save_pending(false);
         if let Some(result) = self.preview.frame() {
             match result {
+                // The reader answers requests within one video frame with the same frame:
+                // it is uploaded once.
+                Ok(frame) if self.texture.is_some() && self.uploaded.as_ref().is_some_and(|last| Arc::ptr_eq(last, &frame.rgba)) => {}
                 Ok(frame) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                    // Video frames are opaque, so their pixels are already premultiplied.
+                    let image = egui::ColorImage::from_rgba_premultiplied(
                         [frame.width, frame.height],
                         &frame.rgba,
                     );
+                    self.uploaded = Some(frame.rgba.clone());
                     if let Some(texture) = &mut self.texture {
                         texture.set(image, egui::TextureOptions::LINEAR);
                     } else {

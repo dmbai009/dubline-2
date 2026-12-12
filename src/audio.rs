@@ -1235,9 +1235,15 @@ pub struct Output {
     frames: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     rx_error: Receiver<String>,
+    tx_error: Sender<String>,
     rate: u32,
     volume: Arc<AtomicU32>,
     speed: f64,
+    /// Blocks for the device, tagged with the feed they belong to; `None` ends a feed.
+    tx: Sender<(u64, Option<Vec<Stereo>>)>,
+    /// The current feed: blocks of earlier feeds are dropped unplayed.
+    feed: Arc<AtomicU64>,
+    mixer: Mixer,
 }
 
 impl Output {
@@ -1247,7 +1253,7 @@ impl Output {
 
     /// Plays `from..to` at `speed` times real time, keeping the pitch.
     pub fn start_at(
-        mut mixer: Mixer,
+        mixer: Mixer,
         from: f64,
         to: f64,
         destination: &str,
@@ -1259,29 +1265,38 @@ impl Output {
         let config = supported.config();
         let channels = usize::from(config.channels);
         let rate = config.sample_rate.0;
-        let (tx, rx) = bounded::<Vec<Stereo>>(6);
+        let (tx, rx) = bounded::<(u64, Option<Vec<Stereo>>)>(6);
         let (tx_error, rx_error) = bounded(4);
         let frames = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
+        let feed = Arc::new(AtomicU64::new(0));
         let callback_frames = frames.clone();
         let callback_done = done.clone();
+        let callback_feed = feed.clone();
         let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let callback_volume = volume.clone();
         let errors = tx_error.clone();
         let mut block = Vec::new();
+        let mut block_feed = 0;
         let mut cursor = 0;
         let mut provide = move || {
-            if cursor >= block.len() {
+            let current = callback_feed.load(Ordering::Acquire);
+            loop {
+                if block_feed == current && cursor < block.len() {
+                    break;
+                }
                 match rx.try_recv() {
-                    Ok(next) => {
+                    Ok((from, Some(next))) => {
                         block = next;
+                        block_feed = from;
                         cursor = 0;
                     }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        callback_done.store(true, Ordering::Relaxed);
-                        return [0.0; 2];
+                    Ok((from, None)) => {
+                        if from == current {
+                            callback_done.store(true, Ordering::Relaxed);
+                        }
                     }
-                    Err(crossbeam_channel::TryRecvError::Empty) => return [0.0; 2],
+                    Err(_) => return [0.0; 2],
                 }
             }
             let frame = block[cursor];
@@ -1322,14 +1337,48 @@ impl Output {
             }
             format => bail!("Unsupported output format {format:?}"),
         };
+        let output = Self {
+            _stream: stream,
+            frames,
+            done,
+            rx_error,
+            tx_error,
+            rate,
+            volume,
+            speed,
+            tx,
+            feed,
+            mixer,
+        };
+        output.spawn_feed(0, from, to);
+        output._stream.play()?;
+        Ok(output)
+    }
+
+    /// Continues from `from` until `to` on the open device, without reopening it.
+    pub fn seek(&self, from: f64, to: f64) {
+        let feed = self.feed.fetch_add(1, Ordering::AcqRel) + 1;
+        self.frames.store(0, Ordering::Relaxed);
+        self.done.store(false, Ordering::Relaxed);
+        self.spawn_feed(feed, from, to);
+    }
+
+    /// Renders `from..to` for the device on a thread of its own, as feed number `feed`.
+    fn spawn_feed(&self, feed: u64, from: f64, to: f64) {
+        let (tx, tx_error, current) = (self.tx.clone(), self.tx_error.clone(), self.feed.clone());
+        let (mut mixer, rate, speed) = (self.mixer.clone(), self.rate, self.speed);
         let start = (from * f64::from(RATE)).round() as u64;
         let stop = (to * f64::from(RATE)).round() as u64;
-        let mut send = move |tx: Sender<Vec<Stereo>>| -> Result<()> {
+        let mut send = move || -> Result<()> {
             let mut position = start;
             let mut phase = 0;
             let mut buffer = vec![[0.0, 0.0]; BLOCK];
             let mut stretch = (speed != 1.0).then(|| Wsola::new(speed));
             let mut emit = |samples: &[Stereo]| -> bool {
+                if current.load(Ordering::Acquire) != feed {
+                    // A seek replaced this feed.
+                    return false;
+                }
                 let mut output =
                     Vec::with_capacity(samples.len() * rate.max(RATE) as usize / RATE as usize + 1);
                 for &sample in samples {
@@ -1339,7 +1388,7 @@ impl Output {
                         output.push(sample);
                     }
                 }
-                output.is_empty() || tx.send(output).is_ok()
+                output.is_empty() || tx.send((feed, Some(output))).is_ok()
             };
             loop {
                 if let Some(wsola) = &mut stretch {
@@ -1352,7 +1401,7 @@ impl Output {
                     match wsola.hop(position >= stop) {
                         Some(hop) => {
                             if !emit(&hop) {
-                                break;
+                                return Ok(());
                             }
                         }
                         None => break,
@@ -1364,29 +1413,21 @@ impl Output {
                     let count = (stop - position).min(BLOCK as u64) as usize;
                     mixer.render(position, &mut buffer[..count])?;
                     if !emit(&buffer[..count]) {
-                        break;
+                        return Ok(());
                     }
                     position += count as u64;
                 }
             }
+            let _ = tx.send((feed, None));
             Ok(())
         };
         std::thread::spawn(move || {
-            if let Err(error) = send(tx) {
+            if let Err(error) = send() {
                 let _ = tx_error.try_send(format!("{error:#}"));
             }
         });
-        stream.play()?;
-        Ok(Self {
-            _stream: stream,
-            frames,
-            done,
-            rx_error,
-            rate,
-            volume,
-            speed,
-        })
     }
+
     pub fn set_volume(&self, gain: f32) {
         self.volume
             .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
