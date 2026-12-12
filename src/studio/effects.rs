@@ -856,23 +856,13 @@ impl Studio {
                         self.failure(error);
                         return false;
                     }
-                } else if let Some(host) = &self.host {
-                    // The host applies every line, then takes one snapshot of the room.
-                    let mut failure = None;
-                    for (expected, line) in changes {
-                        if let Err(error) = host.apply(Edit::UpdateLine { expected, line }) {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                    let snapshot = host.snapshot();
-                    self.take_snapshot(snapshot);
-                    if let Some(error) = failure {
-                        self.failure(error);
-                    }
-                } else {
-                    for (expected, line) in changes {
-                        self.edit_room(Edit::UpdateLine { expected, line });
-                    }
+                } else if !changes.is_empty() {
+                    // One room edit for the whole selection, applied all or nothing.
+                    let edit = match <[_; 1]>::try_from(changes) {
+                        Ok([(expected, line)]) => Edit::UpdateLine { expected, line },
+                        Err(changes) => Edit::UpdateLines(changes),
+                    };
+                    self.edit_room(edit);
                 }
                 true
             }

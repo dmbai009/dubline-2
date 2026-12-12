@@ -188,7 +188,9 @@ struct RenderTask {
 
 enum Event {
     NewScene(Result<Scene>),
-    Output(u64, Result<Mixer>, f64, f64, bool),
+    /// A playback mix is ready: the play request it answers, the span to play and whether it
+    /// drives the transport position (and so plays at the chosen rate).
+    Output { serial: u64, mixer: Result<Mixer>, from: f64, until: f64, update_position: bool },
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
@@ -1038,17 +1040,11 @@ impl Studio {
             return;
         }
         match edit {
-            Edit::UpdateLine { expected, line } => self.edit_scene(|scene| {
-                let row = scene
-                    .lines
-                    .iter_mut()
-                    .find(|row| row.id == line.id)
-                    .context("Line was deleted")?;
-                ensure!(
-                    *row == expected,
-                    "The line changed. Review it before saving"
-                );
-                *row = line;
+            Edit::UpdateLine { expected, line } => self.edit_scene(|scene| update_line(scene, expected, line)),
+            Edit::UpdateLines(changes) => self.edit_scene(|scene| {
+                for (expected, line) in changes {
+                    update_line(scene, expected, line)?;
+                }
                 Ok(())
             }),
             Edit::ClaimRole { role, release } => {
@@ -1639,13 +1635,16 @@ impl Studio {
         &mut self,
         from: f64,
         until: f64,
-        update: bool,
+        update_position: bool,
         setup: impl FnOnce() -> Result<Mixer> + Send + 'static,
     ) {
         self.stop();
         self.playback_pending = true;
         let serial = self.play_serial;
-        self.job_or(move || Event::Output(serial, setup(), from, until, update), move |error| Event::Output(serial, Err(error), from, until, update));
+        self.job_or(
+            move || Event::Output { serial, mixer: setup(), from, until, update_position },
+            move |error| Event::Output { serial, mixer: Err(error), from, until, update_position },
+        );
     }
 
     /// Where playback starts and stops: the selected range or the playhead to the end.
@@ -2290,15 +2289,14 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::Output(serial, result, from, until, update)
-                    if serial == self.play_serial =>
-                {
+                Event::Output { serial, mixer, from, until, update_position } if serial == self.play_serial => {
                     self.playback_pending = false;
-                    let output = result.and_then(|mixer| {
-                        if update {
+                    let output = mixer.and_then(|mixer| {
+                        if update_position {
                             self.prepared = Some(mixer.clone());
                         }
-                        Output::start_at(mixer, from, until, &self.prefs.output, if update { self.rate } else { 1.0 })
+                        let rate = if update_position { self.rate } else { 1.0 };
+                        Output::start_at(mixer, from, until, &self.prefs.output, rate)
                     });
                     match output {
                         Ok(output) => {
@@ -2307,7 +2305,7 @@ impl Studio {
                                 output,
                                 start: from,
                                 until,
-                                update_position: update,
+                                update_position,
                             })
                         }
                         Err(error) => self.failure(error),
@@ -2961,15 +2959,9 @@ impl Studio {
             .unwrap_or_else(|| "Character".into());
         let duration = self.duration();
         let start = self.position.min((duration - 0.1).max(0.0));
-        let id = self.scene.next_id().max(
-            self.trash
-                .iter()
-                .map(|line| line.id.saturating_add(1))
-                .max()
-                .unwrap_or(1),
-        );
+        // `apply_op` gives the line the next free id.
         let line = Line {
-            id,
+            id: 0,
             character: role,
             caption: String::new(),
             start,
@@ -3805,6 +3797,14 @@ fn change_kind(before: &Scene, after: &Scene) -> &'static str {
     } else {
         "undo.kind.scene"
     }
+}
+
+/// Replaces a line of the scene open alone, provided it is still as `expected`.
+fn update_line(scene: &mut Scene, expected: Line, line: Line) -> Result<()> {
+    let row = scene.lines.iter_mut().find(|row| row.id == line.id).context("Line was deleted")?;
+    ensure!(*row == expected, "The line changed. Review it before saving");
+    *row = line;
+    Ok(())
 }
 
 fn clock(seconds: f64) -> String {

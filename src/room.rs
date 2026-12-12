@@ -136,6 +136,8 @@ pub enum Edit {
     BlindPreference(bool),
     /// Reveals every take to everyone.
     RevealTakes,
+    /// Several `UpdateLine` changes at once (effects applied to a selection), all or nothing.
+    UpdateLines(Vec<(Line, Line)>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1066,6 +1068,17 @@ impl State {
                     "The line is already claimed"
                 );
                 self.scene.lines[index].claimed_by = (!release).then(|| author.into());
+            }
+            Edit::UpdateLines(changes) => {
+                ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
+                let (scene, notices) = (self.scene.clone(), self.signals.notices.clone());
+                for (expected, line) in changes {
+                    if let Err(error) = self.edit(author, Edit::UpdateLine { expected, line }, host) {
+                        self.scene = scene;
+                        self.signals.notices = notices;
+                        return Err(error);
+                    }
+                }
             }
             Edit::UpdateLine { expected, mut line } => {
                 if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
@@ -2503,6 +2516,30 @@ mod tests {
         let mut changed = other.clone();
         changed.caption = "Hijack".into();
         assert!(guest.edit(Edit::UpdateLine { expected: other, line: changed }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn several_line_updates_apply_all_or_nothing() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into(), "Friend".into()];
+        for (id, role) in [(1, "Hero"), (2, "Hero"), (3, "Friend")] {
+            scene.lines.push(Line { id, character: role.into(), caption: "Line".into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+        let lines = host.snapshot().scene.lines;
+        let recaption = |line: &Line| (line.clone(), Line { caption: "Again".into(), ..line.clone() });
+        // The Friend line is not Bob's, so nothing changes.
+        assert!(guest.edit(Edit::UpdateLines(lines.iter().map(recaption).collect())).is_err());
+        assert_eq!(host.snapshot().scene.lines, lines);
+        guest.edit(Edit::UpdateLines(lines[..2].iter().map(recaption).collect()))?;
+        let after = host.snapshot().scene.lines;
+        assert!(after[..2].iter().all(|line| line.caption == "Again"));
+        assert_eq!(after[2], lines[2]);
         Ok(())
     }
 
