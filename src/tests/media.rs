@@ -888,3 +888,42 @@ fn the_preview_shows_only_the_latest_video() -> Result<()> {
     assert!(preview.frame().is_none());
     Ok(())
 }
+
+#[test]
+fn the_chosen_tracks_feed_the_original_and_background_channels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let mut scene = Scene::new("Languages".into());
+    for (index, level) in [0.2f32, 0.6].into_iter().enumerate() {
+        let path = dir.path().join(format!("track{index}.wav"));
+        write_wav(&path, 1, RATE, RATE as usize / 2, |_, _| level)?;
+        scene.media.audio_tracks.push(crate::model::AudioTrack {
+            index,
+            asset: store.add(&path, false)?,
+            label: String::new(),
+            language: ["jpn", "rus"][index].into(),
+            codec: "pcm".into(),
+        });
+    }
+    scene.mix.auto_duck_enabled = false;
+    let level = |scene: &Scene| -> Result<f32> {
+        let mut out = vec![[0.0; 2]; 4_800];
+        Mixer::prepare(scene, &store, None, None)?.render(4_800, &mut out)?;
+        Ok(out[100][0])
+    };
+    // Russian as the original and Japanese as the background.
+    scene.media.original_track = 1;
+    scene.media.backing_track = 0;
+    assert!((level(&scene)? - 0.8).abs() < 1e-3);
+    scene.mix.backing.muted = true;
+    assert!((level(&scene)? - 0.6).abs() < 1e-3, "The original plays the chosen track");
+    scene.mix.backing.muted = false;
+    scene.mix.original.muted = true;
+    assert!((level(&scene)? - 0.2).abs() < 1e-3, "The background plays the other one");
+    // No track chosen, or one that is gone, plays nothing there.
+    scene.mix.original.muted = false;
+    scene.media.backing_track = -1;
+    scene.media.original_track = 5;
+    assert_eq!(level(&scene)?, 0.0);
+    Ok(())
+}

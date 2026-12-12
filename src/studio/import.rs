@@ -370,6 +370,14 @@ mod tests {
             })?;
             assert_eq!(peak > 0.3, audio.is_some(), "Peak {peak}");
         }
+        // A cancelled working copy stores nothing.
+        let stored = fs::read_dir(store.root().join("media"))?.count();
+        let cancelled = working_video(&store, &clip, info, Some(media::Pick::First), media::Acceleration::Off, &|value| {
+            ensure!(value < 0.3, "Import canceled");
+            Ok(())
+        });
+        assert!(cancelled.is_err());
+        assert_eq!(fs::read_dir(store.root().join("media"))?.count(), stored);
         Ok(())
     }
 }
