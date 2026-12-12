@@ -1106,6 +1106,7 @@ dependencies = [
  "hex",
  "hound",
  "nnnoiseless",
+ "png",
  "rfd",
  "serde",
  "serde_json",

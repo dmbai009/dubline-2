@@ -127,7 +127,8 @@ pub fn decode_audio(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> R
     native::decode_audio(path, consume)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Acceleration {
     #[default]
     Auto,

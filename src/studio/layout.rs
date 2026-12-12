@@ -11,6 +11,14 @@ pub(super) enum Locale {
 }
 
 impl Locale {
+    pub(super) fn choose<'a>(self, (en, ru, uk): (&'a str, &'a str, &'a str)) -> &'a str {
+        match self {
+            Self::English => en,
+            Self::Russian => ru,
+            Self::Ukrainian => uk,
+        }
+    }
+
     pub(super) fn t(self, english: &str) -> &str {
         if self == Self::English {
             return english;
@@ -281,45 +289,11 @@ impl StudioLayout {
     }
 }
 
-pub(super) fn apply_style(ctx: &Context) {
+pub(super) fn apply_style(ctx: &Context, theme: Theme) {
     use egui::FontFamily::Proportional;
     use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.window_stroke = Stroke::new(1., BORDER);
-    visuals.extreme_bg_color = BG;
-    visuals.faint_bg_color = PANEL_RAISED;
-    visuals.text_edit_bg_color = Some(CONTROL);
-    visuals.selection = egui::style::Selection {
-        bg_fill: Color32::from_rgb(92, 58, 37),
-        stroke: Stroke::new(1., ACCENT_TEXT),
-    };
-    visuals.override_text_color = Some(Color32::from_rgb(241, 243, 245));
-    visuals.hyperlink_color = ACCENT_TEXT;
-    for (widget, fill, line) in [
-        (&mut visuals.widgets.noninteractive, PANEL, BORDER),
-        (&mut visuals.widgets.inactive, CONTROL, BORDER),
-        (
-            &mut visuals.widgets.hovered,
-            Color32::from_rgb(51, 53, 56),
-            Color32::from_rgb(85, 91, 97),
-        ),
-        (
-            &mut visuals.widgets.active,
-            Color32::from_rgb(69, 47, 29),
-            ACCENT,
-        ),
-        (&mut visuals.widgets.open, PANEL_RAISED, BORDER),
-    ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0, line);
-        widget.corner_radius = CornerRadius::same(6);
-        widget.expansion = 0.0;
-    }
-    ctx.set_visuals(visuals);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
+    set_palette(ctx, theme);
+    ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(6., 5.);
         style.spacing.button_padding = Vec2::new(8., 4.);
         style.spacing.interact_size.y = 25.;
@@ -337,6 +311,7 @@ pub(super) fn apply_style(ctx: &Context) {
             .insert(Small, FontId::new(10.5, Proportional));
         style.text_styles.insert(Monospace, FontId::monospace(11.5));
     });
+
     if let Some(directory) =
         std::env::var_os("WINDIR").map(|root| PathBuf::from(root).join("Fonts"))
     {
@@ -357,27 +332,82 @@ pub(super) fn apply_style(ctx: &Context) {
     }
 }
 
+pub(super) fn set_palette(ctx: &Context, theme: Theme) {
+    Palette::install(ctx, theme);
+    let palette = theme.palette();
+    let mut visuals = if theme == Theme::Light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.panel;
+    visuals.window_stroke = Stroke::new(1., palette.border);
+    visuals.extreme_bg_color = palette.bg;
+    visuals.faint_bg_color = palette.raised;
+    visuals.text_edit_bg_color = Some(palette.control);
+    visuals.selection = egui::style::Selection {
+        bg_fill: palette.accent.gamma_multiply(0.36),
+        stroke: Stroke::new(1., palette.accent_text),
+    };
+    visuals.override_text_color = Some(palette.text);
+    visuals.hyperlink_color = palette.accent_text;
+    for (widget, fill, line) in [
+        (
+            &mut visuals.widgets.noninteractive,
+            palette.panel,
+            palette.border,
+        ),
+        (
+            &mut visuals.widgets.inactive,
+            palette.control,
+            palette.border,
+        ),
+        (
+            &mut visuals.widgets.hovered,
+            palette.raised,
+            palette.border_strong,
+        ),
+        (&mut visuals.widgets.active, palette.raised, palette.accent),
+        (&mut visuals.widgets.open, palette.raised, palette.border),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0, line);
+        widget.corner_radius = CornerRadius::same(6);
+        widget.expansion = 0.0;
+    }
+    ctx.set_theme(if theme == Theme::Light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    });
+    ctx.set_visuals(visuals);
+}
+
 pub(super) fn progress_strip(ui: &mut Ui, width: f32, fraction: f32) {
+    let palette = Palette::of(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 5.), Sense::hover());
-    ui.painter().rect_filled(rect, 3, CONTROL);
+    ui.painter().rect_filled(rect, 3, palette.control);
     let fill = width * fraction.clamp(0., 1.);
     if fill > 0. {
         ui.painter().rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(fill, rect.height())),
             3,
-            ACCENT,
+            palette.accent,
         );
     }
 }
 
 impl Studio {
     pub(super) fn edit_inspector(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let selected = self.draft.clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new(lang.t("Editing line")).size(15.).strong());
             if let Some(line) = &selected {
-                ui.label(RichText::new(format!("#{}", line.id)).color(MUTED));
+                ui.label(RichText::new(format!("#{}", line.id)).color(palette.muted));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(lang.t("Edit")).small().strong().color(MINT));
@@ -385,7 +415,9 @@ impl Studio {
         });
         ui.separator();
         let Some(mut draft) = selected else {
-            ui.label(RichText::new(lang.t("Select a line on the timeline")).color(SECONDARY));
+            ui.label(
+                RichText::new(lang.t("Select a line on the timeline")).color(palette.secondary),
+            );
             return;
         };
         let Some(current) = self
@@ -407,14 +439,14 @@ impl Studio {
         let wide = ui.available_width() >= 360.;
         let mut command = None;
         let mut show_form = |form: &mut Ui| {
-            form.label(RichText::new(lang.t("Caption")).color(SECONDARY));
+            form.label(RichText::new(lang.t("Caption")).color(palette.secondary));
             form.add(
                 egui::TextEdit::multiline(&mut draft.caption)
                     .desired_rows(3)
                     .char_limit(2000)
                     .desired_width(f32::INFINITY),
             );
-            form.label(RichText::new(lang.t("Character track")).color(SECONDARY));
+            form.label(RichText::new(lang.t("Character track")).color(palette.secondary));
             egui::ComboBox::from_id_salt("editor-character")
                 .width(form.available_width())
                 .selected_text(&draft.character)
@@ -430,7 +462,7 @@ impl Studio {
                     .map(|(index, (label, time))| (index, label, time))
                 {
                     let field = &mut columns[column];
-                    field.label(RichText::new(lang.t(label)).color(SECONDARY));
+                    field.label(RichText::new(lang.t(label)).color(palette.secondary));
                     field.add_enabled(
                         !self.scene.protect_timings,
                         egui::DragValue::new(time)
@@ -441,7 +473,7 @@ impl Studio {
                 }
             });
             if base != current && draft != current {
-                form.colored_label(ACCENT_TEXT, lang.t("The line changed in the room"));
+                form.colored_label(palette.accent_text, lang.t("The line changed in the room"));
             }
             form.horizontal_wrapped(|ui| {
                 let save =
@@ -491,7 +523,7 @@ impl Studio {
                             effect_editor = true;
                         }
                     });
-                    ui.label(RichText::new(prefs.t("Voice preset")).color(SECONDARY));
+                    ui.label(RichText::new(prefs.t("Voice preset")).color(palette.secondary));
                     if let Some(preset) = &preset {
                         ui.label(preset);
                     }
@@ -502,7 +534,7 @@ impl Studio {
                             format!("{count}")
                         })
                         .small()
-                        .color(SECONDARY),
+                        .color(palette.secondary),
                     );
                 };
                 if wide {
@@ -544,14 +576,19 @@ impl Studio {
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let rect = ui.max_rect();
         let p = ui.painter();
-        p.rect_filled(rect, 0, BG);
+        p.rect_filled(rect, 0, palette.bg);
         let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + 43.0));
         let status = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 25.0), rect.max);
         p.rect_filled(head, 0, Color32::from_rgb(22, 22, 27));
-        p.hline(head.x_range(), head.bottom(), Stroke::new(1., BORDER));
-        p.rect_filled(status, 0, PANEL);
+        p.hline(
+            head.x_range(),
+            head.bottom(),
+            Stroke::new(1., palette.border),
+        );
+        p.rect_filled(status, 0, palette.panel);
         let bounds = Rect::from_min_max(
             Pos2::new(rect.left() + 6., head.bottom() + 6.),
             Pos2::new(rect.right() - 6., status.top() - 5.),
@@ -636,6 +673,7 @@ impl Studio {
     }
 
     fn participants_panel(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let mut moderation = None;
         ui.horizontal(|ui| {
@@ -703,14 +741,14 @@ impl Studio {
                             .fill(if me {
                                 Color32::from_rgb(37, 31, 30)
                             } else {
-                                PANEL_RAISED
+                                palette.raised
                             })
                             .stroke(Stroke::new(
                                 1.,
                                 if me {
                                     Color32::from_rgb(107, 71, 46)
                                 } else {
-                                    BORDER
+                                    palette.border
                                 },
                             ))
                             .show(ui, |ui| {
@@ -760,7 +798,7 @@ impl Studio {
                                                 lang.t("Host")
                                             })
                                             .small()
-                                            .color(ACCENT_TEXT),
+                                            .color(palette.accent_text),
                                         );
                                     }
                                 });
@@ -771,7 +809,7 @@ impl Studio {
                                         lang.t("claimed")
                                     ))
                                     .small()
-                                    .color(SECONDARY),
+                                    .color(palette.secondary),
                                 );
                             });
                         if active && !me && self.host.is_some() {
@@ -805,6 +843,7 @@ impl Studio {
     }
 
     fn chat_panel(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         section_title(ui, lang.t("Room chat"));
         ui.separator();
@@ -819,7 +858,7 @@ impl Studio {
                 if self.local() {
                     ui.label(
                         RichText::new(lang.t("Room chat is available in multiplayer."))
-                            .color(SECONDARY),
+                            .color(palette.secondary),
                     );
                     if ui.button(lang.t("Room")).clicked() {
                         self.window = Window::Room;
@@ -865,11 +904,12 @@ impl Studio {
 }
 
 pub(super) fn section_title(ui: &mut Ui, title: &str) {
+    let palette = Palette::of(ui.ctx());
     ui.label(
         RichText::new(title.to_uppercase())
             .size(10.7)
             .strong()
-            .color(SECONDARY),
+            .color(palette.secondary),
     );
 }
 
@@ -898,17 +938,19 @@ fn child(ui: &mut Ui, id: &str, rect: Rect, inset: Vec2) -> Ui {
 }
 
 fn card(ui: &mut Ui, id: &str, rect: Rect, inset: Vec2) -> Ui {
+    let palette = Palette::of(ui.ctx());
     ui.painter().rect(
         rect,
         CornerRadius::same(8),
-        PANEL,
-        Stroke::new(1., BORDER),
+        palette.panel,
+        Stroke::new(1., palette.border),
         StrokeKind::Inside,
     );
     child(ui, id, rect, inset)
 }
 
 fn splitter(ui: &mut Ui, name: &str, handle: Rect, horizontal: bool) -> egui::Response {
+    let palette = Palette::of(ui.ctx());
     let direction = if horizontal {
         CursorIcon::ResizeVertical
     } else {
@@ -923,8 +965,11 @@ fn splitter(ui: &mut Ui, name: &str, handle: Rect, horizontal: bool) -> egui::Re
         } else {
             Vec2::new(2., handle.height() - 10.)
         };
-        ui.painter()
-            .rect_filled(Rect::from_center_size(handle.center(), fill), 2, ACCENT);
+        ui.painter().rect_filled(
+            Rect::from_center_size(handle.center(), fill),
+            2,
+            palette.accent,
+        );
     }
     response
 }

@@ -27,20 +27,21 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod dialogs;
 mod layout;
+mod theme;
 mod timeline;
+pub(crate) use dialogs::UiCapture;
+use dialogs::{DialogState, VideoExport, VideoQuality};
 use layout::{Locale, StudioLayout};
+use theme::{Palette, Theme};
 use timeline::Drag;
 
 const MINT: Color32 = Color32::from_rgb(113, 236, 199);
 const LAVENDER: Color32 = Color32::from_rgb(170, 164, 252);
-const BG: Color32 = Color32::from_rgb(17, 19, 21);
-const PANEL: Color32 = Color32::from_rgb(25, 28, 31);
-const PANEL_RAISED: Color32 = Color32::from_rgb(32, 36, 40);
 const CONTROL: Color32 = Color32::from_rgb(41, 46, 51);
 const BORDER: Color32 = Color32::from_rgb(51, 57, 64);
 const SECONDARY: Color32 = Color32::from_rgb(162, 169, 176);
-const MUTED: Color32 = Color32::from_rgb(111, 120, 129);
 const ACCENT: Color32 = Color32::from_rgb(232, 121, 36);
 const ACCENT_TEXT: Color32 = Color32::from_rgb(251, 154, 74);
 const RECORD: Color32 = Color32::from_rgb(239, 68, 68);
@@ -60,6 +61,14 @@ struct Preferences {
     locale: Locale,
     layout: StudioLayout,
     captions: bool,
+    caption_size: f32,
+    theme: Theme,
+    acceleration: Acceleration,
+    visual_countdown: bool,
+    adr_cues: bool,
+    hide_my_takes: bool,
+    check_recordings: bool,
+    monitor_mix: Option<Mix>,
     monitor_volume: f32,
     relay_address: String,
 }
@@ -79,13 +88,21 @@ impl Default for Preferences {
             locale: Locale::Russian,
             layout: StudioLayout::default(),
             captions: true,
+            caption_size: 20.0,
+            theme: Theme::Graphite,
+            acceleration: Acceleration::Auto,
+            visual_countdown: true,
+            adr_cues: true,
+            hide_my_takes: false,
+            check_recordings: true,
+            monitor_mix: None,
             monitor_volume: 1.0,
             relay_address: String::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Window {
     None,
     Room,
@@ -95,6 +112,9 @@ enum Window {
     Characters,
     Trash,
     Scenes,
+    Files,
+    Connection,
+    Help,
 }
 
 struct EffectDraft {
@@ -136,6 +156,8 @@ struct RenderTask {
 enum Event {
     NewScene(Result<Scene>),
     Output(u64, Result<Mixer>, f64, f64, bool),
+    VideoExported(Result<String>, bool),
+    LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
     GuestSnapshot(u64, Result<Option<Snapshot>>),
     WorkspaceCopied(Result<PathBuf>),
@@ -149,6 +171,7 @@ pub struct Studio {
     ctx: Context,
     gpu: String,
     gpu_smoke: Option<PathBuf>,
+    ui_capture: Option<UiCapture>,
     frame_count: u8,
     settings_path: PathBuf,
     store: Store,
@@ -202,6 +225,8 @@ pub struct Studio {
     clip_drag: Option<Drag>,
     only_missing: bool,
     window: Window,
+    dialogs: DialogState,
+    local_video: Option<PathBuf>,
     effect_draft: Option<EffectDraft>,
     effect_add: EffectKind,
     monitor: Option<Mix>,
@@ -224,15 +249,31 @@ impl Studio {
         gpu: String,
         open: Option<PathBuf>,
         gpu_smoke: Option<PathBuf>,
+        ui_capture: Option<UiCapture>,
     ) -> Result<Self> {
-        let data = match std::env::var_os("DUBLINE_DATA_DIR") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::var_os("LOCALAPPDATA")
-                .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-                .map(PathBuf::from)
-                .unwrap_or(std::env::current_dir()?)
-                .join("Dubline 2"),
+        let data = if let Some(capture) = &ui_capture {
+            capture.data()
+        } else {
+            match std::env::var_os("DUBLINE_DATA_DIR") {
+                Some(path) => PathBuf::from(path),
+                None => std::env::var_os("LOCALAPPDATA")
+                    .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+                    .map(PathBuf::from)
+                    .unwrap_or(std::env::current_dir()?)
+                    .join("Dubline 2"),
+            }
         };
+        Self::new_at(ctx, gpu, open, gpu_smoke, ui_capture, data)
+    }
+
+    fn new_at(
+        ctx: Context,
+        gpu: String,
+        open: Option<PathBuf>,
+        gpu_smoke: Option<PathBuf>,
+        ui_capture: Option<UiCapture>,
+        data: PathBuf,
+    ) -> Result<Self> {
         fs::create_dir_all(&data)?;
         let settings_path = data.join("settings.json");
         let mut prefs: Preferences = fs::read(&settings_path)
@@ -263,7 +304,7 @@ impl Studio {
         let context = ctx.clone();
         let preview = Preview::new(move || context.request_repaint());
         let (events, queue) = unbounded();
-        layout::apply_style(&ctx);
+        layout::apply_style(&ctx, prefs.theme);
         let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/dubline.png"))
             .ok()
             .map(|icon| {
@@ -280,10 +321,12 @@ impl Studio {
             ctx,
             gpu,
             gpu_smoke,
+            ui_capture,
             frame_count: 0,
             settings_path,
             store,
             library,
+            monitor: prefs.monitor_mix.clone(),
             prefs,
             scene,
             library_entries: Vec::new(),
@@ -333,9 +376,10 @@ impl Studio {
             clip_drag: None,
             only_missing: false,
             window: Window::None,
+            dialogs: DialogState::default(),
+            local_video: None,
             effect_draft: None,
             effect_add: EffectKind::Pitch,
-            monitor: None,
             mix_draft: None,
             input_devices: Vec::new(),
             output_devices: Vec::new(),
@@ -348,6 +392,11 @@ impl Studio {
             events,
             queue,
         };
+        if let Some(capture) = &app.ui_capture {
+            let screen = capture.screen;
+            let theme = capture.theme;
+            app.configure_capture(screen, theme);
+        }
         if let Some(path) = open {
             app.open_path(path);
         } else {
@@ -427,6 +476,7 @@ impl Studio {
         }
         self.prefs.active_scene = Some(id);
         self.scene = scene;
+        self.local_video = None;
         self.trash = trash;
         self.selected.clear();
         self.selected_role = None;
@@ -459,7 +509,7 @@ impl Studio {
                 Err(error) => self.failure(error),
             }
         }
-        self.preview.load(path);
+        self.preview.load(self.local_video.clone().or(path));
     }
 
     fn set_scene(&mut self, scene: Scene, remember: bool) -> Result<()> {
@@ -482,6 +532,7 @@ impl Studio {
         self.selected
             .retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
         if video_changed {
+            self.local_video = None;
             self.reload_video();
         }
         self.persist()
@@ -526,6 +577,7 @@ impl Studio {
             self.draft_base = self.draft.clone();
         }
         if video_changed {
+            self.local_video = None;
             self.reload_video();
         }
         if changed && let Err(error) = self.persist() {
@@ -596,6 +648,14 @@ impl Studio {
                 scene.protect_timings = enabled;
                 Ok(())
             }),
+            Edit::ActorAudio { noise, delay } => {
+                let actor = self.prefs.name.clone();
+                self.edit_scene(|scene| {
+                    scene.noise_reduction.actors.insert(actor.clone(), noise);
+                    scene.take_latency.insert(actor, delay);
+                    Ok(())
+                });
+            }
             Edit::SetModerator { .. } | Edit::DisconnectParticipant(_) => {}
         }
     }
@@ -681,16 +741,7 @@ impl Studio {
         else {
             return;
         };
-        let result = (|| {
-            let format = Format::from_extension(
-                &archive::extension(&path).context("Missing subtitle extension")?,
-            )?;
-            ensure!(
-                fs::metadata(&path)?.len() <= 8 * 1024 * 1024,
-                "Subtitle file is too large"
-            );
-            subtitles::parse(&fs::read_to_string(path)?, format)
-        })();
+        let result = read_subtitles(&path);
         match result {
             Ok(lines) => {
                 let duration = self.info.map(|info| info.duration);
@@ -777,8 +828,8 @@ impl Studio {
         });
     }
 
-    fn export_media(&mut self, video: bool, stems: bool, selected: bool, original: bool) {
-        let (ext, label) = if video {
+    fn export_media(&mut self, video: Option<VideoExport>, stems: bool, selected: bool) {
+        let (ext, label) = if video.is_some() {
             ("mp4", "Video")
         } else if stems {
             ("zip", "Character stems")
@@ -798,7 +849,13 @@ impl Studio {
         } else {
             (0.0, duration)
         };
-        let (scene, store) = (self.scene.clone(), self.store.clone());
+        let scene = if self.guest() {
+            self.listening_scene()
+        } else {
+            self.scene.clone()
+        };
+        let store = self.store.clone();
+        let acceleration = self.prefs.acceleration;
         let cancel = self.begin(&format!("Exporting {label}"));
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
@@ -808,13 +865,13 @@ impl Studio {
                 ctx.request_repaint();
                 Ok(())
             };
-            Event::Operation((|| {
+            let result = (|| {
                 if stems {
                     export_stems(&path, &scene, &store, duration, progress)?;
                 } else {
                     let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
-                    if video {
-                        let asset = if original {
+                    if let Some(video) = video {
+                        let asset = if video.quality == VideoQuality::Original {
                             scene
                                 .media
                                 .original_video
@@ -826,30 +883,11 @@ impl Studio {
                         .context("Import scene video first")?;
                         let source = store.path(asset)?;
                         let info = media::probe(&source)?;
-                        let factor = f64::min(
-                            1.0,
-                            f64::min(
-                                3840.0 / f64::from(info.width),
-                                2160.0 / f64::from(info.height),
-                            ),
-                        );
-                        let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
-                        let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
                         media::export(
                             &path,
                             &source,
                             &mut mixer,
-                            VideoOptions {
-                                from,
-                                to,
-                                width,
-                                height,
-                                fps: (info.fps.round() as u32).clamp(1, 60),
-                                bitrate: (width * height * 3).clamp(1_000_000, 24_000_000),
-                                acceleration: Acceleration::Auto,
-                                copy_video: !selected
-                                    && (original || width == info.width && height == info.height),
-                            },
+                            video.options(info, from, to, selected, acceleration),
                             progress,
                         )?;
                     } else {
@@ -859,7 +897,11 @@ impl Studio {
                     }
                 }
                 Ok(format!("Saved {}", path.display()))
-            })())
+            })();
+            match video {
+                Some(options) => Event::VideoExported(result, options.signal),
+                None => Event::Operation(result),
+            }
         });
     }
 
@@ -890,8 +932,11 @@ impl Studio {
     }
 
     fn play(&mut self) {
-        let (scene, store, monitor) =
-            (self.scene.clone(), self.store.clone(), self.monitor.clone());
+        let (scene, store, monitor) = (
+            self.listening_scene(),
+            self.store.clone(),
+            self.monitor.clone(),
+        );
         let (from, until) = self
             .range
             .map(|(start, end)| {
@@ -965,7 +1010,40 @@ impl Studio {
         });
     }
 
+    fn can_hear(&self, line: &Line, take: &Take) -> bool {
+        let author = take
+            .recorded_by
+            .as_deref()
+            .or(line.claimed_by.as_deref())
+            .or(self
+                .scene
+                .role_claims
+                .get(&line.character)
+                .map(String::as_str));
+        self.local()
+            || author.is_none_or(|name| name == self.prefs.name)
+            || (!self.scene.blind_mode && !take.hidden)
+    }
+
+    fn listening_scene(&self) -> Scene {
+        let mut scene = self.scene.clone();
+        for line in &mut scene.lines {
+            if !self.can_hear(line, &line.take) {
+                line.take.asset = None;
+            }
+        }
+        scene
+    }
+
     fn audition(&mut self, line: Line, take: Take) {
+        if !self.can_hear(&line, &take) {
+            self.status(self.prefs.locale.choose((
+                "This take is hidden",
+                "Этот дубль скрыт",
+                "Цей дубль приховано",
+            )));
+            return;
+        }
         let (scene, store) = (self.scene.clone(), self.store.clone());
         let length = take.duration.unwrap_or(line.end - line.start).max(0.1) + 1.0;
         self.queue_play(0.0, length, false, move || {
@@ -1067,10 +1145,16 @@ impl Studio {
         self.stop();
         match Capture::start(&self.store, &self.prefs.input, self.prefs.mic_gain) {
             Ok((key, input)) => {
-                let start = (line.start - self.prefs.preroll).max(0.0);
+                let preroll = if self.prefs.adr_cues {
+                    self.prefs.preroll.max(3.0)
+                } else {
+                    self.prefs.preroll
+                };
+                let start = (line.start - preroll).max(0.0);
                 let clock = Instant::now();
                 self.position = start;
-                if self.prefs.adr_volume > 0.0 && line.start - start >= 0.25 {
+                if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
+                {
                     let (store, output) = (self.store.clone(), self.prefs.output.clone());
                     let cue_len = line.start - start;
                     let volume = self.prefs.adr_volume;
@@ -1106,7 +1190,11 @@ impl Studio {
             recording.start,
             recording.clock,
         ) {
-            Ok((take, partial)) => {
+            Ok((mut take, partial)) => {
+                take.hidden = self.prefs.hide_my_takes;
+                if !self.prefs.check_recordings {
+                    take.quality = None;
+                }
                 if let Some(guest) = self.guest.clone() {
                     let store = self.store.clone();
                     let (line, previous) = (recording.line, recording.previous);
@@ -1192,6 +1280,7 @@ impl Studio {
             match event {
                 Event::NewScene(result) => {
                     self.task = None;
+                    self.dialogs.saved_packs = None;
                     match result.and_then(|scene| {
                         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
                     }) {
@@ -1201,6 +1290,29 @@ impl Studio {
                             self.draft = None;
                             self.draft_base = None;
                             self.status("Scene loaded");
+                        }
+                        Err(error) => self.failure(error),
+                    }
+                }
+                Event::LocalVideo(result) => {
+                    self.task = None;
+                    match result {
+                        Ok(path) => self.set_local_video(Some(path)),
+                        Err(error) => self.failure(error),
+                    }
+                }
+                Event::VideoExported(result, signal) => {
+                    self.task = None;
+                    match result {
+                        Ok(message) => {
+                            if signal {
+                                let (store, output) =
+                                    (self.store.clone(), self.prefs.output.clone());
+                                std::thread::spawn(move || {
+                                    let _ = play_cues(&store, &output, 0.4, 0.3);
+                                });
+                            }
+                            self.status(message);
                         }
                         Err(error) => self.failure(error),
                     }
@@ -1318,6 +1430,16 @@ fn preserve_take_mix(previous: &Take, take: &mut Take) {
     take.preset_modified = previous.preset_modified;
 }
 
+fn read_subtitles(path: &Path) -> Result<Vec<Line>> {
+    let format =
+        Format::from_extension(&archive::extension(path).context("Missing subtitle extension")?)?;
+    ensure!(
+        fs::metadata(path)?.len() <= 20 * 1024 * 1024,
+        "Subtitle file is too large"
+    );
+    subtitles::parse(&fs::read_to_string(path)?, format)
+}
+
 fn play_cues(store: &Store, output: &str, length: f64, gain: f32) -> Result<()> {
     let (key, mut temp) = store.allocate("wav", false)?;
     let mut writer = hound::WavWriter::new(
@@ -1331,7 +1453,8 @@ fn play_cues(store: &Store, output: &str, length: f64, gain: f32) -> Result<()> 
     )?;
     for i in 0..(length * f64::from(audio::RATE)) as u64 {
         let t = i as f64 / f64::from(audio::RATE);
-        let pulse = [0.82, 0.52, 0.22]
+        let pulse = [3.0, 2.0, 1.0]
+            .map(|before: f64| before.min(length))
             .iter()
             .map(|before| t - (length - before))
             .find(|phase| (0.0..0.065).contains(phase));
@@ -1479,6 +1602,7 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.capture_ui(&ctx);
         if self.gpu_smoke.is_some() {
             self.frame_count = self.frame_count.saturating_add(1);
             if self.frame_count == 3
@@ -1526,7 +1650,9 @@ impl Studio {
             } else {
                 lang.t("Invitation")
             };
-            if ui.button(invite).clicked() {
+            if self.host.is_some() {
+                ui.menu_button(invite, |ui| self.invitation_popup(ui));
+            } else if ui.button(invite).clicked() {
                 self.window = Window::Room;
             }
             let mode = if self.guest() {
@@ -1554,9 +1680,15 @@ impl Studio {
                 }
                 if ui.button(lang.t("Settings")).clicked() {
                     self.refresh_devices();
+                    self.dialogs.nickname = self.prefs.name.clone();
                     self.window = Window::Settings;
                 }
-                ui.menu_button(lang.t("Files"), |ui| self.file_menu(ui));
+                if ui.button(lang.t("Files")).clicked() {
+                    self.window = Window::Files;
+                }
+                if ui.button("?").on_hover_text(lang.t("Help")).clicked() {
+                    self.window = Window::Help;
+                }
                 let title = egui::Button::new(RichText::new(&self.scene.title).strong()).truncate();
                 if ui
                     .add_sized([ui.available_width().min(210.0), 25.0], title)
@@ -1572,120 +1704,6 @@ impl Studio {
                 }
             });
         });
-    }
-
-    fn file_menu(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        let busy = self.task.is_some() || self.recording.is_some();
-        let source = self.scene.media.video.is_some();
-        let has_captions = !self.scene.lines.is_empty();
-        if ui
-            .add_enabled(
-                !busy && !self.guest(),
-                egui::Button::new(lang.t("Open video, project or Voxalike pack…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.open_scene_dialog();
-        }
-        if ui
-            .add_enabled(
-                !busy && !self.guest(),
-                egui::Button::new(lang.t("Import subtitles…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.subtitles();
-        }
-        if ui
-            .add_enabled(
-                !busy && !self.guest() && source,
-                egui::Button::new(lang.t("Save project…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.save_project();
-        }
-        ui.separator();
-        if ui
-            .add_enabled(!busy && source, egui::Button::new(lang.t("Export MP4…")))
-            .clicked()
-        {
-            ui.close();
-            self.export_media(true, false, false, false);
-        }
-        if ui
-            .add_enabled(
-                !busy && source && self.range.is_some(),
-                egui::Button::new(lang.t("Export selected range…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.export_media(true, false, true, false);
-        }
-        if ui
-            .add_enabled(
-                !busy && !self.guest() && self.scene.media.original_video.is_some(),
-                egui::Button::new(lang.t("Export from original video…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.export_media(true, false, false, true);
-        }
-        if ui
-            .add_enabled(
-                !busy && source,
-                egui::Button::new(lang.t("Export audio mix…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.export_media(false, false, false, false);
-        }
-        if ui
-            .add_enabled(
-                !busy
-                    && self
-                        .scene
-                        .lines
-                        .iter()
-                        .any(|line| line.take.asset.is_some()),
-                egui::Button::new(lang.t("Export character stems…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.export_media(false, true, false, false);
-        }
-        ui.add_enabled_ui(!busy && has_captions, |ui| {
-            ui.menu_button(lang.t("Export subtitles"), |ui| {
-                for (format, text) in [
-                    (Format::Srt, "SubRip (.srt)"),
-                    (Format::Ass, "ASS (.ass)"),
-                    (Format::Vtt, "WebVTT (.vtt)"),
-                ] {
-                    if ui.button(text).clicked() {
-                        ui.close();
-                        self.export_subtitles(format);
-                    }
-                }
-            });
-        });
-        if ui
-            .add_enabled(
-                !busy && source,
-                egui::Button::new(lang.t("Export Voxalike pack…")),
-            )
-            .clicked()
-        {
-            ui.close();
-            self.export_pack();
-        }
     }
 
     fn open_scene_dialog(&mut self) {
@@ -2019,7 +2037,7 @@ impl Studio {
                 let mut caption = egui::text::LayoutJob::default();
                 caption.halign = egui::Align::Center;
                 caption.wrap.max_width = image.width() * 0.79;
-                let font = FontId::proportional((image.height() * 0.057).clamp(13.0, 31.0));
+                let font = FontId::proportional(self.prefs.caption_size.min(image.height() * 0.12));
                 for (index, line) in active.iter().enumerate() {
                     caption.append(
                         &format!("{}{}: ", if index > 0 { "\n" } else { "" }, line.character),
@@ -2077,6 +2095,38 @@ impl Studio {
                 }),
                 FontId::proportional(15.0),
                 SECONDARY,
+            );
+        }
+        if self.prefs.visual_countdown
+            && let Some(recording) = &self.recording
+            && let Some(line) = self
+                .scene
+                .lines
+                .iter()
+                .find(|line| line.id == recording.line)
+            && self.position < line.start
+        {
+            let remaining = (line.start - self.position).max(0.0);
+            let progress =
+                (1.0 - remaining / (line.start - recording.start).max(0.01)).clamp(0.0, 1.0);
+            let pos = Pos2::new(rect.center().x, rect.top() + 34.0);
+            let badge = Rect::from_center_size(pos, Vec2::new(128.0, 37.0));
+            let accent = self.prefs.theme.palette().accent;
+            p.rect_filled(badge, 7, Color32::from_black_alpha(215));
+            p.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                format!("{remaining:.1}"),
+                FontId::monospace(19.0),
+                Color32::WHITE,
+            );
+            let left = badge.left_bottom() + Vec2::new(7.0, -4.0);
+            p.line_segment(
+                [
+                    left,
+                    left + Vec2::new((badge.width() - 14.0) * progress as f32, 0.0),
+                ],
+                Stroke::new(3.0, accent),
             );
         }
         if response.clicked() && self.scene.media.video.is_none() && !self.guest() {
@@ -2702,109 +2752,60 @@ fn transport_clock(seconds: f64) -> String {
 }
 
 impl Studio {
-    fn dialogs(&mut self, ctx: &Context) {
-        let view = self.window;
-        if view == Window::None {
+    fn relay_controls(&mut self, ui: &mut Ui) {
+        let Some(host) = &self.host else {
             return;
-        }
-        let mut open = true;
-        let title = self.prefs.locale.t(match view {
-            Window::Room => "Multiplayer room",
-            Window::Audio => "Audio mixer",
-            Window::Settings => "Settings",
-            Window::Effects => "Voice effects",
-            Window::Characters => "Characters",
-            Window::Trash => "Trash",
-            Window::Scenes => "Scene library",
-            Window::None => return,
+        };
+        let lang = self.prefs.locale;
+        ui.label(RichText::new(lang.t("Internet relay")).strong());
+        let public_key = host.public_key.clone();
+        let port = host.port;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                self.published.is_none(),
+                egui::TextEdit::singleline(&mut self.prefs.relay_address)
+                    .hint_text(lang.t("Relay host:port"))
+                    .desired_width(180.0),
+            );
+            if let Some(published) = &self.published {
+                let ready = published.ready();
+                let invitation = published.invitation(&public_key);
+                if ui
+                    .add_enabled(ready, egui::Button::new(lang.t("Copy relay invitation")))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(invitation);
+                }
+                if !ready {
+                    ui.label(lang.t("Waiting for relay"));
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+                if ui.small_button(lang.t("Stop relay")).clicked() {
+                    self.published = None;
+                }
+            } else if ui
+                .add_enabled(
+                    !self.prefs.relay_address.trim().is_empty(),
+                    egui::Button::new(lang.t("Enable relay")),
+                )
+                .clicked()
+            {
+                match Published::start(self.prefs.relay_address.trim().to_owned(), port) {
+                    Ok(published) => {
+                        self.published = Some(published);
+                        let _ = self.save_prefs();
+                    }
+                    Err(error) => self.failure(error),
+                }
+            }
         });
-        egui::Window::new(title)
-            .open(&mut open)
-            .resizable(true)
-            .default_width(if view == Window::Effects {
-                530.0
-            } else {
-                420.0
-            })
-            .collapsible(false)
-            .show(ctx, |ui| match view {
-                Window::Room => self.room_dialog(ui),
-                Window::Audio => self.audio_dialog(ui),
-                Window::Settings => self.settings(ui),
-                Window::Effects => self.effects(ui),
-                Window::Characters => self.roles(ui),
-                Window::Trash => self.trash_dialog(ui),
-                Window::Scenes => self.scene_library(ui),
-                Window::None => {}
-            });
-        if !open {
-            self.window = Window::None;
-        }
     }
 
     fn room_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        if let Some(host) = &self.host {
-            ui.label(
-                lang.t("Send the invitation and room code to participants who have Dubline 2."),
-            );
-            ui.horizontal(|ui| {
-                ui.label(lang.t("Host address"));
-                ui.text_edit_singleline(&mut self.invite_address);
-                if ui.small_button(lang.t("Copy invitation")).clicked() {
-                    ui.ctx().copy_text(host.invite(&self.invite_address));
-                }
-            });
-            ui.separator();
-            ui.label(RichText::new(lang.t("Internet relay")).strong());
-            let public_key = host.public_key.clone();
-            let port = host.port;
-            let code = host.code.clone();
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(
-                    self.published.is_none(),
-                    egui::TextEdit::singleline(&mut self.prefs.relay_address)
-                        .hint_text(lang.t("Relay host:port"))
-                        .desired_width(180.0),
-                );
-                if let Some(published) = &self.published {
-                    let ready = published.ready();
-                    let invitation = published.invitation(&public_key);
-                    if ui
-                        .add_enabled(ready, egui::Button::new(lang.t("Copy relay invitation")))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(invitation);
-                    }
-                    if !ready {
-                        ui.label(lang.t("Waiting for relay"));
-                        ui.ctx().request_repaint_after(Duration::from_millis(500));
-                    }
-                    if ui.small_button(lang.t("Stop relay")).clicked() {
-                        self.published = None;
-                    }
-                } else if ui
-                    .add_enabled(
-                        !self.prefs.relay_address.trim().is_empty(),
-                        egui::Button::new(lang.t("Enable relay")),
-                    )
-                    .clicked()
-                {
-                    match Published::start(self.prefs.relay_address.trim().to_owned(), port) {
-                        Ok(published) => {
-                            self.published = Some(published);
-                            let _ = self.save_prefs();
-                        }
-                        Err(error) => self.failure(error),
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.monospace(&code);
-                if ui.small_button(lang.t("Copy code")).clicked() {
-                    ui.ctx().copy_text(code.clone());
-                }
-            });
+        if self.host.is_some() {
+            self.connection_tabs(ui);
+            self.connection_details(ui);
         } else if !self.guest() {
             ui.horizontal(|ui| {
                 ui.label(lang.t("Nickname"));
@@ -2947,6 +2948,7 @@ impl Studio {
 
     fn audio_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
+        let before = self.monitor.clone();
         let monitor = self.monitor.is_some();
         ui.horizontal(|ui| {
             if ui
@@ -3018,6 +3020,12 @@ impl Studio {
                 }
             }
         });
+        if self.monitor != before {
+            self.prefs.monitor_mix = self.monitor.clone();
+            if let Err(error) = self.save_prefs() {
+                self.failure(error);
+            }
+        }
         self.mix_draft = (!applied).then_some((monitor, mix));
         if !self.guest() && !monitor {
             ui.separator();
@@ -3063,112 +3071,6 @@ impl Studio {
     fn refresh_devices(&mut self) {
         self.input_devices = audio::audio_devices(true);
         self.output_devices = audio::audio_devices(false);
-    }
-
-    fn settings(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        ui.horizontal(|ui| {
-            ui.label(lang.t("Language"));
-            let label = match lang {
-                Locale::English => "English",
-                Locale::Russian => "Русский",
-                Locale::Ukrainian => "Українська",
-            };
-            egui::ComboBox::from_id_salt("ui-language")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.prefs.locale, Locale::English, "English");
-                    ui.selectable_value(&mut self.prefs.locale, Locale::Russian, "Русский");
-                    ui.selectable_value(&mut self.prefs.locale, Locale::Ukrainian, "Українська");
-                });
-        });
-        if lang != self.prefs.locale {
-            let _ = self.save_prefs();
-        }
-        ui.label(RichText::new(&self.gpu).color(SECONDARY));
-        ui.add_enabled_ui(self.local(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(lang.t("Nickname"));
-                ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
-            });
-        });
-        let was_input = self.prefs.input.clone();
-        device_combo(ui, "Microphone", &mut self.prefs.input, &self.input_devices);
-        device_combo(
-            ui,
-            "Playback device",
-            &mut self.prefs.output,
-            &self.output_devices,
-        );
-        if ui.small_button(lang.t("Refresh devices")).clicked() {
-            self.refresh_devices();
-        }
-        if was_input != self.prefs.input {
-            self.status("Input selection will apply to the next recording");
-        }
-        ui.add(
-            egui::Slider::new(&mut self.prefs.mic_gain, 0.0..=3.0).text(lang.t("Microphone gain")),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.prefs.preroll, 0.0..=5.0)
-                .text(lang.t("ADR pre-roll"))
-                .suffix(" s"),
-        );
-        ui.add(
-            egui::Slider::new(&mut self.prefs.adr_volume, 0.0..=1.0).text(lang.t("ADR cue volume")),
-        );
-        if !self.guest() {
-            ui.separator();
-            let actor = self.prefs.name.clone();
-            let mut noise = self
-                .scene
-                .noise_reduction
-                .actors
-                .get(&actor)
-                .cloned()
-                .unwrap_or_default();
-            ui.checkbox(&mut noise.enabled, lang.t("RNNoise for my takes"));
-            ui.add(egui::Slider::new(&mut noise.strength, 0.0..=1.0).text(lang.t("Strength")));
-            let mut delay = self
-                .scene
-                .take_latency
-                .get(&actor)
-                .copied()
-                .unwrap_or_default();
-            ui.add(
-                egui::DragValue::new(&mut delay)
-                    .speed(1.0)
-                    .range(-1000.0..=1000.0)
-                    .suffix(" ms"),
-            );
-            if ui.button(lang.t("Apply scene voice settings")).clicked() {
-                self.edit_scene(|scene| {
-                    scene.noise_reduction.actors.insert(actor.clone(), noise);
-                    scene.take_latency.insert(actor, delay);
-                    Ok(())
-                });
-            }
-        }
-        ui.separator();
-        ui.label(format!("Workspace\n{}", self.store.root().display()));
-        if ui
-            .add_enabled(
-                self.local() && self.task.is_none() && self.recording.is_none(),
-                egui::Button::new(lang.t("Move workspace…")),
-            )
-            .clicked()
-        {
-            self.choose_workspace();
-        }
-        if ui.button(lang.t("Save preferences")).clicked() {
-            match self.save_prefs() {
-                Ok(()) => {
-                    self.status("Preferences saved");
-                    self.window = Window::None;
-                }
-                Err(error) => self.failure(error),
-            }
-        }
     }
 
     fn open_effects(&mut self, target: FxTarget) {
@@ -3475,22 +3377,4 @@ impl Studio {
             }
         }
     }
-}
-
-fn device_combo(ui: &mut Ui, label: &str, chosen: &mut String, devices: &[String]) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        egui::ComboBox::from_id_salt(label)
-            .selected_text(if chosen.is_empty() {
-                "Default device"
-            } else {
-                chosen.as_str()
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(chosen, String::new(), "Default device");
-                for name in devices {
-                    ui.selectable_value(chosen, name.clone(), name);
-                }
-            });
-    });
 }

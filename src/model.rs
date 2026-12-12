@@ -34,6 +34,8 @@ pub struct Scene {
     pub editor_mode: String,
     #[serde(default)]
     pub protect_timings: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind_mode: bool,
     pub roles: Vec<String>,
     pub lines: Vec<Line>,
     pub media: Media,
@@ -79,6 +81,8 @@ pub struct Take {
     pub asset: Option<String>,
     pub id: Option<String>,
     pub pinned: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     pub created_at: Option<u64>,
     pub archived_at: Option<u64>,
     pub duration: Option<f64>,
@@ -122,6 +126,7 @@ impl Default for Take {
             asset: None,
             id: None,
             pinned: false,
+            hidden: false,
             created_at: None,
             archived_at: None,
             duration: None,

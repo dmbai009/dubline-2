@@ -13,9 +13,22 @@ fn main() -> eframe::Result {
     } else {
         None
     };
-    let open = first.filter(|_| !smoke).map(std::path::PathBuf::from);
+    let capture = if first.as_deref().is_some_and(|arg| arg == "--ui-screenshot") {
+        Some(
+            studio::UiCapture::parse(args)
+                .map_err(|error| eframe::Error::AppCreation(error.into()))?,
+        )
+    } else {
+        None
+    };
+    let open = first
+        .filter(|_| !smoke && capture.is_none())
+        .map(std::path::PathBuf::from);
+    let size = capture
+        .as_ref()
+        .map_or(Vec2::new(1440.0, 900.0), |capture| capture.size);
     let mut viewport = ViewportBuilder::default()
-        .with_inner_size(Vec2::new(1440.0, 900.0))
+        .with_inner_size(size)
         .with_min_inner_size(Vec2::new(1000.0, 680.0));
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/dubline.png")) {
         viewport = viewport.with_icon(icon);
@@ -45,6 +58,7 @@ fn main() -> eframe::Result {
                 gpu,
                 open,
                 diagnostic,
+                capture,
             )?))
         }),
     )

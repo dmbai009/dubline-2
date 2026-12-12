@@ -1,7 +1,7 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
     editor::{self, Patch},
-    model::{Line, Scene, Take, nickname, timestamp_ms},
+    model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
     relay,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -51,6 +51,7 @@ pub enum Edit {
     UndoCaptionEdit,
     SetEditMode(bool),
     ProtectTimings(bool),
+    ActorAudio { noise: NoiseSetting, delay: f64 },
     SetModerator { participant: String, enabled: bool },
     DisconnectParticipant(String),
     Chat(String),
@@ -313,6 +314,17 @@ impl State {
                     "Only a moderator can protect timings"
                 );
                 self.scene.protect_timings = enabled;
+            }
+            Edit::ActorAudio { noise, delay } => {
+                ensure!(
+                    (0.0..=1.0).contains(&noise.strength) && (-1_000.0..=1_000.0).contains(&delay),
+                    "Invalid actor audio settings"
+                );
+                self.scene
+                    .noise_reduction
+                    .actors
+                    .insert(author.into(), noise);
+                self.scene.take_latency.insert(author.into(), delay);
             }
             Edit::SetModerator {
                 participant,

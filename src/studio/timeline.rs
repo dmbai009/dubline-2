@@ -132,6 +132,7 @@ fn tracks(scene: &Scene, only_missing: bool, filter: &str) -> Vec<Track> {
 
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let edit = self.scene.editor_mode == "edit";
         let timing = self.scene.protect_timings;
@@ -141,7 +142,7 @@ impl Studio {
                 let active = self.scene.editor_mode == mode;
                 let button = Button::selectable(active, lang.t(label));
                 let button = if active && mode == "edit" {
-                    button.fill(ACCENT)
+                    button.fill(palette.accent)
                 } else {
                     button
                 };
@@ -195,13 +196,13 @@ impl Studio {
             let count = ready as f32 / total.max(1) as f32;
             if ui.available_width() > 260. {
                 ui.separator();
-                ui.label(RichText::new(lang.t("Recorded")).color(SECONDARY));
+                ui.label(RichText::new(lang.t("Recorded")).color(palette.secondary));
                 ui.label(RichText::new(format!("{ready} / {total}")).strong());
                 layout::progress_strip(ui, ui.available_width().min(160.) * 0.62, count);
                 ui.label(
                     RichText::new(format!("{:.0}%", count * 100.))
                         .small()
-                        .color(SECONDARY),
+                        .color(palette.secondary),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -314,7 +315,7 @@ impl Studio {
                     "Project mix"
                 }))
                 .small()
-                .color(SECONDARY),
+                .color(palette.secondary),
             );
             if ui.small_button(lang.t("Characters")).clicked() {
                 self.window = Window::Characters;
@@ -324,6 +325,7 @@ impl Studio {
     }
 
     fn timeline_tracks(&mut self, ui: &mut Ui) {
+        let palette = self.prefs.theme.palette();
         let duration = self.duration();
         let zoom = self.prefs.zoom;
         let viewport_width = ui.available_width();
@@ -374,7 +376,7 @@ impl Studio {
                 ui.scope_id().with("blank"),
                 Sense::click_and_drag(),
             );
-            p.rect_filled(visible, 0, BG);
+            p.rect_filled(visible, 0, palette.bg);
             let rows: Vec<_> = tracks
                 .iter()
                 .enumerate()
@@ -394,12 +396,16 @@ impl Studio {
                     row.intersect(visible),
                     0,
                     if index % 2 == 0 {
-                        PANEL
+                        palette.panel
                     } else {
                         Color32::from_rgb(23, 23, 28)
                     },
                 );
-                p.hline(visible.x_range(), row.bottom(), Stroke::new(1., BORDER));
+                p.hline(
+                    visible.x_range(),
+                    row.bottom(),
+                    Stroke::new(1., palette.border),
+                );
             }
             let step = [0.1, 0.2, 0.5, 1., 2., 5., 10., 20., 30., 60., 120.]
                 .into_iter()
@@ -413,7 +419,7 @@ impl Studio {
                 clip_painter.vline(
                     x(at),
                     y_head..=visible.bottom(),
-                    Stroke::new(1., CONTROL.gamma_multiply(0.6)),
+                    Stroke::new(1., palette.control.gamma_multiply(0.6)),
                 );
             }
             if let Some((from, to)) = self.range {
@@ -423,7 +429,7 @@ impl Studio {
                         Pos2::new(x(to), visible.bottom()),
                     ),
                     0,
-                    ACCENT.gamma_multiply(0.17),
+                    palette.accent.gamma_multiply(0.17),
                 );
             }
             let mut picked = None;
@@ -454,6 +460,7 @@ impl Studio {
                         line,
                         self.selected.contains(&line.id),
                         false,
+                        palette,
                     );
                     if response.clicked() || response.double_clicked() {
                         picked = Some((line.id, line.start, response.double_clicked()));
@@ -569,6 +576,7 @@ impl Studio {
                                 &edited,
                                 true,
                                 true,
+                                palette,
                             );
                         }
                     }
@@ -633,8 +641,8 @@ impl Studio {
                 p.rect(
                     label,
                     0,
-                    PANEL_RAISED,
-                    Stroke::new(1., BORDER),
+                    palette.raised,
+                    Stroke::new(1., palette.border),
                     StrokeKind::Inside,
                 );
                 if y >= y_head - 1. {
@@ -671,7 +679,7 @@ impl Studio {
                         ui.label(
                             RichText::new(format!("{}/{}", track.done, track.count))
                                 .small()
-                                .color(SECONDARY),
+                                .color(palette.secondary),
                         );
                     });
                 }
@@ -684,8 +692,8 @@ impl Studio {
             p.rect(
                 header,
                 0,
-                PANEL_RAISED,
-                Stroke::new(1., BORDER),
+                palette.raised,
+                Stroke::new(1., palette.border),
                 StrokeKind::Inside,
             );
             p.with_clip_rect(
@@ -696,13 +704,17 @@ impl Studio {
                 Align2::LEFT_CENTER,
                 lang.t("Characters").to_uppercase(),
                 FontId::proportional(10.),
-                MUTED,
+                palette.muted,
             );
             let ruler_painter = p.with_clip_rect(ruler);
             for mark in first..=last {
                 let at = mark as f64 * step;
                 let xx = x(at);
-                ruler_painter.vline(xx, header.top()..=header.bottom(), Stroke::new(1., BORDER));
+                ruler_painter.vline(
+                    xx,
+                    header.top()..=header.bottom(),
+                    Stroke::new(1., palette.border),
+                );
                 ruler_painter.text(
                     Pos2::new(xx + 5., header.center().y),
                     Align2::LEFT_CENTER,
@@ -712,7 +724,7 @@ impl Studio {
                         clock(at)
                     },
                     FontId::monospace(10.),
-                    SECONDARY,
+                    palette.secondary,
                 );
             }
             let control = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
@@ -798,9 +810,16 @@ fn clip_rect(left: f32, right: f32, top: f32) -> Rect {
     )
 }
 
-fn draw_clip(p: &egui::Painter, clip: Rect, line: &Line, selected: bool, ghost: bool) {
+fn draw_clip(
+    p: &egui::Painter,
+    clip: Rect,
+    line: &Line,
+    selected: bool,
+    ghost: bool,
+    palette: Palette,
+) {
     let (fill, border) = if selected || ghost {
-        (Color32::from_rgb(59, 43, 32), ACCENT)
+        (Color32::from_rgb(59, 43, 32), palette.accent)
     } else if line.needs_retake {
         (Color32::from_rgb(52, 30, 32), RECORD.gamma_multiply(0.64))
     } else if line.take.asset.is_some() {
@@ -832,7 +851,7 @@ fn draw_clip(p: &egui::Painter, clip: Rect, line: &Line, selected: bool, ghost: 
             Align2::LEFT_BOTTOM,
             line.caption.lines().next().unwrap_or_default(),
             FontId::proportional(11.),
-            SECONDARY,
+            palette.secondary,
         );
     }
 }
