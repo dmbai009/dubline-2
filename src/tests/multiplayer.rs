@@ -56,3 +56,27 @@ fn names_are_told_apart_without_spaces_and_letter_case() -> Result<()> {
     assert!(Error::find(&error).is_none_or(|reason| matches!(reason, Error::Other(_))));
     Ok(())
 }
+
+#[test]
+fn guessing_the_code_locks_out_new_devices_but_not_admitted_ones() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let bob = Guest::join_as(&invite, &host.code, "Bob", "device-bob")?;
+    bob.leave()?;
+    // Wrong codes from many devices lock the room for everyone new.
+    let mut guesses = 0;
+    while !refusal(Guest::join_as(&invite, "000000000000", "Mallory", &format!("guess-{guesses}"))).contains("Too many") {
+        guesses += 1;
+        assert!(guesses < 100, "Guessing never locks the room");
+    }
+    assert!(guesses >= 5, "A few typos do not lock the room ({guesses})");
+    assert!(refusal(Guest::join_as(&invite, &host.code, "Carol", "device-carol")).contains("Too many"));
+    // A device admitted before still gets in with the right code, and only with it.
+    assert!(refusal(Guest::join_as(&invite, "000000000000", "Bob", "device-bob")).contains("Too many"));
+    let back = Guest::join_as(&invite, &host.code, "Bob", "device-bob")?;
+    assert!(back.poll(0)?.is_some_and(|snapshot| snapshot.participants.contains(&"Bob".to_owned())));
+    // Older guests without a device identifier are new every time.
+    assert!(refusal(Guest::join_as(&invite, &host.code, "Dave", "")).contains("Too many"));
+    Ok(())
+}

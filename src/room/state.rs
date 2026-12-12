@@ -55,6 +55,8 @@ pub struct State {
     pub(super) banned: BTreeSet<String>,
     pub(super) removed: BTreeSet<String>,
     pub(super) failures: VecDeque<Instant>,
+    /// Devices that joined with the right code: wrong codes of others do not lock them out.
+    pub(super) admitted: BTreeSet<String>,
     pub(super) recording: BTreeMap<String, (u64, Instant)>,
     pub(super) presence: BTreeMap<String, (Presence, Instant)>,
     pub(super) sessions: Vec<crate::workspace::Entry>,
@@ -101,6 +103,7 @@ impl State {
             banned: BTreeSet::new(),
             removed: BTreeSet::new(),
             failures: VecDeque::new(),
+            admitted: BTreeSet::new(),
             recording: BTreeMap::new(),
             presence: BTreeMap::new(),
             sessions: Vec::new(),

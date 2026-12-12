@@ -990,8 +990,10 @@ fn answer(
                 while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
                     state.failures.pop_front();
                 }
+                // Guessing locks out new devices only: those already admitted keep coming back.
+                let returning = candidate == code && !device.is_empty() && state.admitted.contains(&device);
                 ensure!(
-                    state.failures.len() < FAILURE_LIMIT,
+                    returning || state.failures.len() < FAILURE_LIMIT,
                     "Too many wrong room codes. Try again in a few minutes"
                 );
                 if candidate != code {
@@ -1009,6 +1011,9 @@ fn answer(
                         && !state.clients.values().any(|peer| same_name(&peer.author, &author)),
                     "That name is in use or the room is full"
                 );
+                if !device.is_empty() {
+                    state.admitted.insert(device.clone());
+                }
                 state.clients.insert(
                     token.clone(),
                     Peer {
