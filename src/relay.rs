@@ -344,6 +344,80 @@ mod tests {
 }
 
 #[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    /// Runs a relay until the returned flag is set.
+    fn relay() -> Result<(SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = closed.clone();
+        Ok((address, closed, std::thread::spawn(move || serve(listener, shutdown))))
+    }
+
+    #[test]
+    fn rooms_cannot_be_taken_over_and_strangers_get_nothing() -> Result<()> {
+        let (address, closed, server) = relay()?;
+        let result = (|| -> Result<()> {
+            let (room, secret) = (Uuid::new_v4(), Uuid::new_v4());
+            let register = |secret: Uuid| -> Result<TcpStream> {
+                let mut stream = socket(&[address])?;
+                handshake(&mut stream, REGISTER, room, Some(secret))?;
+                Ok(stream)
+            };
+            let mut waiting = register(secret)?;
+            // Someone else registering the same room with another secret is refused.
+            assert!(register(Uuid::new_v4()).is_err());
+            // Garbage and unknown commands are dropped without harming the relay.
+            for header in [b"GET / HTTP/1.1\r\nHost: relay\r\n\r\n".to_vec(), [MAGIC.as_slice(), &[9u8], Uuid::new_v4().as_bytes()].concat()] {
+                let mut stream = socket(&[address])?;
+                stream.write_all(&header)?;
+                let mut answer = Vec::new();
+                let _ = stream.read_to_end(&mut answer);
+                assert!(answer.is_empty(), "{answer:?}");
+            }
+            // Guests of a room nobody registered get nothing.
+            assert!(connect(&[address], Uuid::new_v4()).is_err());
+            // A guest of the room reaches the waiting host connection, both ways.
+            let mut guest = connect(&[address], room)?;
+            let mut paired = [UNAVAILABLE];
+            waiting.read_exact(&mut paired)?;
+            assert_eq!(paired, [OK]);
+            guest.write_all(b"hello host")?;
+            let mut heard = [0u8; 10];
+            waiting.read_exact(&mut heard)?;
+            assert_eq!(&heard, b"hello host");
+            waiting.write_all(b"hi")?;
+            guest.read_exact(&mut heard[..2])?;
+            assert_eq!(&heard[..2], b"hi");
+            // The slot was used: the next guest waits for the host to register again.
+            assert!(connect(&[address], room).is_err());
+            // A room keeps at most its usual number of waiting connections.
+            let mut slots = Vec::new();
+            for _ in 0..WORKERS {
+                slots.push(register(secret)?);
+            }
+            assert!(register(secret).is_err());
+            Ok(())
+        })();
+        closed.store(true, Ordering::Release);
+        server.join().expect("Relay server panicked")?;
+        result
+    }
+
+    #[test]
+    fn a_relay_address_is_a_host_and_port() {
+        for address in ["", "relay.example/room", "relay#1", "C:\\relay", &"r".repeat(254)] {
+            assert!(Published::start(address.into(), 1).is_err(), "{address:?}");
+        }
+        let published = Published::start("127.0.0.1:9".into(), 1).expect("A host and port");
+        let invitation = published.invitation(&"ab".repeat(32));
+        assert!(invitation.starts_with("relay://127.0.0.1:9/") && invitation.ends_with(&format!("#{}", "ab".repeat(32))));
+    }
+}
+
+#[cfg(test)]
 mod session_tests {
     use super::*;
     use crate::{
