@@ -248,7 +248,7 @@ impl Studio {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.spacing_mut().interact_size.y = 29.0;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(18.0).strong());
+                    ui.label(RichText::new(title).size(18.0).strong().color(palette.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -868,7 +868,7 @@ fn section<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
         .show(ui, |ui| {
             ui.set_width((width - 30.0).max(1.0));
             if !title.is_empty() {
-                ui.label(RichText::new(title).strong());
+                ui.label(RichText::new(title).strong().color(palette.text));
             }
             body(ui)
         })
