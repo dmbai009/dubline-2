@@ -303,7 +303,7 @@ impl Studio {
                 }
                 ui.add_space(6.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(lang.choose(CLOSE)).clicked() {
+                    if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.choose(CLOSE))).clicked() {
                         ui.close();
                     }
                 });
@@ -564,7 +564,7 @@ impl Studio {
                 self.connection_details(ui);
             },
         );
-        if ui.button(lang.t("Multiplayer room")).clicked() {
+        if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
             self.window = Window::Room;
         }
     }
@@ -626,7 +626,7 @@ impl Studio {
                     !address.is_empty()
                 };
                 if ui
-                    .add_enabled(valid, Button::new(lang.t("Copy invitation")))
+                    .add_enabled(valid, super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.t("Copy invitation")))
                     .clicked()
                 {
                     let invitation = if method == ConnectionTab::Tunnel {
@@ -680,7 +680,12 @@ fn section<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn muted(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).color(Palette::of(ui.ctx()).secondary));
+    // Ragged-right help text, also inside justified columns.
+    let color = Palette::of(ui.ctx()).secondary;
+    let text = text.into();
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+    });
 }
 
 fn primary(text: &str) -> Button<'_> {

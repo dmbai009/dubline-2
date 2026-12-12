@@ -128,7 +128,7 @@ impl Studio {
                 muted(ui, lang.choose(("The output device is used for video, takes, previews and ADR cues.", "Аудиовыход используется для видео, дублей, предпрослушивания и ADR-сигналов.", "Аудіовихід використовується для відео, дублів, попереднього прослуховування й сигналів ADR.")));
                 if ui
                     .add(
-                        Button::new(lang.t("Refresh devices"))
+                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Refresh devices"))
                             .min_size(Vec2::new(ui.available_width(), 29.0)),
                     )
                     .clicked()
@@ -181,10 +181,10 @@ impl Studio {
             section(right, lang.choose(("Recording delay adjustment", "Коррекция задержки записи", "Корекція затримки запису")), |ui| {
                 muted(ui, lang.choose(("Shift your takes to compensate for device latency.", "Сдвиг ваших дублей для компенсации задержки устройства.", "Зсув ваших дублів для компенсації затримки пристрою.")));
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("−10 ms").clicked() { delay = (delay - 10.0).max(-1000.0); }
+                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, "−10 ms")).clicked() { delay = (delay - 10.0).max(-1000.0); }
                     ui.add(egui::DragValue::new(&mut delay).range(-1000.0..=1000.0).suffix(" ms"));
-                    if ui.button("+10 ms").clicked() { delay = (delay + 10.0).min(1000.0); }
-                    if ui.button(lang.choose(RESET)).clicked() { delay = 0.0; }
+                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, "+10 ms")).clicked() { delay = (delay + 10.0).min(1000.0); }
+                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET))).clicked() { delay = 0.0; }
                 });
             });
             section(right, "", |ui| self.monitor_settings(ui));
@@ -204,7 +204,7 @@ impl Studio {
             });
         });
         if (noise.clone(), delay) != old_audio {
-            if ui.button(lang.t("Apply scene voice settings")).clicked() {
+            if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Apply scene voice settings"))).clicked() {
                 self.edit_room(Edit::ActorAudio { noise, delay });
             } else {
                 self.dialogs.actor_audio = Some((noise, delay));
@@ -349,7 +349,7 @@ impl Studio {
             });
             section(right, lang.choose(("Panel layout", "Раскладка панелей", "Розкладка панелей")), |ui| {
                 muted(ui, lang.choose(("Drag dividers to resize panels. Double-click a divider to reset it.", "Перетаскивайте разделители. Двойной щелчок сбрасывает размер панели.", "Перетягуйте роздільники. Подвійне натискання скидає розмір панелі.")));
-                if ui.button(lang.choose(RESET)).clicked() {
+                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(RESET))).clicked() {
                     self.prefs.layout = StudioLayout::new();
                     self.persist_settings();
                 }
@@ -383,7 +383,7 @@ impl Studio {
                 if !self.local() {
                     muted(ui, lang.tr("storage.hostHelp"));
                 }
-                if ui.add_enabled(self.task.is_none() && self.recording.is_none(), Button::new(lang.tr("storage.change"))).clicked() {
+                if ui.add_enabled(self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.change"))).clicked() {
                     self.choose_workspace();
                 }
             });
@@ -399,7 +399,7 @@ impl Studio {
                 }
                 let size = self.cache_size.map_or(0, |(_, size)| size);
                 muted(ui, lang.tf("cache.usage", &[("size", &super::files::file_size(size))]));
-                if ui.add_enabled(size > 0, Button::new(lang.tr("cache.clear"))).clicked() {
+                if ui.add_enabled(size > 0, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("cache.clear"))).clicked() {
                     self.collect_garbage_to(true);
                     self.cache_size = None;
                 }
@@ -425,7 +425,7 @@ impl Studio {
             });
             section(&mut columns[1], lang.choose(("Connection", "Подключение", "Підключення")), |ui| {
                 muted(ui, lang.choose(("Manage the native room connection and invitations.", "Настройте адрес комнаты и приглашения участников.", "Налаштуйте адресу кімнати й запрошення учасників.")));
-                if ui.button(lang.t("Multiplayer room")).clicked() {
+                if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Multiplayer room"))).clicked() {
                     self.window = Window::Room;
                 }
             });
@@ -520,7 +520,7 @@ impl Studio {
                 muted(ui, lang.tr("blind.warning"));
                 let any_hidden = self.scene.blind_mode || !self.scene.blind_players.is_empty();
                 if ui
-                    .add_enabled(moderator && any_hidden, egui::Button::new(lang.tr("blind.reveal")))
+                    .add_enabled(moderator && any_hidden, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("blind.reveal")))
                     .clicked()
                 {
                     self.edit_room(Edit::RevealTakes);
@@ -665,7 +665,7 @@ impl Studio {
                             ),
                         ),
                     ] {
-                        if ui.button(lang.choose(label)).clicked()
+                        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(label))).clicked()
                             && let Some(line) = current.clone()
                         {
                             let mut scene = self.scene.clone();

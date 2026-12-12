@@ -47,7 +47,7 @@ impl Studio {
                     |ui| {
                         muted(ui, lang.choose(("Open a saved project as a new scene with its media and takes.", "Откройте сохранённый проект в новой сцене вместе с медиа и дублями.", "Відкрийте збережений проєкт у новій сцені разом із медіа й дублями.")));
                         if ui
-                            .add_enabled(can_import, Button::new(lang.choose(PICK)))
+                            .add_enabled(can_import, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(PICK)))
                             .clicked()
                             && let Some(path) = pick("Dubline", &["dubline"])
                         {
@@ -67,7 +67,7 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 can_import && self.scene.media.video.is_some(),
-                                Button::new(lang.choose((
+                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
                                     "Save project",
                                     "Сохранить проект",
                                     "Зберегти проєкт",
@@ -105,7 +105,7 @@ impl Studio {
                 if ui
                     .add_enabled(
                         can_import,
-                        Button::new(lang.choose((
+                        super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
                             "Choose a ZIP archive",
                             "Выбрать ZIP-архив",
                             "Вибрати ZIP-архів",
@@ -359,7 +359,7 @@ impl Studio {
                         self.create_scene();
                     }
                     if self.scene.media.video.is_some()
-                        && ui.button(lang.t("Import subtitles…")).clicked()
+                        && ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Import subtitles…"))).clicked()
                     {
                         self.subtitles();
                     }
@@ -380,7 +380,7 @@ impl Studio {
                     if ui
                         .add_enabled(
                             idle && active,
-                            Button::new(lang.choose((
+                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
                                 "Choose ZIP or video",
                                 "Выбрать ZIP или видео",
                                 "Вибрати ZIP або відео",
@@ -418,7 +418,7 @@ impl Studio {
                         if ui
                             .add_enabled(
                                 idle,
-                                Button::new(lang.choose((
+                                super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
                                     "Use scene video",
                                     "Снова брать из сцены",
                                     "Знову брати зі сцени",
@@ -643,7 +643,7 @@ impl Studio {
                                 .lines
                                 .iter()
                                 .any(|line| line.take.asset.is_some()),
-                            Button::new(lang.choose((
+                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose((
                                 "Character stems (.zip)",
                                 "Дорожки персонажей (.zip)",
                                 "Доріжки персонажів (.zip)",
@@ -654,7 +654,7 @@ impl Studio {
                         self.export_media(None, true, false);
                     }
                     if ui
-                        .add_enabled(exportable, Button::new(lang.t("Export audio mix…")))
+                        .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Export audio mix…")))
                         .clicked()
                     {
                         self.export_media(None, false, self.dialogs.export_range);
@@ -673,7 +673,7 @@ impl Studio {
                         (Format::Vtt, "WebVTT"),
                     ] {
                         if ui
-                            .add_enabled(idle && !self.scene.lines.is_empty(), Button::new(label))
+                            .add_enabled(idle && !self.scene.lines.is_empty(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, label))
                             .clicked()
                         {
                             self.export_subtitles(format);
@@ -684,7 +684,7 @@ impl Studio {
         );
         section(ui, "Voxalike ZIP", |ui| {
             if ui
-                .add_enabled(exportable, Button::new(lang.t("Export Voxalike pack…")))
+                .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.t("Export Voxalike pack…")))
                 .clicked()
             {
                 self.export_pack();
@@ -807,7 +807,7 @@ fn path_field(
 ) {
     ui.label(RichText::new(lang.choose(title)).strong());
     ui.horizontal_wrapped(|ui| {
-        if ui.button(lang.choose(PICK)).clicked()
+        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.choose(PICK))).clicked()
             && let Some(selected) = pick(lang.choose(title), extensions)
         {
             *path = Some(selected);
