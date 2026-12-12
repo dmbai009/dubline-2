@@ -850,12 +850,35 @@ impl Studio {
                     self.fx_status(if text.contains("limit") || text.contains("effects") { "fx.limit" } else { "fx.invalid" });
                     return false;
                 }
-                for (expected, line) in changes {
+                for (_, line) in &changes {
                     if self.draft.as_ref().is_some_and(|draft| draft.id == line.id) {
                         self.draft = Some(line.clone());
                         self.draft_base = Some(line.clone());
                     }
-                    self.edit_room(Edit::UpdateLine { expected, line });
+                }
+                if self.local() {
+                    // One undo step and one save for the whole selection.
+                    if let Err(error) = self.set_scene(scene, true) {
+                        self.failure(error);
+                        return false;
+                    }
+                } else if let Some(host) = &self.host {
+                    // The host applies every line, then takes one snapshot of the room.
+                    let mut failure = None;
+                    for (expected, line) in changes {
+                        if let Err(error) = host.apply(Edit::UpdateLine { expected, line }) {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                    let snapshot = host.snapshot();
+                    self.take_snapshot(snapshot);
+                    if let Some(error) = failure {
+                        self.failure(error);
+                    }
+                } else {
+                    for (expected, line) in changes {
+                        self.edit_room(Edit::UpdateLine { expected, line });
+                    }
                 }
                 true
             }
@@ -963,7 +986,8 @@ impl Studio {
         preview.pending = true;
         draft.status = "fx.processing";
         let serial = preview.serial;
-        self.job_or(move || Event::FxPreview(serial, Mixer::take(&scene, &store, &test, &test.take)), move |error| Event::FxPreview(serial, Err(error)));
+        let cache = self.mix_cache.clone();
+        self.job_or(move || Event::FxPreview(serial, Mixer::take_cached(&scene, &store, &test, &test.take, &cache)), move |error| Event::FxPreview(serial, Err(error)));
     }
 
     fn fx_toggle_play(&mut self) {

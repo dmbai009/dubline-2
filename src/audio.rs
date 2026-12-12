@@ -502,12 +502,116 @@ pub struct Mixer {
     duck: Vec<f32>,
 }
 
+/// Decoded sources and processed takes kept between mixes, so that preparing playback
+/// after an edit only decodes and processes what changed. Entries live in temporary files;
+/// the least recently used ones go once they hold more than [`CACHE_BYTES`].
+#[derive(Clone, Default)]
+pub struct MixCache(Arc<Mutex<CacheState>>);
+
+#[derive(Default)]
+struct CacheState {
+    entries: std::collections::HashMap<String, Cached>,
+    clock: u64,
+}
+
+#[derive(Clone)]
+struct Cached {
+    file: Arc<Mutex<File>>,
+    frames: u64,
+    /// Voice leveling gain of a processed take (1 for plain sources).
+    level: f32,
+    used: u64,
+}
+
+const CACHE_BYTES: u64 = 3 << 30;
+
+impl MixCache {
+    fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &str) -> Option<Cached> {
+        let mut state = self.state();
+        state.clock += 1;
+        let clock = state.clock;
+        state.entries.get_mut(key).map(|entry| {
+            entry.used = clock;
+            entry.clone()
+        })
+    }
+
+    fn insert(&self, key: String, file: Arc<Mutex<File>>, frames: u64, level: f32) -> Cached {
+        let mut state = self.state();
+        state.clock += 1;
+        let entry = Cached { file, frames, level, used: state.clock };
+        state.entries.insert(key, entry.clone());
+        entry
+    }
+
+    /// Drops the least recently used entries over the size limit, except those in `keep`.
+    fn trim(&self, keep: &std::collections::HashSet<String>) {
+        let mut state = self.state();
+        let mut total: u64 = state.entries.values().map(|entry| entry.frames * 8).sum();
+        if total <= CACHE_BYTES {
+            return;
+        }
+        let mut old: Vec<(u64, String, u64)> = state
+            .entries
+            .iter()
+            .filter(|(key, _)| !keep.contains(*key))
+            .map(|(key, entry)| (entry.used, key.clone(), entry.frames * 8))
+            .collect();
+        old.sort();
+        for (_, key, bytes) in old {
+            if total <= CACHE_BYTES {
+                break;
+            }
+            state.entries.remove(&key);
+            total -= bytes;
+        }
+    }
+
+    /// Bytes of audio the cache holds.
+    pub fn bytes(&self) -> u64 {
+        self.state().entries.values().map(|entry| entry.frames * 8).sum()
+    }
+
+    /// A decoded file, from the cache when it was decoded before.
+    fn source(&self, path: &Path) -> Result<Cached> {
+        let key = format!("source|{}", path.display());
+        if let Some(entry) = self.get(&key) {
+            return Ok(entry);
+        }
+        let source = source_from_file(path, 0.0, [1.0; 2])?;
+        Ok(self.insert(key, source.file, source.frames, 1.0))
+    }
+}
+
+/// How many takes to process at the same time.
+fn workers(count: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |threads| threads.get())
+        .clamp(1, 8)
+        .min(count.max(1))
+}
+
 impl Mixer {
     pub fn prepare(
         scene: &Scene,
         store: &Store,
         monitor: Option<&Mix>,
         role: Option<&str>,
+    ) -> Result<Self> {
+        Self::prepare_cached(scene, store, monitor, role, &MixCache::default())
+    }
+
+    /// Prepares the mix, reusing and filling `cache`. Takes are processed in parallel.
+    pub fn prepare_cached(
+        scene: &Scene,
+        store: &Store,
+        monitor: Option<&Mix>,
+        role: Option<&str>,
+        cache: &MixCache,
     ) -> Result<Self> {
         let mix = monitor.unwrap_or(&scene.mix);
         let original = scene.original_audio();
@@ -522,20 +626,14 @@ impl Mixer {
                 channel.volume
             }
         };
-        let mut sources = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        let mut plain = Vec::new();
         if role.is_none() {
             for (asset, channel) in [(original, &mix.original), (backing, &mix.backing)] {
                 if let Some(asset) = asset.filter(|_| gain(channel) > 0.0) {
-                    let path = store.path(asset)?;
-                    match source_from_file(&path, channel.offset, [gain(channel); 2]) {
-                        Ok(source) => sources.push(source),
-                        Err(_)
-                            if scene.media.video.as_deref() == Some(asset)
-                                && scene.media.video_has_audio.is_none() => {}
-                        Err(error) => {
-                            return Err(error).with_context(|| format!("Decoding {asset}"));
-                        }
-                    }
+                    let tolerated = scene.media.video.as_deref() == Some(asset)
+                        && scene.media.video_has_audio.is_none();
+                    plain.push((asset, store.path(asset)?, channel, tolerated));
                 }
             }
         }
@@ -544,28 +642,106 @@ impl Mixer {
         } else {
             gain(&mix.dub)
         };
-        let mut intervals = Vec::new();
-        if dub_gain > 0.0 {
-            for line in scene
+        let lines: Vec<&Line> = if dub_gain > 0.0 {
+            scene
                 .lines
                 .iter()
                 .filter(|line| role.is_none_or(|role| line.character == role))
-            {
-                if let Some(mut source) = prepare_take(
-                    scene,
-                    store,
-                    line,
-                    &line.take,
-                    dub_gain,
-                    mix.normalize_voices,
-                )? {
-                    let start = source.offset as f64 / f64::from(RATE);
-                    intervals.push((start, start + source.frames as f64 / f64::from(RATE)));
-                    source.role = Some(line.character.clone());
-                    sources.push(source);
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let keys = lines
+            .iter()
+            .map(|line| take_key(scene, store, line, &line.take, mix.normalize_voices))
+            .collect::<Result<Vec<_>>>()?;
+        // Everything missing from the cache is decoded and processed at the same time:
+        // the original and backing tracks on their own threads, takes on a small pool.
+        let missing: Vec<usize> = (0..lines.len())
+            .filter(|&index| keys[index].as_ref().is_some_and(|key| cache.get(key).is_none()))
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (decoded, processed) = std::thread::scope(|scope| {
+            let decoding: Vec<_> = plain
+                .iter()
+                .map(|(_, path, _, _)| scope.spawn(move || cache.source(path)))
+                .collect();
+            let pool: Vec<_> = (0..workers(missing.len()).min(missing.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let slot = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&index) = missing.get(slot) else { break };
+                            let line = lines[index];
+                            let result = process_take(scene, store, line, &line.take, mix.normalize_voices);
+                            let failed = result.is_err();
+                            done.push((index, result));
+                            if failed {
+                                // The first failing line in order fails the mix; stop early.
+                                next.store(missing.len(), Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            let decoded: Vec<Result<Cached>> = decoding
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Audio decoder failed"))))
+                .collect();
+            let mut processed = std::collections::HashMap::new();
+            for handle in pool {
+                for (index, result) in handle.join().unwrap_or_default() {
+                    processed.insert(index, result);
                 }
             }
+            (decoded, processed)
+        });
+        let mut sources = Vec::new();
+        for ((asset, path, channel, tolerated), result) in plain.into_iter().zip(decoded) {
+            match result {
+                Ok(entry) => {
+                    used.insert(format!("source|{}", path.display()));
+                    sources.push(Source {
+                        file: entry.file,
+                        frames: entry.frames,
+                        offset: (channel.offset * f64::from(RATE)).round() as i64,
+                        gain: [gain(channel); 2],
+                        role: None,
+                    });
+                }
+                Err(_) if tolerated => {}
+                Err(error) => return Err(error).with_context(|| format!("Decoding {asset}")),
+            }
         }
+        let mut processed = processed;
+        let mut intervals = Vec::new();
+        for (index, (line, key)) in lines.iter().zip(keys).enumerate() {
+            let Some(key) = key else { continue };
+            let entry = match processed.remove(&index) {
+                Some(result) => {
+                    let (file, frames, level) = result?;
+                    cache.insert(key.clone(), file, frames, level)
+                }
+                None => match cache.get(&key) {
+                    Some(entry) => entry,
+                    // Evicted meanwhile by another mix: process it here.
+                    None => {
+                        let (file, frames, level) =
+                            process_take(scene, store, line, &line.take, mix.normalize_voices)?;
+                        cache.insert(key.clone(), file, frames, level)
+                    }
+                },
+            };
+            used.insert(key);
+            let source = place_take(scene, line, &line.take, &entry, dub_gain);
+            let start = source.offset as f64 / f64::from(RATE);
+            intervals.push((start, start + source.frames as f64 / f64::from(RATE)));
+            sources.push(source);
+        }
+        cache.trim(&used);
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (start, end) in intervals {
@@ -588,6 +764,49 @@ impl Mixer {
         })
     }
 
+    /// Plays samples generated in memory.
+    pub fn samples(samples: Vec<Stereo>) -> Result<Self> {
+        let mut file = tempfile::tempfile()?;
+        {
+            let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
+            for &frame in &samples {
+                write_frame(&mut stream, frame)?;
+            }
+            stream.flush()?;
+        }
+        Ok(Self {
+            sources: vec![Source {
+                file: Arc::new(Mutex::new(file)),
+                frames: samples.len() as u64,
+                offset: 0,
+                gain: [1.0; 2],
+                role: None,
+            }],
+            intervals: Vec::new(),
+            duck_amount: 0.0,
+            scratch: Vec::new(),
+            duck: Vec::new(),
+        })
+    }
+
+    /// [`Self::reference`] that decodes the file once per cache.
+    pub fn reference_cached(path: &Path, offset: f64, cache: &MixCache) -> Result<Self> {
+        let entry = cache.source(path)?;
+        Ok(Self {
+            sources: vec![Source {
+                file: entry.file,
+                frames: entry.frames,
+                offset: (offset * f64::from(RATE)).round() as i64,
+                gain: [1.0; 2],
+                role: None,
+            }],
+            intervals: Vec::new(),
+            duck_amount: 0.0,
+            scratch: Vec::new(),
+            duck: Vec::new(),
+        })
+    }
+
     pub fn reference(path: &Path, offset: f64) -> Result<Self> {
         Ok(Self {
             sources: vec![source_from_file(path, offset, [1.0; 2])?],
@@ -607,8 +826,21 @@ impl Mixer {
     }
 
     pub fn take(scene: &Scene, store: &Store, line: &Line, take: &Take) -> Result<Self> {
-        let mut source = prepare_take(scene, store, line, take, 1.0, scene.mix.normalize_voices)?
-            .context("No take")?;
+        Self::take_cached(scene, store, line, take, &MixCache::default())
+    }
+
+    /// [`Self::take`] that reuses and fills `cache`.
+    pub fn take_cached(scene: &Scene, store: &Store, line: &Line, take: &Take, cache: &MixCache) -> Result<Self> {
+        let normalize = scene.mix.normalize_voices;
+        let key = take_key(scene, store, line, take, normalize)?.context("No take")?;
+        let entry = match cache.get(&key) {
+            Some(entry) => entry,
+            None => {
+                let (file, frames, level) = process_take(scene, store, line, take, normalize)?;
+                cache.insert(key, file, frames, level)
+            }
+        };
+        let mut source = place_take(scene, line, take, &entry, 1.0);
         source.offset = 0;
         Ok(Self {
             sources: vec![source],
@@ -688,8 +920,9 @@ impl Mixer {
             end > first && (end - first) * 4 < u64::from(u32::MAX) - 64,
             "Invalid WAV range or RIFF size limit"
         );
+        // One write call per megabyte instead of one per sample; `finalize` flushes it.
         let mut writer = hound::WavWriter::new(
-            file,
+            std::io::BufWriter::with_capacity(1 << 20, file),
             hound::WavSpec {
                 channels: 2,
                 sample_rate: RATE,
@@ -735,6 +968,104 @@ mod stretch_tests {
         assert!((output.len() as f64 - expected).abs() < 4096.0, "{}", output.len());
         let peak = output[4096..20_000].iter().map(|s| s[0].abs()).fold(0.0, f32::max);
         assert!(peak > 0.3 && peak < 0.8, "{peak}");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::model::{Effect, EffectKind};
+
+    /// A scene with `count` recorded lines, every third with the Cave reverb.
+    fn scene(store: &Store, count: usize) -> Result<Scene> {
+        let dir = tempfile::tempdir()?;
+        let mut scene = Scene::new("Cache".into());
+        scene.roles.push("Hero".into());
+        for index in 0..count {
+            let path = dir.path().join(format!("take{index}.wav"));
+            let mut writer = hound::WavWriter::create(
+                &path,
+                hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int },
+            )?;
+            for i in 0..RATE as usize {
+                let value = (i as f32 * (180.0 + index as f32 * 7.0) * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
+                writer.write_sample(pcm16(value))?;
+            }
+            writer.finalize()?;
+            let start = index as f64 * 1.5;
+            let mut line = Line { id: index as u64 + 1, character: "Hero".into(), start, end: start + 1.0, ..Line::default() };
+            line.take.asset = Some(store.add(&path, true)?);
+            line.take.id = Some(format!("take{index}"));
+            if index % 3 == 0 {
+                line.take.effects = Some(vec![Effect {
+                    id: "cave".into(),
+                    kind: EffectKind::Cave,
+                    enabled: true,
+                    amount: 1.0,
+                    parameters: Default::default(),
+                }]);
+            }
+            scene.lines.push(line);
+        }
+        Ok(scene)
+    }
+
+    fn render(mixer: &mut Mixer) -> Result<Vec<Stereo>> {
+        let mut out = vec![[0.0; 2]; (mixer.length() * f64::from(RATE)) as usize];
+        mixer.render(0, &mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn cached_and_parallel_mixes_sound_like_a_fresh_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = scene(&store, 7)?;
+        scene.mix.normalize_voices = true;
+        let fresh = render(&mut Mixer::prepare(&scene, &store, None, None)?)?;
+        let cache = MixCache::default();
+        let first = render(&mut Mixer::prepare_cached(&scene, &store, None, None, &cache)?)?;
+        let entries = cache.state().entries.len();
+        assert_eq!(entries, 7);
+        // A caption edit and a volume change reuse every processed take.
+        scene.lines[2].caption = "Changed".into();
+        scene.lines[4].take.volume = 0.5;
+        let second = render(&mut Mixer::prepare_cached(&scene, &store, None, None, &cache)?)?;
+        assert_eq!(cache.state().entries.len(), entries);
+        assert!(fresh == first, "The cached mix matches the uncached one");
+        assert!(second != first);
+        assert!(second == render(&mut Mixer::prepare(&scene, &store, None, None)?)?);
+        // An effect change processes only that take again.
+        scene.lines[1].take.effects = Some(vec![Effect {
+            id: "echo".into(),
+            kind: EffectKind::Echo,
+            enabled: true,
+            amount: 1.0,
+            parameters: Default::default(),
+        }]);
+        Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
+        assert_eq!(cache.state().entries.len(), entries + 1);
+        Ok(())
+    }
+
+    /// `cargo test --release --lib mix_preparation_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mix_preparation_speed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = scene(&store, 60)?;
+        scene.mix.normalize_voices = true;
+        let started = Instant::now();
+        Mixer::prepare(&scene, &store, None, None)?;
+        println!("cold prepare of 60 takes: {:?}", started.elapsed());
+        let cache = MixCache::default();
+        Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
+        scene.lines[5].caption = "Edited".into();
+        let started = Instant::now();
+        Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
+        println!("prepare after a caption edit: {:?}", started.elapsed());
+        Ok(())
     }
 }
 
@@ -787,17 +1118,49 @@ fn source_from_file(path: &Path, offset: f64, gain: Stereo) -> Result<Source> {
     })
 }
 
-fn prepare_take(
+/// The noise reduction applied to a take of its recording actor, if any.
+fn noise_strength(scene: &Scene, take: &Take) -> Option<f32> {
+    take.recorded_by
+        .as_ref()
+        .and_then(|name| scene.noise_reduction.actors.get(name))
+        .filter(|setting| setting.enabled && setting.strength > 0.0)
+        .map(|setting| setting.strength)
+}
+
+/// The part of a take that trimming keeps, in seconds of the recording.
+fn trim_span(take: &Take) -> Option<(f64, f64)> {
+    take.trim_enabled.then_some(take.trim_start.zip(take.trim_end)).flatten()
+}
+
+/// Identifies everything [`process_take`] depends on; `None` without a recording.
+fn take_key(scene: &Scene, store: &Store, line: &Line, take: &Take, normalize: bool) -> Result<Option<String>> {
+    let Some(asset) = &take.asset else {
+        return Ok(None);
+    };
+    let path = store.path(asset)?;
+    let (pitch, chain) = crate::voice::resolve(scene, line, take);
+    let active = crate::voice::active(&chain);
+    Ok(Some(format!(
+        "take|{}|{:?}|{:?}|{}|{}|{}",
+        path.display(),
+        trim_span(take),
+        noise_strength(scene, take),
+        pitch,
+        normalize,
+        serde_json::to_string(&active)?
+    )))
+}
+
+/// Decodes, trims, cleans, applies the voice effects to and measures a take; returns the
+/// processed audio in a temporary file, its length and the voice leveling gain.
+fn process_take(
     scene: &Scene,
     store: &Store,
     line: &Line,
     take: &Take,
-    channel_gain: f32,
     normalize: bool,
-) -> Result<Option<Source>> {
-    let Some(asset) = &take.asset else {
-        return Ok(None);
-    };
+) -> Result<(Arc<Mutex<File>>, u64, f32)> {
+    let asset = take.asset.as_ref().context("No take")?;
     let file = store.path(asset)?;
     let mut audio = Vec::new();
     let mut collect = |sample: Stereo| {
@@ -820,29 +1183,13 @@ fn prepare_take(
         })?;
     }
     // The original denoises the whole decoded take, before trimming.
-    if let Some(noise) = take
-        .recorded_by
-        .as_ref()
-        .and_then(|name| scene.noise_reduction.actors.get(name))
-        .filter(|setting| setting.enabled && setting.strength > 0.0)
-    {
-        denoise(&mut audio, noise.strength);
+    if let Some(strength) = noise_strength(scene, take) {
+        denoise(&mut audio, strength);
     }
-    let mut start = take.audio_start.unwrap_or(line.start);
-    start -= take
-        .recorded_by
-        .as_ref()
-        .and_then(|name| scene.take_latency.get(name))
-        .copied()
-        .unwrap_or(0.0)
-        / 1000.0;
-    if take.trim_enabled
-        && let (Some(from), Some(to)) = (take.trim_start, take.trim_end)
-    {
+    if let Some((from, to)) = trim_span(take) {
         let lo = ((from * f64::from(RATE)) as usize).min(audio.len());
         let hi = ((to * f64::from(RATE)) as usize).min(audio.len());
         audio = audio[lo..hi.max(lo)].to_vec();
-        start += from;
     }
     ensure!(!audio.is_empty(), "Take audio is empty");
     // The original's effect graphs, rendered on the mono take (`renderChain`).
@@ -856,28 +1203,44 @@ fn prepare_take(
             .collect();
     }
     // Post-effect voice leveling (`project-audio` normalizeVoices).
-    let inferred = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
-    let base = channel_gain * take.volume * inferred;
-    let gain = [
-        base * (1.0 - take.pan.max(0.0)).sqrt(),
-        base * (1.0 + take.pan.min(0.0)).sqrt(),
-    ];
+    let level = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
     let frames = audio.len() as u64;
     let mut file = tempfile::tempfile()?;
     {
-        let mut stream = std::io::BufWriter::new(&mut file);
+        let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
         for frame in audio {
             write_frame(&mut stream, frame)?;
         }
         stream.flush()?;
     }
-    Ok(Some(Source {
-        file: Arc::new(Mutex::new(file)),
-        frames,
+    Ok((Arc::new(Mutex::new(file)), frames, level))
+}
+
+/// Places a processed take on the timeline with its volume and pan.
+fn place_take(scene: &Scene, line: &Line, take: &Take, processed: &Cached, channel_gain: f32) -> Source {
+    let mut start = take.audio_start.unwrap_or(line.start);
+    start -= take
+        .recorded_by
+        .as_ref()
+        .and_then(|name| scene.take_latency.get(name))
+        .copied()
+        .unwrap_or(0.0)
+        / 1000.0;
+    if let Some((from, _)) = trim_span(take) {
+        start += from;
+    }
+    let base = channel_gain * take.volume * processed.level;
+    let gain = [
+        base * (1.0 - take.pan.max(0.0)).sqrt(),
+        base * (1.0 + take.pan.min(0.0)).sqrt(),
+    ];
+    Source {
+        file: processed.file.clone(),
+        frames: processed.frames,
         offset: (start * f64::from(RATE)).round() as i64,
         gain,
         role: Some(line.character.clone()),
-    }))
+    }
 }
 
 /// RNNoise noise reduction as the original applies it (`rnnoise-dsp.mjs` `processPCM`
@@ -1173,9 +1536,15 @@ pub struct Output {
     frames: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     rx_error: Receiver<String>,
+    tx_error: Sender<String>,
     rate: u32,
     volume: Arc<AtomicU32>,
     speed: f64,
+    /// Blocks for the device, tagged with the feed they belong to; `None` ends a feed.
+    tx: Sender<(u64, Option<Vec<Stereo>>)>,
+    /// The current feed: blocks of earlier feeds are dropped unplayed.
+    feed: Arc<AtomicU64>,
+    mixer: Mixer,
 }
 
 impl Output {
@@ -1185,7 +1554,7 @@ impl Output {
 
     /// Plays `from..to` at `speed` times real time, keeping the pitch.
     pub fn start_at(
-        mut mixer: Mixer,
+        mixer: Mixer,
         from: f64,
         to: f64,
         destination: &str,
@@ -1197,29 +1566,38 @@ impl Output {
         let config = supported.config();
         let channels = usize::from(config.channels);
         let rate = config.sample_rate.0;
-        let (tx, rx) = bounded::<Vec<Stereo>>(6);
+        let (tx, rx) = bounded::<(u64, Option<Vec<Stereo>>)>(6);
         let (tx_error, rx_error) = bounded(4);
         let frames = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
+        let feed = Arc::new(AtomicU64::new(0));
         let callback_frames = frames.clone();
         let callback_done = done.clone();
+        let callback_feed = feed.clone();
         let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let callback_volume = volume.clone();
         let errors = tx_error.clone();
         let mut block = Vec::new();
+        let mut block_feed = 0;
         let mut cursor = 0;
         let mut provide = move || {
-            if cursor >= block.len() {
+            let current = callback_feed.load(Ordering::Acquire);
+            loop {
+                if block_feed == current && cursor < block.len() {
+                    break;
+                }
                 match rx.try_recv() {
-                    Ok(next) => {
+                    Ok((from, Some(next))) => {
                         block = next;
+                        block_feed = from;
                         cursor = 0;
                     }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        callback_done.store(true, Ordering::Relaxed);
-                        return [0.0; 2];
+                    Ok((from, None)) => {
+                        if from == current {
+                            callback_done.store(true, Ordering::Relaxed);
+                        }
                     }
-                    Err(crossbeam_channel::TryRecvError::Empty) => return [0.0; 2],
+                    Err(_) => return [0.0; 2],
                 }
             }
             let frame = block[cursor];
@@ -1260,14 +1638,48 @@ impl Output {
             }
             format => bail!("Unsupported output format {format:?}"),
         };
+        let output = Self {
+            _stream: stream,
+            frames,
+            done,
+            rx_error,
+            tx_error,
+            rate,
+            volume,
+            speed,
+            tx,
+            feed,
+            mixer,
+        };
+        output.spawn_feed(0, from, to);
+        output._stream.play()?;
+        Ok(output)
+    }
+
+    /// Continues from `from` until `to` on the open device, without reopening it.
+    pub fn seek(&self, from: f64, to: f64) {
+        let feed = self.feed.fetch_add(1, Ordering::AcqRel) + 1;
+        self.frames.store(0, Ordering::Relaxed);
+        self.done.store(false, Ordering::Relaxed);
+        self.spawn_feed(feed, from, to);
+    }
+
+    /// Renders `from..to` for the device on a thread of its own, as feed number `feed`.
+    fn spawn_feed(&self, feed: u64, from: f64, to: f64) {
+        let (tx, tx_error, current) = (self.tx.clone(), self.tx_error.clone(), self.feed.clone());
+        let (mut mixer, rate, speed) = (self.mixer.clone(), self.rate, self.speed);
         let start = (from * f64::from(RATE)).round() as u64;
         let stop = (to * f64::from(RATE)).round() as u64;
-        let mut send = move |tx: Sender<Vec<Stereo>>| -> Result<()> {
+        let mut send = move || -> Result<()> {
             let mut position = start;
             let mut phase = 0;
             let mut buffer = vec![[0.0, 0.0]; BLOCK];
             let mut stretch = (speed != 1.0).then(|| Wsola::new(speed));
             let mut emit = |samples: &[Stereo]| -> bool {
+                if current.load(Ordering::Acquire) != feed {
+                    // A seek replaced this feed.
+                    return false;
+                }
                 let mut output =
                     Vec::with_capacity(samples.len() * rate.max(RATE) as usize / RATE as usize + 1);
                 for &sample in samples {
@@ -1277,7 +1689,7 @@ impl Output {
                         output.push(sample);
                     }
                 }
-                output.is_empty() || tx.send(output).is_ok()
+                output.is_empty() || tx.send((feed, Some(output))).is_ok()
             };
             loop {
                 if let Some(wsola) = &mut stretch {
@@ -1290,7 +1702,7 @@ impl Output {
                     match wsola.hop(position >= stop) {
                         Some(hop) => {
                             if !emit(&hop) {
-                                break;
+                                return Ok(());
                             }
                         }
                         None => break,
@@ -1302,29 +1714,21 @@ impl Output {
                     let count = (stop - position).min(BLOCK as u64) as usize;
                     mixer.render(position, &mut buffer[..count])?;
                     if !emit(&buffer[..count]) {
-                        break;
+                        return Ok(());
                     }
                     position += count as u64;
                 }
             }
+            let _ = tx.send((feed, None));
             Ok(())
         };
         std::thread::spawn(move || {
-            if let Err(error) = send(tx) {
+            if let Err(error) = send() {
                 let _ = tx_error.try_send(format!("{error:#}"));
             }
         });
-        stream.play()?;
-        Ok(Self {
-            _stream: stream,
-            frames,
-            done,
-            rx_error,
-            rate,
-            volume,
-            speed,
-        })
     }
+
     pub fn set_volume(&self, gain: f32) {
         self.volume
             .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);

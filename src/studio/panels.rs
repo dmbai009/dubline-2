@@ -525,7 +525,7 @@ impl Studio {
                 });
                 progress(ui, ui.available_width(), pct, None);
                 if let Some(line) = live_line {
-                    let number = timeline::numbers(&self.scene.lines).get(&line).copied().unwrap_or(0);
+                    let number = self.line_numbers().get(&line).copied().unwrap_or(0);
                     tag(ui, &lang.tf("lobby.recording", &[("id", &number)]), rgba(0xef4444, 0.2), rgb(0xfca5a5));
                 } else if me && self.info.is_some() && !self.local() {
                     tag(ui, lang.tr("media.ready"), rgba(0x22d3ee, 0.14), rgb(0x67e8f9));

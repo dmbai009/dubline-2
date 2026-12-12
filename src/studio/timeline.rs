@@ -177,6 +177,67 @@ pub(super) fn characters(scene: &Scene) -> Vec<String> {
     names
 }
 
+/// Numbers, track order and lanes of the open scene: computed once per scene change instead
+/// of every frame.
+#[derive(Default)]
+pub(super) struct Derived {
+    key: Option<(u64, usize, usize, usize)>,
+    numbers: std::rc::Rc<BTreeMap<u64, usize>>,
+    characters: std::rc::Rc<Vec<String>>,
+    tracks: std::rc::Rc<BTreeMap<String, Track>>,
+}
+
+/// The lines of one role track and their lanes.
+pub(super) struct Track {
+    lines: Vec<usize>,
+    lanes: std::rc::Rc<BTreeMap<u64, usize>>,
+    recorded: usize,
+}
+
+impl Studio {
+    /// The derived data of the open scene, refreshed when the scene changed.
+    fn derived(&self) -> std::cell::Ref<'_, Derived> {
+        let scene = &self.scene;
+        let key = (self.scene_generation, scene.lines.as_ptr() as usize, scene.lines.len(), scene.roles.len());
+        if self.derived.borrow().key != Some(key) {
+            let characters = characters(scene);
+            let tracks = characters
+                .iter()
+                .map(|role| {
+                    let lines: Vec<usize> = scene
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, line)| &line.character == role)
+                        .map(|(index, _)| index)
+                        .collect();
+                    let refs: Vec<&Line> = lines.iter().map(|index| &scene.lines[*index]).collect();
+                    let recorded = refs.iter().filter(|line| line.take.asset.is_some()).count();
+                    let lanes = std::rc::Rc::new(lanes(&refs));
+                    (role.clone(), Track { lines, lanes, recorded })
+                })
+                .collect();
+            *self.derived.borrow_mut() = Derived {
+                key: Some(key),
+                numbers: std::rc::Rc::new(numbers(&scene.lines)),
+                characters: std::rc::Rc::new(characters),
+                tracks: std::rc::Rc::new(tracks),
+            };
+        }
+        self.derived.borrow()
+    }
+
+    /// Sequential line numbers of the open scene ([`numbers`]).
+    pub(super) fn line_numbers(&self) -> std::rc::Rc<BTreeMap<u64, usize>> {
+        self.derived().numbers.clone()
+    }
+
+    /// Track order of the open scene ([`characters`]).
+    pub(super) fn track_order(&self) -> std::rc::Rc<Vec<String>> {
+        self.derived().characters.clone()
+    }
+}
+
 struct Row {
     role: String,
     top: f32,
@@ -184,7 +245,7 @@ struct Row {
     cue: f32,
     /// Padding around and between lanes.
     pad: f32,
-    lanes: BTreeMap<u64, usize>,
+    lanes: std::rc::Rc<BTreeMap<u64, usize>>,
     lines: Vec<usize>,
     recorded: usize,
     total: usize,
@@ -546,7 +607,7 @@ impl Studio {
     fn filter_picker(&mut self, ui: &Ui, anchor: Rect) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let roles = characters(&self.scene);
+        let roles = self.track_order();
         let mut close = false;
         let area = egui::Area::new(egui::Id::unique("timeline-filter-picker"))
             .order(egui::Order::Foreground)
@@ -573,7 +634,7 @@ impl Studio {
                                 close = true;
                             }
                         });
-                        for role in &roles {
+                        for role in roles.iter() {
                             let mut on = self.tl.roles.contains(role);
                             if dialogs::switch(ui, &mut on, role).changed() {
                                 if on {
@@ -583,7 +644,7 @@ impl Studio {
                                 }
                             }
                         }
-                        let numbers = numbers(&self.scene.lines);
+                        let numbers = self.line_numbers();
                         let lines: Vec<String> = self
                             .scene
                             .lines
@@ -692,7 +753,7 @@ impl Studio {
 
     fn search_results(&self) -> Vec<u64> {
         let query = self.filter.trim().to_lowercase();
-        let numbers = numbers(&self.scene.lines);
+        let numbers = self.line_numbers();
         let mut lines: Vec<&Line> = self
             .scene
             .lines
@@ -1062,8 +1123,9 @@ impl Studio {
         let can_edit = edit && self.recording.is_none();
         let locked = self.scene.protect_timings;
         let single = self.local();
-        let numbers = numbers(&self.scene.lines);
-        let roles = characters(&self.scene);
+        let numbers = self.line_numbers();
+        let roles = self.track_order();
+        let tracks = self.derived().tracks.clone();
         let claims_enabled = roles.len() > 1 && !edit && !single;
         let filtering = self.tl.scope != Scope::All || self.tl.status != Status::All;
 
@@ -1079,16 +1141,10 @@ impl Studio {
         let audio_h = AUDIO_HEADER + if self.tl.audio_open { AUDIO_SOURCES + audio_rows.len() as f32 * AUDIO_ROW } else { 0.0 };
         let mut rows = Vec::new();
         let mut cursor = audio_h;
-        for role in &roles {
-            let lines: Vec<usize> = self
-                .scene
+        for role in roles.iter() {
+            let Some(track) = tracks.get(role) else { continue };
+            let visible: Vec<usize> = track
                 .lines
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| &line.character == role)
-                .map(|(index, _)| index)
-                .collect();
-            let visible: Vec<usize> = lines
                 .iter()
                 .copied()
                 .filter(|index| self.line_visible(&self.scene.lines[*index]))
@@ -1096,22 +1152,19 @@ impl Studio {
             if filtering && visible.is_empty() {
                 continue;
             }
-            let refs: Vec<&Line> = lines.iter().map(|index| &self.scene.lines[*index]).collect();
-            let lanes = lanes(&refs);
-            let count = lanes.values().max().map_or(1, |lane| lane + 1);
+            let count = track.lanes.values().max().map_or(1, |lane| lane + 1);
             let lane_height = self.prefs.lane_height.clamp(*LANE_RANGE.start(), *LANE_RANGE.end());
             let (height, cue, _) = lane_geometry(count, self.tl.heights.get(role).copied(), lane_height);
-            let recorded = refs.iter().filter(|line| line.take.asset.is_some()).count();
             rows.push(Row {
                 role: role.clone(),
                 top: cursor,
                 height,
                 cue,
                 pad: lane_padding(lane_height),
-                lanes,
+                lanes: track.lanes.clone(),
                 lines: visible,
-                recorded,
-                total: refs.len(),
+                recorded: track.recorded,
+                total: track.lines.len(),
             });
             cursor += height;
         }
@@ -1171,7 +1224,7 @@ impl Studio {
                 if let Some(pointer) = pointer {
                     let factor = if factor > 1.0 { 1.15 } else { 1.0 / 1.15 };
                     self.set_zoom(container, zoom * factor, pointer.x - container.left(), None);
-                    let _ = self.save_prefs();
+                    self.save_prefs_later();
                 }
             } else if delta != Vec2::ZERO {
                 if shift {
@@ -1881,7 +1934,7 @@ impl Studio {
                     self.ask(prompt);
                 } else {
                     let takes = self.scene.lines.iter().filter(|line| line.character == role && line.take.asset.is_some()).count();
-                    let mut choices: Vec<String> = characters(&self.scene).into_iter().filter(|name| *name != role).collect();
+                    let mut choices: Vec<String> = self.track_order().iter().filter(|name| **name != role).cloned().collect();
                     choices.push(lang.tr("track.new").to_owned());
                     let mut prompt = prompt::Prompt::confirm(
                         format!("{}\n\n{}", lang.tf("track.deleteTitle", &[("name", &role)]), lang.tf("track.deleteCounts", &[("n", &lines), ("m", &takes)])),
@@ -2868,7 +2921,7 @@ impl Studio {
         let mix = self.monitor.clone().unwrap_or_else(|| self.scene.mix.clone());
         let caption_pos = Pos2::new(lane.left().max(origin) + 10.0, lane.bottom() - 18.0);
         if channel == "dub" {
-            let numbers = numbers(&self.scene.lines);
+            let numbers = self.line_numbers();
             for line in self.scene.lines.iter().filter(|line| line.take.asset.is_some()) {
                 let start = line.take.audio_start.unwrap_or(line.start)
                     + if line.take.trim_enabled { line.take.trim_start.unwrap_or(0.0) } else { 0.0 };

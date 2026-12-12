@@ -188,7 +188,8 @@ enum Event {
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Result<(Guest, Snapshot)>),
-    GuestSnapshot(u64, Result<(Option<Snapshot>, u64, u32, Vec<(String, crate::room::Presence)>)>),
+    /// A guest poll answer with its round trip in milliseconds.
+    GuestSnapshot(u64, Result<(crate::room::PollAnswer, u32)>),
     Download(Option<f32>),
     WorkspaceCopied(Result<PathBuf>),
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
@@ -234,6 +235,14 @@ pub struct Studio {
     guest_revision: u64,
     guest_generation: u64,
     last_poll: Instant,
+    /// This guest's presence as the background poll sends it.
+    poll_presence: Arc<std::sync::Mutex<crate::room::Presence>>,
+    /// Since when the open scene has changes not yet saved to the library.
+    unsaved: Option<Instant>,
+    /// Since when the preferences have changes not yet saved.
+    unsaved_prefs: Option<Instant>,
+    /// The preferences as last written, to skip writing them again unchanged.
+    prefs_written: std::cell::RefCell<Vec<u8>>,
     /// Other participants' selections and timeline pointers.
     remote_presence: Vec<(String, crate::room::Presence)>,
     /// This participant's timeline pointer in Edit mode.
@@ -262,12 +271,19 @@ pub struct Studio {
     info: Option<VideoInfo>,
     preview: Preview,
     texture: Option<TextureHandle>,
+    /// Counts replacements of `scene`, for data derived from it ([`timeline::Derived`]).
+    scene_generation: u64,
+    derived: std::cell::RefCell<timeline::Derived>,
+    /// Pixels of the frame last uploaded to `texture`.
+    uploaded: Option<Arc<[u8]>>,
     logo: Option<TextureHandle>,
     preview_failed: bool,
     position: f64,
     range: Option<(f64, f64)>,
     playback: Option<Playback>,
     prepared: Option<Mixer>,
+    /// Decoded sources and processed takes shared by playback, previews and exports.
+    mix_cache: audio::MixCache,
     play_serial: u64,
     playback_pending: bool,
     recording: Option<Recording>,
@@ -455,6 +471,10 @@ impl Studio {
             guest_generation: 0,
             guest_pending: false,
             last_poll: Instant::now(),
+            poll_presence: Default::default(),
+            unsaved: None,
+            unsaved_prefs: None,
+            prefs_written: Default::default(),
             remote_presence: Vec::new(),
             pointer: None,
             cache_size: None,
@@ -476,12 +496,16 @@ impl Studio {
             info: None,
             preview,
             texture: None,
+            uploaded: None,
+            scene_generation: 0,
+            derived: Default::default(),
             logo,
             preview_failed: false,
             position: 0.0,
             range: None,
             playback: None,
             prepared: None,
+            mix_cache: audio::MixCache::default(),
             play_serial: 0,
             playback_pending: false,
             recording: None,
@@ -749,16 +773,28 @@ impl Studio {
     }
 
     fn save_prefs(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.prefs)?;
+        if *self.prefs_written.borrow() == bytes {
+            return Ok(());
+        }
         // The last readable settings stay next to the new ones.
         if fs::read(&self.settings_path).ok().is_some_and(|bytes| serde_json::from_slice::<Preferences>(&bytes).is_ok()) {
             let _ = fs::copy(&self.settings_path, self.settings_path.with_extension("json.bak"));
         }
-        archive::atomic_write(&self.settings_path, |file| {
-            Ok(serde_json::to_writer(file, &self.prefs)?)
-        })
+        archive::atomic_write(&self.settings_path, |file| Ok(file.write_all(&bytes)?))?;
+        *self.prefs_written.borrow_mut() = bytes;
+        Ok(())
     }
 
-    fn persist(&self) -> Result<()> {
+    /// Saves the preferences once a gesture (zooming with the wheel, resizing) settles.
+    pub(super) fn save_prefs_later(&mut self) {
+        self.unsaved_prefs = Some(Instant::now());
+        self.ctx.request_repaint_after(PREFS_SETTLE);
+    }
+
+    /// Saves the open scene now (closing, switching scenes, rooms, updates).
+    fn persist(&mut self) -> Result<()> {
+        self.unsaved = None;
         if self.guest() {
             return Ok(());
         }
@@ -766,9 +802,10 @@ impl Studio {
             let id = self
                 .prefs
                 .active_scene
-                .as_deref()
+                .clone()
                 .context("No active scene")?;
-            self.library.save(id, &self.scene, &self.trash)?;
+            self.library.save(&id, &self.scene, &self.trash)?;
+            self.note_saved(&id);
             self.save_prefs()
         })();
         self.save_failed.set(result.is_err());
@@ -780,6 +817,72 @@ impl Studio {
         let Some(host) = &self.host else { return };
         let (library, id) = (self.library.clone(), self.prefs.active_scene.clone());
         host.set_saver(id.map(|id| -> crate::room::Saver { Arc::new(move |scene: &Scene, trash: &[Line]| library.save(&id, scene, trash)) }));
+    }
+
+    /// Saves the open scene within [`SAVE_DELAY`]: edits in quick succession share one write.
+    fn persist_soon(&mut self) {
+        if self.guest() {
+            return;
+        }
+        if self.unsaved.is_none() {
+            self.unsaved = Some(Instant::now());
+        }
+        self.ctx.request_repaint_after(SAVE_DELAY);
+    }
+
+    /// Writes changes that waited for [`persist_soon`](Self::persist_soon) or
+    /// [`save_prefs_later`](Self::save_prefs_later) once they are due, or now with `all`.
+    fn save_pending(&mut self, all: bool) {
+        if let Some(since) = self.unsaved {
+            if all || since.elapsed() >= SAVE_DELAY {
+                if let Err(error) = self.persist() {
+                    self.failure(error);
+                }
+            } else {
+                self.ctx.request_repaint_after(SAVE_DELAY.saturating_sub(since.elapsed()));
+            }
+        }
+        if let Some(since) = self.unsaved_prefs {
+            if all || since.elapsed() >= PREFS_SETTLE {
+                self.unsaved_prefs = None;
+                let _ = self.save_prefs();
+            } else {
+                self.ctx.request_repaint_after(PREFS_SETTLE.saturating_sub(since.elapsed()));
+            }
+        }
+    }
+
+    /// Keeps the in-memory session list current after saving `id`, so that the room's list
+    /// is published without reading every scene file again.
+    fn note_saved(&mut self, id: &str) {
+        let scene = &self.scene;
+        let entry = SceneEntry {
+            id: id.to_owned(),
+            title: scene.title.clone(),
+            modified: model::timestamp_ms(),
+            kind: scene.kind.clone(),
+            lines: scene.lines.len(),
+            recorded: scene.lines.iter().filter(|line| line.take.asset.is_some()).count(),
+            takes: scene
+                .lines
+                .iter()
+                .map(|line| {
+                    usize::from(line.take.asset.is_some())
+                        + line.take_history.iter().filter(|take| take.asset.is_some()).count()
+                })
+                .sum(),
+        };
+        self.library_entries.retain(|existing| existing.id != id);
+        self.library_entries.insert(0, entry);
+    }
+
+    /// Reads the scene library again (after changes outside [`persist`](Self::persist)).
+    fn refresh_library(&mut self) {
+        self.save_pending(true);
+        match self.library.list() {
+            Ok(entries) => self.library_entries = entries,
+            Err(error) => self.failure(error),
+        }
     }
 
     fn switch_document(&mut self, id: String, scene: Scene, trash: Vec<Line>) -> Result<()> {
@@ -800,6 +903,7 @@ impl Studio {
         self.prefs.active_scene = Some(id);
         self.install_saver();
         self.scene = scene;
+        self.scene_generation += 1;
         self.local_video = None;
         self.trash = trash;
         self.selected.clear();
@@ -838,6 +942,7 @@ impl Studio {
 
     fn set_scene(&mut self, scene: Scene, remember: bool) -> Result<()> {
         scene.validate()?;
+        workspace::validate_trash(&self.trash)?;
         if let Some(host) = &self.host {
             self.host_revision = host.replace(self.host_revision, scene.clone())?;
         }
@@ -853,13 +958,15 @@ impl Studio {
             self.invalidate_mix();
         }
         self.scene = scene;
+        self.scene_generation += 1;
         self.selected
             .retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
         if video_changed {
             self.local_video = None;
             self.reload_video();
         }
-        self.persist()
+        self.persist_soon();
+        Ok(())
     }
 
     fn edit_scene(&mut self, update: impl FnOnce(&mut Scene) -> Result<()>) {
@@ -892,6 +999,7 @@ impl Studio {
             self.guest_revision
         };
         self.scene = snapshot.scene;
+        self.scene_generation += 1;
         self.participants = snapshot.participants;
         self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
         self.moderators = snapshot.moderators;
@@ -907,8 +1015,8 @@ impl Studio {
             self.local_video = None;
             self.reload_video();
         }
-        if changed && let Err(error) = self.persist() {
-            self.failure(error);
+        if changed {
+            self.persist_soon();
         }
     }
 
@@ -1469,6 +1577,7 @@ impl Studio {
             self.listening_scene()
         };
         let store = self.store.clone();
+        let cache = self.mix_cache.clone();
         let acceleration = self.prefs.acceleration;
         let cancel = self.begin(&format!("Exporting {label}"));
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -1481,9 +1590,9 @@ impl Studio {
             };
             let result = (|| {
                 if stems {
-                    export_stems(&path, &scene, &store, duration, progress)?;
+                    export_stems(&path, &scene, &store, &cache, duration, progress)?;
                 } else {
-                    let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+                    let mut mixer = Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
                     if let Some(video) = video {
                         let asset = if video.quality == VideoQuality::Original {
                             scene
@@ -1545,13 +1654,9 @@ impl Studio {
         self.job_or(move || Event::Output(serial, setup(), from, until, update), move |error| Event::Output(serial, Err(error), from, until, update));
     }
 
-    fn play(&mut self) {
-        let (scene, store, monitor) = (
-            self.listening_scene(),
-            self.store.clone(),
-            self.monitor.clone(),
-        );
-        let (from, until) = self
+    /// Where playback starts and stops: the selected range or the playhead to the end.
+    fn play_span(&self) -> (f64, f64) {
+        self
             .range
             .map(|(start, end)| {
                 (
@@ -1570,7 +1675,11 @@ impl Studio {
                     0.0
                 },
                 self.duration(),
-            ));
+            ))
+    }
+
+    fn play(&mut self) {
+        let (from, until) = self.play_span();
         if let Some(mixer) = self.prepared.clone() {
             self.stop();
             match Output::start_at(mixer, from, until, &self.prefs.output, self.rate) {
@@ -1586,21 +1695,27 @@ impl Studio {
                 Err(error) => self.failure(error),
             }
         } else {
+            let (scene, store, monitor, cache) = (
+                self.listening_scene(),
+                self.store.clone(),
+                self.monitor.clone(),
+                self.mix_cache.clone(),
+            );
             self.queue_play(from, until, true, move || {
-                Mixer::prepare(&scene, &store, monitor.as_ref(), None)
+                Mixer::prepare_cached(&scene, &store, monitor.as_ref(), None, &cache)
             });
         }
     }
 
     fn reference(&mut self, line: &Line) {
-        let store = self.store.clone();
+        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
         if let Some(asset) = &line.reference {
             let asset = asset.clone();
             self.queue_play(
                 0.0,
                 (line.end - line.start + 0.5).max(0.5),
                 false,
-                move || Mixer::reference(&store.path(&asset)?, 0.0),
+                move || Mixer::reference_cached(&store.path(&asset)?, 0.0, &cache),
             );
             return;
         }
@@ -1620,7 +1735,7 @@ impl Studio {
         let asset = asset.to_owned();
         let end = (line.end + 0.5).min(self.duration());
         self.queue_play((line.start - 0.5).max(0.0), end, false, move || {
-            Mixer::reference(&store.path(&asset)?, offset)
+            Mixer::reference_cached(&store.path(&asset)?, offset, &cache)
         });
     }
 
@@ -1662,10 +1777,10 @@ impl Studio {
             )));
             return;
         }
-        let (scene, store) = (self.scene.clone(), self.store.clone());
+        let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
         let length = take.duration.unwrap_or(line.end - line.start).max(0.1) + 1.0;
         self.queue_play(0.0, length, false, move || {
-            Mixer::take(&scene, &store, &line, &take)
+            Mixer::take_cached(&scene, &store, &line, &take, &cache)
         });
     }
 
@@ -1703,6 +1818,20 @@ impl Studio {
         if self.recording.is_some() {
             return;
         }
+        // Playback of the current mix moves on the open device: no gap from reopening it.
+        let live = self.prepared.is_some()
+            && self.playback.as_ref().is_some_and(|playback| playback.update_position);
+        if live {
+            self.position = time.clamp(0.0, self.duration());
+            self.preview.request(self.position);
+            let (from, until) = self.play_span();
+            if let Some(playback) = &mut self.playback {
+                playback.output.seek(from, until);
+                playback.start = from;
+                playback.until = until;
+            }
+            return;
+        }
         let resume = self.playback.as_ref().is_some_and(|playback| playback.update_position)
             || self.playback_pending;
         self.stop();
@@ -1728,7 +1857,7 @@ impl Studio {
                     .lines
                     .iter()
                     .find(|line| line.id == notice.line)
-                    .map(|line| (line.character.clone(), timeline::numbers(&self.scene.lines).get(&line.id).copied().unwrap_or(0)))
+                    .map(|line| (line.character.clone(), self.line_numbers().get(&line.id).copied().unwrap_or(0)))
                     .unwrap_or_default();
                 let text = self.prefs.locale.tf(
                     "retake.notice",
@@ -1846,13 +1975,13 @@ impl Studio {
                 self.position = start;
                 if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
                 {
-                    let (store, output) = (self.store.clone(), self.prefs.output.clone());
+                    let output = self.prefs.output.clone();
                     let cue_len = line.start - start;
                     let volume = self.prefs.adr_volume;
                     // Native callback playback is opened on its own thread because cpal streams
                     // are thread-local. Capture uses the independent input clock.
                     std::thread::spawn(move || {
-                        let _ = play_cues(&store, &output, cue_len, volume);
+                        let _ = play_cues(&output, cue_len, volume);
                     });
                 }
                 // What the recording is for, so that a crash in the middle can still place it.
@@ -2051,25 +2180,25 @@ impl Studio {
         let own = self.own_presence();
         if let Some(host) = &self.host {
             self.remote_presence = host.presence(Some(own.clone()));
+            self.peers = host.peers();
             if self.sessions_published.elapsed() > Duration::from_secs(5) {
                 self.sessions_published = Instant::now();
                 self.prefs.room_identity_used = model::timestamp_ms();
-                if let Ok(entries) = self.library.list() {
-                    host.set_sessions(entries, self.prefs.active_scene.clone());
-                }
+                // The list is kept current in memory as scenes are saved.
+                let mut entries = self.library_entries.clone();
+                entries.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.id.cmp(&b.id)));
+                host.set_sessions(entries, self.prefs.active_scene.clone());
             }
         }
-        // Edit mode with collaborators polls faster so cursors move smoothly.
-        let interval = if self.scene.editor_mode == "edit" && !self.remote_presence.is_empty() { 150 } else { 450 };
-        if !self.remote_presence.is_empty() {
-            self.ctx.request_repaint_after(Duration::from_millis(interval));
-        }
+        *self.poll_presence.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = own;
+        // Guests poll in the background and wake the window only when something it shows
+        // changed (or every few seconds for the ping and the host clock).
         if let Some(guest) = self.guest.clone()
             && !self.guest_pending
-            && self.last_poll.elapsed() > Duration::from_millis(interval)
         {
             self.guest_pending = true;
-            self.last_poll = Instant::now();
+            let fast = self.scene.editor_mode == "edit";
+            let delay = guest_interval(fast, &self.remote_presence).saturating_sub(self.last_poll.elapsed());
             let (generation, revision, store) = (
                 self.guest_generation,
                 self.guest_revision,
@@ -2077,39 +2206,58 @@ impl Studio {
             );
             let (ping, activity) = (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8));
             let (events, ctx) = (self.events.clone(), self.ctx.clone());
+            let (known_presence, known_peers) = (self.remote_presence.clone(), self.peers.clone());
+            let inputs = self.poll_presence.clone();
             // Offer the media this guest holds to the others (refreshed while the room runs).
-            let peer = self.peer_server.as_ref().filter(|_| self.peer_announced.elapsed() > Duration::from_secs(20)).map(|server| {
-                let shared: BTreeSet<String> = self
+            let offer = self.peer_server.as_ref().filter(|_| self.peer_announced.elapsed() > Duration::from_secs(20)).map(|server| {
+                let assets: Vec<String> = self
                     .scene
                     .asset_refs()
                     .into_iter()
                     .filter(|name| self.scene.media.original_video.as_deref() != Some(*name))
-                    .filter(|name| self.store.path(name).is_ok_and(|path| path.is_file()))
                     .map(str::to_owned)
                     .collect();
-                server.set_shared(shared);
-                server.info()
+                (server.offer(), assets)
             });
-            if peer.is_some() {
+            if offer.is_some() {
                 self.peer_announced = Instant::now();
             }
             self.job_or(move || {
                 Event::GuestSnapshot(
                     generation,
                     (|| {
-                        let started = Instant::now();
-                        let (snapshot, time, presence) = guest.poll_peer(revision, ping, activity, Some(own), peer)?;
-                        let rtt = started.elapsed().as_millis().min(60_000) as u32;
-                        if let Some(snapshot) = &snapshot {
-                            let report = |fraction: f32| {
-                                let _ = events.send(Event::Download(Some(fraction)));
-                                ctx.request_repaint();
+                        std::thread::sleep(delay);
+                        let mut peer = offer.map(|(offer, assets)| offer.share(&store, assets));
+                        let mut ping = ping;
+                        let patience = Instant::now() + Duration::from_secs(3);
+                        loop {
+                            let started = Instant::now();
+                            let own = inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                            let answer = guest.poll_full(revision, ping, activity, Some(own), peer.take())?;
+                            let rtt = started.elapsed().as_millis().min(60_000) as u32;
+                            let shown = |peers: &BTreeMap<String, crate::room::PeerStatus>| -> Vec<(String, Option<u8>)> {
+                                peers.iter().map(|(name, status)| (name.clone(), status.activity)).collect()
                             };
-                            let result = guest.sync_progress(&store, &snapshot.scene, &report);
-                            let _ = events.send(Event::Download(None));
-                            result?;
+                            let changed = answer.snapshot.is_some()
+                                || answer.presence != known_presence
+                                || (!answer.peers.is_empty() && shown(&answer.peers) != shown(&known_peers))
+                                || Instant::now() >= patience;
+                            if !changed {
+                                ping = Some(rtt);
+                                std::thread::sleep(guest_interval(fast, &answer.presence).saturating_sub(started.elapsed()));
+                                continue;
+                            }
+                            if let Some(snapshot) = &answer.snapshot {
+                                let report = |fraction: f32| {
+                                    let _ = events.send(Event::Download(Some(fraction)));
+                                    ctx.request_repaint();
+                                };
+                                let result = guest.sync_progress(&store, &snapshot.scene, &report);
+                                let _ = events.send(Event::Download(None));
+                                result?;
+                            }
+                            return Ok((answer, rtt));
                         }
-                        Ok((snapshot, time, rtt, presence))
                     })(),
                 )
             }, move |error| Event::GuestSnapshot(generation, Err(error)));
@@ -2150,10 +2298,9 @@ impl Studio {
                     match result {
                         Ok(message) => {
                             if signal {
-                                let (store, output) =
-                                    (self.store.clone(), self.prefs.output.clone());
+                                let output = self.prefs.output.clone();
                                 std::thread::spawn(move || {
-                                    let _ = play_cues(&store, &output, 0.4, 0.3);
+                                    let _ = play_cues(&output, 0.4, 0.3);
                                 });
                             }
                             self.status(message);
@@ -2233,8 +2380,10 @@ impl Studio {
                 },
                 Event::GuestSnapshot(generation, result) if generation == self.guest_generation => {
                     self.guest_pending = false;
+                    self.last_poll = Instant::now();
                     match result {
-                        Ok((snapshot, time, rtt, presence)) => {
+                        Ok((answer, rtt)) => {
+                            let crate::room::PollAnswer { snapshot, time, presence, peers } = answer;
                             self.remote_presence = presence;
                             if self.offline > 0 {
                                 self.offline = 0;
@@ -2247,6 +2396,10 @@ impl Studio {
                             self.ping = Some(rtt);
                             if let Some(snapshot) = snapshot {
                                 self.take_snapshot(snapshot);
+                            }
+                            // Current status from hosts that send it outside the revision.
+                            if !peers.is_empty() {
+                                self.peers = peers;
                             }
                         }
                         Err(error) => {
@@ -2467,6 +2620,11 @@ impl Studio {
     }
 }
 
+/// How often a guest polls: faster in Edit mode with collaborators so cursors move smoothly.
+fn guest_interval(edit: bool, others: &[(String, crate::room::Presence)]) -> Duration {
+    Duration::from_millis(if edit && !others.is_empty() { 150 } else { 450 })
+}
+
 /// `dd.mm.yyyy hh:mm` in local time for a millisecond timestamp.
 pub(crate) fn local_date(stamp: u64) -> String {
     let seconds = (stamp / 1000) as i64 + panels::local_offset();
@@ -2505,38 +2663,25 @@ fn read_subtitles(path: &Path) -> Result<Vec<Line>> {
     subtitles::parse(&fs::read_to_string(path)?, format)
 }
 
-fn play_cues(store: &Store, output: &str, length: f64, gain: f32) -> Result<()> {
-    let (key, mut temp) = store.allocate("wav", false)?;
-    let mut writer = hound::WavWriter::new(
-        temp.as_file_mut(),
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: audio::RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for i in 0..(length * f64::from(audio::RATE)) as u64 {
-        let t = i as f64 / f64::from(audio::RATE);
-        let pulse = [3.0, 2.0, 1.0]
-            .map(|before: f64| before.min(length))
-            .iter()
-            .map(|before| t - (length - before))
-            .find(|phase| (0.0..0.065).contains(phase));
-        let value = pulse
-            .map(|p| {
-                (p as f32 * 880.0 * std::f32::consts::TAU).sin() * gain * (1.0 - p as f32 / 0.065)
-            })
-            .unwrap_or(0.0);
-        writer.write_sample(audio::pcm16(value))?;
-    }
-    writer.finalize()?;
-    let path = store.path(&key)?;
-    store.commit(&key, temp)?;
-    let result =
-        Mixer::reference(&path, 0.0).and_then(|mixer| Output::start(mixer, 0.0, length, output));
-    let _ = fs::remove_file(path);
-    let playback = result?;
+fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
+    // The beeps are generated in memory and played directly.
+    let samples = (0..(length * f64::from(audio::RATE)) as u64)
+        .map(|i| {
+            let t = i as f64 / f64::from(audio::RATE);
+            let pulse = [3.0, 2.0, 1.0]
+                .map(|before: f64| before.min(length))
+                .iter()
+                .map(|before| t - (length - before))
+                .find(|phase| (0.0..0.065).contains(phase));
+            let value = pulse
+                .map(|p| {
+                    (p as f32 * 880.0 * std::f32::consts::TAU).sin() * gain * (1.0 - p as f32 / 0.065)
+                })
+                .unwrap_or(0.0);
+            [value, value]
+        })
+        .collect();
+    let playback = Output::start(Mixer::samples(samples)?, 0.0, length, output)?;
     let deadline = Instant::now() + Duration::from_secs_f64(length + 1.0);
     while !playback.done() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(15));
@@ -2548,6 +2693,7 @@ fn export_stems(
     path: &Path,
     scene: &Scene,
     store: &Store,
+    cache: &audio::MixCache,
     duration: f64,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
@@ -2566,7 +2712,7 @@ fn export_stems(
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
-            let mut mixer = Mixer::prepare(scene, store, None, Some(role))?;
+            let mut mixer = Mixer::prepare_cached(scene, store, None, Some(role), cache)?;
             mixer.output_wav(&mut temp, 0.0, duration, |p| {
                 progress((index as f32 + p) / roles.len() as f32)
             })?;
@@ -2604,6 +2750,11 @@ fn export_stems(
 }
 
 impl eframe::App for Studio {
+    fn on_exit(&mut self) {
+        // Edits and preferences waiting for their delayed save reach the disk.
+        self.save_pending(true);
+    }
+
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.process_events();
         let dropped: Vec<PathBuf> = ctx.input(|input| {
@@ -2649,6 +2800,9 @@ impl eframe::App for Studio {
                 );
                 prompt.danger = true;
                 self.ask(prompt);
+            } else {
+                // Settings waiting for their debounce go to disk too.
+                self.save_pending(true);
             }
         }
         let recording = self.recording.as_ref().map(|recording| recording.line);
@@ -2661,15 +2815,23 @@ impl eframe::App for Studio {
         }
         if self.host.is_some() || self.guest() {
             self.poll();
-            ctx.request_repaint_after(Duration::from_millis(150));
+            // Room events wake the window (the host's waker, guest poll answers); this
+            // only keeps clocks and the published session list going.
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
+        self.save_pending(false);
         if let Some(result) = self.preview.frame() {
             match result {
+                // The reader answers requests within one video frame with the same frame:
+                // it is uploaded once.
+                Ok(frame) if self.texture.is_some() && self.uploaded.as_ref().is_some_and(|last| Arc::ptr_eq(last, &frame.rgba)) => {}
                 Ok(frame) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                    // Video frames are opaque, so their pixels are already premultiplied.
+                    let image = egui::ColorImage::from_rgba_premultiplied(
                         [frame.width, frame.height],
                         &frame.rgba,
                     );
+                    self.uploaded = Some(frame.rgba.clone());
                     if let Some(texture) = &mut self.texture {
                         texture.set(image, egui::TextureOptions::LINEAR);
                     } else {
@@ -4059,10 +4221,13 @@ impl Studio {
                 if self.prefs.hide_my_takes {
                     let _ = host.apply(Edit::BlindPreference(true));
                 }
+                let ctx = self.ctx.clone();
+                host.set_waker(move || ctx.request_repaint());
                 let snapshot = host.snapshot();
                 self.host = Some(host);
                 self.install_saver();
                 self.take_snapshot(snapshot);
+                self.refresh_library();
                 let _ = self.save_prefs();
                 self.status("Room open");
                 true
@@ -4112,6 +4277,7 @@ impl Studio {
 
     /// Closes the hosted room or leaves the joined one.
     pub(super) fn leave_room(&mut self) {
+        self.save_pending(true);
         let guest = self.guest();
         self.remote_presence.clear();
         // Unconfirmed edits stay on disk and replay when this room is joined again.
@@ -4151,6 +4317,7 @@ impl Studio {
                     .active_scene
                     .as_deref()
                     .and_then(|id| self.library.read(id).ok());
+                self.scene_generation += 1;
                 (self.scene, self.trash) = record
                     .map(|document| (document.scene, document.trash))
                     .unwrap_or_else(|| {
@@ -4323,6 +4490,10 @@ fn extract_audio_tracks(store: &Store, video: &Path) -> Result<Vec<model::AudioT
 
 /// Videos above this size are imported with a working copy (`import.js`).
 const WORKING_COPY_ABOVE: u64 = 300 * 1024 * 1024;
+/// Longest time an edit waits before the scene is saved to the library.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Preferences changed by a continuous gesture are saved once it rests this long.
+const PREFS_SETTLE: Duration = Duration::from_millis(600);
 
 /// A 720p working copy within the 300 MB video budget (`video-proxy.createVideoProxy`).
 fn working_video(
@@ -4523,8 +4694,8 @@ mod reliability_tests {
         let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
         app.host = Some(host);
         app.install_saver();
-        // A guest's ping arrives between the last poll and the end of the take.
-        guest.poll_with(0, Some(40), None)?;
+        // A guest changes the room between the last poll and the end of the take.
+        guest.edit(Edit::Chat("one moment".into()))?;
         let take = Take { asset: Some(recording(&app.store)?), id: Some("take".into()), ..Take::default() };
         app.place_take(1, None, take)?;
         assert_eq!(app.scene.lines[0].take.id.as_deref(), Some("take"));
@@ -4626,5 +4797,76 @@ mod reliability_tests {
 
     fn studio_keep(dir: &Path) -> Result<Studio> {
         Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// Times studio frames of a 1000-line scene without a window:
+    /// `cargo test --release --lib studio_frame_time -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn studio_frame_time() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        fs::write(data.path().join("settings.json"), br#"{"check_updates":false}"#)?;
+        let ctx = Context::default();
+        let mut studio = Studio::new_at(ctx.clone(), String::new(), None, data.path().to_path_buf())?;
+        studio.launching = false;
+        let mut scene = Scene::new("Benchmark".into());
+        scene.roles = (0..8).map(|index| format!("Role {index}")).collect();
+        for index in 0..1000u64 {
+            let start = index as f64 * 1.7;
+            scene.lines.push(Line {
+                id: index + 1,
+                character: format!("Role {}", index % 8),
+                start,
+                end: start + 1.2 + (index % 3) as f64,
+                caption: format!("Caption number {index} with a few words"),
+                ..Line::default()
+            });
+        }
+        studio.set_scene(scene, false)?;
+        studio.prefs.zoom = 30.0;
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+            ..Default::default()
+        };
+        let mut frame = |studio: &mut Studio| {
+            let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+            ctx.tessellate(output.shapes, output.pixels_per_point).len()
+        };
+        for _ in 0..10 {
+            frame(&mut studio);
+        }
+        let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+        let vertices: usize = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .map(|primitive| match &primitive.primitive {
+                epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                _ => 0,
+            })
+            .sum();
+        println!("vertices per frame: {vertices}");
+        // Median and fastest frame: the median is robust against other load on the machine.
+        let mut measure = |studio: &mut Studio, label: &str| {
+            let mut times: Vec<Duration> = (0..300)
+                .map(|_| {
+                    let started = Instant::now();
+                    frame(studio);
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            println!("{label}: median {:?}, fastest {:?}", times[times.len() / 2], times[0]);
+        };
+        measure(&mut studio, "studio frame with 1000 lines");
+        studio.select(500, false);
+        measure(&mut studio, "studio frame with a selected line");
+        studio.selected = (1..=400).collect();
+        measure(&mut studio, "studio frame with 400 selected lines");
+        Ok(())
     }
 }

@@ -3,6 +3,8 @@
 //! reverb graphs, the WSOLA pitch shifter, level correction against the dry
 //! take, dry/wet mixing and the final peak limit.
 use crate::model::{Effect, EffectKind};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 type Signal = Vec<f32>;
 
@@ -325,7 +327,13 @@ fn fft(data: &mut [(f64, f64)], inverse: bool) {
 }
 
 /// `ConvolverNode` with its default impulse normalization.
+#[cfg(test)]
 fn convolve(input: &[f32], impulse: &[f32], rate: f32) -> Signal {
+    convolve_kernel(input, &kernel(impulse, rate))
+}
+
+/// The normalized impulse response in the frequency domain, with its block size.
+fn kernel(impulse: &[f32], rate: f32) -> (usize, Vec<(f64, f64)>) {
     let power = (impulse.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / impulse.len() as f64).sqrt().max(0.000125);
     let scale = (1.0 / power * 0.00125 * 44_100.0 / f64::from(rate)) as f32;
     let block = impulse.len().next_power_of_two();
@@ -333,6 +341,26 @@ fn convolve(input: &[f32], impulse: &[f32], rate: f32) -> Signal {
     let mut kernel: Vec<(f64, f64)> = impulse.iter().map(|x| (f64::from(*x * scale), 0.0)).collect();
     kernel.resize(size, (0.0, 0.0));
     fft(&mut kernel, false);
+    (block, kernel)
+}
+
+/// A synthetic reverb's kernel, computed once per process: the impulses never change.
+fn reverb_kernel(seconds: f32, decay: f32, seed: u32, rate: f32) -> Arc<(usize, Vec<(f64, f64)>)> {
+    type Kernels = Mutex<HashMap<(u32, u32, u32, u32), Arc<(usize, Vec<(f64, f64)>)>>>;
+    static KERNELS: OnceLock<Kernels> = OnceLock::new();
+    let key = (seconds.to_bits(), decay.to_bits(), seed, rate.to_bits());
+    let kernels = KERNELS.get_or_init(Default::default);
+    if let Some(kernel) = kernels.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return kernel.clone();
+    }
+    let kernel = Arc::new(kernel(&reverb_impulse(seconds, decay, seed, rate), rate));
+    kernels.lock().unwrap_or_else(PoisonError::into_inner).insert(key, kernel.clone());
+    kernel
+}
+
+fn convolve_kernel(input: &[f32], (block, kernel): &(usize, Vec<(f64, f64)>)) -> Signal {
+    let block = *block;
+    let size = kernel.len();
     let mut out = vec![0.0f32; input.len()];
     for start in (0..input.len()).step_by(block) {
         let end = (start + block).min(input.len());
@@ -342,7 +370,7 @@ fn convolve(input: &[f32], impulse: &[f32], rate: f32) -> Signal {
         }
         chunk.resize(size, (0.0, 0.0));
         fft(&mut chunk, false);
-        for (value, kernel) in chunk.iter_mut().zip(&kernel) {
+        for (value, kernel) in chunk.iter_mut().zip(kernel) {
             *value = (value.0 * kernel.0 - value.1 * kernel.1, value.0 * kernel.1 + value.1 * kernel.0);
         }
         fft(&mut chunk, true);
@@ -429,13 +457,13 @@ fn build(input: &[f32], effect: &Effect, rate: f32) -> Signal {
             biquad(&mut x, Filter::Highshelf, 5200.0, 0.7, 5.0, rate);
             let mut out = scaled(&x, 0.82);
             add(&mut out, &scaled(&feedback_delay(&x, 0.14, 0.28, rate), 0.3));
-            add(&mut out, &scaled(&convolve(&x, &reverb_impulse(0.65, 3.8, 17, rate), rate), 0.2));
+            add(&mut out, &scaled(&convolve_kernel(&x, &reverb_kernel(0.65, 3.8, 17, rate)), 0.2));
             out
         }
         EffectKind::Cave => {
             let predelay: Signal = (0..x.len()).map(|index| delayed(&x, index, 0.045 * rate)).collect();
             let mut out = scaled(&x, 0.55);
-            add(&mut out, &scaled(&convolve(&predelay, &reverb_impulse(1.9, 2.25, 41, rate), rate), 0.75));
+            add(&mut out, &scaled(&convolve_kernel(&predelay, &reverb_kernel(1.9, 2.25, 41, rate)), 0.75));
             out
         }
         EffectKind::BehindDoor => {

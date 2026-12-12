@@ -152,14 +152,17 @@ pub fn level(frames: &[[f32; 2]], rate: u32) -> Option<Level> {
     let lufs = (!gated.is_empty()).then(|| loudness(gated.iter().sum::<f64>() / gated.len() as f64));
     let mut true_peak = peak;
     let phases = phases();
-    for channel in &channels {
+    // Takes are mono rendered to both channels: one channel gives the same estimate.
+    let distinct = if channels[0] == channels[1] { &channels[..1] } else { &channels[..] };
+    for channel in distinct {
         for i in 0..length + 12 {
+            // Only taps that fall inside the signal contribute, in the same order as before.
+            let first = (i + 1).saturating_sub(length);
+            let last = i.min(11);
             for taps in &phases {
                 let mut value = 0.0;
-                for (tap, weight) in taps.iter().enumerate() {
-                    if i >= tap && i - tap < length {
-                        value += f64::from(channel[i - tap]) * weight;
-                    }
+                for tap in first..=last {
+                    value += f64::from(channel[i - tap]) * taps[tap];
                 }
                 true_peak = true_peak.max(value.abs());
             }

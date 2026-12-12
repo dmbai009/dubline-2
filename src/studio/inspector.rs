@@ -119,7 +119,7 @@ impl Studio {
             ui.add(egui::Label::new(RichText::new(lang.tr("inspector.empty")).size(13.0).color(palette.secondary)).wrap());
             return;
         };
-        let numbers = timeline::numbers(&self.scene.lines);
+        let numbers = self.line_numbers();
         let number = numbers.get(&line.id).copied().unwrap_or(0);
         let edit = self.scene.editor_mode == "edit";
         let mut commands = Vec::new();
@@ -264,7 +264,7 @@ impl Studio {
         let mine = owner.as_deref() == Some(self.prefs.name.as_str());
         let free = owner.is_none();
         let role_owner = self.scene.role_claims.get(&line.character).cloned();
-        let roles = timeline::characters(&self.scene);
+        let roles = self.track_order().to_vec();
         let claims = roles.len() > 1;
         // 🎭 character form for the owner or a moderator.
         if self.can_moderate() || mine {
@@ -819,7 +819,7 @@ impl Studio {
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(RichText::new(lang.tr("editor.track")).size(11.0).color(palette.secondary));
-                let mut roles = timeline::characters(&self.scene);
+                let mut roles = self.track_order().to_vec();
                 if !roles.contains(&draft.character) {
                     roles.push(draft.character.clone());
                 }
@@ -872,8 +872,9 @@ impl Studio {
     fn multi_inspector(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let numbers = timeline::numbers(&self.scene.lines);
-        let mut lines: Vec<Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).cloned().collect();
+        let numbers = self.line_numbers();
+        // Borrowed, not copied: hundreds of selected lines are shown every frame.
+        let mut lines: Vec<&Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).collect();
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
         let edit = self.scene.editor_mode == "edit";
         let mut commands = Vec::new();
@@ -943,27 +944,27 @@ impl Studio {
             });
             ui.add(egui::Label::new(RichText::new(lang.tr("multi.hint")).size(10.0).color(palette.muted)).wrap());
         });
-        let first = lines.first().cloned().unwrap_or_default();
+        let first = lines.first().map(|line| (*line).clone()).unwrap_or_default();
         for command in commands {
             self.inspector_command(command, &first);
         }
     }
 
     /// Clip mix and preset for several recorded lines (`clip.bulk`, `preset.bulk`).
-    fn bulk_mix(&mut self, ui: &mut Ui, lines: &[Line], commands: &mut Vec<Command>) {
+    fn bulk_mix(&self, ui: &mut Ui, lines: &[&Line], commands: &mut Vec<Command>) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let recorded: Vec<&Line> = lines.iter().filter(|line| line.take.asset.is_some()).collect();
+        let recorded: Vec<&Line> = lines.iter().copied().filter(|line| line.take.asset.is_some()).collect();
         if recorded.is_empty() {
             return;
         }
-        let editable: Vec<Line> = recorded.iter().filter(|line| self.can_edit_take(line)).map(|line| (*line).clone()).collect();
+        let editable: Vec<&Line> = recorded.iter().copied().filter(|line| self.can_edit_take(line)).collect();
         Self::section(&palette, ui, Some(lang.tr("clip.title")), |ui| {
             ui.add(egui::Label::new(RichText::new(lang.tf("clip.bulk", &[("n", &editable.len()), ("total", &recorded.len())])).size(10.0).color(palette.muted)).wrap());
             ui.add_enabled_ui(!editable.is_empty(), |ui| {
                 for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
                     let value = |line: &Line| if field == 0 { line.take.volume } else { line.take.pan };
-                    let first = editable.first().map(value).unwrap_or(if field == 0 { 1.0 } else { 0.0 });
+                    let first = editable.first().copied().map(value).unwrap_or(if field == 0 { 1.0 } else { 0.0 });
                     let mixed = editable.iter().any(|line| (value(line) - first).abs() > 0.001);
                     let key = egui::Id::unique(("bulk-mix", field));
                     let mut current = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(f64::from(first));
@@ -981,7 +982,7 @@ impl Studio {
                             let rounded = ((current * 100.0).round() / 100.0) as f32;
                             let next: Vec<Line> = editable
                                 .iter()
-                                .cloned()
+                                .map(|line| (*line).clone())
                                 .map(|mut line| {
                                     if field == 0 { line.take.volume = rounded } else { line.take.pan = rounded }
                                     line
@@ -1010,7 +1011,7 @@ impl Studio {
                             let preset = (chosen > 0).then(|| presets[chosen - 1].id.clone());
                             let next: Vec<Line> = editable
                                 .iter()
-                                .cloned()
+                                .map(|line| (*line).clone())
                                 .map(|mut line| {
                                     if let Some(id) = &preset {
                                         crate::voice::link(&mut line.take, id, true);
@@ -1075,7 +1076,7 @@ impl Studio {
             }
             Command::DeleteLine => self.delete_lines(BTreeSet::from([line.id])),
             Command::Reassign(name) => {
-                let numbers = timeline::numbers(&self.scene.lines);
+                let numbers = self.line_numbers();
                 let prompt = prompt::Prompt::confirm(
                     self.prefs.locale.tf(
                         "assignment.confirm",
