@@ -28,7 +28,7 @@ mod state;
 pub use session::{Link, LinkEvent, Timing};
 pub use error::Error;
 pub use state::State;
-use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer};
+use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer, same_name};
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 /// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
@@ -701,6 +701,7 @@ impl Host {
         store: Store,
         identity: Option<&Identity>,
     ) -> Result<Self> {
+        let author = author.trim().to_owned();
         ensure!(
             nickname(&author),
             "Enter a nickname from 1 to 16 characters"
@@ -983,6 +984,7 @@ fn answer(
                 Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
             );
             let token = Uuid::new_v4().simple().to_string();
+            let author = author.trim().to_owned();
             {
                 let mut state = lock(state);
                 while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
@@ -1003,11 +1005,8 @@ fn answer(
                 state.refresh_presence();
                 ensure!(
                     state.clients.len() < MAX_SESSIONS
-                        && !state.host.eq_ignore_ascii_case(&author)
-                        && !state
-                            .clients
-                            .values()
-                            .any(|peer| peer.author.to_lowercase() == author.to_lowercase()),
+                        && !same_name(&state.host, &author)
+                        && !state.clients.values().any(|peer| same_name(&peer.author, &author)),
                     "That name is in use or the room is full"
                 );
                 state.clients.insert(
@@ -1225,6 +1224,7 @@ impl Guest {
 
     /// Joins speaking at most `protocol`, as a guest of that release would.
     fn join_at(invite: &str, code: &str, author: &str, device: &str, protocol: u16) -> Result<Self> {
+        let author = author.trim();
         ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
         let (address, key) = invite
             .trim()

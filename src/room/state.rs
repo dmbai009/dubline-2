@@ -70,6 +70,12 @@ pub struct State {
     pub(super) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Whether two nicknames name the same participant: spaces around them and letter case do
+/// not tell people apart.
+pub(super) fn same_name(one: &str, other: &str) -> bool {
+    one.trim().to_lowercase() == other.trim().to_lowercase()
+}
+
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
 fn shuffle<T>(items: &mut [T]) {
     for index in (1..items.len()).rev() {
@@ -323,9 +329,8 @@ impl State {
             Edit::Rename(next) => {
                 let next = next.trim().to_owned();
                 ensure!(nickname(&next), "Enter a nickname from 1 to 16 characters");
-                let taken = !next.eq_ignore_ascii_case(author)
-                    && (self.host.eq_ignore_ascii_case(&next)
-                        || self.clients.values().any(|peer| peer.author.eq_ignore_ascii_case(&next)));
+                let taken = !same_name(&next, author)
+                    && (same_name(&self.host, &next) || self.clients.values().any(|peer| same_name(&peer.author, &next)));
                 ensure!(!taken, "That name is in use or the room is full");
                 if host {
                     self.host = next.clone();
