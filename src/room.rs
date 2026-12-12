@@ -1841,15 +1841,16 @@ mod tests {
             selection: vec![1],
             cursor: Some(Cursor { time: 1.5, row_type: "role".into(), row_key: "Hero".into(), y: 0.5 }),
             editing: Vec::new(),
+            busy: None,
         };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(pointer.clone()))?;
         assert!(others.is_empty());
-        let seen = host.presence(Some(Presence { selection: vec![1], cursor: None, editing: Vec::new() }));
+        let seen = host.presence(Some(Presence { selection: vec![1], ..Presence::default() }));
         assert_eq!(seen, vec![("Bob".to_owned(), pointer)]);
         assert_eq!(host.snapshot().revision, revision, "Presence does not resend the scene");
         let invalid = Presence { cursor: Some(Cursor { time: 1.0, row_type: "role".into(), row_key: "Nobody".into(), y: 0.5 }), ..Presence::default() };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
-        assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], cursor: None, editing: Vec::new() })]);
+        assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], ..Presence::default() })]);
         assert_eq!(host.presence(None)[0].1.cursor.as_ref().map(|cursor| cursor.row_key.as_str()), Some("Hero"), "Invalid pointers are ignored");
         let entry = crate::workspace::Entry { id: "s1".into(), title: "Episode".into(), modified: 1, kind: "custom".into(), lines: 1, recorded: 0, takes: 0 };
         host.set_sessions(vec![entry.clone()], Some("s1".into()));
