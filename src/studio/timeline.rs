@@ -290,24 +290,13 @@ pub(super) enum ClipCommand {
 }
 
 impl Studio {
-    fn owner_of(&self, line: &Line) -> Option<String> {
-        if self.local() {
-            return Some(self.prefs.name.clone());
-        }
-        self.scene
-            .role_claims
-            .get(&line.character)
-            .cloned()
-            .or_else(|| line.claimed_by.clone())
-    }
-
     /// `DublineTimelineFilters.visible`.
     pub(super) fn line_visible(&self, line: &Line) -> bool {
         if self.tl.reveal == Some(line.id) {
             return true;
         }
         let view = &self.tl;
-        let owned = view.scope != Scope::Mine || self.owner_of(line).as_deref() == Some(&self.prefs.name);
+        let owned = view.scope != Scope::Mine || self.line_owner(line).as_deref() == Some(&self.prefs.name);
         let chosen = view.scope != Scope::Choose
             || view
                 .overrides
@@ -572,7 +561,7 @@ impl Studio {
             .scene
             .lines
             .iter()
-            .filter(|line| line.take.asset.is_some() && line.needs_retake && self.owner_of(line).as_deref() == Some(self.prefs.name.as_str()))
+            .filter(|line| line.take.asset.is_some() && line.needs_retake && self.line_owner(line).as_deref() == Some(self.prefs.name.as_str()))
             .count();
         if retakes > 0
             && ui
@@ -783,7 +772,7 @@ impl Studio {
             .iter()
             .copied()
             .filter(|line| Some(line.id) != current && line.take.asset.is_none())
-            .filter(|line| self.owner_of(line).as_deref() == Some(me.as_str()))
+            .filter(|line| self.line_owner(line).as_deref() == Some(me.as_str()))
             .collect();
         let index = current.and_then(|id| ordered.iter().position(|line| line.id == id));
         if let Some(index) = index {
@@ -1099,11 +1088,11 @@ impl Drag {
 
 impl Studio {
     fn can_mix(&self) -> bool {
-        self.host.is_some() || self.local() || self.moderators.contains(&self.prefs.name) || self.scene.editor_mode == "edit"
+        crate::permissions::can_mix(&self.scene, self.can_moderate())
     }
 
     fn can_add_track(&self) -> bool {
-        self.info.is_some() && (self.scene.editor_mode == "edit" || self.host.is_some() || self.local())
+        self.info.is_some() && crate::permissions::can_add_track(&self.scene, !self.guest())
     }
 
     fn timeline_body(&mut self, ui: &mut Ui, container: Rect) {
@@ -2511,7 +2500,7 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let clip = if hovered && !ghost { clip.translate(Vec2::new(0.0, -2.0)) } else { clip };
-        let owner = self.owner_of(line);
+        let owner = self.line_owner(line);
         let edit = self.scene.editor_mode == "edit";
         let recorded = line.take.asset.is_some();
         let light = palette.light;

@@ -80,24 +80,17 @@ pub(super) fn effect_key(kind: EffectKind) -> &'static str {
 }
 
 impl Studio {
+    /// Who owns a line ([`Scene::owner`]); working alone, every line is yours.
     pub(super) fn line_owner(&self, line: &Line) -> Option<String> {
         if self.local() {
             return Some(self.prefs.name.clone());
         }
-        self.scene
-            .role_claims
-            .get(&line.character)
-            .cloned()
-            .or_else(|| line.claimed_by.clone())
+        self.scene.owner(line).map(str::to_owned)
     }
 
     pub(super) fn can_edit_take(&self, line: &Line) -> bool {
         line.take.asset.is_some()
-            && (self.host.is_some()
-                || self.local()
-                || self.can_moderate()
-                || self.line_owner(line).as_deref() == Some(self.prefs.name.as_str())
-                || line.take.recorded_by.as_deref() == Some(self.prefs.name.as_str()))
+            && crate::permissions::can_edit_line(&self.scene, line, &self.prefs.name, self.can_moderate())
     }
 
     pub(super) fn inspector(&mut self, ui: &mut Ui) {

@@ -2,7 +2,7 @@ use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
     editor::{self, Patch, PresetOp, SceneOp},
     model::{Line, NoiseSetting, Scene, Take, nickname, timestamp_ms},
-    relay,
+    permissions, relay,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -766,22 +766,21 @@ impl State {
                     | SceneOp::MoveTrack { .. }
                     | SceneOp::DeleteTrack { .. }
                     | SceneOp::RenameTrack { .. } => editing,
-                    SceneOp::AddTrack(_) => editing || host,
+                    SceneOp::AddTrack(_) => permissions::can_add_track(&self.scene, host),
                     SceneOp::RestoreLines(_) => editing && moderator,
                     SceneOp::PurgeLines(_) => host,
                     SceneOp::SetCharacter { ids, .. } => {
                         editing
                             || moderator
                             || ids.iter().all(|id| {
-                                self.scene.lines.iter().find(|line| line.id == *id).is_some_and(|line| {
-                                    line.claimed_by
-                                        .as_deref()
-                                        .or_else(|| self.scene.role_claims.get(&line.character).map(String::as_str))
-                                        == Some(author)
-                                })
+                                self.scene
+                                    .lines
+                                    .iter()
+                                    .find(|line| line.id == *id)
+                                    .is_some_and(|line| permissions::owns(&self.scene, line, author))
                             })
                     }
-                    SceneOp::ProjectMix(_) => editing || moderator,
+                    SceneOp::ProjectMix(_) => permissions::can_mix(&self.scene, moderator),
                     SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
                         crate::voice::can_edit_role(&self.scene, role, author, moderator)
                     }
@@ -1056,45 +1055,41 @@ impl State {
                 }
             }
             Edit::ClaimLine { id, release } => {
-                let line = self
+                let index = self
                     .scene
                     .lines
-                    .iter_mut()
-                    .find(|line| line.id == id)
+                    .iter()
+                    .position(|line| line.id == id)
                     .context("Line is unavailable")?;
-                let current = line
-                    .claimed_by
-                    .as_ref()
-                    .or_else(|| self.scene.role_claims.get(&line.character));
                 ensure!(
-                    host || current.is_none_or(|owner| owner == author),
+                    permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
                     "The line is already claimed"
                 );
-                line.claimed_by = (!release).then(|| author.into());
+                self.scene.lines[index].claimed_by = (!release).then(|| author.into());
             }
             Edit::UpdateLine { expected, mut line } => {
                 if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
                     self.leased(author, &[line.id])?;
                 }
-                let previous = self
+                let index = self
                     .scene
                     .lines
-                    .iter_mut()
-                    .find(|stored| stored.id == line.id)
+                    .iter()
+                    .position(|stored| stored.id == line.id)
                     .context("Line is unavailable")?;
+                let previous = &self.scene.lines[index];
                 ensure!(
                     *previous == expected,
                     "The line changed. Review the updated line and retry"
                 );
                 if !host {
-                    let owner = previous
-                        .claimed_by
-                        .as_ref()
-                        .or_else(|| self.scene.role_claims.get(&previous.character));
                     let took = previous.take.recorded_by.as_deref() == Some(author);
-                    let owns = owner.is_some_and(|owner| owner == author);
+                    let owns = permissions::owns(&self.scene, previous, author);
                     let moderates = self.moderators.contains(author);
-                    ensure!(owns || took || moderates, "This line belongs to another participant");
+                    ensure!(
+                        permissions::can_edit_line(&self.scene, previous, author, moderates),
+                        "This line belongs to another participant"
+                    );
                     ensure!(
                         !self.scene.protect_timings
                             || (line.start == previous.start && line.end == previous.end),
@@ -1139,15 +1134,16 @@ impl State {
                     }
                 }
                 let notice = (!previous.needs_retake && line.needs_retake).then(|| {
+                    // `sceneReview`: whoever recorded the take, otherwise the owner of the line.
                     let owner = previous
                         .take
                         .recorded_by
-                        .clone()
-                        .or_else(|| previous.claimed_by.clone())
-                        .or_else(|| self.scene.role_claims.get(&previous.character).cloned());
+                        .as_deref()
+                        .or_else(|| self.scene.owner(previous))
+                        .map(str::to_owned);
                     (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
                 });
-                let original = std::mem::replace(previous, line);
+                let original = std::mem::replace(&mut self.scene.lines[index], line);
                 if let Some((Some(owner), id, comment)) = notice
                     && owner != author
                 {
@@ -1185,12 +1181,8 @@ impl State {
             .iter()
             .find(|line| line.id == id)
             .context("Line is unavailable")?;
-        let owner = line
-            .claimed_by
-            .as_ref()
-            .or_else(|| self.scene.role_claims.get(&line.character));
         ensure!(
-            owner.is_some_and(|owner| owner == author),
+            permissions::owns(&self.scene, line, author),
             "Claim this role or line before recording"
         );
         ensure!(

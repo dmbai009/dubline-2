@@ -464,6 +464,14 @@ impl Scene {
         self.lines.iter().map(|line| line.id).max().unwrap_or(0) + 1
     }
 
+    /// Who owns a line (`getLineOwner`): the claim on its role wins, then the line's own claim.
+    pub fn owner<'a>(&'a self, line: &'a Line) -> Option<&'a str> {
+        self.role_claims
+            .get(&line.character)
+            .map(String::as_str)
+            .or(line.claimed_by.as_deref())
+    }
+
     pub fn asset_refs(&self) -> BTreeSet<&str> {
         let media = &self.media;
         let mut refs = BTreeSet::new();

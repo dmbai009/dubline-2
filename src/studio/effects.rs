@@ -377,14 +377,7 @@ enum CardAction {
 impl Studio {
     /// Who may change the voice of a line (`DublineTakeMix.canEdit`).
     pub(super) fn can_edit_voice(&self, line: &Line) -> bool {
-        let me = self.prefs.name.as_str();
-        self.local()
-            || self.host.is_some()
-            || self.can_moderate()
-            || match line.take.recorded_by.as_deref() {
-                Some(author) => author == me,
-                None => self.line_owner(line).as_deref() == Some(me),
-            }
+        crate::permissions::can_edit_voice(&self.scene, line, &self.prefs.name, self.can_moderate())
     }
 
     fn fx_actor(&self) -> String {
@@ -392,7 +385,8 @@ impl Studio {
     }
 
     fn fx_moderator(&self) -> bool {
-        self.local() || self.host.is_some() || self.can_moderate()
+        // Working alone or hosting counts as moderating.
+        self.can_moderate()
     }
 
     pub(super) fn open_effects(&mut self, scope: FxScope) {

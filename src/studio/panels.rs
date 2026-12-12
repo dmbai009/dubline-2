@@ -357,10 +357,7 @@ impl Studio {
     fn player_stats(&self) -> BTreeMap<String, PlayerStats> {
         let mut stats: BTreeMap<String, PlayerStats> = BTreeMap::new();
         for line in &self.scene.lines {
-            let owner = line
-                .claimed_by
-                .clone()
-                .or_else(|| self.scene.role_claims.get(&line.character).cloned());
+            let owner = self.scene.owner(line).map(str::to_owned);
             if let Some(owner) = &owner {
                 stats.entry(owner.clone()).or_default().claimed += 1;
             }

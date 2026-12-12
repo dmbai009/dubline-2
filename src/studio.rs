@@ -1753,15 +1753,7 @@ impl Studio {
     }
 
     fn can_hear(&self, line: &Line, take: &Take) -> bool {
-        let author = take
-            .recorded_by
-            .as_deref()
-            .or(line.claimed_by.as_deref())
-            .or(self
-                .scene
-                .role_claims
-                .get(&line.character)
-                .map(String::as_str));
+        let author = take.recorded_by.as_deref().or_else(|| self.scene.owner(line));
         // `canHearLine`: Blind Mode hides other people's takes until a reveal.
         self.local()
             || author.is_none_or(|name| name == self.prefs.name)
@@ -1967,11 +1959,7 @@ impl Studio {
             self.status("Select a line to record");
             return;
         };
-        let owner = line
-            .claimed_by
-            .as_ref()
-            .or_else(|| self.scene.role_claims.get(&line.character));
-        if self.guest() && owner != Some(&self.prefs.name) {
+        if self.guest() && !crate::permissions::owns(&self.scene, &line, &self.prefs.name) {
             self.status("Claim the role or line first");
             return;
         }
