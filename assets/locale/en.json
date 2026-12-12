@@ -1513,5 +1513,17 @@
  "inspector.playTakeKey": "Play the take (Enter)",
  "inspector.originalKey": "Play the original (O)",
  "inspector.deleteTake": "Delete take",
- "inspector.deleteLineKey": "Delete the line (Delete)"
+ "inspector.deleteLineKey": "Delete the line (Delete)",
+ "codec.title": "Codec needed",
+ "codec.store": "Get “{name}”",
+ "codec.hint": "The Microsoft Store opens. After installing, import the video again. Exports always keep the original file.",
+ "import.embeddedSubtitles": "Embedded subtitles",
+ "import.subtitleTrack": "Track {number}",
+ "import.subtitleNone": "Don’t import",
+ "import.subtitleForced": "forced",
+ "codec.video.noDecoder": "The video uses {codec}, and Windows has no decoder for it.",
+ "codec.video.refused": "The video uses {codec}, which the installed Windows decoder cannot play.",
+ "codec.audio.noDecoder": "An audio track uses {codec}, and Windows has no decoder for it. The track was left out of the scene.",
+ "codec.audio.refused": "An audio track uses {codec}, which the Windows decoder cannot play. The track was left out of the scene.",
+ "codec.hintNone": "Windows has no add-on for this codec. Converting the file to H.264 video with AAC audio makes it work."
 }

@@ -312,6 +312,7 @@ impl Studio {
                         &mut form.video,
                         archive::VIDEO_EXTENSIONS,
                     );
+                    embedded_subtitles(ui, lang, form);
                     path_field(
                         ui,
                         lang,
@@ -450,8 +451,22 @@ impl Studio {
     fn create_scene(&mut self) {
         let form = mem::take(&mut self.dialogs.form);
         let store = self.store.clone();
-        self.begin("Importing scene");
-        self.job(move || Event::NewScene(build_scene(form, &store)));
+        let cancel = self.begin("Importing scene");
+        let (tx, ctx) = (self.events.clone(), self.ctx.clone());
+        let acceleration = self.prefs.acceleration;
+        self.job(move || {
+            let progress = |value: f32| {
+                ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+                let _ = tx.send(Event::Progress(value));
+                ctx.request_repaint();
+                Ok(())
+            };
+            let notice = |problem| {
+                let _ = tx.send(Event::CodecNotice(problem));
+                ctx.request_repaint();
+            };
+            Event::NewScene(build_scene(form, &store, acceleration, &progress, &notice))
+        });
     }
 
     pub(in crate::studio) fn set_local_video(&mut self, path: Option<PathBuf>) {
@@ -887,51 +902,67 @@ fn validate_scene_video(scene: &Scene, store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn build_scene(form: SceneForm, store: &Store) -> Result<Scene> {
+fn build_scene(
+    form: SceneForm,
+    store: &Store,
+    acceleration: media::Acceleration,
+    progress: &dyn Fn(f32) -> Result<()>,
+    notice: &dyn Fn(media::Unsupported),
+) -> Result<Scene> {
     let path = form.video.context("Choose a video first")?;
-    let info = media::probe(&path)?;
-    let mut scene = Scene::new(if form.title.trim().is_empty() {
-        path.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        form.title.trim().to_owned()
-    });
-    if let Some(subtitle) = &form.subtitles {
-        scene.lines = read_subtitles(subtitle)?;
-        ensure!(
-            scene
-                .lines
-                .iter()
-                .all(|line| line.end <= info.duration + 0.25),
-            "A subtitle extends past the scene video"
-        );
-        let mut seen = BTreeSet::new();
-        scene.roles = scene
-            .lines
-            .iter()
-            .filter_map(|line| {
-                seen.insert(line.character.clone())
-                    .then(|| line.character.clone())
-            })
-            .collect();
+    let lines = form.subtitles.as_deref().map(read_subtitles).transpose()?;
+    let form = super::super::import::VideoImport {
+        title: Some(form.title),
+        lines,
+        embedded: form.embedded,
+        original: form.original,
+        backing: form.backing,
+    };
+    super::super::import::import_video(store, &path, form, acceleration, progress, notice)
+}
+
+/// Lets the user choose among the subtitle tracks of a Matroska video.
+fn embedded_subtitles(ui: &mut Ui, lang: Locale, form: &mut SceneForm) {
+    use super::super::import::Embedded;
+    let Some(video) = form.video.clone() else {
+        form.embedded_tracks = None;
+        return;
+    };
+    if form.embedded_tracks.as_ref().is_none_or(|(path, _)| *path != video) {
+        let matroska = matches!(archive::extension(&video).as_deref(), Some("mkv" | "webm"));
+        let tracks = if matroska { crate::mkv::subtitle_tracks(&video).unwrap_or_default() } else { Vec::new() };
+        form.embedded = Embedded::Default;
+        form.embedded_tracks = Some((video, tracks));
     }
-    if scene.roles.is_empty() {
-        scene.roles.push("Character".into());
+    let Some((_, tracks)) = &form.embedded_tracks else { return };
+    if tracks.len() < 2 || form.subtitles.is_some() {
+        return;
     }
-    scene.media.video = Some(store.add(&path, false)?);
-    scene.media.video_has_audio = Some(info.has_audio);
-    scene.media.original = form
-        .original
-        .as_deref()
-        .map(|path| store.add(path, false))
-        .transpose()?;
-    scene.media.backing = form
-        .backing
-        .as_deref()
-        .map(|path| store.add(path, false))
-        .transpose()?;
-    scene.validate()?;
-    Ok(scene)
+    let name = |track: &crate::mkv::SubtitleTrack| {
+        let mut parts = vec![lang.tf("import.subtitleTrack", &[("number", &track.number)])];
+        let language = lang.language_name(&track.language);
+        parts.extend([language, track.name.clone()].into_iter().filter(|part| !part.is_empty()));
+        if track.forced {
+            parts.push(lang.tr("import.subtitleForced").to_owned());
+        }
+        parts.join(" · ")
+    };
+    if form.embedded == Embedded::Default {
+        let chosen = tracks.iter().find(|track| track.default).unwrap_or(&tracks[0]);
+        form.embedded = Embedded::Track(chosen.number);
+    }
+    let selected = match form.embedded {
+        Embedded::Track(number) => tracks.iter().find(|track| track.number == number).map(name).unwrap_or_default(),
+        _ => lang.tr("import.subtitleNone").to_owned(),
+    };
+    ui.label(RichText::new(lang.tr("import.embeddedSubtitles")).strong());
+    egui::ComboBox::from_id_salt("embedded-subtitles")
+        .selected_text(selected)
+        .width(ui.available_width().min(360.0))
+        .show_ui(ui, |ui| {
+            for track in tracks {
+                ui.selectable_value(&mut form.embedded, Embedded::Track(track.number), name(track));
+            }
+            ui.selectable_value(&mut form.embedded, Embedded::None, lang.tr("import.subtitleNone"));
+        });
 }

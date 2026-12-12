@@ -1,5 +1,6 @@
-//! Embedded subtitles of Matroska videos: the first ASS, SSA or SRT track,
-//! rebuilt as a subtitle document for the regular subtitle parser.
+//! Embedded subtitles of Matroska videos: ASS, SSA or SRT tracks, rebuilt as
+//! a subtitle document for the regular subtitle parser. Frames may be laced
+//! and zlib- or header-stripping-compressed.
 use crate::subtitles::Format;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
@@ -16,6 +17,18 @@ const TRACK_TYPE: u64 = 0x83;
 const CODEC_ID: u64 = 0x86;
 const CODEC_PRIVATE: u64 = 0x63A2;
 const CONTENT_ENCODINGS: u64 = 0x6D80;
+const CONTENT_ENCODING: u64 = 0x6240;
+const CONTENT_ENCODING_ORDER: u64 = 0x5031;
+const CONTENT_ENCODING_SCOPE: u64 = 0x5032;
+const CONTENT_ENCODING_TYPE: u64 = 0x5033;
+const CONTENT_COMPRESSION: u64 = 0x5034;
+const CONTENT_COMP_ALGO: u64 = 0x4254;
+const CONTENT_COMP_SETTINGS: u64 = 0x4255;
+const LANGUAGE: u64 = 0x22_B59C;
+const LANGUAGE_BCP47: u64 = 0x22_B59D;
+const NAME: u64 = 0x536E;
+const FLAG_DEFAULT: u64 = 0x88;
+const FLAG_FORCED: u64 = 0x55AA;
 const CLUSTER: u64 = 0x1F43_B675;
 const CLUSTER_TIMECODE: u64 = 0xE7;
 const SIMPLE_BLOCK: u64 = 0xA3;
@@ -104,11 +117,31 @@ fn children(data: &[u8]) -> Vec<(u64, &[u8])> {
     found
 }
 
+/// One text subtitle track of a Matroska file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    pub number: u64,
+    pub language: String,
+    pub name: String,
+    pub codec: String,
+    pub default: bool,
+    pub forced: bool,
+}
+
+/// How a track's frames were compressed before muxing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Compression {
+    Zlib,
+    /// Bytes removed from the start of every frame.
+    Stripped(Vec<u8>),
+}
+
 struct Track {
-    number: u64,
+    info: SubtitleTrack,
     format: Format,
-    codec: String,
     header: String,
+    /// Frame decodings, in the order to undo them.
+    encodings: Vec<Compression>,
 }
 
 struct Event {
@@ -117,45 +150,180 @@ struct Event {
     data: Vec<u8>,
 }
 
-fn subtitle_track(tracks: &[u8]) -> Option<Track> {
+/// Inflates zlib data, refusing more than [`MAX_TEXT`] bytes.
+fn inflate(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(data).take(MAX_TEXT as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= MAX_TEXT).then_some(out)
+}
+
+fn decode(encodings: &[Compression], data: &[u8]) -> Option<Vec<u8>> {
+    let mut data = data.to_vec();
+    for encoding in encodings {
+        data = match encoding {
+            Compression::Zlib => inflate(&data)?,
+            Compression::Stripped(prefix) => [prefix.as_slice(), &data].concat(),
+        };
+    }
+    Some(data)
+}
+
+/// The frame encodings of a track and whether they cover the codec private
+/// data; `None` for encryption or unknown algorithms.
+fn encodings(data: &[u8]) -> Option<(Vec<Compression>, Vec<Compression>)> {
+    let mut found = Vec::new();
+    for (id, encoding) in children(data) {
+        if id != CONTENT_ENCODING {
+            continue;
+        }
+        let fields = children(encoding);
+        let get = |wanted: u64| fields.iter().find(|(id, _)| *id == wanted).map(|(_, data)| *data);
+        let order = get(CONTENT_ENCODING_ORDER).map_or(0, uint);
+        let scope = get(CONTENT_ENCODING_SCOPE).map_or(1, uint);
+        if get(CONTENT_ENCODING_TYPE).map_or(0, uint) != 0 {
+            return None;
+        }
+        let compression = children(get(CONTENT_COMPRESSION).unwrap_or_default());
+        let get = |wanted: u64| compression.iter().find(|(id, _)| *id == wanted).map(|(_, data)| *data);
+        let method = match get(CONTENT_COMP_ALGO).map_or(0, uint) {
+            0 => Compression::Zlib,
+            3 => Compression::Stripped(get(CONTENT_COMP_SETTINGS).unwrap_or_default().to_vec()),
+            _ => return None,
+        };
+        found.push((order, scope, method));
+    }
+    // Undo the last applied encoding first.
+    found.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
+    let pick = |bit: u64| found.iter().filter(|(_, scope, _)| scope & bit != 0).map(|(.., method)| method.clone()).collect();
+    Some((pick(1), pick(2)))
+}
+
+fn subtitle_tracks_in(tracks: &[u8]) -> Vec<Track> {
+    let mut found = Vec::new();
     for (id, entry) in children(tracks) {
         if id != TRACK_ENTRY {
             continue;
         }
         let fields = children(entry);
         let get = |wanted: u64| fields.iter().find(|(id, _)| *id == wanted).map(|(_, data)| *data);
-        if get(TRACK_TYPE).map(uint) != Some(0x11) || get(CONTENT_ENCODINGS).is_some() {
+        if get(TRACK_TYPE).map(uint) != Some(0x11) {
             continue;
         }
-        let codec = String::from_utf8_lossy(get(CODEC_ID).unwrap_or_default()).trim_end_matches('\0').to_owned();
+        let Some((frames, private)) = encodings(get(CONTENT_ENCODINGS).unwrap_or_default()) else { continue };
+        let text = |data: &[u8]| String::from_utf8_lossy(data).trim_end_matches('\0').to_owned();
+        let codec = text(get(CODEC_ID).unwrap_or_default());
         let format = match codec.as_str() {
             "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Format::Ass,
             "S_TEXT/UTF8" => Format::Srt,
             _ => continue,
         };
-        return Some(Track {
-            number: get(TRACK_NUMBER).map(uint)?,
+        let Some(number) = get(TRACK_NUMBER).map(uint) else { continue };
+        let Some(header) = decode(&private, get(CODEC_PRIVATE).unwrap_or_default()) else { continue };
+        let language = get(LANGUAGE_BCP47).or(get(LANGUAGE)).map(text).unwrap_or_else(|| "eng".into());
+        found.push(Track {
+            info: SubtitleTrack {
+                number,
+                language: if language == "und" { String::new() } else { language },
+                name: get(NAME).map(text).unwrap_or_default(),
+                codec,
+                default: get(FLAG_DEFAULT).is_none_or(|flag| uint(flag) != 0),
+                forced: get(FLAG_FORCED).is_some_and(|flag| uint(flag) != 0),
+            },
             format,
-            codec,
-            header: String::from_utf8_lossy(get(CODEC_PRIVATE).unwrap_or_default()).into_owned(),
+            header: String::from_utf8_lossy(&header).into_owned(),
+            encodings: frames,
         });
     }
-    None
+    found
 }
 
-fn block(data: &[u8], track: u64) -> Option<(i16, &[u8])> {
+/// The track number of a Block or SimpleBlock and the length of its vint.
+fn block_track(data: &[u8]) -> Option<(u64, usize)> {
     let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
     let length = first.leading_zeros() as usize + 1;
     let mut number = u64::from(first & 0xFFu8.checked_shr(length as u32).unwrap_or(0));
     for index in 1..length {
         number = number << 8 | u64::from(*data.get(index)?);
     }
+    Some((number, length))
+}
+
+/// The relative timecode and frames of a block, unpacking Xiph, fixed-size
+/// and EBML lacing.
+fn block(data: &[u8], track: u64) -> Option<(i16, Vec<&[u8]>)> {
+    let (number, length) = block_track(data)?;
     if number != track || data.len() < length + 3 {
         return None;
     }
     let relative = i16::from_be_bytes([data[length], data[length + 1]]);
-    // Subtitle frames are never laced.
-    (data[length + 2] & 0x06 == 0).then(|| (relative, &data[length + 3..]))
+    let lacing = data[length + 2] & 0x06;
+    let body = &data[length + 3..];
+    if lacing == 0 {
+        return Some((relative, vec![body]));
+    }
+    let count = usize::from(*body.first()?) + 1;
+    let mut at = 1;
+    let mut sizes = Vec::with_capacity(count);
+    match lacing {
+        // Xiph: each size as a run of 255s and a final byte.
+        0x02 => {
+            for _ in 1..count {
+                let mut size = 0usize;
+                loop {
+                    let byte = *body.get(at)?;
+                    at += 1;
+                    size += usize::from(byte);
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        // EBML: the first size, then signed differences.
+        0x06 => {
+            let vint = |at: &mut usize| -> Option<(u64, usize)> {
+                let first = *body.get(*at)?;
+                if first == 0 {
+                    return None;
+                }
+                let length = first.leading_zeros() as usize + 1;
+                let mut value = u64::from(first & 0xFFu8.checked_shr(length as u32).unwrap_or(0));
+                for index in 1..length {
+                    value = value << 8 | u64::from(*body.get(*at + index)?);
+                }
+                *at += length;
+                Some((value, length))
+            };
+            let (first, _) = vint(&mut at)?;
+            let mut size = i64::try_from(first).ok()?;
+            sizes.push(usize::try_from(size).ok()?);
+            for _ in 2..count {
+                let (raw, length) = vint(&mut at)?;
+                let bias = (1i64 << (7 * length - 1)) - 1;
+                size += i64::try_from(raw).ok()? - bias;
+                sizes.push(usize::try_from(size).ok()?);
+            }
+        }
+        // Fixed: equal sizes.
+        _ => {
+            let each = (body.len() - at) / count;
+            sizes.resize(count - 1, each);
+        }
+    }
+    let used: usize = sizes.iter().sum();
+    let last = body.len().checked_sub(at + used)?;
+    sizes.push(last);
+    let mut frames = Vec::with_capacity(count);
+    for size in sizes {
+        frames.push(body.get(at..at + size)?);
+        at += size;
+    }
+    Some((relative, frames))
 }
 
 fn clock(nanoseconds: f64, ass: bool) -> String {
@@ -168,8 +336,7 @@ fn clock(nanoseconds: f64, ass: bool) -> String {
     }
 }
 
-/// The first embedded text subtitle track of a Matroska file, as a subtitle document.
-pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
+fn open(path: &Path) -> Result<(Reader, u64)> {
     let length = std::fs::metadata(path)?.len();
     let mut reader = Reader { file: BufReader::with_capacity(1 << 16, File::open(path)?), position: 0 };
     let (id, size) = reader.header()?;
@@ -177,19 +344,47 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
     reader.skip(size)?;
     let (id, _) = reader.header()?;
     ensure!(id == SEGMENT, "Matroska segment is missing");
+    Ok((reader, length))
+}
+
+/// The text subtitle tracks of a Matroska file, in file order.
+pub fn subtitle_tracks(path: &Path) -> Result<Vec<SubtitleTrack>> {
+    let (mut reader, length) = open(path)?;
+    while reader.position + 2 < length {
+        let Ok((id, size)) = reader.header() else { break };
+        match id {
+            TRACKS => return Ok(subtitle_tracks_in(&reader.bytes(size)?).into_iter().map(|track| track.info).collect()),
+            // The track list precedes the first cluster.
+            CLUSTER => break,
+            _ => reader.skip(size)?,
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The default (or else first) embedded text subtitle track of a Matroska
+/// file, as a subtitle document.
+pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
+    track_subtitles(path, None)
+}
+
+/// One embedded text subtitle track by number (`None`: the default one), as
+/// a subtitle document.
+pub fn track_subtitles(path: &Path, number: Option<u64>) -> Result<Option<(String, Format)>> {
+    let (mut reader, length) = open(path)?;
     let mut scale = 1_000_000u64;
     let mut track: Option<Track> = None;
     let mut cluster = 0u64;
     let mut events: Vec<Event> = Vec::new();
     let mut group_end: Option<u64> = None;
-    let mut pending: Option<Event> = None;
+    let mut pending: Vec<Event> = Vec::new();
     let mut size_total = 0usize;
     while reader.position + 2 < length {
         if let Some(end) = group_end
             && reader.position >= end
         {
             group_end = None;
-            events.extend(pending.take());
+            events.append(&mut pending);
         }
         let Ok((id, size)) = reader.header() else { break };
         match id {
@@ -201,15 +396,18 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
             }
             TRACKS => {
                 let data = reader.bytes(size)?;
-                track = subtitle_track(&data);
-                if track.is_none() {
-                    return Ok(None);
-                }
+                let mut tracks = subtitle_tracks_in(&data);
+                let chosen = match number {
+                    Some(number) => tracks.iter().position(|track| track.info.number == number),
+                    None => tracks.iter().position(|track| track.info.default).or((!tracks.is_empty()).then_some(0)),
+                };
+                let Some(chosen) = chosen else { return Ok(None) };
+                track = Some(tracks.swap_remove(chosen));
             }
             // Masters whose children are read in place.
             CLUSTER => {}
             BLOCK_GROUP => {
-                events.extend(pending.take());
+                events.append(&mut pending);
                 group_end = (size != UNKNOWN).then(|| reader.position + size);
             }
             CLUSTER_TIMECODE => cluster = uint(&reader.bytes(size)?),
@@ -220,25 +418,28 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
                 };
                 // Reads only enough to know the track before keeping or skipping the frame.
                 let peek = reader.bytes(size.min(12))?;
-                if block(&peek, track.number).is_none() {
+                if block_track(&peek).map(|(number, _)| number) != Some(track.info.number) {
                     reader.skip(size - peek.len() as u64)?;
                     continue;
                 }
                 let mut data = peek;
                 data.extend(reader.bytes(size - data.len() as u64)?);
-                let (relative, payload) = block(&data, track.number).context("Invalid subtitle block")?;
-                size_total += payload.len();
-                ensure!(size_total <= MAX_TEXT, "Embedded subtitles are too large");
-                let event = Event { start: (cluster as i64 + i64::from(relative)).max(0) as u64, duration: None, data: payload.to_vec() };
-                if id == BLOCK && group_end.is_some() {
-                    pending = Some(event);
-                } else {
-                    events.push(event);
+                let (relative, frames) = block(&data, track.info.number).context("Invalid subtitle block")?;
+                for frame in frames {
+                    let payload = decode(&track.encodings, frame).context("Invalid compressed subtitle")?;
+                    size_total += payload.len();
+                    ensure!(size_total <= MAX_TEXT, "Embedded subtitles are too large");
+                    let event = Event { start: (cluster as i64 + i64::from(relative)).max(0) as u64, duration: None, data: payload };
+                    if id == BLOCK && group_end.is_some() {
+                        pending.push(event);
+                    } else {
+                        events.push(event);
+                    }
                 }
             }
             BLOCK_DURATION => {
                 let value = uint(&reader.bytes(size)?);
-                if let Some(event) = &mut pending {
+                for event in &mut pending {
                     event.duration = Some(value);
                 }
             }
@@ -250,7 +451,7 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
             }
         }
     }
-    events.extend(pending.take());
+    events.append(&mut pending);
     let Some(track) = track else { return Ok(None) };
     if events.is_empty() {
         return Ok(None);
@@ -270,7 +471,11 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
         let start = event.start as f64 * scale;
         let end = match event.duration {
             Some(duration) => (event.start + duration) as f64 * scale,
-            None => events.get(index + 1).map_or(start + 2e9, |next| next.start as f64 * scale),
+            // Until the next event that starts later (laced frames share a time).
+            None => events[index + 1..]
+                .iter()
+                .find(|next| next.start > event.start)
+                .map_or(start + 2e9, |next| next.start as f64 * scale),
         };
         let payload = String::from_utf8_lossy(&event.data);
         if ass {
@@ -279,7 +484,7 @@ pub fn embedded_subtitles(path: &Path) -> Result<Option<(String, Format)>> {
             if fields.len() < 9 {
                 continue;
             }
-            let layer = if track.codec.contains("SSA") { format!("Marked={}", fields[1]) } else { fields[1].to_owned() };
+            let layer = if track.info.codec.contains("SSA") { format!("Marked={}", fields[1]) } else { fields[1].to_owned() };
             text.push_str(&format!(
                 "Dialogue: {layer},{},{},{}\n",
                 clock(start, true),
@@ -338,6 +543,119 @@ mod tests {
             assert_eq!(lines[0].caption, "Hello there");
             assert!((lines[0].start - 1.01).abs() < 0.001 && (lines[0].end - 3.01).abs() < 0.001, "{text}");
         }
+        Ok(())
+    }
+
+    /// A Matroska file with the given track entries and cluster children.
+    fn file(entries: &[Vec<u8>], cluster: &[u8]) -> Vec<u8> {
+        let tracks: Vec<u8> = entries.iter().flat_map(|entry| element(TRACK_ENTRY, entry)).collect();
+        let mut segment = element(TRACKS, &tracks);
+        segment.extend(element(CLUSTER, cluster));
+        let mut file = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+        file.extend(element(SEGMENT, &segment));
+        file
+    }
+
+    fn srt_track(number: u8, extra: &[Vec<u8>]) -> Vec<u8> {
+        let mut entry = element(TRACK_NUMBER, &[number]);
+        entry.extend(element(TRACK_TYPE, &[0x11]));
+        entry.extend(element(CODEC_ID, b"S_TEXT/UTF8"));
+        for part in extra {
+            entry.extend_from_slice(part);
+        }
+        entry
+    }
+
+    fn compression(algorithm: u8, settings: &[u8]) -> Vec<u8> {
+        let mut compression = element(CONTENT_COMP_ALGO, &[algorithm]);
+        if !settings.is_empty() {
+            compression.extend(element(CONTENT_COMP_SETTINGS, settings));
+        }
+        element(CONTENT_ENCODINGS, &element(CONTENT_ENCODING, &element(CONTENT_COMPRESSION, &compression)))
+    }
+
+    fn captions(path: &Path, track: Option<u64>) -> Result<Vec<String>> {
+        let (text, format) = track_subtitles(path, track)?.context("subtitles")?;
+        Ok(crate::subtitles::parse(&text, format)?.into_iter().map(|line| line.caption).collect())
+    }
+
+    #[test]
+    fn unpacks_laced_blocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frames: [&[u8]; 3] = [b"One", b"Second line", b"3"];
+        // Xiph lacing: sizes 3 and 11, the last implied.
+        let mut xiph = vec![0x81, 0x00, 0x00, 0x82, 2, 3, 11];
+        // EBML lacing: 3, then +8 as a signed one-byte vint (0x80 | (8 + 63)).
+        let mut ebml = vec![0x81, 0x00, 0x00, 0x86, 2, 0x83, 0x80 | 71];
+        for frame in frames {
+            xiph.extend_from_slice(frame);
+            ebml.extend_from_slice(frame);
+        }
+        // Fixed lacing: equal sizes.
+        let mut fixed = vec![0x81, 0x00, 0x00, 0x84, 1];
+        fixed.extend_from_slice(b"AaaaBbbb");
+        for (name, block, expected) in [
+            ("xiph", xiph, vec!["One", "Second line", "3"]),
+            ("ebml", ebml, vec!["One", "Second line", "3"]),
+            ("fixed", fixed, vec!["Aaaa", "Bbbb"]),
+        ] {
+            let mut cluster = element(CLUSTER_TIMECODE, &[0x00]);
+            cluster.extend(element(SIMPLE_BLOCK, &block));
+            let path = dir.path().join(format!("{name}.mkv"));
+            std::fs::write(&path, file(&[srt_track(1, &[])], &cluster))?;
+            assert_eq!(captions(&path, None)?, expected, "{name}");
+        }
+        assert!(block(&[0x81, 0, 0, 0x82, 5, 1], 1).is_none(), "Truncated lace sizes");
+        Ok(())
+    }
+
+    #[test]
+    fn inflates_compressed_tracks() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(b"Hero: Packed words")?;
+        let mut packed = vec![0x81, 0x00, 0x00, 0x80];
+        packed.extend(zlib.finish()?);
+        // Header stripping removes a prefix every frame shares.
+        let mut stripped = vec![0x82, 0x00, 0x00, 0x80];
+        stripped.extend_from_slice(b"t words");
+        let mut cluster = element(CLUSTER_TIMECODE, &[0x00]);
+        cluster.extend(element(SIMPLE_BLOCK, &packed));
+        cluster.extend(element(SIMPLE_BLOCK, &stripped));
+        let path = dir.path().join("compressed.mkv");
+        let tracks = [srt_track(1, &[compression(0, &[])]), srt_track(2, &[compression(3, b"Shor")])];
+        std::fs::write(&path, file(&tracks, &cluster))?;
+        assert_eq!(captions(&path, Some(1))?, ["Packed words"]);
+        assert_eq!(captions(&path, Some(2))?, ["Short words"]);
+        // Encrypted tracks are left out.
+        let encrypted = element(CONTENT_ENCODINGS, &element(CONTENT_ENCODING, &element(CONTENT_ENCODING_TYPE, &[1])));
+        std::fs::write(&path, file(&[srt_track(1, &[encrypted])], &cluster))?;
+        assert!(subtitle_tracks(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lists_and_picks_subtitle_tracks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let english = srt_track(4, &[element(LANGUAGE, b"eng"), element(FLAG_DEFAULT, &[0])]);
+        let russian = srt_track(
+            5,
+            &[element(LANGUAGE, b"rus"), element(NAME, b"Full"), element(FLAG_DEFAULT, &[1]), element(FLAG_FORCED, &[1])],
+        );
+        let mut cluster = element(CLUSTER_TIMECODE, &[0x00]);
+        cluster.extend(element(SIMPLE_BLOCK, &[0x84, 0x00, 0x00, 0x80, b'H', b'i']));
+        cluster.extend(element(SIMPLE_BLOCK, &[0x85, 0x00, 0x00, 0x80, b'P', b'r', b'i']));
+        let path = dir.path().join("tracks.mkv");
+        std::fs::write(&path, file(&[english, russian], &cluster))?;
+        let tracks = subtitle_tracks(&path)?;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!((tracks[0].number, tracks[0].language.as_str(), tracks[0].default), (4, "eng", false));
+        assert_eq!((tracks[1].name.as_str(), tracks[1].default, tracks[1].forced), ("Full", true, true));
+        // The default track unless another is chosen.
+        assert_eq!(captions(&path, None)?, ["Pri"]);
+        assert_eq!(captions(&path, Some(4))?, ["Hi"]);
+        assert!(track_subtitles(&path, Some(9))?.is_none());
         Ok(())
     }
 }

@@ -1513,5 +1513,17 @@
  "inspector.playTakeKey": "Прослушать дубль (Enter)",
  "inspector.originalKey": "Прослушать оригинал (O)",
  "inspector.deleteTake": "Удалить дубль",
- "inspector.deleteLineKey": "Удалить реплику (Delete)"
+ "inspector.deleteLineKey": "Удалить реплику (Delete)",
+ "codec.title": "Нужен кодек",
+ "codec.store": "Установить «{name}»",
+ "codec.hint": "Откроется Microsoft Store. После установки импортируйте видео ещё раз. Экспорт всегда использует исходный файл.",
+ "import.embeddedSubtitles": "Встроенные субтитры",
+ "import.subtitleTrack": "Дорожка {number}",
+ "import.subtitleNone": "Не импортировать",
+ "import.subtitleForced": "принудительные",
+ "codec.video.noDecoder": "Видео в формате {codec}, а в Windows нет декодера для него.",
+ "codec.video.refused": "Видео в формате {codec}, которое установленный декодер Windows не может воспроизвести.",
+ "codec.audio.noDecoder": "Аудиодорожка в формате {codec}, а в Windows нет декодера для него. Дорожка не добавлена в сцену.",
+ "codec.audio.refused": "Аудиодорожка в формате {codec}, которую декодер Windows не может воспроизвести. Дорожка не добавлена в сцену.",
+ "codec.hintNone": "Для этого кодека нет дополнения Windows. Перекодируйте файл в видео H.264 со звуком AAC."
 }

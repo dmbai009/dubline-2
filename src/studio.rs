@@ -32,6 +32,7 @@ mod effects;
 mod fonts;
 mod header;
 mod i18n;
+mod import;
 mod inspector;
 mod launcher;
 mod layout;
@@ -194,6 +195,8 @@ struct RenderTask {
 
 enum Event {
     NewScene(Result<Scene>),
+    /// An audio track left out of an import because it cannot be decoded.
+    CodecNotice(media::Unsupported),
     Output(u64, Result<Mixer>, f64, f64, bool),
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
@@ -288,6 +291,8 @@ pub struct Studio {
     uploaded: Option<Arc<[u8]>>,
     logo: Option<TextureHandle>,
     preview_failed: bool,
+    /// Codecs that could not be decoded, shown with their Store packages.
+    codec_problems: Vec<media::Unsupported>,
     position: f64,
     range: Option<(f64, f64)>,
     playback: Option<Playback>,
@@ -512,6 +517,7 @@ impl Studio {
             derived: Default::default(),
             logo,
             preview_failed: false,
+            codec_problems: Vec::new(),
             position: 0.0,
             range: None,
             playback: None,
@@ -1339,6 +1345,14 @@ impl Studio {
             self.import_subtitles(&path);
             return;
         }
+        // Several embedded subtitle tracks: let the import form offer the choice.
+        if matches!(ext.as_str(), "mkv" | "webm")
+            && crate::mkv::subtitle_tracks(&path).is_ok_and(|tracks| tracks.len() > 1)
+        {
+            self.dialogs.open_video_form(path);
+            self.window = Window::Files;
+            return;
+        }
         let cancel = self.begin("Importing scene");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
@@ -1354,50 +1368,18 @@ impl Studio {
                     "dubline" => archive::open(&path, &store)?,
                     "zip" => voxalike::import(&path, &store)?,
                     ext if archive::VIDEO_EXTENSIONS.contains(&ext) => {
-                        let info = media::probe(&path)?;
-                        let mut scene = Scene::new(
-                            path.file_stem()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned(),
-                        );
-                        // Large videos get a light working copy; exports keep the original.
-                        if fs::metadata(&path)?.len() > WORKING_COPY_ABOVE {
-                            scene.media.video = Some(working_video(&store, &path, info, acceleration, &progress)?);
-                            scene.media.original_video = Some(store.add(&path, false)?);
-                            scene.media.original_video_name =
-                                path.file_name().map(|name| name.to_string_lossy().chars().take(200).collect());
-                        } else {
-                            scene.media.video = Some(store.add(&path, false)?);
-                        }
-                        scene.media.video_has_audio = Some(info.has_audio);
-                        scene.media.audio_tracks = extract_audio_tracks(&store, &path)?;
-                        // Subtitles dropped with the video, or those an MKV carries
-                        // (`error.noEmbeddedSubtitles`).
-                        let embedded = if let Some(path) = &subtitles {
-                            Some(read_subtitles(path)?)
-                        } else if ext == "mkv" {
-                            match crate::mkv::embedded_subtitles(&path).unwrap_or(None) {
-                                Some((text, format)) => Some(subtitles::parse(&text, format)?),
-                                None => None,
-                            }
-                        } else {
-                            None
+                        let notice = |problem| {
+                            let _ = tx.send(Event::CodecNotice(problem));
+                            ctx.request_repaint();
                         };
-                        if let Some(lines) = embedded {
-                            for (index, mut line) in lines.into_iter().enumerate() {
-                                ensure!(line.end <= info.duration + 0.25, "A subtitle extends past the scene video");
-                                line.id = index as u64 + 1;
-                                if !scene.roles.contains(&line.character) {
-                                    scene.roles.push(line.character.clone());
-                                }
-                                scene.lines.push(line);
-                            }
-                        }
-                        if scene.roles.is_empty() {
-                            scene.roles.push("Character".into());
-                        }
-                        scene
+                        import::import_video(&store, &path, import::VideoImport {
+                                // Subtitles dropped together with the video replace embedded ones.
+                                lines: match &subtitles {
+                                    Some(path) => Some(read_subtitles(path)?),
+                                    None => None,
+                                },
+                                ..import::VideoImport::default()
+                            }, acceleration, &progress, &notice)?
                     }
                     _ => anyhow::bail!("Choose a video, .dubline project, or Voxalike ZIP"),
                 };
@@ -2296,7 +2278,15 @@ impl Studio {
                                 self.start_host();
                             }
                         }
-                        Err(error) => self.failure(error),
+                        Err(error) => {
+                            self.note_codec_problem(&error);
+                            self.failure(error);
+                        }
+                    }
+                }
+                Event::CodecNotice(problem) => {
+                    if !self.codec_problems.contains(&problem) {
+                        self.codec_problems.push(problem);
                     }
                 }
                 Event::LocalVideo(result) => {
@@ -2855,6 +2845,7 @@ impl eframe::App for Studio {
                 }
                 Err(error) if !self.preview_failed => {
                     self.preview_failed = true;
+                    self.note_codec_problem(&error);
                     self.failure(error);
                 }
                 Err(_) => {}
@@ -2888,6 +2879,7 @@ impl eframe::App for Studio {
         let ctx = ui.ctx().clone();
         if self.launching {
             self.launcher(ui);
+            self.codec_help(&ctx);
             self.overlays(&ctx);
             self.drop_overlay(&ctx);
             widgets::stock_focus_ring(&ctx);
@@ -2913,6 +2905,7 @@ impl eframe::App for Studio {
             self.dialogs(&ctx);
             self.prompt_dialog(&ctx);
         }
+        self.codec_help(&ctx);
         self.overlays(&ctx);
         self.drop_overlay(&ctx);
         self.video_window(&ctx);
@@ -4484,79 +4477,10 @@ impl Studio {
     }
 }
 
-/// Separates the audio streams of a multilingual video into project tracks
-/// (`media.extractAudioTracks`); a single stream keeps playing from the video.
-fn extract_audio_tracks(store: &Store, video: &Path) -> Result<Vec<model::AudioTrack>> {
-    let streams = media::audio_streams(video).unwrap_or_default();
-    if streams.len() < 2 {
-        return Ok(Vec::new());
-    }
-    let dir = tempfile::tempdir()?;
-    let mut tracks = Vec::new();
-    for (index, stream) in streams.into_iter().enumerate() {
-        let out = dir.path().join(format!("track_{index}.m4a"));
-        media::extract_audio_stream(video, stream.stream, &out)?;
-        tracks.push(model::AudioTrack {
-            index,
-            asset: store.add(&out, false)?,
-            label: stream.label,
-            language: stream.language,
-            codec: stream.codec,
-        });
-    }
-    Ok(tracks)
-}
-
-/// Videos above this size are imported with a working copy (`import.js`).
-const WORKING_COPY_ABOVE: u64 = 300 * 1024 * 1024;
 /// Longest time an edit waits before the scene is saved to the library.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Preferences changed by a continuous gesture are saved once it rests this long.
 const PREFS_SETTLE: Duration = Duration::from_millis(600);
-
-/// A 720p working copy within the 300 MB video budget (`video-proxy.createVideoProxy`).
-fn working_video(
-    store: &Store,
-    path: &Path,
-    info: media::VideoInfo,
-    acceleration: media::Acceleration,
-    progress: &dyn Fn(f32) -> Result<()>,
-) -> Result<String> {
-    ensure!(info.duration > 0.0 && info.duration <= 86_400.0, "Cannot determine video duration");
-    let budget = WORKING_COPY_ABOVE as f64;
-    let bitrate = ((budget * 0.78 * 8.0 / info.duration) - 96_000.0).clamp(64_000.0, 1_200_000.0) as u32;
-    let factor = (1280.0 / f64::from(info.width)).min(720.0 / f64::from(info.height)).min(1.0);
-    let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
-    let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
-    let dir = tempfile::tempdir()?;
-    let out = dir.path().join("dub_video.mp4");
-    let mut mixer = if info.has_audio {
-        Mixer::reference(path, 0.0)?
-    } else {
-        Mixer::prepare(&Scene::new(String::new()), store, None, None)?
-    };
-    let mut options = media::VideoOptions {
-        from: 0.0,
-        to: info.duration,
-        width,
-        height,
-        fps: (info.fps.round() as u32).clamp(1, 60),
-        bitrate,
-        acceleration,
-        copy_video: false,
-    };
-    for attempt in 0..2 {
-        media::export(&out, path, &mut mixer, options, |value| progress(value))?;
-        if fs::metadata(&out)?.len() <= WORKING_COPY_ABOVE {
-            break;
-        }
-        ensure!(attempt == 0, "The working copy exceeds the video limit");
-        options.bitrate = (f64::from(bitrate) * 0.65) as u32;
-    }
-    let copy = media::probe(&out)?;
-    ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
-    store.add(&out, false)
-}
 
 #[cfg(test)]
 mod reliability_tests {
