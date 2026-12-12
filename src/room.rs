@@ -199,14 +199,18 @@ enum Response {
     Ok,
 }
 
+/// A byte stream the encrypted room protocol runs over: TCP or a tunnel.
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
 struct Wire {
-    socket: TcpStream,
+    socket: Box<dyn Stream>,
     noise: TransportState,
     encrypted: Vec<u8>,
     plain: Vec<u8>,
 }
 
-fn recv_frame(socket: &mut TcpStream, buf: &mut Vec<u8>) -> Result<()> {
+fn recv_frame(socket: &mut dyn Stream, buf: &mut Vec<u8>) -> Result<()> {
     let mut length = [0u8; 2];
     socket.read_exact(&mut length)?;
     let length = usize::from(u16::from_be_bytes(length));
@@ -216,15 +220,16 @@ fn recv_frame(socket: &mut TcpStream, buf: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn send_frame(socket: &mut TcpStream, bytes: &[u8]) -> Result<()> {
-    let len = u16::try_from(bytes.len())?.to_be_bytes();
-    socket.write_all(&len)?;
-    socket.write_all(bytes)?;
+fn send_frame(socket: &mut dyn Stream, bytes: &[u8]) -> Result<()> {
+    let mut frame = Vec::with_capacity(bytes.len() + 2);
+    frame.extend_from_slice(&u16::try_from(bytes.len())?.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    socket.write_all(&frame)?;
     Ok(())
 }
 
 impl Wire {
-    fn connect(mut socket: TcpStream, key: &[u8], host: bool) -> Result<Self> {
+    fn connect(socket: TcpStream, key: &[u8], host: bool) -> Result<Self> {
         // On Windows an accepted socket inherits the listener's non-blocking mode.
         socket.set_nonblocking(false)?;
         socket
@@ -236,6 +241,11 @@ impl Wire {
         socket
             .set_nodelay(true)
             .context("Configuring the room socket")?;
+        Self::over(Box::new(socket), key, host)
+    }
+
+    /// Runs the Noise handshake over any byte stream.
+    fn over(mut socket: Box<dyn Stream>, key: &[u8], host: bool) -> Result<Self> {
         let builder = Builder::new(NOISE.parse()?).prologue(b"Dubline native room v2")?;
         let mut handshake = if host {
             builder.local_private_key(key)?.build_responder()?
@@ -247,13 +257,13 @@ impl Wire {
         let mut scratch = vec![0; u16::MAX as usize];
         if !host {
             let count = handshake.write_message(&[], &mut out)?;
-            send_frame(&mut socket, &out[..count]).context("Sending the host handshake request")?;
+            send_frame(&mut *socket, &out[..count]).context("Sending the host handshake request")?;
         }
-        recv_frame(&mut socket, &mut incoming).context("Receiving the room handshake")?;
+        recv_frame(&mut *socket, &mut incoming).context("Receiving the room handshake")?;
         handshake.read_message(&incoming, &mut scratch)?;
         if host {
             let count = handshake.write_message(&[], &mut out)?;
-            send_frame(&mut socket, &out[..count])?;
+            send_frame(&mut *socket, &out[..count])?;
         }
         Ok(Self {
             socket,
@@ -266,11 +276,11 @@ impl Wire {
     fn write(&mut self, raw: &[u8]) -> Result<()> {
         self.encrypted.resize(u16::MAX as usize, 0);
         let count = self.noise.write_message(raw, &mut self.encrypted)?;
-        send_frame(&mut self.socket, &self.encrypted[..count])
+        send_frame(&mut *self.socket, &self.encrypted[..count])
     }
 
     fn read(&mut self) -> Result<&[u8]> {
-        recv_frame(&mut self.socket, &mut self.encrypted)?;
+        recv_frame(&mut *self.socket, &mut self.encrypted)?;
         let count = self.noise.read_message(&self.encrypted, &mut self.plain)?;
         Ok(&self.plain[..count])
     }
@@ -1498,6 +1508,8 @@ fn respond(
 pub struct Guest {
     addresses: Vec<SocketAddr>,
     relay_room: Option<Uuid>,
+    /// A Cloudflare quick-tunnel address (`https://…/dubline`).
+    tunnel: Option<String>,
     key: Vec<u8>,
     token: String,
 }
@@ -1525,13 +1537,15 @@ impl Guest {
         } else {
             (address, None)
         };
-        let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
-        ensure!(!addresses.is_empty(), "Host address not found");
+        let tunnel = (address.starts_with("https://") || address.starts_with("http://")).then(|| address.to_owned());
+        let addresses = if tunnel.is_some() { Vec::new() } else { address.to_socket_addrs()?.collect::<Vec<_>>() };
+        ensure!(tunnel.is_some() || !addresses.is_empty(), "Host address not found");
         let key = hex::decode(key)?;
         ensure!(key.len() == 32, "Invalid host public key");
         let mut guest = Self {
             addresses,
             relay_room,
+            tunnel,
             key,
             token: String::new(),
         };
@@ -1556,6 +1570,10 @@ impl Guest {
     }
 
     fn connect(&self) -> Result<Wire> {
+        if let Some(url) = &self.tunnel {
+            let stream = crate::tunnel::WsStream::connect(url).context("Could not reach the Dubline host")?;
+            return Wire::over(Box::new(stream), &self.key, false);
+        }
         let socket = if let Some(room) = self.relay_room {
             relay::connect(&self.addresses, room)?
         } else {

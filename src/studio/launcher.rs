@@ -9,6 +9,7 @@ use egui::{Align, CornerRadius, Layout, UiBuilder};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HostMode {
     #[default]
+    Cloudflare,
     Direct,
     Relay,
     Vpn,
@@ -68,6 +69,7 @@ const BUILT_IN: Copy3 = ("Built in", "Встроено", "Вбудовано");
 const ADVANCED: Copy3 = ("For advanced users", "Для опытных пользователей", "Для досвідчених користувачів");
 const RUNNING: Copy3 = ("Running · {ip}", "Запущено · {ip}", "Запущено · {ip}");
 const NOT_FOUND: Copy3 = ("No VPN address", "Нет VPN-адреса", "Немає VPN-адреси");
+const AUTOMATIC: Copy3 = ("Built in", "Встроено", "Вбудовано");
 const TOOL_RUNNING: Copy3 = ("Running", "Запущено", "Запущено");
 const TOOL_STOPPED: Copy3 = ("Not running", "Не запущено", "Не запущено");
 const TOOL_MISSING: Copy3 = ("Not found", "Не найдено", "Не знайдено");
@@ -86,6 +88,25 @@ struct ModeCopy {
 
 fn mode_copy(mode: HostMode) -> ModeCopy {
     match mode {
+        HostMode::Cloudflare => ModeCopy {
+            title: ("Cloudflare", "Cloudflare", "Cloudflare"),
+            short: (
+                "Automatic public HTTPS link. Recommended.",
+                "Автоматическая публичная HTTPS-ссылка. Рекомендуется.",
+                "Автоматичне публічне HTTPS-посилання. Рекомендовано.",
+            ),
+            heading: ("Automatic Cloudflare tunnel", "Автоматический туннель Cloudflare", "Автоматичний тунель Cloudflare"),
+            body: (
+                "Dubline creates a secure public link automatically. This is the easiest option, but Cloudflare may be unavailable for some networks or regions.",
+                "Dubline сам создаёт безопасную публичную ссылку. Это самый простой способ, но Cloudflare может быть недоступен в некоторых сетях или регионах.",
+                "Dubline сам створює безпечне публічне посилання. Це найпростіший спосіб, але Cloudflare може бути недоступний у деяких мережах або регіонах.",
+            ),
+            steps: (
+                "No other app is required.|Wait for the invitation indicator inside the room.|If the check fails, switch to one of the alternatives.",
+                "Дополнительные программы не нужны.|Дождитесь индикатора готовности приглашения внутри комнаты.|Если проверка не пройдёт, переключитесь на один из запасных способов.",
+                "Додаткові програми не потрібні.|Дочекайтеся індикатора готовності запрошення у кімнаті.|Якщо перевірка не пройде, перемкніться на один із запасних способів.",
+            ),
+        },
         HostMode::Direct => ModeCopy {
             title: ("Local network", "Локальная сеть", "Локальна мережа"),
             short: ("LAN, Wi-Fi or forwarded port.", "LAN, Wi-Fi или проброшенный порт.", "LAN, Wi-Fi або прокинутий порт."),
@@ -310,10 +331,10 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         ui.label(RichText::new(text(lang, HOST_LEAD)).size(14.0).color(palette.secondary));
-        let modes = [HostMode::Direct, HostMode::Relay, HostMode::Vpn, HostMode::Porthole, HostMode::Custom];
+        let modes = [HostMode::Cloudflare, HostMode::Direct, HostMode::Relay, HostMode::Vpn, HostMode::Porthole, HostMode::Custom];
         ui.spacing_mut().item_spacing.y = 10.0;
         let total = ui.available_width();
-        let columns = if total > 850.0 { 5 } else if total > 480.0 { 3 } else { 1 };
+        let columns = if total > 850.0 { 6 } else if total > 480.0 { 3 } else { 1 };
         let width = (total - 10.0 * (columns as f32 - 1.0)) / columns as f32;
         for row in modes.chunks(columns) {
             ui.horizontal(|ui| {
@@ -323,6 +344,13 @@ impl Studio {
                     let active = self.launch.mode == mode;
                     let (badge, color) = match mode {
                         HostMode::Direct | HostMode::Relay => (text(lang, BUILT_IN).to_owned(), rgb(0x34d399)),
+                        HostMode::Cloudflare => {
+                            if crate::tunnel::cloudflared().is_some() {
+                                (text(lang, AUTOMATIC).to_owned(), rgb(0x34d399))
+                            } else {
+                                (text(lang, TOOL_MISSING).to_owned(), rgb(0xfb7185))
+                            }
+                        }
                         HostMode::Vpn => match &self.launch.vpn {
                             Some((name, ip)) => (format!("{name} · {}", text(lang, RUNNING).replace("{ip}", ip)), rgb(0x34d399)),
                             None => tool_badge(
@@ -364,6 +392,7 @@ impl Studio {
                 ui.add(egui::Label::new(RichText::new(format!("{}. {step}", index + 1)).size(13.0).color(palette.text)).wrap());
             }
             let tools: &[(&str, Copy3)] = match self.launch.mode {
+                HostMode::Cloudflare if crate::tunnel::cloudflared().is_none() => &[("cloudflared", TOOL_OPEN)],
                 HostMode::Vpn => &[("radmin", OPEN_RADMIN), ("hamachi", OPEN_HAMACHI)],
                 HostMode::Porthole => &[("porthole", TOOL_OPEN)],
                 _ => &[],
@@ -460,6 +489,9 @@ impl Studio {
         self.launch.error.clear();
         if self.start_host() {
             self.dialogs.connection_for(self.launch.mode, self.launch.vpn.as_ref().map(|(_, ip)| ip.clone()));
+            if self.launch.mode == HostMode::Cloudflare {
+                self.start_tunnel();
+            }
             self.launching = false;
         } else {
             self.launch.error = self.status.clone();

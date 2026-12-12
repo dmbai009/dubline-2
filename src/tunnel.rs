@@ -1,0 +1,524 @@
+//! The built-in internet mode of the original: a Cloudflare quick tunnel.
+//! The host exposes a local WebSocket bridge to its room port through
+//! `cloudflared`; guests reach it over HTTPS. Room traffic stays encrypted
+//! end to end by the room protocol; the tunnel only carries opaque bytes.
+use anyhow::{Context, Result, bail, ensure};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+/// The WebSocket path of the room bridge.
+pub const PATH: &str = "/dubline";
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_FRAME: u64 = 1 << 20;
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut message = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bits.to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 80];
+        for (index, word) in block.chunks(4).enumerate() {
+            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..80 {
+            w[index] = (w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (index, word) in w.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        for (value, add) in h.iter_mut().zip([a, b, c, d, e]) {
+            *value = value.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (chunk, value) in out.chunks_mut(4).zip(h) {
+        chunk.copy_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let value = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(TABLE[(value >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `Sec-WebSocket-Accept` for a client key.
+fn accept_key(key: &str) -> String {
+    base64(&sha1(format!("{}{GUID}", key.trim()).as_bytes()))
+}
+
+fn write_frame(socket: &mut impl Write, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut header = vec![0x80 | opcode];
+    match payload.len() {
+        length @ 0..=125 => header.push(length as u8),
+        length @ 126..=65535 => {
+            header.push(126);
+            header.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            header.push(127);
+            header.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    header.extend_from_slice(payload);
+    socket.write_all(&header)
+}
+
+/// One frame from a WebSocket client: opcode and unmasked payload.
+fn read_frame(socket: &mut impl Read) -> Result<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    socket.read_exact(&mut head)?;
+    let opcode = head[0] & 0x0F;
+    let masked = head[1] & 0x80 != 0;
+    let mut length = u64::from(head[1] & 0x7F);
+    if length == 126 {
+        let mut extended = [0u8; 2];
+        socket.read_exact(&mut extended)?;
+        length = u64::from(u16::from_be_bytes(extended));
+    } else if length == 127 {
+        let mut extended = [0u8; 8];
+        socket.read_exact(&mut extended)?;
+        length = u64::from_be_bytes(extended);
+    }
+    ensure!(length <= MAX_FRAME, "WebSocket frame is too large");
+    let mut mask = [0u8; 4];
+    if masked {
+        socket.read_exact(&mut mask)?;
+    }
+    let mut payload = vec![0u8; length as usize];
+    socket.read_exact(&mut payload)?;
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Ok((opcode, payload))
+}
+
+/// Serves one WebSocket upgrade and forwards its bytes to the room port.
+fn bridge_client(mut socket: TcpStream, port: u16) -> Result<()> {
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut request = Vec::new();
+    let mut byte = [0u8; 1];
+    while !request.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte)?;
+        request.push(byte[0]);
+        ensure!(request.len() < 16 * 1024, "Request headers are too large");
+    }
+    let text = String::from_utf8_lossy(&request);
+    let mut lines = text.lines();
+    let path = lines.next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default();
+    let header = |name: &str| {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        })
+    };
+    let upgrade = header("Upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let Some(key) = header("Sec-WebSocket-Key").filter(|_| upgrade && path.starts_with(PATH)) else {
+        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    };
+    let room = TcpStream::connect(("127.0.0.1", port))?;
+    room.set_nodelay(true)?;
+    socket.set_nodelay(true)?;
+    write!(
+        socket,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(&key)
+    )?;
+    socket.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let writer = Arc::new(Mutex::new(socket.try_clone()?));
+    // Room → guest.
+    let (mut from_room, to_guest) = (room.try_clone()?, writer.clone());
+    let downstream = std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 32 * 1024];
+        loop {
+            match from_room.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if write_frame(&mut *to_guest.lock().unwrap(), 2, &buffer[..count]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = write_frame(&mut *to_guest.lock().unwrap(), 8, &1000u16.to_be_bytes());
+        if let Ok(socket) = to_guest.lock() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    });
+    // Guest → room.
+    let mut to_room = room;
+    loop {
+        let Ok((opcode, payload)) = read_frame(&mut socket) else { break };
+        match opcode {
+            0 | 1 | 2 => {
+                if to_room.write_all(&payload).is_err() {
+                    break;
+                }
+            }
+            9 => {
+                let _ = write_frame(&mut *writer.lock().unwrap(), 10, &payload);
+            }
+            8 => break,
+            _ => {}
+        }
+    }
+    let _ = to_room.shutdown(Shutdown::Both);
+    let _ = downstream.join();
+    Ok(())
+}
+
+/// Accepts WebSocket connections on `listener` and bridges them to the room `port`.
+pub fn serve_bridge(listener: TcpListener, port: u16, closed: Arc<AtomicBool>) {
+    let _ = listener.set_nonblocking(true);
+    while !closed.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                std::thread::spawn(move || {
+                    let _ = bridge_client(socket, port);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Where a `cloudflared` executable is: next to Dubline, in Program Files or on PATH.
+pub fn cloudflared() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("cloudflared.exe"));
+        candidates.push(dir.join("bin").join("cloudflared.exe"));
+    }
+    for root in ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os) {
+        candidates.push(PathBuf::from(&root).join("cloudflared").join("cloudflared.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("cloudflared.exe")));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The state of the quick tunnel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Connecting,
+    Ready(String),
+    Failed(String),
+}
+
+/// A running Cloudflare quick tunnel to the room.
+pub struct Tunnel {
+    child: Child,
+    status: Arc<Mutex<Status>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Tunnel {
+    pub fn start(room_port: u16) -> Result<Self> {
+        let program = cloudflared().context("cloudflared.exe is missing")?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let bridge = listener.local_addr()?.port();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        std::thread::spawn(move || serve_bridge(listener, room_port, stop));
+        let mut command = Command::new(program);
+        command
+            .args(["tunnel", "--url", &format!("http://127.0.0.1:{bridge}"), "--no-autoupdate"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = command.spawn()?;
+        let status = Arc::new(Mutex::new(Status::Connecting));
+        let stderr = child.stderr.take().context("cloudflared output is unavailable")?;
+        let shared = status.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(url) = trycloudflare_url(&line) {
+                    *shared.lock().unwrap() = Status::Ready(url);
+                }
+                if started.elapsed() > Duration::from_secs(30) && *shared.lock().unwrap() == Status::Connecting {
+                    *shared.lock().unwrap() = Status::Failed("Cloudflare did not create a public address within 30 seconds.".into());
+                }
+            }
+            let mut current = shared.lock().unwrap();
+            if !matches!(*current, Status::Failed(_)) {
+                *current = Status::Failed("The Cloudflare tunnel stopped.".into());
+            }
+        });
+        Ok(Self { child, status, closed })
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    /// The invitation for guests once the tunnel is ready.
+    pub fn invitation(&self, public_key: &str) -> Option<String> {
+        match self.status() {
+            Status::Ready(url) => Some(format!("{url}{PATH}#{public_key}")),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn trycloudflare_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let end = rest.find(|ch: char| ch.is_whitespace() || ch == '|').unwrap_or(rest.len());
+    let url = &rest[..end];
+    url.ends_with(".trycloudflare.com").then(|| url.to_owned())
+}
+
+/// A WebSocket client connection carrying room bytes (`http://` or `https://` URL).
+pub struct WsStream {
+    #[cfg(windows)]
+    socket: windows_socket::Socket,
+    buffer: Vec<u8>,
+    position: usize,
+}
+
+impl WsStream {
+    pub fn connect(url: &str) -> Result<Self> {
+        let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            bail!("Unsupported tunnel address");
+        };
+        let (authority, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(host, path)| (host, format!("/{path}")));
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|ch| ch.is_ascii_digit()) => (host, port.parse()?),
+            _ => (authority, if secure { 443 } else { 80 }),
+        };
+        #[cfg(windows)]
+        {
+            Ok(Self { socket: windows_socket::Socket::open(host, port, &path, secure)?, buffer: Vec::new(), position: 0 })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (host, port, path);
+            bail!("Tunnel connections require Windows")
+        }
+    }
+}
+
+impl Read for WsStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.position >= self.buffer.len() {
+            #[cfg(windows)]
+            {
+                self.buffer = self.socket.receive()?;
+            }
+            self.position = 0;
+            if self.buffer.is_empty() {
+                return Ok(0);
+            }
+        }
+        let count = out.len().min(self.buffer.len() - self.position);
+        out[..count].copy_from_slice(&self.buffer[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+impl Write for WsStream {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        #[cfg(windows)]
+        self.socket.send(data)?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_socket {
+    use anyhow::{Result, ensure};
+    use std::ffi::c_void;
+    use std::ptr;
+    use windows::{
+        Win32::Networking::WinHttp::*,
+        core::{PCWSTR, w},
+    };
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    // WinHTTP handles may be used from any thread.
+    unsafe impl Send for Handle {}
+
+    pub struct Socket {
+        socket: Handle,
+        _connection: Handle,
+        _session: Handle,
+    }
+
+    fn open(handle: *mut c_void) -> Result<Handle> {
+        ensure!(!handle.is_null(), windows::core::Error::from_thread());
+        Ok(Handle(handle))
+    }
+
+    fn io(code: u32) -> std::io::Result<()> {
+        if code == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(code as i32)) }
+    }
+
+    impl Socket {
+        pub fn open(host: &str, port: u16, path: &str, secure: bool) -> Result<Self> {
+            let host: Vec<u16> = host.encode_utf16().chain([0]).collect();
+            let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let null = PCWSTR::null();
+            unsafe {
+                let session = open(WinHttpOpen(w!("Dubline/2"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null, null, 0))?;
+                WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 15_000)?;
+                let connection = open(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0))?;
+                let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+                let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(path.as_ptr()), null, null, ptr::null(), flags))?;
+                WinHttpSetOption(Some(request.0), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None)?;
+                WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+                WinHttpReceiveResponse(request.0, ptr::null_mut())?;
+                let mut status = 0u32;
+                let mut length = 4;
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    null,
+                    Some(ptr::from_mut(&mut status).cast()),
+                    &mut length,
+                    ptr::null_mut(),
+                )?;
+                ensure!(status == 101, "The tunnel refused the room connection (HTTP {status})");
+                let socket = open(WinHttpWebSocketCompleteUpgrade(request.0, None))?;
+                drop(request);
+                Ok(Self { socket, _connection: connection, _session: session })
+            }
+        }
+
+        pub fn send(&self, data: &[u8]) -> std::io::Result<()> {
+            unsafe { io(WinHttpWebSocketSend(self.socket.0, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, Some(data))) }
+        }
+
+        /// The next message bytes; empty when the bridge closed.
+        pub fn receive(&self) -> std::io::Result<Vec<u8>> {
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut count = 0u32;
+            let mut kind = WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
+            unsafe {
+                io(WinHttpWebSocketReceive(self.socket.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count, &mut kind))?;
+            }
+            if kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+                return Ok(Vec::new());
+            }
+            buffer.truncate(count as usize);
+            Ok(buffer)
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpWebSocketClose(self.socket.0, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16, None, 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_handshake_matches_rfc_6455() {
+        assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(trycloudflare_url("INF |  https://quiet-river-1234.trycloudflare.com  |").as_deref(), Some("https://quiet-river-1234.trycloudflare.com"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn joins_a_room_through_the_websocket_bridge() -> Result<()> {
+        use crate::{archive::Store, model::Scene, room::{Guest, Host}};
+        let directory = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Tunnelled scene".into()), Store::new(directory.path().into())?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let bridge = listener.local_addr()?.port();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        let port = host.port;
+        std::thread::spawn(move || serve_bridge(listener, port, stop));
+        let invite = format!("http://127.0.0.1:{bridge}{PATH}#{}", host.public_key);
+        let result = (|| {
+            let guest = Guest::join(&invite, &host.code, "Bob")?;
+            let snapshot = guest.poll(0)?.context("Missing tunnelled scene")?;
+            assert_eq!(snapshot.scene.title, "Tunnelled scene");
+            guest.edit(crate::room::Edit::Chat("over the tunnel".into()))?;
+            assert!(host.snapshot().chat.iter().any(|message| message.text == "over the tunnel"));
+            Ok(())
+        })();
+        closed.store(true, Ordering::Release);
+        result
+    }
+}

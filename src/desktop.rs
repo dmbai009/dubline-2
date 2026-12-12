@@ -295,6 +295,7 @@ pub fn open_tool(tool: &str) {
         }
         let target = match tool {
             "porthole" => format!("steam://run/{PORTHOLE_APP}"),
+            "cloudflared" => "https://github.com/cloudflare/cloudflared/releases/latest".into(),
             "radmin" => "https://www.radmin-vpn.com/".into(),
             _ => "https://vpn.net/".into(),
         };

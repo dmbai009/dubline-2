@@ -206,6 +206,8 @@ pub struct Studio {
     workspace_moving: bool,
     host: Option<Host>,
     published: Option<Published>,
+    /// The Cloudflare quick tunnel of a hosted room.
+    tunnel: Option<crate::tunnel::Tunnel>,
     host_revision: u64,
     guest: Option<Guest>,
     guest_pending: bool,
@@ -398,6 +400,7 @@ impl Studio {
             workspace_moving: false,
             host: None,
             published: None,
+            tunnel: None,
             host_revision: 0,
             guest: None,
             guest_revision: 0,
@@ -3139,6 +3142,71 @@ fn transport_clock(seconds: f64) -> String {
 }
 
 impl Studio {
+    /// Starts the automatic Cloudflare tunnel of the hosted room.
+    pub(super) fn start_tunnel(&mut self) {
+        let Some(host) = &self.host else { return };
+        match crate::tunnel::Tunnel::start(host.port) {
+            Ok(tunnel) => self.tunnel = Some(tunnel),
+            Err(error) => self.failure(error),
+        }
+    }
+
+    fn tunnel_controls(&mut self, ui: &mut Ui) {
+        use crate::tunnel::Status;
+        use widgets::{CssButton, Kind};
+        let Some(host) = &self.host else { return };
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let public_key = host.public_key.clone();
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(
+            RichText::new(lang.choose((
+                "Dubline creates a secure public link automatically. Cloudflare may be unavailable for some networks or regions.",
+                "Dubline сам создаёт безопасную публичную ссылку. Cloudflare может быть недоступен в некоторых сетях или регионах.",
+                "Dubline сам створює безпечне публічне посилання. Cloudflare може бути недоступний у деяких мережах або регіонах.",
+            )))
+            .size(12.0)
+            .color(palette.secondary),
+        ));
+        if crate::tunnel::cloudflared().is_none() {
+            ui.label(RichText::new("cloudflared.exe").color(palette.danger));
+            if ui.add(CssButton::new(Kind::Outline, lang.choose(("Open / install", "Открыть / установить", "Відкрити / встановити")))).clicked() {
+                crate::desktop::open_tool("cloudflared");
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| match self.tunnel.as_ref().map(|tunnel| (tunnel.status(), tunnel.invitation(&public_key))) {
+            None => {
+                if ui.add(CssButton::new(Kind::Play, lang.choose(("Create public link", "Создать публичную ссылку", "Створити публічне посилання")))).clicked() {
+                    self.start_tunnel();
+                }
+            }
+            Some((Status::Connecting, _)) => {
+                ui.spinner();
+                ui.label(lang.choose(("Creating a public link…", "Создаём публичную ссылку…", "Створюємо публічне посилання…")));
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
+            Some((Status::Ready(url), invitation)) => {
+                ui.label(RichText::new(format!("✓ {url}")).color(palette.success));
+                if ui.add(CssButton::new(Kind::Play, lang.t("Copy invitation"))).clicked()
+                    && let Some(invitation) = invitation
+                {
+                    ui.ctx().copy_text(invitation);
+                    self.overlays.toast(lang.tr("invite.copied"));
+                }
+                if ui.add(CssButton::new(Kind::Outline, lang.choose(("Stop", "Остановить", "Зупинити")))).clicked() {
+                    self.tunnel = None;
+                }
+            }
+            Some((Status::Failed(error), _)) => {
+                ui.label(RichText::new(error).color(palette.danger));
+                if ui.add(CssButton::new(Kind::Outline, lang.choose(("Try again", "Повторить", "Повторити")))).clicked() {
+                    self.tunnel = None;
+                    self.start_tunnel();
+                }
+            }
+        });
+    }
+
     fn relay_controls(&mut self, ui: &mut Ui) {
         let Some(host) = &self.host else {
             return;
@@ -3346,6 +3414,7 @@ impl Studio {
         self.peers.clear();
             self.host = None;
             self.published = None;
+            self.tunnel = None;
             if let Some(guest) = self.guest.take() {
                 std::thread::spawn(move || {
                     let _ = guest.leave();

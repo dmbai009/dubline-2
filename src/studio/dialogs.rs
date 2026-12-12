@@ -42,6 +42,7 @@ enum SettingsTab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ConnectionTab {
     #[default]
+    Cloudflare,
     Direct,
     Relay,
     Vpn,
@@ -162,6 +163,7 @@ impl DialogState {
     pub(super) fn connection_for(&mut self, mode: super::launcher::HostMode, vpn: Option<String>) {
         use super::launcher::HostMode;
         self.connection = match mode {
+            HostMode::Cloudflare => ConnectionTab::Cloudflare,
             HostMode::Direct => ConnectionTab::Direct,
             HostMode::Relay => ConnectionTab::Relay,
             HostMode::Vpn => ConnectionTab::Vpn,
@@ -533,6 +535,7 @@ impl Studio {
             "connection-tabs",
             &mut self.dialogs.connection,
             &[
+                (ConnectionTab::Cloudflare, "Cloudflare"),
                 (
                     ConnectionTab::Direct,
                     lang.choose(("Direct", "Напрямую", "Напряму")),
@@ -583,8 +586,10 @@ impl Studio {
             return;
         };
         let port = host.port;
+        let _ = port;
         match self.dialogs.connection {
             ConnectionTab::Relay => self.relay_controls(ui),
+            ConnectionTab::Cloudflare => self.tunnel_controls(ui),
             method => {
                 if method == ConnectionTab::Tunnel {
                     muted(ui, lang.choose(("Forward the local port through your TCP tunnel. Enter its public endpoint below.", "Пробросьте локальный порт через свой TCP-туннель. Ниже укажите его внешний адрес.", "Прокиньте локальний порт через власний TCP-тунель. Нижче вкажіть його зовнішню адресу.")));
