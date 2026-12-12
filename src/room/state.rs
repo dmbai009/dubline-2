@@ -3,7 +3,7 @@
 //! single player edits through the same rules as the room's host, so permissions,
 //! validation and undo are identical alone and in rooms.
 use super::{
-    Edit, Message, Notice, PeerInfo, PeerStatus, Presence, Saver, Signals, Snapshot, WATCH_COUNTDOWN_MS, WATCH_RATES, Watch,
+    Edit, Error, Message, Notice, PeerInfo, PeerStatus, Presence, Saver, Signals, Snapshot, WATCH_COUNTDOWN_MS, WATCH_RATES, Watch,
     history::Change,
 };
 use crate::{
@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 pub(super) struct Peer {
     pub(super) author: String,
+    /// The room protocol the guest joined with.
+    pub(super) protocol: u16,
     pub(super) seen: Instant,
     pub(super) device: String,
     pub(super) ping: Option<u32>,
@@ -35,10 +37,6 @@ pub(super) const PRESENCE_TTL: Duration = Duration::from_secs(6);
 /// Undo steps kept per author.
 const HISTORY: usize = 40;
 
-/// Error text a removed guest receives; the studio shows the removal screen for it.
-pub const REMOVED: &str = "You were removed from the room";
-/// Error text when the author has nothing left to undo.
-pub const NOTHING_TO_UNDO: &str = "No recent edits to undo";
 pub(super) const FAILURE_LIMIT: usize = 20;
 pub(super) const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 
@@ -188,7 +186,7 @@ impl State {
     /// Undoes (or redoes) the author's latest step, if what it changed is still as it left it.
     fn step(&mut self, author: &str, redo: bool) -> Result<()> {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
-        let change = from.get(author).and_then(|steps| steps.last()).context(NOTHING_TO_UNDO)?;
+        let change = from.get(author).and_then(|steps| steps.last()).ok_or(Error::NothingToUndo)?;
         let inverse = change.revert(&mut self.scene, &mut self.trash)?;
         from.get_mut(author).map(Vec::pop);
         let steps = to.entry(author.to_owned()).or_default();
@@ -207,7 +205,7 @@ impl State {
         }
         for (name, (presence, at)) in &self.presence {
             if name != author && at.elapsed() < PRESENCE_TTL && presence.editing.iter().any(|id| ids.contains(id)) {
-                bail!("editor.locked|{name}");
+                bail!(Error::Locked { by: name.clone() });
             }
         }
         Ok(())
@@ -261,12 +259,12 @@ impl State {
     }
 
     pub(super) fn authorize(&mut self, token: &str) -> Result<String> {
-        ensure!(!self.removed.contains(token), REMOVED);
+        ensure!(!self.removed.contains(token), Error::Removed);
         self.refresh_presence();
         let peer = self
             .clients
             .get_mut(token)
-            .context("Room session expired. Join again")?;
+            .ok_or(Error::Expired)?;
         peer.seen = Instant::now();
         Ok(peer.author.clone())
     }
@@ -314,7 +312,7 @@ impl State {
             Edit::Recording(line) => {
                 match line {
                     Some(id) => {
-                        ensure!(self.scene.lines.iter().any(|line| line.id == id), "Line is unavailable");
+                        ensure!(self.scene.lines.iter().any(|line| line.id == id), Error::LineUnavailable);
                         self.recording.insert(author.into(), (id, Instant::now()));
                     }
                     None => {
@@ -667,8 +665,8 @@ impl State {
                 // Guests' takes arrive as uploads (`Request::Record`).
                 ensure!(host, "This change requires the host");
                 let mut candidate = self.scene.clone();
-                let row = candidate.lines.iter_mut().find(|row| row.id == line).context("Line is unavailable")?;
-                ensure!(row.take.id == previous, "The active take changed while you were recording");
+                let row = candidate.lines.iter_mut().find(|row| row.id == line).ok_or(Error::LineUnavailable)?;
+                ensure!(row.take.id == previous, Error::TakeChanged);
                 let mut take = *take;
                 crate::model::preserve_take_mix(&row.take, &mut take);
                 row.install_take(take)?;
@@ -716,7 +714,7 @@ impl State {
                     .lines
                     .iter()
                     .position(|line| line.id == id)
-                    .context("Line is unavailable")?;
+                    .ok_or(Error::LineUnavailable)?;
                 ensure!(
                     permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
                     "The line is already claimed"
@@ -743,7 +741,7 @@ impl State {
                     .lines
                     .iter()
                     .position(|stored| stored.id == line.id)
-                    .context("Line is unavailable")?;
+                    .ok_or(Error::LineUnavailable)?;
                 let previous = &self.scene.lines[index];
                 ensure!(
                     *previous == expected,
@@ -901,14 +899,14 @@ impl State {
             .lines
             .iter()
             .find(|line| line.id == id)
-            .context("Line is unavailable")?;
+            .ok_or(Error::LineUnavailable)?;
         ensure!(
             permissions::owns(&self.scene, line, author),
-            "Claim this role or line before recording"
+            Error::NotOwner
         );
         ensure!(
             line.take.id.as_deref() == previous,
-            "The active take changed while you were recording"
+            Error::TakeChanged
         );
         Ok(())
     }
@@ -996,7 +994,7 @@ mod tests {
             assert_eq!((&state.scene, &state.trash), (&expected.0, &expected.1));
         }
         assert_eq!(state.scene, original);
-        assert!(state.edit("Ann", Edit::UndoCaptionEdit, true).is_err_and(|error| error.to_string().contains(NOTHING_TO_UNDO)));
+        assert!(state.edit("Ann", Edit::UndoCaptionEdit, true).is_err_and(|error| Error::find(&error) == Some(&Error::NothingToUndo)));
         for expected in states.iter().skip(1) {
             state.edit("Ann", Edit::Redo, true)?;
             assert_eq!((&state.scene, &state.trash), (&expected.0, &expected.1));
@@ -1025,7 +1023,7 @@ mod tests {
         let mut caption = Patch::line(&current, &current);
         caption.value.caption = "Bob's".into();
         state.edit("Bob", Edit::PatchLines(vec![caption]), true)?;
-        assert!(state.edit("Ann", Edit::Redo, true).is_err_and(|error| error.to_string().contains(super::super::history::CONFLICT)));
+        assert!(state.edit("Ann", Edit::Redo, true).is_err_and(|error| Error::find(&error) == Some(&Error::Conflict)));
         assert!(state.can_redo("Ann") && line(&state, 1).caption == "Bob's");
         Ok(())
     }

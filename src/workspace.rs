@@ -361,26 +361,59 @@ fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
     Ok(files)
 }
 
+/// Why project data cannot move to a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    /// The current folder is gone.
+    Missing,
+    /// One folder lies inside the other.
+    Overlap,
+    /// The destination already holds files.
+    Occupied,
+    /// The destination lacks free space.
+    Space,
+}
+
+impl StorageError {
+    /// The locale key of the explanation.
+    pub fn key(self) -> &'static str {
+        match self {
+            StorageError::Missing => "storage.error.missing",
+            StorageError::Overlap => "storage.error.overlap",
+            StorageError::Occupied => "storage.error.occupied",
+            StorageError::Space => "storage.error.space",
+        }
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.key())
+    }
+}
+
+impl std::error::Error for StorageError {}
+
 /// Copies a workspace into `<parent>/Dubline` (`storage.*`): the destination must be
 /// empty, outside the current folder and large enough. Reports copied and total bytes.
 /// A copy that fails or is canceled removes what it wrote, so the folder can be chosen again.
 pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64) -> Result<()>) -> Result<PathBuf> {
-    let source_root = fs::canonicalize(source.root()).map_err(|_| anyhow::anyhow!("storage.error.missing"))?;
+    let source_root = fs::canonicalize(source.root()).map_err(|_| StorageError::Missing)?;
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
     let destination = destination_for(&parent);
     ensure!(
         !destination.starts_with(&source_root) && !source_root.starts_with(&destination),
-        "storage.error.overlap"
+        StorageError::Overlap
     );
     let existed = destination.exists();
     if existed {
-        ensure!(fs::read_dir(&destination)?.next().is_none(), "storage.error.occupied");
+        ensure!(fs::read_dir(&destination)?.next().is_none(), StorageError::Occupied);
     }
     let files = workspace_files(&source_root)?;
     let total: u64 = files.iter().map(|(_, _, size)| size).sum();
     if let Some(free) = free_space(&parent) {
-        ensure!(free > total + 64 * 1024 * 1024, "storage.error.space");
+        ensure!(free > total + 64 * 1024 * 1024, StorageError::Space);
     }
     let mut written = Vec::new();
     let result = (|| -> Result<()> {
@@ -595,8 +628,8 @@ mod tests {
         let migrated = Library::open(&Store::new(moved.clone())?)?;
         assert_eq!(migrated.list()?.len(), 2);
         assert_eq!(migrated.read(&id)?.scene, scene);
-        let again = copy_workspace(&source, &target, &|_, _| Ok(())).err().map(|error| error.to_string());
-        assert_eq!(again.as_deref(), Some("storage.error.occupied"));
+        let again = copy_workspace(&source, &target, &|_, _| Ok(())).err();
+        assert_eq!(again.and_then(|error| error.downcast_ref::<StorageError>().copied()), Some(StorageError::Occupied));
         assert!(remove_workspace_files(source.root()).is_empty());
         assert!(!source.root().join(LIBRARY).exists());
         Ok(())

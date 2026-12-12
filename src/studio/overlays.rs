@@ -144,12 +144,11 @@ impl Studio {
                     }
                     operation.progress = Some(task.progress);
                     let percent = (task.progress * 100.0).round();
-                    let moving: Vec<&str> = task.description.strip_prefix("storage.moving|").map(|rest| rest.split('|').collect()).unwrap_or_default();
-                    operation.text = if let [done, total] = moving[..] {
-                        lang.tf("storage.moving", &[("done", &done), ("total", &total)])
+                    operation.text = if let TaskLabel::Moving { .. } = task.description {
+                        task.description.text(lang)
                     } else if task.progress <= 0.0 {
                         String::new()
-                    } else if task.description == "task.importingScene" {
+                    } else if task.description == TaskLabel::Key("task.importingScene".into()) {
                         lang.tf("proxy.compressing", &[("percent", &percent)])
                     } else {
                         format!("{percent}%")
@@ -157,7 +156,7 @@ impl Studio {
                 }
             }
             (Some(task), None) => {
-                let title = lang.tr_or(&task.description).to_owned();
+                let title = task.description.text(lang);
                 self.operation = Some(self.overlays.begin(title, task.cancel.clone()));
             }
             (None, Some(id)) => {

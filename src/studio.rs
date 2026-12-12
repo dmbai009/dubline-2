@@ -7,7 +7,7 @@ use crate::{
     media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
     model::{self, Chain, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
     relay::Published,
-    room::{Edit, Guest, Host, Snapshot},
+    room::{Edit, Error as RoomError, Guest, Host, Snapshot},
     subtitles::{self, Format},
     voxalike,
     workspace::{self, Entry as SceneEntry, Library},
@@ -183,9 +183,27 @@ struct Playback {
 }
 
 struct RenderTask {
-    description: String,
+    description: TaskLabel,
     progress: f32,
     cancel: Arc<AtomicBool>,
+}
+
+/// What a running task says it does.
+#[derive(Clone, Debug, PartialEq)]
+enum TaskLabel {
+    /// A locale key.
+    Key(String),
+    /// Moving project data, in megabytes.
+    Moving { done: u64, total: u64 },
+}
+
+impl TaskLabel {
+    fn text(&self, lang: Locale) -> String {
+        match self {
+            TaskLabel::Key(key) => lang.tr_or(key).to_owned(),
+            TaskLabel::Moving { done, total } => lang.tf("storage.moving", &[("done", done), ("total", total)]),
+        }
+    }
 }
 
 enum Event {
@@ -752,11 +770,11 @@ impl Studio {
     }
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
-        self.status = format!("{error:#}");
-        // Keyed room refusals: `key|name`.
-        if let Some(name) = self.status.split("editor.locked|").nth(1) {
-            self.status = self.prefs.locale.tf("editor.locked", &[("name", &name.trim())]);
-        }
+        self.status = match RoomError::find(&error) {
+            Some(RoomError::Locked { by }) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
+            Some(RoomError::NothingToUndo) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+            _ => format!("{error:#}"),
+        };
         if self.task.is_none() && self.operation.is_none() {
             self.overlays.toast(self.status.clone());
         }
@@ -1320,7 +1338,7 @@ impl Studio {
     fn begin(&mut self, description: &str) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.task = Some(RenderTask {
-            description: description.into(),
+            description: TaskLabel::Key(description.into()),
             progress: 0.0,
             cancel: cancel.clone(),
         });
@@ -2240,17 +2258,16 @@ impl Studio {
                     Err(error) => {
                         self.task = None;
                         if self.launching {
-                            let message = format!("{error:#}");
-                            self.launch.error = if message.contains("Incompatible Dubline room protocol") {
-                                let lang = self.prefs.locale;
-                                let host = message.split("(host ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or("?");
-                                format!(
-                                    "{}. {}",
-                                    lang.tr("guestVersion.title"),
-                                    lang.tf("guestVersion.message", &[("guest", &env!("CARGO_PKG_VERSION")), ("host", &host)])
-                                )
-                            } else {
-                                message
+                            self.launch.error = match RoomError::find(&error) {
+                                Some(RoomError::Incompatible { host }) => {
+                                    let lang = self.prefs.locale;
+                                    format!(
+                                        "{}. {}",
+                                        lang.tr("guestVersion.title"),
+                                        lang.tf("guestVersion.message", &[("guest", &env!("CARGO_PKG_VERSION")), ("host", host)])
+                                    )
+                                }
+                                _ => format!("{error:#}"),
                             };
                         }
                         self.failure(error);
@@ -2281,11 +2298,11 @@ impl Studio {
                             }
                         }
                         Err(error) => {
-                            let message = format!("{error:#}");
-                            if message.contains(crate::room::REMOVED) {
+                            let reason = RoomError::find(&error);
+                            if reason == Some(&RoomError::Removed) {
                                 self.removed = true;
                                 self.leave_room();
-                            } else if message.contains("session expired") && !self.invite_input.is_empty() {
+                            } else if reason == Some(&RoomError::Expired) && !self.invite_input.is_empty() {
                                 // The host forgot this guest after a long outage: join again.
                                 self.offline += 1;
                                 self.rejoin();
@@ -2302,7 +2319,7 @@ impl Studio {
                 Event::MoveProgress(done, total) => {
                     if let Some(task) = &mut self.task {
                         task.progress = if total == 0 { 1.0 } else { done as f32 / total as f32 };
-                        task.description = format!("storage.moving|{}|{}", done >> 20, total >> 20);
+                        task.description = TaskLabel::Moving { done: done >> 20, total: total >> 20 };
                     }
                 }
                 Event::Storage(problem) => {
@@ -2354,13 +2371,10 @@ impl Studio {
                                 self.overlays.toast(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
                             }
                         }
-                        Err(error) => {
-                            let message = format!("{error:#}");
-                            match message.split(':').next().filter(|key| key.starts_with("storage.error.")) {
-                                Some(key) => self.failure(anyhow::anyhow!(lang.tr(key))),
-                                None => self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &message)]))),
-                            }
-                        }
+                        Err(error) => match error.chain().find_map(|cause| cause.downcast_ref::<workspace::StorageError>()) {
+                            Some(problem) => self.failure(anyhow::anyhow!(lang.tr(problem.key()))),
+                            None => self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &format!("{error:#}"))]))),
+                        },
                     }
                 }
                 Event::Operation(result) => {
@@ -2379,7 +2393,7 @@ impl Studio {
                             self.room_link = None;
                         }
                         Err(error) => {
-                            if format!("{error:#}").contains(crate::room::REMOVED) {
+                            if RoomError::find(&error) == Some(&RoomError::Removed) {
                                 self.removed = true;
                                 self.leave_room();
                             }
@@ -2417,7 +2431,7 @@ impl Studio {
                             }
                         }
                         // The host refused it: dropping it keeps the queue moving.
-                        Err(error) if error.downcast_ref::<crate::room::Refused>().is_some() => {
+                        Err(error) if RoomError::find(&error).is_some() => {
                             if self.edit_queue.front().is_some_and(|(front, _)| *front == id) {
                                 self.edit_queue.pop_front();
                                 self.save_edit_queue();
@@ -2456,18 +2470,16 @@ impl Studio {
                         }
                         Err(error) => {
                             let message = format!("{error:#}");
+                            let reason = RoomError::find(&error);
                             // This guest's own earlier take of the line moved it: the take
                             // follows once the room's update arrives.
-                            let own = message.contains("changed while you were recording")
+                            let own = reason == Some(&RoomError::TakeChanged)
                                 && self.pending.get(&id).is_some_and(|item| {
                                     self.delivered.iter().any(|(_, line, previous)| *line == item.line && *previous == item.previous)
                                 });
                             // Rejections by the room will not succeed on a retry: the take is
                             // kept, held, for the person to decide.
-                            let permanent = !own
-                                && ["changed while you were recording", "Claim this role", "Line is unavailable", "Invalid take", "Invalid recording", crate::room::REMOVED]
-                                    .iter()
-                                    .any(|reason| message.contains(reason));
+                            let permanent = !own && reason.is_some_and(RoomError::keeps_take);
                             if permanent {
                                 self.overlays.toast(lang.tf("unsent.kept", &[("reason", &message)]));
                                 let _ = self.pending.update(&id, |item| item.held = Some(message.clone()));
@@ -3067,7 +3079,7 @@ impl Studio {
         let lang = self.prefs.locale;
         let message = match result {
             Ok(()) => lang.tr("editor.undone").to_owned(),
-            Err(error) if format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO) => lang.tr("editor.undoNothing").to_owned(),
+            Err(error) if RoomError::find(&error) == Some(&RoomError::NothingToUndo) => lang.tr("editor.undoNothing").to_owned(),
             Err(error) => format!("{error:#}"),
         };
         self.overlays.toast(message);
@@ -3988,9 +4000,9 @@ impl Studio {
                     self.overlays.toast(self.prefs.locale.tr("conn.lost"));
                 }
             }
-            LinkEvent::Ended(message) => {
+            LinkEvent::Ended(reason) => {
                 self.room_link = None;
-                if message.contains(crate::room::REMOVED) {
+                if reason == RoomError::Removed {
                     self.removed = true;
                     self.leave_room();
                 } else if !self.invite_input.is_empty() {
@@ -4369,7 +4381,7 @@ mod reliability_tests {
         wait(&mut app, |app| app.edit_queue.is_empty() && !app.edit_in_flight);
         assert_eq!(host.snapshot().scene.lines[0].start, line.start, "The drag was undone");
         let again = guest.edit(Edit::UndoCaptionEdit);
-        assert!(again.is_err_and(|error| format!("{error:#}").contains(crate::room::NOTHING_TO_UNDO)), "Both were applied");
+        assert!(again.is_err_and(|error| RoomError::find(&error) == Some(&RoomError::NothingToUndo)), "Both were applied");
         Ok(())
     }
 

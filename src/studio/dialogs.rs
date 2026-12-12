@@ -316,7 +316,7 @@ impl Studio {
                             task.cancel.store(true, Ordering::Relaxed);
                         }
                         ui.add(
-                            egui::ProgressBar::new(task.progress).text(lang.tr_or(&task.description)),
+                            egui::ProgressBar::new(task.progress).text(task.description.text(lang)),
                         );
                     });
                 }

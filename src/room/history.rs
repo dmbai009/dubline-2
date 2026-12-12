@@ -3,14 +3,14 @@
 //! the earlier values back only while everything the edit touched still holds the values
 //! it left, so a newer edit of another participant is never overwritten, and it yields the
 //! step that redoes it.
-use super::delta::{object, scene_head};
+use super::{
+    Error,
+    delta::{object, scene_head},
+};
 use crate::model::{Line, MAX_LINES, Scene};
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Why an undo or redo did not apply.
-pub const CONFLICT: &str = "The scene changed after your edit; nothing was undone";
 
 /// Where a line is: its position in the scene or in the trash.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,7 +111,7 @@ impl Change {
             let lines = std::mem::take(&mut staged.lines);
             let mut map = object(&staged)?;
             for (name, before, after) in &self.fields {
-                ensure!(map.get(name).unwrap_or(&Value::Null) == after, CONFLICT);
+                ensure!(map.get(name).unwrap_or(&Value::Null) == after, Error::Conflict);
                 if before.is_null() {
                     map.remove(name);
                 } else {
@@ -129,18 +129,18 @@ impl Change {
         for row in &self.rows {
             let now = positions.get(&row.id).copied();
             let Some((place, after)) = &row.after else {
-                ensure!(now.is_none(), CONFLICT);
+                ensure!(now.is_none(), Error::Conflict);
                 arrivals.extend(row.before.clone());
                 continue;
             };
-            let now = now.filter(|now| now.trash() == place.trash()).ok_or_else(|| anyhow::anyhow!(CONFLICT))?;
+            let now = now.filter(|now| now.trash() == place.trash()).ok_or(Error::Conflict)?;
             let line = match now {
                 Place::Scene(index) => &mut staged.lines[index],
                 Place::Trash(index) => &mut bin[index],
             };
             match &row.before {
                 None => {
-                    ensure!(*line == *after, CONFLICT);
+                    ensure!(*line == *after, Error::Conflict);
                     leaving.insert((now.trash(), row.id));
                 }
                 Some((place, before)) => {
@@ -198,7 +198,7 @@ fn merge(line: &Line, before: &Line, after: &Line) -> Result<Line> {
     for name in names {
         let (from, to) = (before.get(name), after.get(name));
         if from != to {
-            ensure!(current.get(name) == to, CONFLICT);
+            ensure!(current.get(name) == to, Error::Conflict);
             match from {
                 Some(value) => current.insert(name.clone(), value.clone()),
                 None => current.remove(name),

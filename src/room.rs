@@ -20,17 +20,19 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod delta;
+mod error;
 mod history;
 mod session;
 mod state;
 
 pub use session::{Link, LinkEvent, Timing};
-pub use state::{NOTHING_TO_UNDO, REMOVED, State};
+pub use error::Error;
+pub use state::State;
 use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer};
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 /// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
-/// Version 5 adds [`Edit::Redo`].
+/// Version 5 adds [`Edit::Redo`] and typed refusals ([`Response::Failed`]).
 const PROTOCOL: u16 = 5;
 const OLDEST_PROTOCOL: u16 = 3;
 const CHUNK: usize = 60 * 1024;
@@ -248,7 +250,13 @@ enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
+    /// A refusal, as text only: for guests before protocol 5.
     Error(String),
+    /// A refusal with its reason (protocol 5).
+    Failed {
+        message: String,
+        error: Error,
+    },
     Joined(String),
     Snapshot(Option<Box<Snapshot>>),
     /// A poll answer with the host clock, used to synchronize watch-together.
@@ -502,7 +510,8 @@ impl WireReader {
 
     fn response(&mut self) -> Result<Response> {
         match self.receive(MESSAGE_LIMIT)? {
-            Response::Error(message) => Err(Refused(message).into()),
+            Response::Error(message) => Err(Error::from_text(&message).into()),
+            Response::Failed { error, .. } => Err(error.into()),
             response => Ok(response),
         }
     }
@@ -614,17 +623,32 @@ enum PeerRequest {
     Fetch { asset: String },
 }
 
-/// The host answered and refused a request; retrying the same request will not help.
-#[derive(Debug)]
-pub struct Refused(pub String);
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+/// How the host refuses a request of a guest that joined with `protocol`.
+fn refusal(error: &anyhow::Error, protocol: u16) -> Response {
+    let message = format!("{error:#}");
+    if protocol < 5 {
+        return Response::Error(message);
     }
+    let error = Error::find(error).cloned().unwrap_or_else(|| Error::Other(message.clone()));
+    Response::Failed { message, error }
 }
 
-impl std::error::Error for Refused {}
+impl Request {
+    /// The room protocol of the guest asking (0 when the host does not know it).
+    fn protocol(&self, state: &Mutex<State>) -> u16 {
+        let token = match self {
+            Request::Join { version, .. } => return *version,
+            Request::Poll { token, .. }
+            | Request::Locate { token, .. }
+            | Request::Leave { token }
+            | Request::Edit { token, .. }
+            | Request::Download { token, .. }
+            | Request::Record { token, .. }
+            | Request::Open { token, .. } => token,
+        };
+        lock(state).clients.get(token).map_or(0, |peer| peer.protocol)
+    }
+}
 
 /// Locks room state even after a connection thread panicked while holding it: one failed
 /// request must not take the whole room (and the host's window) down with it.
@@ -737,12 +761,13 @@ impl Host {
                                         return;
                                     }
                                     request => {
+                                        let protocol = request.as_ref().map_or(0, |request| request.protocol(&shared));
                                         if let Err(error) = request.and_then(|request| {
                                             respond(&mut wire, request, &shared, &hub, &store, &secret, &shutdown, remote.ip())
                                         }) {
                                             #[cfg(test)]
                                             eprintln!("Room request failed: {error:#}");
-                                            let _ = wire.send(&Response::Error(format!("{error:#}")));
+                                            let _ = wire.send(&refusal(&error, protocol));
                                         }
                                     }
                                 },
@@ -953,8 +978,7 @@ fn answer(
         } => {
             ensure!(
                 (OLDEST_PROTOCOL..=PROTOCOL).contains(&version),
-                "Incompatible Dubline room protocol (host {})",
-                env!("CARGO_PKG_VERSION")
+                Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
             );
             let token = Uuid::new_v4().simple().to_string();
             {
@@ -973,7 +997,7 @@ fn answer(
                     candidate == code && nickname(&author),
                     "Invalid invitation code or nickname"
                 );
-                ensure!(device.is_empty() || !state.banned.contains(&device), REMOVED);
+                ensure!(device.is_empty() || !state.banned.contains(&device), Error::Removed);
                 state.refresh_presence();
                 ensure!(
                     state.clients.len() < MAX_SESSIONS
@@ -988,6 +1012,7 @@ fn answer(
                     token.clone(),
                     Peer {
                         author,
+                        protocol: version,
                         seen: Instant::now(),
                         device,
                         ping: None,
@@ -1094,7 +1119,7 @@ fn answer(
                     && asset.path.starts_with("recordings/")
                     && asset.path.ends_with(".wav")
                     && asset.size <= MAX_TAKE_BYTES,
-                "Invalid take upload"
+                Error::InvalidTake
             );
             let author = {
                 let mut state = lock(state);
@@ -1123,7 +1148,7 @@ fn answer(
                     && (8_000..=192_000).contains(&spec.sample_rate)
                     && spec.channels == 1
                     && spec.bits_per_sample == 16,
-                "Invalid recording PCM"
+                Error::InvalidTake
             );
             take.duration = Some(f64::from(wav.duration()) / f64::from(spec.sample_rate));
             take.asset = Some(name.clone());
@@ -1141,7 +1166,7 @@ fn answer(
                 .lines
                 .iter_mut()
                 .find(|current| current.id == line)
-                .context("Line is unavailable")?
+                .ok_or(Error::LineUnavailable)?
                 .install_take(*take)?;
             candidate.validate()?;
             store.commit(&name, temp)?;
@@ -1193,6 +1218,11 @@ impl Guest {
 
     /// Joins with a stable device identifier, which the host uses for removals.
     pub fn join_as(invite: &str, code: &str, author: &str, device: &str) -> Result<Self> {
+        Self::join_at(invite, code, author, device, PROTOCOL)
+    }
+
+    /// Joins speaking at most `protocol`, as a guest of that release would.
+    fn join_at(invite: &str, code: &str, author: &str, device: &str, protocol: u16) -> Result<Self> {
         ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
         let (address, key) = invite
             .trim()
@@ -1221,13 +1251,13 @@ impl Guest {
             peer_downloads: Arc::new(AtomicUsize::new(0)),
             key,
             token: String::new(),
-            protocol: PROTOCOL,
+            protocol,
             live: session::Slot::default(),
         };
         // A host of an earlier release accepts an earlier protocol.
         loop {
             match guest.admit(guest.protocol, code, author, device) {
-                Err(error) if guest.protocol > OLDEST_PROTOCOL && format!("{error:#}").contains("Incompatible Dubline room protocol") => {
+                Err(error) if guest.protocol > OLDEST_PROTOCOL && matches!(Error::find(&error), Some(Error::Incompatible { .. })) => {
                     guest.protocol -= 1;
                 }
                 result => {
@@ -1727,7 +1757,7 @@ mod tests {
         assert!(snapshot.scene.lines.iter().any(|line| line.character == "Buddy"), "Alice's rename stays");
         host.apply(Edit::UndoCaptionEdit)?;
         assert!(host.snapshot().scene.lines.iter().any(|line| line.character == "Friend"));
-        assert!(guest.edit(Edit::UndoCaptionEdit).err().is_some_and(|error| format!("{error:#}").contains(NOTHING_TO_UNDO)));
+        assert!(guest.edit(Edit::UndoCaptionEdit).err().is_some_and(|error| Error::find(&error) == Some(&Error::NothingToUndo)));
         guest.edit(Edit::Scene(SceneOp::DeleteTrack { role: "Hero".into(), transfer: Some("Friend".into()) }))?;
         guest.edit(Edit::UndoCaptionEdit)?;
         let restored = host.snapshot();
@@ -1863,7 +1893,44 @@ mod tests {
         guest.edit_once(Edit::Chat("Hello".into()), "op-1".into())?;
         assert_eq!(host.snapshot().chat.iter().filter(|message| message.text == "Hello").count(), 1);
         let refused = guest.edit(Edit::RandomCast).err().context("Guests cannot cast")?;
-        assert!(refused.downcast_ref::<Refused>().is_some());
+        assert!(matches!(Error::find(&refused), Some(Error::Other(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_are_typed_for_new_guests_and_text_for_earlier_ones() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let mut scene = Scene::new("Studio".into());
+        scene.editor_mode = EditorMode::Edit;
+        scene.roles = vec!["Hero".into()];
+        scene.lines.push(Line { id: 1, character: "Hero".into(), caption: "Hi".into(), start: 1.0, end: 2.0, ..Line::default() });
+        let host = Host::start(0, "Alice".into(), scene, Store::new(workspace.path().join("assets"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let new = Guest::join(&invite, &host.code, "Bob")?;
+        let old = Guest::join_at(&invite, &host.code, "Carol", "device-c", 4)?;
+        assert!(new.can_redo() && !old.can_redo());
+        // The host words each refusal for the guest: typed from protocol 5, text before.
+        let locked = anyhow::Error::new(Error::Locked { by: "Bob".into() });
+        assert!(matches!(refusal(&locked, 5), Response::Failed { error: Error::Locked { .. }, .. }));
+        assert!(matches!(refusal(&locked, 4), Response::Error(text) if text == "editor.locked|Bob"));
+        assert!(matches!(refusal(&anyhow::anyhow!("Timings are locked"), 5), Response::Failed { error: Error::Other(_), .. }));
+        // Both read the same reasons, the earlier guest from the text alone.
+        let revision = host.snapshot().revision;
+        new.poll_presence(revision, None, None, Some(Presence { editing: vec![1], ..Presence::default() }))?;
+        let line = host.snapshot().scene.lines[0].clone();
+        let patch = |caption: &str| {
+            let mut patch = Patch::line(&line, &line);
+            patch.value.caption = caption.into();
+            Edit::PatchLines(vec![patch])
+        };
+        let refused = old.edit(patch("Carol's")).err().context("The line is leased")?;
+        assert_eq!(Error::find(&refused), Some(&Error::Locked { by: "Bob".into() }));
+        for guest in [&new, &old] {
+            let error = guest.edit(Edit::UndoCaptionEdit).err().context("Nothing was edited")?;
+            assert_eq!(Error::find(&error), Some(&Error::NothingToUndo));
+        }
+        host.apply(Edit::DisconnectParticipant("Carol".into()))?;
+        assert_eq!(Error::find(&old.poll(0).err().context("Carol was removed")?), Some(&Error::Removed));
         Ok(())
     }
 
@@ -1883,7 +1950,7 @@ mod tests {
         let mut changed = line.clone();
         changed.caption = "Hello".into();
         let refused = host.apply(Edit::UpdateLine { expected: line.clone(), line: changed.clone() });
-        assert!(refused.err().is_some_and(|error| error.to_string().contains("editor.locked|Bob")));
+        assert!(refused.err().is_some_and(|error| Error::find(&error) == Some(&Error::Locked { by: "Bob".into() })));
         guest.edit(Edit::PatchLines(vec![Patch { id: 1, expected: (&line).into(), value: (&changed).into() }]))?;
         guest.poll_presence(revision, None, None, Some(Presence::default()))?;
         let mut again = changed.clone();
@@ -1944,8 +2011,8 @@ mod tests {
         assert_eq!((notice.to.as_str(), notice.by.as_str(), notice.comment.as_str()), ("Bob", "Alice", "Louder"));
         // Removal bans the device until the host lets it back.
         host.apply(Edit::DisconnectParticipant("Robert".into()))?;
-        assert!(format!("{:#}", bob.poll(0).unwrap_err()).contains(REMOVED));
-        assert!(Guest::join_as(&invite, &host.code, "Bob", "device-b").err().is_some_and(|error| format!("{error:#}").contains(REMOVED)));
+        assert_eq!(Error::find(&bob.poll(0).unwrap_err()), Some(&Error::Removed));
+        assert!(Guest::join_as(&invite, &host.code, "Bob", "device-b").err().is_some_and(|error| Error::find(&error) == Some(&Error::Removed)));
         assert_eq!(host.snapshot().signals.banned, 1);
         host.apply(Edit::UnbanAll)?;
         Guest::join_as(&invite, &host.code, "Bob", "device-b")?;

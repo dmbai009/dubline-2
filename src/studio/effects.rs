@@ -839,9 +839,13 @@ impl Studio {
                         changes.push((line.clone(), next));
                     }
                 }
-                if let Err(error) = scene.validate() {
-                    let text = error.to_string();
-                    self.fx_status(if text.contains("limit") || text.contains("effects") { "fx.limit" } else { "fx.invalid" });
+                // Too many effects or too much pitch is what usually refuses a voice.
+                let over = changes.iter().any(|(_, line)| {
+                    let (pitch, chain) = voice::resolve(&scene, line, &line.take);
+                    !voice::safe(pitch, &chain) || line.take.effects.as_ref().is_some_and(|effects| effects.len() > model::MAX_STORED_EFFECTS)
+                });
+                if over || scene.validate().is_err() {
+                    self.fx_status(if over { "fx.limit" } else { "fx.invalid" });
                     return false;
                 }
                 for (_, line) in &changes {
