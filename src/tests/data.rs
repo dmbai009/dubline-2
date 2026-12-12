@@ -470,6 +470,13 @@ fn a_rich_scene_round_trips_with_history_pins_and_fresh_asset_names() -> Result<
     // Opening the same project twice never shares or overwrites files.
     assert!(first.asset_refs().is_disjoint(&second.asset_refs()));
     assert_eq!(fs::read_dir(target.root().join("recordings"))?.count(), 2 * 5);
+    // A video alone, without title, roles or lines, is a project too.
+    let mut bare = Scene::new(String::new());
+    bare.media.video = scene.media.video.clone();
+    archive::save(&file, &bare, &source)?;
+    let reopened = archive::open(&file, &target)?;
+    assert!(reopened.lines.is_empty() && reopened.roles.is_empty() && reopened.media.audio_tracks.is_empty());
+    assert_eq!(fs::read(target.path(reopened.media.video.as_deref().context("video")?)?)?, "bytes of відео.mkv".as_bytes());
     Ok(())
 }
 
