@@ -1195,3 +1195,37 @@ fn echoes_repeat_at_their_delay_with_falling_levels_and_add_their_tail() {
     let twice = render_chain(&click, 0.0, &[&echo, &Effect { id: "e2".into(), ..echo.clone() }], 48_000.0);
     assert!(twice.len() >= click.len() + 2 * 96_000);
 }
+
+#[test]
+fn legacy_single_effects_and_pitch_read_as_chains() {
+    let scene = voiced();
+    let mut line = scene.lines[0].clone();
+    line.take.effects = None;
+    line.take.effect = "monster".into();
+    line.take.effect_amount = 0.5;
+    line.take.pitch = -2.0;
+    line.take.pitch_mode = PitchMode::Override;
+    let before = line.clone();
+    // The single effect becomes one stage with its amount, after the role's chain.
+    let own = voice::Voice::of_take(&line.take);
+    assert_eq!(own.effects.iter().map(|item| (item.id.as_str(), item.kind, item.amount)).collect::<Vec<_>>(), [("legacy", EffectKind::Monster, 0.5)]);
+    assert_eq!(kinds(&scene, &line), [EffectKind::Robot, EffectKind::Monster]);
+    assert_eq!(voice::resolve(&scene, &line, &line.take).0, -2.0);
+    line.take.pitch_mode = PitchMode::Inherit;
+    assert_eq!(voice::resolve(&scene, &line, &line.take).0, 3.0, "New takes inherit the role's pitch instead of adding to it");
+    line.take.inherit_role_effects = false;
+    assert_eq!(kinds(&scene, &line), [EffectKind::Monster]);
+    // The editor shows the pitch as a first card without changing the take.
+    let cards = voice::editor_effects(&scene, &own, true);
+    assert_eq!(cards.iter().map(|item| item.kind).collect::<Vec<_>>(), [EffectKind::Pitch, EffectKind::Monster]);
+    assert_eq!(cards[0].parameters.semitones, Some(-2.0));
+    assert!(voice::editor_effects(&scene, &own, false).iter().all(|item| item.kind != EffectKind::Pitch));
+    let mut taken = own.clone();
+    taken.effects[0].id = "legacy-pitch".into();
+    assert_eq!(voice::editor_effects(&scene, &taken, true)[0].id, "legacy-pitch-p", "Card ids stay unique");
+    assert_eq!(before.take.effects, None);
+    // Processing hears the pitch as the first stage.
+    let processed = scene.effects_for(&before, &before.take);
+    assert_eq!((processed[0].kind, processed[0].parameters.semitones), (EffectKind::Pitch, Some(-2.0)));
+    assert!(voice::editor_effects(&scene, &voice::Voice { pitch: 0.0, ..own }, true).iter().all(|item| item.kind != EffectKind::Pitch));
+}
