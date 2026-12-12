@@ -137,7 +137,8 @@ impl State {
         self.redo.get(author).is_some_and(|steps| !steps.is_empty())
     }
 
-    /// Opens another scene: everyone's undo history belongs to the previous one.
+    /// Opens another scene: everyone's undo history belongs to the previous one, and so do
+    /// a screening and the lines being recorded.
     pub fn replace(&mut self, scene: Scene, trash: Vec<Line>) -> Result<()> {
         scene.validate()?;
         crate::workspace::validate_trash(&trash)?;
@@ -145,6 +146,11 @@ impl State {
         self.trash = trash;
         self.undo.clear();
         self.redo.clear();
+        self.recording.clear();
+        if self.signals.watch.take().is_some() {
+            let host = self.host.clone();
+            self.system("system.watchStop", &[("nick", &host)], format!("⏹ {host} stopped watch-together"));
+        }
         self.revision += 1;
         Ok(())
     }

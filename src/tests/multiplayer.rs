@@ -104,3 +104,28 @@ fn a_device_that_returns_takes_its_name_back_and_nobody_else_can() -> Result<()>
     assert_eq!(Error::find(&Guest::join_as(&invite, &host.code, "Bob", "device-bob").err().context("Removed")?), Some(&Error::Removed));
     Ok(())
 }
+
+#[test]
+fn opening_another_scene_ends_the_screening_and_recording_marks() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    guest.edit(Edit::Recording(Some(1)))?;
+    host.apply(Edit::WatchStart { position: 12.0, rate: 1.0 })?;
+    let watching = guest.poll(0)?.context("snapshot")?;
+    assert!(watching.signals.watch.is_some() && watching.signals.recording.contains_key("Bob"));
+    let mut next = Scene::new("Next episode".into());
+    next.roles = vec!["Narrator".into()];
+    next.lines.push(Line { id: 1, character: "Narrator".into(), start: 0.5, end: 1.5, ..Line::default() });
+    host.replace(next, Vec::new())?;
+    let switched = guest.poll(watching.revision)?.context("The switch reaches the guest")?;
+    assert_eq!(switched.scene.title, "Next episode");
+    assert!(switched.signals.watch.is_none(), "Nobody keeps watching the previous scene");
+    assert!(switched.signals.recording.is_empty(), "Line 1 of the new scene is not being recorded");
+    assert_eq!(switched.chat.last().and_then(|message| message.system.as_deref()), Some("system.watchStop"));
+    // The host can start a new screening of the new scene.
+    host.apply(Edit::WatchStart { position: 0.0, rate: 1.0 })?;
+    assert_eq!(host.snapshot().signals.watch.context("watch")?.position, 0.0);
+    Ok(())
+}
