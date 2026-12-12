@@ -153,6 +153,8 @@ pub(super) struct DialogState {
     export_range: bool,
     preview_line: Option<u64>,
     actor_audio: Option<(model::NoiseSetting, f64)>,
+    /// The last file check of Check scene: lines whose take file is missing and missing sources.
+    pub review_files: Option<(BTreeSet<u64>, Vec<&'static str>)>,
 }
 
 impl DialogState {
@@ -406,40 +408,88 @@ impl Studio {
             .color(palette.secondary),
         );
         muted(ui, lang.tr("review.help"));
-        let mut issues: Vec<(String, Option<u64>)> = Vec::new();
+        // File availability is checked on request; the first look checks once.
+        let clicked = ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr("review.checkFiles"))).clicked();
+        let check = clicked || self.dialogs.review_files.is_none();
+        if check {
+            let exists = |asset: &str| self.store.path(asset).is_ok_and(|path| path.is_file());
+            let missing_lines: BTreeSet<u64> = self
+                .scene
+                .lines
+                .iter()
+                .filter(|line| line.take.asset.as_deref().is_some_and(|asset| !exists(asset)))
+                .map(|line| line.id)
+                .collect();
+            let mut missing_sources = Vec::new();
+            for (resource, asset) in [
+                ("video", self.scene.media.video.clone()),
+                ("original", self.scene.original_audio().map(str::to_owned)),
+                ("backing", self.scene.backing_audio().map(str::to_owned)),
+            ] {
+                if asset.as_deref().is_some_and(|asset| !exists(asset)) {
+                    missing_sources.push(resource);
+                }
+            }
+            self.dialogs.review_files = Some((missing_lines, missing_sources));
+            if clicked {
+                self.overlays.toast(lang.tr("review.checked"));
+            }
+        }
+        let (missing_lines, missing_sources) = self.dialogs.review_files.clone().unwrap_or_default();
+        // (text, line, error)
+        let mut issues: Vec<(String, Option<u64>, bool)> = Vec::new();
         if self.scene.media.video.is_none() || self.info.is_none() {
-            issues.push((lang.tr("review.noVideo").into(), None));
+            issues.push((lang.tr("review.noVideo").into(), None, true));
         }
         let pending = usize::from(self.recording.is_some()) + usize::from(self.pending_take.is_some());
         if pending > 0 {
-            issues.push((lang.tf("review.pending", &[("n", &pending)]), None));
+            issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
         }
         if recorded < self.scene.lines.len() {
-            issues.push((lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]), None));
+            issues.push((lang.tf("review.unrecorded", &[("n", &(self.scene.lines.len() - recorded))]), None, false));
         }
         let mut lines: Vec<&Line> = self.scene.lines.iter().collect();
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
         for line in lines {
-            let Some(asset) = &line.take.asset else {
+            if line.take.asset.is_none() || !self.can_hear(line, &line.take) {
                 continue;
-            };
-            if line.needs_retake {
-                issues.push((lang.tr("review.retake").into(), Some(line.id)));
             }
-            if self.store.path(asset).map(|path| !path.exists()).unwrap_or(true) {
-                issues.push((lang.tr("review.missingTake").into(), Some(line.id)));
+            if line.needs_retake {
+                issues.push((lang.tr("review.retake").into(), Some(line.id), false));
+            }
+            let take_voice = crate::voice::Voice::of_take(&line.take);
+            let role_voice = crate::voice::Voice::of_role(&crate::voice::role(&self.scene, &line.character));
+            let missing_preset = |voice: &crate::voice::Voice| voice.preset.is_some() && crate::voice::preset(&self.scene, voice).is_none();
+            if missing_preset(&take_voice) || missing_preset(&role_voice) {
+                issues.push((lang.tr("review.presetMissing").into(), Some(line.id), true));
+            } else {
+                let (pitch, chain) = crate::voice::resolve(&self.scene, line, &line.take);
+                if !crate::voice::safe(pitch, &chain) {
+                    issues.push((lang.tr("review.chain").into(), Some(line.id), true));
+                }
+            }
+            if missing_lines.contains(&line.id) {
+                issues.push((lang.tr("review.missingTake").into(), Some(line.id), true));
             }
             for warning in line.take.quality.iter().flat_map(|quality| quality.warnings.iter()) {
-                issues.push((lang.tr(&format!("quality.{warning}")).into(), Some(line.id)));
+                issues.push((lang.tr(&format!("quality.{warning}")).into(), Some(line.id), false));
             }
+        }
+        for resource in missing_sources {
+            let name = lang.tr(&format!("review.source.{resource}"));
+            issues.push((lang.tf("review.sourceFile", &[("resource", &name)]), None, true));
         }
         let mut go = None;
         if issues.is_empty() {
-            ui.label(lang.tr("review.ready"));
+            ui.label(RichText::new(format!("✓ {}", lang.tr("review.ready"))).color(palette.success));
         }
-        for (text, line) in issues {
+        // Errors first, then warnings.
+        issues.sort_by_key(|(_, _, error)| !*error);
+        for (text, line, error) in issues {
             ui.horizontal_wrapped(|ui| {
-                ui.label(text);
+                let (mark, color) = if error { ("⛔", palette.danger) } else { ("⚠", palette.warning_text) };
+                ui.label(RichText::new(mark).color(color));
+                ui.label(RichText::new(text).color(palette.text));
                 if let Some(id) = line
                     && ui
                         .add(super::widgets::CssButton::new(

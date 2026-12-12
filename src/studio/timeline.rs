@@ -441,6 +441,7 @@ impl Studio {
                 )
                 .clicked()
             {
+                self.dialogs.review_files = None;
                 self.window = Window::Review;
             }
             let next = self.next_line_candidate();
