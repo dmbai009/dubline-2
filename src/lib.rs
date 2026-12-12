@@ -2,6 +2,7 @@ pub mod archive;
 pub mod audio;
 pub mod desktop;
 pub mod editor;
+pub mod fx;
 pub mod loudness;
 pub mod media;
 pub mod mkv;

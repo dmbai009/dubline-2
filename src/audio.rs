@@ -1,11 +1,10 @@
 use crate::{
     archive::{self, Store},
-    model::{Effect, EffectKind, Line, Mix, Quality, Scene, Take, timestamp_ms},
+    model::{Line, Mix, Quality, Scene, Take, timestamp_ms},
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use std::f32::consts::TAU;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -703,12 +702,15 @@ fn prepare_take(
     {
         denoise(&mut audio, noise.strength);
     }
-    for effect in scene
-        .effects_for(line, take)
-        .iter()
-        .filter(|effect| effect.enabled && effect.amount > 0.0)
-    {
-        process(&mut audio, effect);
+    // The original's effect graphs, rendered on the mono take (`renderChain`).
+    let (pitch, chain) = crate::voice::resolve(scene, line, take);
+    let active = crate::voice::active(&chain);
+    if pitch != 0.0 || !active.is_empty() {
+        let mono: Vec<f32> = audio.iter().map(|[left, right]| (left + right) * 0.5).collect();
+        audio = crate::fx::render_chain(&mono, pitch, &active, RATE as f32)
+            .into_iter()
+            .map(|sample| [sample, sample])
+            .collect();
     }
     // Post-effect voice leveling (`project-audio` normalizeVoices).
     let inferred = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
@@ -759,152 +761,6 @@ fn denoise(audio: &mut [Stereo], strength: f32) {
         frame[0] += delta;
         frame[1] += delta;
     }
-}
-
-fn process(audio: &mut Vec<Stereo>, effect: &Effect) {
-    let p = &effect.parameters;
-    let wet = effect.amount;
-    match effect.kind {
-        EffectKind::Pitch => pitch(audio, p.semitones.unwrap_or_default()),
-        EffectKind::Monster => {
-            pitch(audio, -6.0 * wet);
-            tone(audio, 1300.0, 65.0, 1.8, wet);
-        }
-        EffectKind::BehindDoor => tone(audio, 560.0, 75.0, 1.0, wet),
-        EffectKind::Megaphone => tone(audio, 3900.0, 610.0, 4.0, wet),
-        EffectKind::Telephone => tone(audio, 3000.0, 350.0, 1.6, wet),
-        EffectKind::Radio => tone(audio, 2400.0, 430.0, 2.4, wet),
-        EffectKind::Robot => {
-            for (index, frame) in audio.iter_mut().enumerate() {
-                let ring = (TAU * 47.0 * index as f32 / RATE as f32).sin();
-                for sample in frame {
-                    *sample *= 1.0 - wet + wet * (0.35 + 0.75 * ring);
-                }
-            }
-        }
-        EffectKind::Echo => echo(
-            audio,
-            p.delay.unwrap_or(0.22),
-            p.feedback.unwrap_or(0.35),
-            wet,
-        ),
-        EffectKind::Thoughts => {
-            tone(audio, 5100.0, 200.0, 1.0, wet);
-            echo(audio, 0.108, 0.46, wet * 0.37);
-        }
-        EffectKind::Cave => {
-            echo(audio, 0.15, 0.54, wet * 0.43);
-            echo(audio, 0.087, 0.32, wet * 0.28);
-        }
-        EffectKind::Equalizer => {
-            for (hz, gain) in [120.0, 400.0, 1200.0, 3500.0, 9000.0]
-                .into_iter()
-                .zip(p.gains.unwrap_or_default())
-            {
-                equalizer(audio, hz, gain);
-            }
-        }
-    }
-}
-
-fn tone(audio: &mut [Stereo], low_cutoff: f32, high_cutoff: f32, drive: f32, wet: f32) {
-    let low_alpha = 1.0 - (-TAU * low_cutoff / RATE as f32).exp();
-    let high_alpha = 1.0 - (-TAU * high_cutoff / RATE as f32).exp();
-    let mut low = [0.0; 2];
-    let mut dc = [0.0; 2];
-    for frame in audio {
-        for ch in 0..2 {
-            low[ch] += low_alpha * (frame[ch] - low[ch]);
-            dc[ch] += high_alpha * (low[ch] - dc[ch]);
-            let processed = ((low[ch] - dc[ch]) * drive).tanh() * 1.25;
-            frame[ch] += (processed - frame[ch]) * wet;
-        }
-    }
-}
-
-fn echo(audio: &mut Vec<Stereo>, delay: f32, feedback: f32, wet: f32) {
-    let skip = (delay * RATE as f32) as usize;
-    let decay = if feedback > 0.0 {
-        (0.005f32.ln() / feedback.ln()).ceil() as usize
-    } else {
-        1
-    };
-    audio.resize(audio.len() + skip * decay, [0.0; 2]);
-    let mut ring = vec![[0.0; 2]; skip];
-    for (index, frame) in audio.iter_mut().enumerate() {
-        let prior = &mut ring[index % skip];
-        for ch in 0..2 {
-            let tap = prior[ch];
-            prior[ch] = frame[ch] + tap * feedback;
-            frame[ch] += tap * wet;
-        }
-    }
-}
-
-fn equalizer(audio: &mut [Stereo], hz: f32, gain: f32) {
-    if gain.abs() < 0.001 {
-        return;
-    }
-    let a = 10.0f32.powf(gain / 40.0);
-    let w = TAU * hz / RATE as f32;
-    let alpha = w.sin() / 2.0;
-    let a0 = 1.0 + alpha / a;
-    let b = [
-        (1.0 + alpha * a) / a0,
-        -2.0 * w.cos() / a0,
-        (1.0 - alpha * a) / a0,
-    ];
-    let a = [-2.0 * w.cos() / a0, (1.0 - alpha / a) / a0];
-    let mut state = [[0.0; 2]; 2];
-    for frame in audio {
-        for (sample, state) in frame.iter_mut().zip(&mut state) {
-            let out = b[0] * *sample + state[0];
-            *state = [
-                b[1] * *sample - a[0] * out + state[1],
-                b[2] * *sample - a[1] * out,
-            ];
-            *sample = out;
-        }
-    }
-}
-
-fn pitch(audio: &mut Vec<Stereo>, semitones: f32) {
-    if semitones.abs() < 0.001 {
-        return;
-    }
-    let ratio = 2.0f64.powf(f64::from(semitones) / 12.0);
-    let window = 2048usize;
-    let hop = window / 4;
-    let mut wet = vec![[0.0; 2]; audio.len()];
-    let mut weights = vec![0.0; audio.len()];
-    for anchor in (-(window as isize)..audio.len() as isize).step_by(hop) {
-        let center = anchor as f64 + window as f64 / 2.0;
-        for i in 0..window {
-            let pos = anchor + i as isize;
-            if pos < 0 || pos as usize >= audio.len() {
-                continue;
-            }
-            let source = center + (pos as f64 - center) * ratio;
-            if source < 0.0 || source >= audio.len().saturating_sub(1) as f64 {
-                continue;
-            }
-            let left = source as usize;
-            let f = source.fract() as f32;
-            let weight = 0.5 - 0.5 * (TAU * i as f32 / window as f32).cos();
-            let frame = &mut wet[pos as usize];
-            for ch in 0..2 {
-                frame[ch] += (audio[left][ch] * (1.0 - f) + audio[left + 1][ch] * f) * weight;
-            }
-            weights[pos as usize] += weight;
-        }
-    }
-    for (frame, weight) in wet.iter_mut().zip(weights) {
-        if weight > 0.0001 {
-            frame[0] /= weight;
-            frame[1] /= weight;
-        }
-    }
-    *audio = wet;
 }
 
 /// Pitch-preserving time stretch (WSOLA) for preview speeds above 1×.
