@@ -75,7 +75,8 @@ pub struct Signals {
     /// Devices removed from the room by the host.
     #[serde(default)]
     pub banned: usize,
-    /// Guests' ping and download progress.
+    /// Guests' ping and download progress as of this revision; current values travel
+    /// with every poll answer ([`PollAnswer::peers`], [`Host::peers`]).
     #[serde(default)]
     pub peers: BTreeMap<String, PeerStatus>,
 }
@@ -201,6 +202,9 @@ enum Response {
         /// Other participants' presence; it never changes the revision.
         #[serde(default)]
         presence: Vec<(String, Presence)>,
+        /// Guests' ping and download progress, also outside the revision.
+        #[serde(default)]
+        peers: BTreeMap<String, PeerStatus>,
     },
     Asset(Asset),
     Located {
@@ -527,6 +531,8 @@ struct State {
     peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
     /// Sizes and hashes of room files, computed once.
     asset_info: BTreeMap<String, Asset>,
+    /// Called when guests change the room, their presence or their status.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -629,17 +635,21 @@ impl State {
                     .map(|(name, (line, _))| (name.clone(), *line))
                     .collect();
                 signals.banned = self.banned.len();
-                signals.peers = self
-                    .clients
-                    .values()
-                    .map(|peer| (peer.author.clone(), PeerStatus { ping: peer.ping, activity: peer.activity }))
-                    .collect();
+                signals.peers = self.peers();
                 signals
             },
             trash: self.trash.clone(),
             sessions: self.sessions.clone(),
             active_session: self.active_session.clone(),
         }
+    }
+
+    /// Guests' current ping and download progress.
+    fn peers(&self) -> BTreeMap<String, PeerStatus> {
+        self.clients
+            .values()
+            .map(|peer| (peer.author.clone(), PeerStatus { ping: peer.ping, activity: peer.activity }))
+            .collect()
     }
 
     fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
@@ -1226,6 +1236,7 @@ impl Host {
             operations: VecDeque::new(),
             peers_info: BTreeMap::new(),
             asset_info: BTreeMap::new(),
+            wake: None,
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1312,6 +1323,17 @@ impl Host {
         state.presence_for(&host)
     }
 
+    /// Guests' current ping and download progress (not part of the revisioned state).
+    pub fn peers(&self) -> BTreeMap<String, PeerStatus> {
+        self.state.lock().unwrap().peers()
+    }
+
+    /// Calls `wake` whenever guests change the room, their presence or their status, so
+    /// that the host's window redraws on events instead of on a timer.
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.state.lock().unwrap().wake = Some(Arc::new(wake));
+    }
+
     pub fn since(&self, revision: u64) -> Option<Snapshot> {
         let mut state = self.state.lock().unwrap();
         state.refresh_presence();
@@ -1324,17 +1346,24 @@ impl Host {
         state.edit(&author, edit, true)
     }
 
-    /// Replaces the room trash, used when the host switches scenes.
-    /// Publishes the room's session list (read-only for guests).
+    /// Publishes the room's session list (read-only for guests). Guests see when a session
+    /// changed to the minute, so newer save times within the same minute are not resent.
     pub fn set_sessions(&self, sessions: Vec<crate::workspace::Entry>, active: Option<String>) {
+        let visible = |entries: &[crate::workspace::Entry]| -> Vec<crate::workspace::Entry> {
+            entries
+                .iter()
+                .map(|entry| crate::workspace::Entry { modified: entry.modified / 60_000, ..entry.clone() })
+                .collect()
+        };
         let mut state = self.state.lock().unwrap();
-        if state.sessions != sessions || state.active_session != active {
+        if visible(&state.sessions) != visible(&sessions) || state.active_session != active {
             state.sessions = sessions;
             state.active_session = active;
             state.revision += 1;
         }
     }
 
+    /// Replaces the room trash, used when the host switches scenes.
     pub fn set_trash(&self, trash: Vec<Line>) {
         let mut state = self.state.lock().unwrap();
         state.trash = trash;
@@ -1373,6 +1402,33 @@ fn respond(
 ) -> Result<()> {
     let request: Request = wire.receive(MANIFEST_LIMIT)?;
     ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
+    let before = state.lock().unwrap().revision;
+    let mut notify = false;
+    let result = answer(wire, state, store, code, shutdown, remote, request, &mut notify);
+    // Wake the host's window for anything it shows: room changes, presence and status.
+    let (revision, wake) = {
+        let state = state.lock().unwrap();
+        (state.revision, state.wake.clone())
+    };
+    if (notify || revision != before)
+        && let Some(wake) = wake
+    {
+        wake();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    wire: &mut Wire,
+    state: &Mutex<State>,
+    store: &Store,
+    code: &str,
+    shutdown: &AtomicBool,
+    remote: std::net::IpAddr,
+    request: Request,
+    notify: &mut bool,
+) -> Result<()> {
     match request {
         Request::Join {
             version,
@@ -1434,15 +1490,16 @@ fn respond(
                     entry.2 = Instant::now();
                 }
                 if let Some(presence) = presence.filter(|presence| presence.valid(&state.scene)) {
+                    let fresh = state.presence.get(&author).is_none_or(|(old, at)| *old != presence || at.elapsed() >= PRESENCE_TTL);
+                    *notify |= fresh;
                     state.presence.insert(author.clone(), (presence, Instant::now()));
                 }
                 let others = state.presence_for(&author);
-                if let Some(peer) = state.clients.get_mut(&token)
-                    && (peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity)
-                {
+                // Ping and download progress travel with every answer and never resend the scene.
+                if let Some(peer) = state.clients.get_mut(&token) {
+                    *notify |= peer.ping.map(|old| old / 10) != ping.map(|new| new / 10) || peer.activity != activity;
                     peer.ping = ping;
                     peer.activity = activity;
-                    state.revision += 1;
                 }
                 let snapshot = (state.revision != revision).then(|| {
                     let mut snapshot = state.snapshot();
@@ -1450,7 +1507,7 @@ fn respond(
                     snapshot.scene.media.original_video_name = None;
                     Box::new(snapshot)
                 });
-                Response::Polled { snapshot, time: timestamp_ms(), presence: others }
+                Response::Polled { snapshot, time: timestamp_ms(), presence: others, peers: state.peers() }
             };
             wire.send(&response)?;
         }
@@ -1607,6 +1664,18 @@ fn respond(
     Ok(())
 }
 
+/// What a guest's poll brings back.
+pub struct PollAnswer {
+    /// The room, when it changed since the polled revision.
+    pub snapshot: Option<Snapshot>,
+    /// The host clock in epoch milliseconds.
+    pub time: u64,
+    /// Other participants' selections and pointers.
+    pub presence: Vec<(String, Presence)>,
+    /// Guests' current ping and download progress (empty from older hosts).
+    pub peers: BTreeMap<String, PeerStatus>,
+}
+
 #[derive(Clone)]
 pub struct Guest {
     addresses: Vec<SocketAddr>,
@@ -1717,6 +1786,32 @@ impl Guest {
         self.poll_presence(revision, ping, activity, None).map(|(snapshot, time, _)| (snapshot, time))
     }
 
+    /// Polls with everything a guest reports and receives.
+    pub fn poll_full(
+        &self,
+        revision: u64,
+        ping: Option<u32>,
+        activity: Option<u8>,
+        presence: Option<Presence>,
+        peer: Option<PeerInfo>,
+    ) -> Result<PollAnswer> {
+        let mut wire = self.connect()?;
+        wire.send(&Request::Poll {
+            token: self.token.clone(),
+            revision,
+            ping,
+            activity,
+            presence,
+            peer,
+        })?;
+        let (snapshot, time, presence, peers) = match wire.response()? {
+            Response::Polled { snapshot, time, presence, peers } => (snapshot, time, presence, peers),
+            Response::Snapshot(snapshot) => (snapshot, timestamp_ms(), Vec::new(), BTreeMap::new()),
+            _ => bail!("Unexpected room snapshot"),
+        };
+        Ok(PollAnswer { snapshot: self.check_snapshot(snapshot)?, time, presence, peers })
+    }
+
     /// Polls and exchanges presence: what this participant selects and points at.
     pub fn poll_presence(
         &self,
@@ -1737,21 +1832,8 @@ impl Guest {
         presence: Option<Presence>,
         peer: Option<PeerInfo>,
     ) -> Result<(Option<Snapshot>, u64, Vec<(String, Presence)>)> {
-        let mut wire = self.connect()?;
-        wire.send(&Request::Poll {
-            token: self.token.clone(),
-            revision,
-            ping,
-            activity,
-            presence,
-            peer,
-        })?;
-        let (snapshot, time, presence) = match wire.response()? {
-            Response::Polled { snapshot, time, presence } => (snapshot, time, presence),
-            Response::Snapshot(snapshot) => (snapshot, timestamp_ms(), Vec::new()),
-            _ => bail!("Unexpected room snapshot"),
-        };
-        Ok((self.check_snapshot(snapshot)?, time, presence))
+        self.poll_full(revision, ping, activity, presence, peer)
+            .map(|answer| (answer.snapshot, answer.time, answer.presence))
     }
 
     fn check_snapshot(&self, snapshot: Option<Box<Snapshot>>) -> Result<Option<Snapshot>> {
@@ -1988,6 +2070,32 @@ impl PeerServer {
     pub fn info(&self) -> PeerInfo {
         PeerInfo { port: self.port, key: self.public_key.clone(), have: self.allowed.lock().unwrap().iter().cloned().collect() }
     }
+
+    /// A handle that updates what this server shares from another thread.
+    pub fn offer(&self) -> PeerOffer {
+        PeerOffer { port: self.port, key: self.public_key.clone(), allowed: self.allowed.clone() }
+    }
+}
+
+/// Updates what a [`PeerServer`] shares; it checks the disk, so it runs in the background.
+#[derive(Clone)]
+pub struct PeerOffer {
+    port: u16,
+    key: String,
+    allowed: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl PeerOffer {
+    /// Shares the `assets` this participant holds in `store` and describes the offer.
+    pub fn share(&self, store: &Store, assets: Vec<String>) -> PeerInfo {
+        let held: BTreeSet<String> = assets
+            .into_iter()
+            .filter(|name| store.path(name).is_ok_and(|path| path.is_file()))
+            .collect();
+        let have = held.iter().cloned().collect();
+        *self.allowed.lock().unwrap() = held;
+        PeerInfo { port: self.port, key: self.key.clone(), have }
+    }
 }
 
 impl Drop for PeerServer {
@@ -2011,6 +2119,54 @@ mod tests {
         assert!(time >= before && time <= timestamp_ms() + 1);
         let peer = host.snapshot().signals.peers.get("Bob").cloned().context("peer")?;
         assert_eq!((peer.ping, peer.activity), (Some(42), Some(55)));
+        Ok(())
+    }
+
+    #[test]
+    fn status_and_session_times_do_not_resend_the_scene_but_edits_do() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles.push("Hero".into());
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counter = woken.clone();
+        host.set_waker(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let revision = guest.poll_full(0, None, None, None, None)?.snapshot.context("snapshot")?.revision;
+        let woken_before = woken.load(Ordering::Relaxed);
+        for (ping, activity) in [(Some(12), None), (Some(87), Some(10)), (Some(250), Some(90)), (None, None)] {
+            let answer = guest.poll_full(revision, ping, activity, None, None)?;
+            assert!(answer.snapshot.is_none(), "A status change does not resend the scene");
+            let bob = answer.peers.get("Bob").context("peer")?;
+            assert_eq!((bob.ping, bob.activity), (ping, activity));
+            assert_eq!(host.peers().get("Bob").map(|peer| peer.ping), Some(ping));
+        }
+        assert_eq!(host.snapshot().revision, revision);
+        assert!(woken.load(Ordering::Relaxed) > woken_before, "The host window hears about status changes");
+        // Session lists resend only for what guests see: a later save in the same minute does not.
+        let entry = |modified: u64| crate::workspace::Entry {
+            id: "a".into(),
+            title: "Scene".into(),
+            modified,
+            kind: String::new(),
+            lines: 1,
+            recorded: 0,
+            takes: 0,
+        };
+        host.set_sessions(vec![entry(120_000)], Some("a".into()));
+        let listed = host.snapshot().revision;
+        host.set_sessions(vec![entry(150_000)], Some("a".into()));
+        assert_eq!(host.snapshot().revision, listed);
+        host.set_sessions(vec![entry(185_000)], Some("a".into()));
+        assert_eq!(host.snapshot().revision, listed + 1);
+        // Edits still do.
+        let revision = host.snapshot().revision;
+        guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+        let answer = guest.poll_full(revision, Some(12), None, None, None)?;
+        assert!(answer.snapshot.is_some_and(|snapshot| snapshot.revision > revision));
         Ok(())
     }
 
