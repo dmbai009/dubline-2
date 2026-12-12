@@ -1,0 +1,299 @@
+//! Scenes from video files (`import.js`): the codec check, the compatible
+//! working copy, separate audio tracks and embedded subtitles, plus the
+//! window that points to the Microsoft Store when a decoder is missing.
+use super::*;
+use crate::media::{AudioStream, Unsupported, codecs};
+
+/// Videos above this size are imported with a working copy (`import.js`).
+pub(super) const WORKING_COPY_ABOVE: u64 = 300 * 1024 * 1024;
+
+/// Which embedded Matroska subtitle track to import.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Embedded {
+    /// The track marked default, or the first.
+    #[default]
+    Default,
+    Track(u64),
+    None,
+}
+
+/// What the import form adds to a video.
+#[derive(Default)]
+pub(super) struct VideoImport {
+    pub title: Option<String>,
+    /// Lines of a separate subtitle file; they replace embedded ones.
+    pub lines: Option<Vec<Line>>,
+    pub embedded: Embedded,
+    pub original: Option<PathBuf>,
+    pub backing: Option<PathBuf>,
+}
+
+/// Builds a scene from a video. Codecs are checked before anything is
+/// copied; an audio track that cannot be decoded is left out and reported
+/// through `notice`.
+pub(super) fn import_video(
+    store: &Store,
+    path: &Path,
+    form: VideoImport,
+    acceleration: media::Acceleration,
+    progress: &dyn Fn(f32) -> Result<()>,
+    notice: &dyn Fn(Unsupported),
+) -> Result<Scene> {
+    let report = media::check(path)?;
+    let info = report.info;
+    for problem in report.audio.iter().filter_map(|(_, problem)| problem.as_ref()) {
+        notice(problem.clone());
+    }
+    let playable: Vec<AudioStream> = report.playable_audio().cloned().collect();
+    let title = form.title.filter(|title| !title.trim().is_empty()).map_or_else(
+        || path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        |title| title.trim().to_owned(),
+    );
+    let mut scene = Scene::new(title);
+    let ext = archive::extension(path).unwrap_or_default();
+    let lines = match form.lines {
+        Some(lines) => lines,
+        None if matches!(ext.as_str(), "mkv" | "webm") => {
+            // An MKV may carry its subtitles (`error.noEmbeddedSubtitles`).
+            let embedded = match form.embedded {
+                Embedded::Default => crate::mkv::embedded_subtitles(path).unwrap_or(None),
+                Embedded::Track(number) => crate::mkv::track_subtitles(path, Some(number))?,
+                Embedded::None => None,
+            };
+            match embedded {
+                Some((text, format)) => subtitles::parse(&text, format)?,
+                None => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+    for (index, mut line) in lines.into_iter().enumerate() {
+        ensure!(line.end <= info.duration + 0.25, "A subtitle extends past the scene video");
+        line.id = index as u64 + 1;
+        if !scene.roles.contains(&line.character) {
+            scene.roles.push(line.character.clone());
+        }
+        scene.lines.push(line);
+    }
+    if scene.roles.is_empty() {
+        scene.roles.push("Character".into());
+    }
+    // Large videos and codecs other PCs may lack get a compatible working
+    // copy; exports keep the original.
+    let working = fs::metadata(path)?.len() > WORKING_COPY_ABOVE || report.needs_working_copy();
+    if working {
+        let audio = playable.first().map(AudioStream::pick);
+        scene.media.video = Some(working_video(store, path, info, audio, acceleration, progress)?);
+        scene.media.original_video = Some(store.add(path, false)?);
+        scene.media.original_video_name =
+            path.file_name().map(|name| name.to_string_lossy().chars().take(200).collect());
+    } else {
+        scene.media.video = Some(store.add(path, false)?);
+    }
+    scene.media.video_has_audio = Some(!playable.is_empty());
+    // A video plays its first track itself; others become separate tracks.
+    let separate = playable.len() > 1 || (!working && playable.first().is_some_and(|stream| stream.index != 0));
+    if separate {
+        scene.media.audio_tracks = extract_audio_tracks(store, path, &playable, notice)?;
+        if scene.media.audio_tracks.is_empty() {
+            scene.media.video_has_audio = Some(false);
+        }
+    }
+    scene.media.original = form.original.as_deref().map(|path| store.add(path, false)).transpose()?;
+    scene.media.backing = form.backing.as_deref().map(|path| store.add(path, false)).transpose()?;
+    scene.validate()?;
+    Ok(scene)
+}
+
+/// Separates the audio streams of a multilingual video into project tracks
+/// (`media.extractAudioTracks`). A track that fails is skipped and reported.
+fn extract_audio_tracks(
+    store: &Store,
+    video: &Path,
+    streams: &[AudioStream],
+    notice: &dyn Fn(Unsupported),
+) -> Result<Vec<model::AudioTrack>> {
+    let dir = tempfile::tempdir()?;
+    let mut tracks = Vec::new();
+    for stream in streams {
+        let out = dir.path().join(format!("track_{}.m4a", stream.index));
+        if let Err(error) = media::extract_audio_stream(video, stream, &out) {
+            let mut problem = Unsupported::find(&error).cloned().unwrap_or_else(|| Unsupported {
+                track: codecs::Track::Audio,
+                codec: codecs::audio_tag(&stream.codec),
+                reason: codecs::Reason::Refused,
+                detail: String::new(),
+            });
+            if problem.codec.tag == "audio" {
+                problem.codec = codecs::audio_tag(&stream.codec);
+            }
+            notice(problem);
+            continue;
+        }
+        tracks.push(model::AudioTrack {
+            index: tracks.len(),
+            asset: store.add(&out, false)?,
+            label: stream.label.clone(),
+            language: stream.language.clone(),
+            codec: stream.codec.clone(),
+        });
+    }
+    Ok(tracks)
+}
+
+/// A 720p H.264/AAC working copy within the 300 MB video budget
+/// (`video-proxy.createVideoProxy`), with `audio` as its sound.
+fn working_video(
+    store: &Store,
+    path: &Path,
+    info: media::VideoInfo,
+    audio: Option<media::Pick>,
+    acceleration: media::Acceleration,
+    progress: &dyn Fn(f32) -> Result<()>,
+) -> Result<String> {
+    ensure!(info.duration > 0.0 && info.duration <= 86_400.0, "Cannot determine video duration");
+    let budget = WORKING_COPY_ABOVE as f64;
+    let bitrate = ((budget * 0.78 * 8.0 / info.duration) - 96_000.0).clamp(64_000.0, 1_200_000.0) as u32;
+    let factor = (1280.0 / f64::from(info.width)).min(720.0 / f64::from(info.height)).min(1.0);
+    let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
+    let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("dub_video.mp4");
+    let mut mixer = match audio {
+        Some(track) => Mixer::reference_track(path, track, 0.0)?,
+        None => Mixer::prepare(&Scene::new(String::new()), store, None, None)?,
+    };
+    let mut options = media::VideoOptions {
+        from: 0.0,
+        to: info.duration,
+        width,
+        height,
+        fps: (info.fps.round() as u32).clamp(1, 60),
+        bitrate,
+        acceleration,
+        copy_video: false,
+    };
+    for attempt in 0..2 {
+        media::export(&out, path, &mut mixer, options, |value| progress(value))?;
+        if fs::metadata(&out)?.len() <= WORKING_COPY_ABOVE {
+            break;
+        }
+        ensure!(attempt == 0, "The working copy exceeds the video limit");
+        options.bitrate = (f64::from(bitrate) * 0.65) as u32;
+    }
+    let copy = media::probe(&out)?;
+    ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
+    store.add(&out, false)
+}
+
+impl Studio {
+    /// Shows why a codec cannot be decoded and links its Store packages.
+    pub(super) fn codec_help(&mut self, ctx: &Context) {
+        if self.codec_problems.is_empty() {
+            return;
+        }
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(lang.tr("codec.title"))
+            .id(egui::Id::unique("codec-help"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                for problem in &self.codec_problems {
+                    let key = match (problem.track, problem.reason) {
+                        (codecs::Track::Video, codecs::Reason::NoDecoder) => "codec.video.noDecoder",
+                        (codecs::Track::Video, codecs::Reason::Refused) => "codec.video.refused",
+                        (codecs::Track::Audio, codecs::Reason::NoDecoder) => "codec.audio.noDecoder",
+                        (codecs::Track::Audio, codecs::Reason::Refused) => "codec.audio.refused",
+                    };
+                    let codec = [problem.detail.as_str(), &problem.codec.name].join(" ");
+                    let text = lang.tf(key, &[("codec", &codec.trim())]);
+                    ui.add(egui::Label::new(RichText::new(text).color(palette.text)).wrap());
+                    if !problem.codec.extensions.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for extension in problem.codec.extensions {
+                                if ui
+                                    .add(widgets::CssButton::new(widgets::Kind::Outline, lang.tf("codec.store", &[("name", &extension.name)])))
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(extension.store_url()));
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                }
+                let store = self.codec_problems.iter().any(|problem| !problem.codec.extensions.is_empty());
+                let hint = lang.tr(if store { "codec.hint" } else { "codec.hintNone" });
+                ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(palette.secondary)).wrap());
+                ui.add_space(4.0);
+                if ui.add(widgets::CssButton::new(widgets::Kind::Accent, lang.tr("close"))).clicked() {
+                    close = true;
+                }
+            });
+        if !open || close {
+            self.codec_problems.clear();
+        }
+    }
+
+    /// Remembers a codec problem found in `error` for [`Studio::codec_help`].
+    pub(super) fn note_codec_problem(&mut self, error: &anyhow::Error) {
+        if let Some(problem) = Unsupported::find(error)
+            && !self.codec_problems.contains(problem)
+        {
+            self.codec_problems.push(problem.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(index: usize, codec: &str) -> AudioStream {
+        AudioStream { stream: index as u32 + 1, id: index as u32 + 2, index, language: String::new(), label: String::new(), codec: codec.into() }
+    }
+
+    #[test]
+    fn skips_an_audio_track_that_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let video = dir.path().join("speech.wav");
+        let mut writer = hound::WavWriter::create(&video, hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int })?;
+        for i in 0..4_800 {
+            writer.write_sample(((i as f32 * 0.03).sin() * 8_000.0) as i16)?;
+        }
+        writer.finalize()?;
+        let notes = std::cell::RefCell::new(Vec::new());
+        // The second track does not exist, as if its decoder failed.
+        let streams = [stream(0, "pcm"), stream(5, "dts")];
+        let tracks = extract_audio_tracks(&store, &video, &streams, &|problem| notes.borrow_mut().push(problem))?;
+        assert_eq!(tracks.len(), 1);
+        assert_eq!((tracks[0].index, tracks[0].codec.as_str()), (0, "pcm"));
+        assert!(store.path(&tracks[0].asset)?.is_file());
+        let notes = notes.into_inner();
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].codec.tag.as_str(), notes[0].track), ("dts", codecs::Track::Audio));
+        Ok(())
+    }
+
+    #[test]
+    fn reports_which_imports_need_a_working_copy() {
+        let report = |portable, codecs: &[&str]| media::Report {
+            info: media::VideoInfo::default(),
+            video: codecs::video(0),
+            portable,
+            audio: codecs.iter().enumerate().map(|(index, codec)| (stream(index, codec), None)).collect(),
+        };
+        assert!(!report(true, &["aac", "mp3", "opus"]).needs_working_copy());
+        assert!(!report(true, &[]).needs_working_copy());
+        assert!(report(false, &["aac"]).needs_working_copy());
+        assert!(report(true, &["aac", "ac3"]).needs_working_copy());
+    }
+}

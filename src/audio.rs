@@ -1,5 +1,5 @@
 use crate::{
-    archive::{self, Store},
+    archive::Store,
     model::{Line, Mix, Quality, Scene, Take, timestamp_ms},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,10 +13,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
-use symphonia::core::{
-    audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
-    io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
-};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
@@ -24,63 +20,9 @@ pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 4096;
 pub type Stereo = [f32; 2];
 
-pub fn decode(path: &Path, mut consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-    let mut hint = Hint::new();
-    if let Some(ext) = archive::extension(path) {
-        hint.with_extension(&ext);
-    }
-    let media = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
-    let mut format = symphonia::default::get_probe()
-        .format(
-            &hint,
-            media,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )?
-        .format;
-    let (id, mut decoder) = format
-        .tracks()
-        .iter()
-        .find_map(|track| {
-            symphonia::default::get_codecs()
-                .make(&track.codec_params, &DecoderOptions::default())
-                .ok()
-                .map(|decoder| (track.id, decoder))
-        })
-        .context("No supported audio track")?;
-    let mut written = 0;
-    let mut phase = 0;
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(Error::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                break;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if packet.track_id() != id {
-            continue;
-        }
-        let decoded = decoder.decode(&packet)?;
-        let spec = *decoded.spec();
-        ensure!(
-            spec.rate > 0 && spec.channels.count() > 0,
-            "Invalid audio track"
-        );
-        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        samples.copy_interleaved_ref(decoded);
-        for frame in samples.samples().chunks_exact(spec.channels.count()) {
-            let stereo = [frame[0], frame.get(1).copied().unwrap_or(frame[0])]
-                .map(|v| if v.is_finite() { v } else { 0.0 });
-            phase += RATE;
-            while phase >= spec.rate {
-                phase -= spec.rate;
-                consume(stereo)?;
-                written += 1;
-            }
-        }
-    }
-    Ok(written)
+/// Decodes the first audio track of a file (see [`crate::media::decode`]).
+pub fn decode(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    crate::media::decode::decode(path, crate::media::Pick::First, consume)
 }
 
 pub fn audio_devices(input: bool) -> Vec<String> {
@@ -385,7 +327,7 @@ impl Mixer {
             for (asset, channel) in [(original, &mix.original), (backing, &mix.backing)] {
                 if let Some(asset) = asset.filter(|_| gain(channel) > 0.0) {
                     let path = store.path(asset)?;
-                    match source_from_file(&path, channel.offset, [gain(channel); 2]) {
+                    match source_from_file(&path, crate::media::Pick::First, channel.offset, [gain(channel); 2]) {
                         Ok(source) => sources.push(source),
                         Err(_)
                             if scene.media.video.as_deref() == Some(asset)
@@ -447,8 +389,13 @@ impl Mixer {
     }
 
     pub fn reference(path: &Path, offset: f64) -> Result<Self> {
+        Self::reference_track(path, crate::media::Pick::First, offset)
+    }
+
+    /// Plays one audio track of a file, such as a video's second language.
+    pub fn reference_track(path: &Path, track: crate::media::Pick, offset: f64) -> Result<Self> {
         Ok(Self {
-            sources: vec![source_from_file(path, offset, [1.0; 2])?],
+            sources: vec![source_from_file(path, track, offset, [1.0; 2])?],
             intervals: Vec::new(),
             duck_amount: 0.0,
             scratch: Vec::new(),
@@ -607,32 +554,11 @@ fn write_frame(file: &mut impl Write, sample: Stereo) -> std::io::Result<()> {
     file.write_all(&bytes)
 }
 
-fn source_from_file(path: &Path, offset: f64, gain: Stereo) -> Result<Source> {
+fn source_from_file(path: &Path, track: crate::media::Pick, offset: f64, gain: Stereo) -> Result<Source> {
     let mut file = tempfile::tempfile()?;
     let frames = {
         let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
-        let frames = match decode(path, |sample| Ok(write_frame(&mut stream, sample)?)) {
-            Ok(frames) => frames,
-            Err(error) => {
-                drop(stream);
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-                let mut fallback = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
-                let frames = crate::media::decode_audio(path, |sample| {
-                    Ok(write_frame(&mut fallback, sample)?)
-                })
-                .with_context(|| format!("{error:#}"))?;
-                fallback.flush()?;
-                drop(fallback);
-                return Ok(Source {
-                    file: Arc::new(Mutex::new(file)),
-                    frames,
-                    offset: (offset * f64::from(RATE)).round() as i64,
-                    gain,
-                    role: None,
-                });
-            }
-        };
+        let frames = crate::media::decode::decode(path, track, |sample| Ok(write_frame(&mut stream, sample)?))?;
         stream.flush()?;
         frames
     };
@@ -658,25 +584,14 @@ fn prepare_take(
     };
     let file = store.path(asset)?;
     let mut audio = Vec::new();
-    let mut collect = |sample: Stereo| {
+    decode(&file, |sample: Stereo| {
         ensure!(
             audio.len() < RATE as usize * 600,
             "Individual take exceeds ten minutes"
         );
         audio.push(sample);
         Ok(())
-    };
-    if decode(&file, &mut collect).is_err() {
-        audio.clear();
-        crate::media::decode_audio(&file, |sample| {
-            ensure!(
-                audio.len() < RATE as usize * 600,
-                "Individual take exceeds ten minutes"
-            );
-            audio.push(sample);
-            Ok(())
-        })?;
-    }
+    })?;
     let mut start = take.audio_start.unwrap_or(line.start);
     start -= take
         .recorded_by

@@ -40,12 +40,8 @@ pub(super) fn compute(path: &Path) -> Result<Wave> {
         ensure!(frames < u64::from(audio::RATE) * 6 * 3600, "Audio is too long");
         Ok(())
     };
-    let ext = archive::extension(path).unwrap_or_default();
-    if archive::VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-        media::decode_audio(path, &mut consume)?;
-    } else {
-        audio::decode(path, &mut consume)?;
-    }
+    // Videos and audio files share one decoder: Symphonia, then Media Foundation.
+    media::decode_audio(path, &mut consume)?;
     if count > 0 {
         peaks.push(current);
     }

@@ -4,6 +4,13 @@ use crossbeam_channel::{Receiver, bounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod codecs;
+pub mod decode;
+mod nv12;
+
+pub use codecs::Unsupported;
+pub use decode::Pick;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VideoInfo {
     pub duration: f64,
@@ -60,12 +67,16 @@ impl Preview {
                     (work.path.clone(), work.seconds, work.source)
                 };
                 if source != last_source {
-                    video = path.as_ref().map(|path| native::Reader::open(path, true));
+                    video = path.as_ref().map(|path| open_video(path, true));
                     last_source = source;
                 }
                 let result = match &mut video {
                     Some(Ok(reader)) => reader.frame(time, Some((1280, 720))),
-                    Some(Err(error)) => Err(anyhow::anyhow!("{error:#}")),
+                    // Keeps a missing codec recognizable for the Store link.
+                    Some(Err(error)) => Err(match Unsupported::find(error) {
+                        Some(problem) => problem.clone().into(),
+                        None => anyhow::anyhow!("{error:#}"),
+                    }),
                     None => continue,
                 };
                 if lock.lock().unwrap().source == source {
@@ -123,22 +134,99 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
     native::probe(path)
 }
 
+/// A decoder of video frames. Media Foundation is the only one today; the
+/// trait keeps the seam for another backend.
+pub trait VideoSource {
+    fn info(&self) -> VideoInfo;
+    /// The frame shown at `time`, scaled down to fit `limit` when given.
+    fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame>;
+}
+
+/// Opens a video for frame-by-frame reading.
+pub fn open_video(path: &Path, hardware: bool) -> Result<Box<dyn VideoSource>> {
+    Ok(Box::new(native::Reader::open(path, hardware)?))
+}
+
+/// Decodes the first audio track of any media file (see [`decode::decode`]).
 pub fn decode_audio(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-    native::decode_audio_stream(path, None, consume)
+    decode::decode(path, Pick::First, consume)
 }
 
 /// One audio stream of a video file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioStream {
+    /// The backend's stream number.
     pub stream: u32,
+    /// The container's track identifier (MP4 track ID, Matroska track number).
+    pub id: u32,
+    /// The position among the file's audio tracks.
+    pub index: usize,
     pub language: String,
     pub label: String,
     pub codec: String,
 }
 
+impl AudioStream {
+    /// Selects this track for decoding with any backend.
+    pub fn pick(&self) -> Pick {
+        Pick::Track { id: self.id, index: self.index }
+    }
+}
+
 /// The audio streams of a media file, in file order.
 pub fn audio_streams(path: &Path) -> Result<Vec<AudioStream>> {
-    native::audio_streams(path)
+    decode::streams(path)
+}
+
+/// What a video import needs to know about the codecs of a file.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub info: VideoInfo,
+    pub video: codecs::Codec,
+    /// 8-bit 4:2:0 H.264 of a common profile, which every Windows PC decodes.
+    pub portable: bool,
+    /// Every audio track with the reason it cannot be decoded, if any.
+    pub audio: Vec<(AudioStream, Option<Unsupported>)>,
+}
+
+impl Report {
+    /// Whether to share a compatible working copy instead of the original
+    /// (`requiresCompatibleProxy`): the video is not portable H.264 or an audio
+    /// track is not AAC, MP3 or Opus.
+    pub fn needs_working_copy(&self) -> bool {
+        !self.portable || self.audio.iter().any(|(stream, _)| !matches!(stream.codec.as_str(), "aac" | "mp3" | "opus"))
+    }
+
+    /// The audio tracks that decode here.
+    pub fn playable_audio(&self) -> impl Iterator<Item = &AudioStream> {
+        self.audio.iter().filter(|(_, problem)| problem.is_none()).map(|(stream, _)| stream)
+    }
+}
+
+/// Checks that the video and its audio tracks decode on this PC before
+/// anything is copied. A video that cannot be decoded fails with
+/// [`Unsupported`], which names the codec and the Store package to install.
+pub fn check(path: &Path) -> Result<Report> {
+    let (info, video, portable) = native::check_video(path)?;
+    let audio = if info.has_audio {
+        audio_streams(path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|stream| {
+                let problem = decode::supports(path, stream.pick()).err().map(|mut problem| {
+                    // Media Foundation names the codec even when Symphonia cannot.
+                    if problem.codec.tag == "audio" {
+                        problem.codec = codecs::audio_tag(&stream.codec);
+                    }
+                    problem
+                });
+                (stream, problem)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Report { info, video, portable, audio })
 }
 
 /// The ISO 639-2 languages of the sound tracks of an MP4/MOV file, in file order.
@@ -216,6 +304,31 @@ fn mp4_sound_languages(path: &Path) -> Option<Vec<String>> {
     (languages.len() > 1).then_some(languages)
 }
 
+/// Frames per second from presentation timestamps (100 ns ticks) in decode
+/// order: the median step between sorted stamps.
+fn frame_rate(stamps: &mut [i64]) -> Option<f32> {
+    if stamps.len() < 4 {
+        return None;
+    }
+    stamps.sort_unstable();
+    let mut steps: Vec<i64> = stamps.windows(2).map(|pair| pair[1] - pair[0]).filter(|step| *step > 0).collect();
+    steps.sort_unstable();
+    let median = *steps.get(steps.len() / 2)? as f64;
+    // Millisecond timestamps jitter (42, 41, 42 ms): average the steps close
+    // to the median, leaving out gaps and dropped frames.
+    let close: Vec<f64> = steps.iter().map(|step| *step as f64).filter(|step| (step - median).abs() <= median * 0.25).collect();
+    let step = close.iter().sum::<f64>() / close.len().max(1) as f64;
+    let mut fps = 10_000_000.0 / step;
+    let nearest = [23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0]
+        .into_iter()
+        .min_by(|a, b| (fps - a).abs().total_cmp(&(fps - b).abs()))
+        .unwrap_or(fps);
+    if (fps - nearest).abs() < nearest * 0.005 {
+        fps = nearest;
+    }
+    (1.0..=240.0).contains(&fps).then_some(fps as f32)
+}
+
 /// Whether a BCP 47 / ISO 639-1 code and an ISO 639-2 code name the same language.
 fn same_language(short: &str, long: &str) -> bool {
     const PAIRS: &[(&str, &str)] = &[
@@ -232,13 +345,13 @@ fn same_language(short: &str, long: &str) -> bool {
 }
 
 /// Writes one audio stream of `path` to `out` as AAC in an M4A container.
-pub fn extract_audio_stream(path: &Path, stream: u32, out: &Path) -> Result<()> {
-    native::extract_audio_stream(path, stream, out)
+pub fn extract_audio_stream(path: &Path, stream: &AudioStream, out: &Path) -> Result<()> {
+    native::extract_audio_stream(path, stream.pick(), out)
 }
 
 /// Decodes one audio stream (see [`audio_streams`]) to stereo at the project rate.
-pub fn decode_audio_stream(path: &Path, stream: u32, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-    native::decode_audio_stream(path, Some(stream), consume)
+pub fn decode_audio_stream(path: &Path, stream: &AudioStream, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
+    decode::decode(path, stream.pick(), consume)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -295,28 +408,66 @@ pub fn export(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_the_frame_rate_from_timestamps() {
+        // 24 fps in milliseconds, out of order as B-frames come.
+        let mut stamps: Vec<i64> = (0..48).map(|frame| (frame * 1000 / 24) * 10_000).collect();
+        stamps.swap(3, 5);
+        assert_eq!(frame_rate(&mut stamps), Some(24.0));
+        let mut ntsc: Vec<i64> = (0..30).map(|frame| (frame as f64 * 10_000_000.0 * 1001.0 / 30_000.0) as i64).collect();
+        assert_eq!(frame_rate(&mut ntsc), Some(29.97));
+        // A dropped frame does not skew the rate.
+        let mut gap: Vec<i64> = (0..20).filter(|frame| *frame != 7).map(|frame| frame * 400_000).collect();
+        assert_eq!(frame_rate(&mut gap), Some(25.0));
+        assert_eq!(frame_rate(&mut [0, 1, 2]), None);
+    }
+}
+
 #[cfg(not(windows))]
 mod native {
+    use super::decode::{AudioSource, Outcome, Pick};
     use super::*;
     pub struct Reader;
     impl Reader {
         pub fn open(_: &Path, _: bool) -> Result<Self> {
             bail!("Video requires Windows Media Foundation")
         }
-        pub fn frame(&mut self, _: f64, _: Option<(usize, usize)>) -> Result<Frame> {
+    }
+    impl VideoSource for Reader {
+        fn info(&self) -> VideoInfo {
+            VideoInfo::default()
+        }
+        fn frame(&mut self, _: f64, _: Option<(usize, usize)>) -> Result<Frame> {
             bail!("Video requires Windows Media Foundation")
         }
     }
     pub fn probe(_: &Path) -> Result<VideoInfo> {
         bail!("Video requires Windows Media Foundation")
     }
-    pub fn decode_audio_stream(_: &Path, _: Option<u32>, _: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-        bail!("Audio codec is unavailable")
+    pub fn check_video(_: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
+        bail!("Video requires Windows Media Foundation")
     }
-    pub fn audio_streams(_: &Path) -> Result<Vec<AudioStream>> {
-        Ok(Vec::new())
+    /// Media Foundation stands aside where it does not exist.
+    pub struct MediaFoundation;
+    impl AudioSource for MediaFoundation {
+        fn name(&self) -> &'static str {
+            "Media Foundation"
+        }
+        fn streams(&self, _: &Path) -> Result<Vec<AudioStream>> {
+            Ok(Vec::new())
+        }
+        fn supports(&self, _: &Path, _: Pick) -> Outcome {
+            Outcome::Unsupported(None)
+        }
+        fn decode(&self, _: &Path, _: Pick, _: &mut dyn FnMut(Stereo) -> Result<()>) -> Result<Outcome> {
+            Ok(Outcome::Unsupported(None))
+        }
     }
-    pub fn extract_audio_stream(_: &Path, _: u32, _: &Path) -> Result<()> {
+    pub fn extract_audio_stream(_: &Path, _: Pick, _: &Path) -> Result<()> {
         bail!("Audio codec is unavailable")
     }
     pub fn encode(
@@ -341,6 +492,7 @@ mod native {
 
 #[cfg(windows)]
 mod native {
+    use super::decode::{AudioSource, Outcome, Pick};
     use super::*;
     use crate::audio::{RATE, pcm16};
     use anyhow::{Context, ensure};
@@ -448,7 +600,38 @@ mod native {
         }
     }
 
-    fn info(reader: &IMFSourceReader) -> Result<VideoInfo> {
+    /// The frame rate from the timestamps of the first compressed frames.
+    /// Media Foundation's Matroska source halves the declared rate of some
+    /// files (24 fps reported as 12).
+    fn measured_rate(path: &Path) -> Option<f32> {
+        let reader = source(path, false, false).ok()?;
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
+            reader.SetStreamSelection(VIDEO, true).ok()?;
+        }
+        let mut stamps = Vec::new();
+        while stamps.len() < 48 {
+            match read(&reader, VIDEO) {
+                Ok(Some((_, stamp))) => stamps.push(stamp),
+                _ => break,
+            }
+        }
+        super::frame_rate(&mut stamps)
+    }
+
+    fn info(reader: &IMFSourceReader, path: &Path) -> Result<VideoInfo> {
+        let matroska = matches!(crate::archive::extension(path).as_deref(), Some("mkv" | "webm"));
+        let mut info = info_declared(reader)?;
+        if matroska
+            && let Some(measured) = measured_rate(path)
+            && (measured - info.fps).abs() > measured * 0.05
+        {
+            info.fps = measured;
+        }
+        Ok(info)
+    }
+
+    fn info_declared(reader: &IMFSourceReader) -> Result<VideoInfo> {
         unsafe {
             let native = reader
                 .GetNativeMediaType(VIDEO, 0)
@@ -479,7 +662,87 @@ mod native {
 
     pub fn probe(path: &Path) -> Result<VideoInfo> {
         let _mf = Mf::new()?;
-        info(&source(path, false, false)?)
+        info(&source(path, false, false)?, path)
+    }
+
+    /// Why the video track cannot be decoded: the codec, and whether Windows
+    /// has any decoder for it (`MFTEnumEx`).
+    fn video_problem(reader: &IMFSourceReader) -> Unsupported {
+        let (subtype, profile) = unsafe {
+            reader.GetNativeMediaType(VIDEO, 0).map_or((GUID::zeroed(), 0), |native| {
+                (native.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default(), native.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0))
+            })
+        };
+        let codec = codecs::video(subtype.to_u128());
+        let reason = if decoders(MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video, subtype) == 0 {
+            codecs::Reason::NoDecoder
+        } else {
+            codecs::Reason::Refused
+        };
+        let detail = match (codec.tag.as_str(), profile) {
+            ("h264", 110) => "High 10",
+            ("h264", 122) => "4:2:2",
+            ("h264", 244 | 44) => "4:4:4",
+            ("hevc", 2) => "10-bit",
+            _ => "",
+        };
+        Unsupported { track: codecs::Track::Video, codec, reason, detail: detail.into() }
+    }
+
+    /// How many Media Foundation decoders accept a compressed subtype.
+    fn decoders(category: GUID, major: GUID, subtype: GUID) -> u32 {
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: major, guidSubtype: subtype };
+        let mut found: *mut Option<IMFActivate> = ptr::null_mut();
+        let mut count = 0u32;
+        unsafe {
+            if MFTEnumEx(category, MFT_ENUM_FLAG_ALL, Some(&input), None, &mut found, &mut count).is_err() || found.is_null() {
+                return 0;
+            }
+            for index in 0..count as usize {
+                drop(ptr::read(found.add(index)));
+            }
+            CoTaskMemFree(Some(found as *const _));
+        }
+        count
+    }
+
+    /// The codec of the video track, whether it decodes here, and whether
+    /// it is 8-bit 4:2:0 H.264 of a common profile.
+    pub fn check_video(path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
+        let _mf = Mf::new()?;
+        let reader = source(path, false, false)?;
+        let info = info(&reader, path)?;
+        let (subtype, profile) = unsafe {
+            let native = reader.GetNativeMediaType(VIDEO, 0)?;
+            (native.GetGUID(&MF_MT_SUBTYPE)?, native.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap_or(0))
+        };
+        // eAVEncH264VProfile: Baseline 66, Main 77, High 100; 0 when unknown.
+        let portable = subtype == MFVideoFormat_H264 && matches!(profile, 0 | 66 | 77 | 100);
+        // The first frame must come out, with or without hardware decoding.
+        // Some decoders stall on streams they cannot handle (4:2:2 H.264),
+        // so the attempt runs on its own thread with a deadline.
+        let (done, result) = bounded(1);
+        let file = path.to_owned();
+        std::thread::spawn(move || {
+            let decoded = [true, false].into_iter().any(|hardware| {
+                Reader::open(&file, hardware).and_then(|mut video| video.frame(0.0, Some((64, 64)))).is_ok()
+            });
+            let _ = done.send(decoded);
+        });
+        let decoded = result.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or(false);
+        if !decoded {
+            return Err(video_problem(&reader).into());
+        }
+        Ok((info, codecs::video(subtype.to_u128()), portable))
+    }
+
+    /// Where the planes of a locked NV12 surface are: rows of the luma plane
+    /// before the chroma plane, given the bytes after the first line.
+    pub(super) fn nv12_rows(available: usize, pitch: usize, height: usize) -> usize {
+        // Some surfaces pad the luma plane (1088 lines for 1080); a buffer
+        // holding exactly two padded planes reveals it.
+        let padded = available * 2 / (3 * pitch.max(1));
+        if padded > height && padded * pitch * 3 / 2 == available { padded } else { height }
     }
 
     pub struct Reader {
@@ -487,6 +750,9 @@ mod native {
         info: VideoInfo,
         last: Option<(f64, Frame)>,
         stride: i32,
+        /// NV12 frames of this size, for encoding (see [`Reader::scaled`]).
+        nv12: Option<(usize, usize)>,
+        last_nv12: Option<(f64, Vec<u8>)>,
         _mf: Mf,
     }
 
@@ -494,14 +760,14 @@ mod native {
         pub fn open(path: &Path, hardware: bool) -> Result<Self> {
             let mf = Mf::new()?;
             let source = source(path, true, hardware)?;
-            let info = info(&source)?;
+            let info = info(&source, path)?;
             let stride = unsafe {
                 source.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                 source.SetStreamSelection(VIDEO, true)?;
                 let format = media_type(MFMediaType_Video, MFVideoFormat_RGB32)?;
-                source
-                    .SetCurrentMediaType(VIDEO, None, &format)
-                    .context("Video codec cannot produce RGB frames")?;
+                if source.SetCurrentMediaType(VIDEO, None, &format).is_err() {
+                    return Err(anyhow::Error::new(video_problem(&source)).context("Video codec cannot produce RGB frames"));
+                }
                 let actual = source.GetCurrentMediaType(VIDEO)?;
                 actual
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
@@ -513,37 +779,127 @@ mod native {
                 info,
                 last: None,
                 stride,
+                nv12: None,
+                last_nv12: None,
                 _mf: mf,
             })
         }
 
+        /// A reader whose frames come out as BT.709 NV12 at `width`×`height`,
+        /// scaled and converted by Media Foundation's video processor, ready
+        /// for the H.264 encoder.
+        pub fn scaled(path: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
+            let mf = Mf::new()?;
+            let options = attrs()?;
+            ensure!(path.is_file(), "Media file is unavailable");
+            let url = wide(path);
+            let source = unsafe {
+                options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hardware))?;
+                options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+                MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &options)?
+            };
+            let info = info(&source, path)?;
+            unsafe {
+                source.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+                source.SetStreamSelection(VIDEO, true)?;
+                let format = media_type(MFMediaType_Video, MFVideoFormat_NV12)?;
+                format.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
+                format.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+                format.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                format.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+                format.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+                if source.SetCurrentMediaType(VIDEO, None, &format).is_err() {
+                    return Err(anyhow::Error::new(video_problem(&source)).context("Video codec cannot produce NV12 frames"));
+                }
+                let actual = source.GetCurrentMediaType(VIDEO)?;
+                ensure!(
+                    actual.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12
+                        && split(actual.GetUINT64(&MF_MT_FRAME_SIZE)?) == (width, height),
+                    "Video processor ignored the export size"
+                );
+            }
+            Ok(Self {
+                source,
+                info,
+                last: None,
+                stride: width as i32,
+                nv12: Some((width as usize, height as usize)),
+                last_nv12: None,
+                _mf: mf,
+            })
+        }
+
+        fn clamp(&self, time: f64) -> (f64, f64) {
+            let fps = f64::from(self.info.fps.max(1.0));
+            (time.clamp(0.0, (self.info.duration - 1.0 / fps).max(0.0)), 0.48 / fps)
+        }
+
+        /// Reads on to the frame shown at `target`, seeking when it lies
+        /// behind or far ahead of `last`. Returns whether it sought.
+        fn locate(&mut self, target: f64, tolerance: f64, last: Option<f64>) -> Result<(bool, Option<(f64, IMFSample)>)> {
+            let seek = last.is_none_or(|when| target < when || target - when > 0.5);
+            if seek {
+                let position = PROPVARIANT::from(ticks(target));
+                unsafe {
+                    self.source.SetCurrentPosition(&GUID::zeroed(), &position)?;
+                }
+            }
+            while let Some((sample, stamp)) = read(&self.source, VIDEO)? {
+                let position = stamp as f64 / TICKS;
+                if position + tolerance >= target {
+                    return Ok((seek, Some((position, sample))));
+                }
+            }
+            Ok((seek, None))
+        }
+
+        /// The NV12 frame at `time` (tightly packed), for a reader made by
+        /// [`Reader::scaled`].
+        pub fn nv12(&mut self, time: f64) -> Result<&[u8]> {
+            let (width, height) = self.nv12.context("Reader does not produce NV12")?;
+            let (target, tolerance) = self.clamp(time);
+            let cached = self.last_nv12.as_ref().is_some_and(|(when, _)| (target - when).abs() < tolerance);
+            if !cached {
+                let (sought, found) = self.locate(target, tolerance, self.last_nv12.as_ref().map(|(when, _)| *when))?;
+                if sought && found.is_none() {
+                    self.last_nv12 = None;
+                }
+                if let Some((position, sample)) = found {
+                    let mut pixels = self.last_nv12.take().map(|(_, pixels)| pixels).unwrap_or_default();
+                    pixels.resize(width * height * 3 / 2, 0);
+                    with_video_planes(&sample, width, height, self.stride, |bytes, top, pitch, chroma| {
+                        let (luma, uv) = pixels.split_at_mut(width * height);
+                        for (y, row) in luma.chunks_exact_mut(width).enumerate() {
+                            let at = top + y * pitch;
+                            row.copy_from_slice(&bytes[at..at + width]);
+                        }
+                        for (y, row) in uv.chunks_exact_mut(width).enumerate() {
+                            let at = chroma + y * pitch;
+                            row.copy_from_slice(&bytes[at..at + width]);
+                        }
+                        Ok(())
+                    })?;
+                    self.last_nv12 = Some((position, pixels));
+                }
+            }
+            match &self.last_nv12 {
+                Some((_, pixels)) => Ok(pixels),
+                None => bail!("Video reached its end"),
+            }
+        }
+
         pub fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
-            let target = time.clamp(
-                0.0,
-                (self.info.duration - 1.0 / f64::from(self.info.fps.max(1.0))).max(0.0),
-            );
-            let tolerance = 0.48 / f64::from(self.info.fps.max(1.0));
+            let (target, tolerance) = self.clamp(time);
             if let Some((when, frame)) = &self.last
                 && (target - when).abs() < tolerance
             {
                 return Ok(frame.clone());
             }
-            if self
-                .last
-                .as_ref()
-                .is_none_or(|(when, _)| target < *when || target - *when > 0.5)
-            {
-                let position = PROPVARIANT::from(ticks(target));
-                unsafe {
-                    self.source.SetCurrentPosition(&GUID::zeroed(), &position)?;
-                }
+            let (sought, found) = self.locate(target, tolerance, self.last.as_ref().map(|(when, _)| *when))?;
+            if sought {
                 self.last = None;
             }
-            while let Some((sample, stamp)) = read(&self.source, VIDEO)? {
-                let position = stamp as f64 / TICKS;
-                if position + tolerance < target {
-                    continue;
-                }
+            if let Some((position, sample)) = found {
                 let source_width = self.info.width as usize;
                 let source_height = self.info.height as usize;
                 let (width, height) =
@@ -601,6 +957,62 @@ mod native {
             }
             bail!("Video reached its end")
         }
+    }
+
+    impl VideoSource for Reader {
+        fn info(&self) -> VideoInfo {
+            self.info
+        }
+        fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
+            Reader::frame(self, time, limit)
+        }
+    }
+
+    /// Locks an NV12 sample and hands over its bytes, the first luma line,
+    /// the pitch and the first chroma line.
+    fn with_video_planes<T>(
+        sample: &IMFSample,
+        width: usize,
+        height: usize,
+        default_pitch: i32,
+        consume: impl FnOnce(&[u8], usize, usize, usize) -> Result<T>,
+    ) -> Result<T> {
+        let read = |bytes: &[u8], top: usize, pitch: usize| {
+            ensure!(pitch >= width && top < bytes.len(), "Truncated video frame");
+            let rows = nv12_rows(bytes.len() - top, pitch, height);
+            let chroma = top + rows * pitch;
+            ensure!(chroma + (height / 2 - 1) * pitch + width <= bytes.len(), "Truncated video frame");
+            consume(bytes, top, pitch, chroma)
+        };
+        unsafe {
+            if sample.GetBufferCount()? == 1
+                && let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMF2DBuffer2>()
+            {
+                let (mut scan, mut start, mut len, mut pitch) = (ptr::null_mut(), ptr::null_mut(), 0, 0);
+                if surface.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan, &mut pitch, &mut start, &mut len).is_ok() {
+                    let outcome = if let Some(top) = scan.addr().checked_sub(start.addr())
+                        && !start.is_null()
+                        && pitch > 0
+                        && top < len as usize
+                    {
+                        read(std::slice::from_raw_parts(start, len as usize), top, pitch as usize)
+                    } else {
+                        Err(anyhow::anyhow!("Invalid video surface coordinates"))
+                    };
+                    surface.Unlock2D()?;
+                    return outcome;
+                }
+            }
+        }
+        with_sample(sample, |bytes| {
+            let lines = height * 3 / 2;
+            let pitch = if bytes.len() % lines == 0 && bytes.len() / lines >= width {
+                bytes.len() / lines
+            } else {
+                (default_pitch.unsigned_abs() as usize).max(width)
+            };
+            read(bytes, 0, pitch)
+        })
     }
 
     fn with_video_rows<T>(
@@ -675,7 +1087,7 @@ mod native {
     }
 
     fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
-        loop {
+        for _ in 0..100_000 {
             let mut sample = None;
             let mut flags = 0;
             let mut stamp = 0;
@@ -700,6 +1112,7 @@ mod native {
                 "Media decoder failed"
             );
         }
+        bail!("Media decoder produced no data")
     }
 
     fn with_sample<T>(sample: &IMFSample, consume: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
@@ -745,9 +1158,8 @@ mod native {
         }
     }
 
-    pub fn audio_streams(path: &Path) -> Result<Vec<AudioStream>> {
-        let _mf = Mf::new()?;
-        let reader = source(path, false, false)?;
+    /// The audio streams of a file in file order: `(stream, id, native type)`.
+    fn audio_order(reader: &IMFSourceReader, path: &Path) -> Result<Vec<(u32, u32, IMFMediaType)>> {
         let mut streams = Vec::new();
         for stream in 0..64u32 {
             let native = match unsafe { reader.GetNativeMediaType(stream, 0) } {
@@ -755,38 +1167,20 @@ mod native {
                 Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => break,
                 Err(_) => continue,
             };
-            let (major, subtype) = unsafe { (native.GetGUID(&MF_MT_MAJOR_TYPE)?, native.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default()) };
-            if major != MFMediaType_Audio {
+            if unsafe { native.GetGUID(&MF_MT_MAJOR_TYPE)? } != MFMediaType_Audio {
                 continue;
             }
-            let codec = [
-                (MFAudioFormat_AAC, "aac"),
-                (MFAudioFormat_MP3, "mp3"),
-                (MFAudioFormat_Dolby_AC3, "ac3"),
-                (MFAudioFormat_Dolby_DDPlus, "eac3"),
-                (MFAudioFormat_PCM, "pcm"),
-                (MFAudioFormat_Float, "pcm"),
-                (MFAudioFormat_FLAC, "flac"),
-                (MFAudioFormat_Opus, "opus"),
-                (MFAudioFormat_WMAudioV8, "wma"),
-            ]
-            .into_iter()
-            .find(|(guid, _)| *guid == subtype)
-            .map_or("audio", |(_, name)| name);
-            streams.push((identifier(&reader, stream).unwrap_or(stream), AudioStream {
-                stream,
-                language: presentation_text(&reader, stream, &MF_SD_LANGUAGE),
-                label: presentation_text(&reader, stream, &MF_SD_STREAM_NAME),
-                codec: codec.into(),
-            }));
+            streams.push((stream, identifier(reader, stream).unwrap_or(stream), native));
         }
-        streams.sort_by_key(|(id, _)| *id);
-        let mut streams: Vec<AudioStream> = streams.into_iter().map(|(_, stream)| stream).collect();
+        streams.sort_by_key(|(_, id, _)| *id);
         // Media Foundation may put the system language first; restore the file order.
         if let Some(order) = super::mp4_sound_languages(path) {
             let mut sorted = Vec::new();
             for language in &order {
-                if let Some(index) = streams.iter().position(|stream| super::same_language(&stream.language, language)) {
+                if let Some(index) = streams
+                    .iter()
+                    .position(|(stream, ..)| super::same_language(&presentation_text(reader, *stream, &MF_SD_LANGUAGE), language))
+                {
                     sorted.push(streams.remove(index));
                 }
             }
@@ -794,6 +1188,27 @@ mod native {
             streams = sorted;
         }
         Ok(streams)
+    }
+
+    fn audio_codec(native: &IMFMediaType) -> codecs::Codec {
+        codecs::audio(unsafe { native.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default() }.to_u128())
+    }
+
+    pub fn audio_streams(path: &Path) -> Result<Vec<AudioStream>> {
+        let _mf = Mf::new()?;
+        let reader = source(path, false, false)?;
+        Ok(audio_order(&reader, path)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, (stream, id, native))| AudioStream {
+                stream,
+                id,
+                index,
+                language: presentation_text(&reader, stream, &MF_SD_LANGUAGE),
+                label: presentation_text(&reader, stream, &MF_SD_STREAM_NAME),
+                codec: audio_codec(&native).tag,
+            })
+            .collect())
     }
 
     /// The container's track identifier of a source reader stream.
@@ -815,10 +1230,18 @@ mod native {
         }
     }
 
-    pub fn decode_audio_stream(path: &Path, stream: Option<u32>, mut consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
-        let _mf = Mf::new()?;
-        let reader = source(path, false, false)?;
-        let audio = stream.unwrap_or(AUDIO);
+    /// The picked audio stream set up for PCM output: `(stream, rate, channels, bits)`,
+    /// or the codec Windows cannot decode.
+    fn open_pcm(reader: &IMFSourceReader, path: &Path, pick: Pick) -> Result<std::result::Result<(u32, u32, u32, u32), Option<codecs::Codec>>> {
+        let streams = audio_order(reader, path)?;
+        // Stream identifiers of the MPEG-4 source are not track IDs: pick by
+        // the position in file order.
+        let at = match pick {
+            Pick::First => 0,
+            Pick::Track { index, .. } => index,
+        };
+        let Some((audio, _, native)) = streams.get(at) else { return Ok(Err(None)) };
+        let audio = *audio;
         let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
         set_pcm(&pcm, 2, RATE)?;
         unsafe {
@@ -826,46 +1249,87 @@ mod native {
             reader.SetStreamSelection(audio, true)?;
             if reader.SetCurrentMediaType(audio, None, &pcm).is_err() {
                 let fallback = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
-                reader.SetCurrentMediaType(audio, None, &fallback)?;
+                if reader.SetCurrentMediaType(audio, None, &fallback).is_err() {
+                    return Ok(Err(Some(audio_codec(native))));
+                }
             }
-        }
-        let actual = unsafe { reader.GetCurrentMediaType(audio)? };
-        let (rate, channels, bits) = unsafe {
-            (
+            let actual = reader.GetCurrentMediaType(audio)?;
+            let (rate, channels, bits) = (
                 actual.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
                 actual.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
                 actual.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?,
-            )
-        };
-        ensure!(
-            rate > 0 && (1..=32).contains(&channels) && bits == 16,
-            "Unsupported PCM layout"
-        );
-        let mut written = 0;
-        let mut phase = 0;
-        while let Some((sample, _)) = read(&reader, audio)? {
-            with_sample(&sample, |bytes| {
-                for frame in bytes.chunks_exact(channels as usize * 2) {
-                    let a = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
-                    let b = if channels == 1 {
-                        a
-                    } else {
-                        i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0
-                    };
-                    phase += RATE;
-                    while phase >= rate {
-                        phase -= rate;
-                        consume([a, b])?;
-                        written += 1;
-                    }
-                }
-                Ok(())
-            })?;
+            );
+            if rate == 0 || !(1..=32).contains(&channels) || !matches!(bits, 16 | 24 | 32) {
+                return Ok(Err(Some(audio_codec(native))));
+            }
+            Ok(Ok((audio, rate, channels, bits)))
         }
-        Ok(written)
     }
 
-    pub fn extract_audio_stream(path: &Path, stream: u32, out: &Path) -> Result<()> {
+    /// The audio decoders that ship with Windows or its Store extensions.
+    pub struct MediaFoundation;
+
+    impl AudioSource for MediaFoundation {
+        fn name(&self) -> &'static str {
+            "Media Foundation"
+        }
+
+        fn streams(&self, path: &Path) -> Result<Vec<AudioStream>> {
+            audio_streams(path)
+        }
+
+        fn supports(&self, path: &Path, pick: Pick) -> Outcome {
+            let result = (|| {
+                let _mf = Mf::new()?;
+                open_pcm(&source(path, false, false)?, path, pick)
+            })();
+            match result {
+                Ok(Ok(_)) => Outcome::Decoded(0),
+                Ok(Err(codec)) => Outcome::Unsupported(codec),
+                Err(_) => Outcome::Unsupported(None),
+            }
+        }
+
+        fn decode(&self, path: &Path, pick: Pick, consume: &mut dyn FnMut(Stereo) -> Result<()>) -> Result<Outcome> {
+            let Ok(mf) = Mf::new() else { return Ok(Outcome::Unsupported(None)) };
+            let Ok(reader) = source(path, false, false) else { return Ok(Outcome::Unsupported(None)) };
+            let (audio, rate, channels, bits) = match open_pcm(&reader, path, pick) {
+                Ok(Ok(format)) => format,
+                Ok(Err(codec)) => return Ok(Outcome::Unsupported(codec)),
+                Err(_) => return Ok(Outcome::Unsupported(None)),
+            };
+            let width = bits as usize / 8;
+            let mut resample = super::decode::Resample::new();
+            let mut frame = vec![0.0_f32; channels as usize];
+            loop {
+                let sample = match read(&reader, audio) {
+                    Ok(Some((sample, _))) => sample,
+                    Ok(None) => break,
+                    Err(_) if resample.written == 0 => return Ok(Outcome::Unsupported(None)),
+                    Err(error) => return Err(error),
+                };
+                with_sample(&sample, |bytes| {
+                    for chunk in bytes.chunks_exact(channels as usize * width) {
+                        for (value, raw) in frame.iter_mut().zip(chunk.chunks_exact(width)) {
+                            *value = match raw {
+                                [a, b] => f32::from(i16::from_le_bytes([*a, *b])) / 32768.0,
+                                [a, b, c] => (i32::from_le_bytes([0, *a, *b, *c]) >> 8) as f32 / 8_388_608.0,
+                                [a, b, c, d] => i32::from_le_bytes([*a, *b, *c, *d]) as f32 / 2_147_483_648.0,
+                                _ => 0.0,
+                            };
+                        }
+                        resample.push(rate, super::decode::downmix(&frame), consume)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            drop(reader);
+            drop(mf);
+            Ok(Outcome::Decoded(resample.written))
+        }
+    }
+
+    pub fn extract_audio_stream(path: &Path, pick: Pick, out: &Path) -> Result<()> {
         let _mf = Mf::new()?;
         let url = wide(out);
         let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, None)? };
@@ -886,7 +1350,7 @@ mod native {
             bytes.clear();
             Ok(())
         };
-        decode_audio_stream(path, Some(stream), |[left, right]| {
+        super::decode::decode(path, pick, |[left, right]| {
             bytes.extend_from_slice(&pcm16(left).to_le_bytes());
             bytes.extend_from_slice(&pcm16(right).to_le_bytes());
             if bytes.len() >= block * 4 {
@@ -997,7 +1461,7 @@ mod native {
     ) -> Result<()> {
         let _mf = Mf::new()?;
         let reader = source(input, false, false)?;
-        let info = info(&reader)?;
+        let info = info(&reader, input)?;
         ensure!(
             (info.duration - duration).abs() < 0.12,
             "Video-copy export requires the complete source"
@@ -1073,7 +1537,12 @@ mod native {
             "Invalid MP4 settings"
         );
         let hardware = acceleration != Acceleration::Off;
-        let mut reader = Reader::open(source, hardware)?;
+        // Media Foundation scales and converts to NV12 itself; frames it
+        // cannot process are converted here instead.
+        let mut reader = match Reader::scaled(source, hardware, width, height) {
+            Ok(reader) => reader,
+            Err(_) => Reader::open(source, hardware)?,
+        };
         ensure!(
             to <= reader.info.duration + 0.05,
             "Export extends past the source"
@@ -1102,15 +1571,19 @@ mod native {
         };
         let count = ((to - from) * f64::from(fps)).ceil() as u64;
         let mut pixels = vec![0; (width * height * 3 / 2) as usize];
+        let mut converter = super::nv12::Converter::new(width as usize, height as usize);
         let first_audio = (from * f64::from(RATE)).round() as u64;
         let mut audio = AudioMux::new(mixer, audio_stream, first_audio);
         let last_audio = ((to - from) * f64::from(RATE)).round() as u64;
         for i in 0..count {
             let at = i as f64 / f64::from(fps);
             let next = ((i + 1) as f64 / f64::from(fps)).min(to - from);
-            let frame = reader.frame(from + at, None)?;
-            nv12_pixels(&frame, width as usize, height as usize, &mut pixels);
-            let sample = sink_sample(&pixels, ticks(at), ticks(next) - ticks(at))?;
+            let sample = if reader.nv12.is_some() {
+                sink_sample(reader.nv12(from + at)?, ticks(at), ticks(next) - ticks(at))?
+            } else {
+                converter.convert(&reader.frame(from + at, None)?, &mut pixels);
+                sink_sample(&pixels, ticks(at), ticks(next) - ticks(at))?
+            };
             unsafe {
                 writer.WriteSample(video_stream, &sample)?;
             }
@@ -1131,42 +1604,6 @@ mod native {
             std::io::copy(&mut std::fs::File::open(temp)?, target)?;
             Ok(())
         })
-    }
-
-    fn nv12_pixels(frame: &Frame, width: usize, height: usize, bytes: &mut [u8]) {
-        let pixel = |x: usize, y: usize| {
-            let x = x * frame.width / width;
-            let y = y * frame.height / height;
-            let p = (y * frame.width + x) * 4;
-            [
-                frame.rgba[p] as f32,
-                frame.rgba[p + 1] as f32,
-                frame.rgba[p + 2] as f32,
-            ]
-        };
-        let (luma, chroma) = bytes.split_at_mut(width * height);
-        for y in 0..height {
-            for x in 0..width {
-                let [r, g, b] = pixel(x, y);
-                luma[y * width + x] = (16.0 + 0.183 * r + 0.614 * g + 0.062 * b).round() as u8;
-                if x % 2 == 0 && y % 2 == 0 {
-                    let offset = y / 2 * width + x;
-                    let mut u = 0.0;
-                    let mut v = 0.0;
-                    for [r, g, b] in [
-                        pixel(x, y),
-                        pixel(x + 1, y),
-                        pixel(x, y + 1),
-                        pixel(x + 1, y + 1),
-                    ] {
-                        u += -0.101 * r - 0.339 * g + 0.439 * b;
-                        v += 0.439 * r - 0.399 * g - 0.040 * b;
-                    }
-                    chroma[offset] = (128.0 + u * 0.25).round() as u8;
-                    chroma[offset + 1] = (128.0 + v * 0.25).round() as u8;
-                }
-            }
-        }
     }
 
     #[cfg(test)]
@@ -1216,6 +1653,17 @@ mod native {
             writer.Finalize()?;
         }
         drop(writer);
+        // The video processor scales to NV12 without shifting levels or planes.
+        let mut scaled = Reader::scaled(&input, false, 160, 120)?;
+        let nv12 = scaled.nv12(0.3)?.to_vec();
+        assert_eq!(nv12.len(), 160 * 120 * 3 / 2);
+        let luma = |x: usize, y: usize| i32::from(nv12[y * 160 + x]);
+        for (x, y, expected) in [(10, 6, 208), (10, 110, 44), (125, 40, 120)] {
+            assert!((luma(x, y) - expected).abs() <= 6, "Luma at {x},{y}: {}", luma(x, y));
+        }
+        for value in &nv12[160 * 120..] {
+            assert!((i32::from(*value) - 128).abs() <= 6, "Chroma {value}");
+        }
         let mut reader = Reader::open(&input, false)?;
         let frame = reader.frame(0.3, None)?;
         assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));

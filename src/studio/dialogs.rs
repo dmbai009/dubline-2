@@ -130,6 +130,9 @@ impl VideoExport {
 #[derive(Default)]
 struct SceneForm {
     video: Option<PathBuf>,
+    /// The text subtitle tracks inside the chosen Matroska video.
+    embedded_tracks: Option<(PathBuf, Vec<crate::mkv::SubtitleTrack>)>,
+    embedded: super::import::Embedded,
     subtitles: Option<PathBuf>,
     backing: Option<PathBuf>,
     original: Option<PathBuf>,
@@ -174,6 +177,12 @@ impl DialogState {
         if let Some(ip) = vpn {
             self.vpn_address = ip;
         }
+    }
+
+    /// Fills the video import form with a video whose subtitle track needs choosing.
+    pub(super) fn open_video_form(&mut self, video: PathBuf) {
+        self.files = FilesTab::Video;
+        self.form = SceneForm { video: Some(video), ..SceneForm::default() };
     }
 
     /// Opens the Files dialog on Export with the timeline range preselected.
