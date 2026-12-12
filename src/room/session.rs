@@ -1268,4 +1268,127 @@ mod tests {
         assert!(matches!(decode(&slow.next(hub).context("delta")?)?, Down::Delta(_)));
         Ok(())
     }
+
+    /// Counts the bytes between guests and the host.
+    fn proxy(port: u16) -> Result<(u16, Arc<std::sync::atomic::AtomicU64>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let local = listener.local_addr()?.port();
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = bytes.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = std::net::TcpStream::connect(("127.0.0.1", port)) else { continue };
+                for (mut from, mut to) in [(client.try_clone().unwrap(), server.try_clone().unwrap()), (server, client)] {
+                    let counted = counted.clone();
+                    std::thread::spawn(move || {
+                        let mut buffer = [0u8; 16 * 1024];
+                        while let Ok(count) = std::io::Read::read(&mut from, &mut buffer) {
+                            if count == 0 || std::io::Write::write_all(&mut to, &buffer[..count]).is_err() {
+                                break;
+                            }
+                            counted.fetch_add(count as u64, Ordering::Relaxed);
+                        }
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Ok((local, bytes))
+    }
+
+    /// Traffic and latency of polling against live sessions; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_traffic_and_latency() -> Result<()> {
+        const SPAN: Duration = Duration::from_secs(15);
+        let directory = tempfile::tempdir()?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into()];
+        for id in 1..=300 {
+            scene.lines.push(Line { id, character: "Hero".into(), caption: format!("Caption number {id} of the scene, a usual length"), start: id as f64 * 2.0, end: id as f64 * 2.0 + 1.5, ..Line::default() });
+        }
+        let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+        let presence = Presence { selection: vec![1], ..Presence::default() };
+        for live in [false, true] {
+            for editing in [false, true] {
+                let (port, bytes) = proxy(host.port)?;
+                let invite = format!("127.0.0.1:{port}#{}", host.public_key);
+                let guest = Guest::join(&invite, &host.code, if live { "Live" } else { "Poll" })?;
+                let seen = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let follower = {
+                    let (guest, seen, stop, presence) = (guest.clone(), seen.clone(), stop.clone(), presence.clone());
+                    std::thread::spawn(move || -> Result<()> {
+                        if live {
+                            let (link, events) = listen_with(&guest, Timing::default());
+                            link.set_presence(presence);
+                            while !stop.load(Ordering::Relaxed) {
+                                if let Ok(LinkEvent::Snapshot(snapshot)) = events.recv_timeout(Duration::from_millis(50)) {
+                                    lock(&seen).push((snapshot.revision, Instant::now()));
+                                }
+                            }
+                        } else {
+                            let mut revision = 0;
+                            let mut ping = None;
+                            while !stop.load(Ordering::Relaxed) {
+                                let started = Instant::now();
+                                let answer = guest.poll_full(revision, ping, None, Some(presence.clone()), None)?;
+                                ping = Some(started.elapsed().as_millis() as u32);
+                                if let Some(snapshot) = answer.snapshot {
+                                    revision = snapshot.revision;
+                                    lock(&seen).push((revision, Instant::now()));
+                                }
+                                std::thread::sleep(Duration::from_millis(450).saturating_sub(started.elapsed()));
+                            }
+                        }
+                        Ok(())
+                    })
+                };
+                std::thread::sleep(Duration::from_secs(2));
+                let start = bytes.load(Ordering::Relaxed);
+                let began = Instant::now();
+                let mut edits = Vec::new();
+                while began.elapsed() < SPAN {
+                    if editing {
+                        let line = host.snapshot().scene.lines[7].clone();
+                        let mut changed = line.clone();
+                        changed.caption = format!("Edited {}", edits.len());
+                        host.apply(Edit::UpdateLine { expected: line, line: changed })?;
+                        edits.push((host.snapshot().revision, Instant::now()));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let used = bytes.load(Ordering::Relaxed) - start;
+                std::thread::sleep(Duration::from_millis(600));
+                stop.store(true, Ordering::Relaxed);
+                follower.join().expect("follower")?;
+                let seen = lock(&seen).clone();
+                let mut delays: Vec<u128> = edits
+                    .iter()
+                    .filter_map(|(revision, at)| seen.iter().find(|(got, _)| got >= revision).map(|(_, when)| when.duration_since(*at).as_millis()))
+                    .collect();
+                delays.sort_unstable();
+                let per_minute = used as f64 * 60.0 / began.elapsed().as_secs_f64() / 1024.0;
+                let median = delays.get(delays.len() / 2).copied().unwrap_or_default();
+                let worst = delays.last().copied().unwrap_or_default();
+                println!(
+                    "{} {}: {per_minute:.1} KiB/min, edit to guest median {median} ms, worst {worst} ms ({} edits)",
+                    if live { "live" } else { "poll" },
+                    if editing { "editing" } else { "idle" },
+                    delays.len()
+                );
+                guest.leave()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn listen_with(guest: &Guest, timing: Timing) -> (Link, mpsc::Receiver<LinkEvent>) {
+        let (sender, events) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let link = Link::start(guest, timing, move |event| {
+            let _ = lock(&sender).send(event);
+        });
+        (link, events)
+    }
 }
