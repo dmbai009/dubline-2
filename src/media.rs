@@ -144,6 +144,7 @@ pub struct VideoOptions {
     pub fps: u32,
     pub bitrate: u32,
     pub acceleration: Acceleration,
+    pub copy_video: bool,
 }
 
 pub fn export(
@@ -153,6 +154,12 @@ pub fn export(
     settings: VideoOptions,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
+    if settings.copy_video && settings.from == 0.0 {
+        match native::copy_h264(path, source, mixer, settings.to, &progress) {
+            Ok(()) => return Ok(()),
+            Err(_) => progress(0.0)?,
+        }
+    }
     if settings.acceleration == Acceleration::Auto {
         match native::encode(path, source, mixer, settings, &progress) {
             Ok(()) => return Ok(()),
@@ -200,6 +207,15 @@ mod native {
     ) -> Result<()> {
         bail!("Video requires Windows Media Foundation")
     }
+    pub fn copy_h264(
+        _: &Path,
+        _: &Path,
+        _: &mut Mixer,
+        _: f64,
+        _: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        bail!("Video requires Windows Media Foundation")
+    }
 }
 
 #[cfg(windows)]
@@ -211,38 +227,49 @@ mod native {
     use std::ptr;
     use windows::{
         Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
             Media::MediaFoundation::*,
             System::Com::{
                 COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
                 StructuredStorage::{PROPVARIANT, PropVariantToUInt64},
             },
         },
-        core::{GUID, PCWSTR},
+        core::{GUID, Interface, PCWSTR},
     };
 
     const TICKS: f64 = 10_000_000.0;
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
-    struct Mf;
+    struct Mf {
+        owns_com_init: bool,
+    }
     impl Mf {
         fn new() -> Result<Self> {
             // Each reader and writer stays on the thread that initialized COM.
             unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let result = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if result != RPC_E_CHANGED_MODE {
+                    result.ok()?;
+                }
+                let owns_com_init = result.is_ok();
                 if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
-                    CoUninitialize();
+                    if owns_com_init {
+                        CoUninitialize();
+                    }
                     return Err(error.into());
                 }
+                Ok(Self { owns_com_init })
             }
-            Ok(Self)
         }
     }
     impl Drop for Mf {
         fn drop(&mut self) {
             unsafe {
                 let _ = MFShutdown();
-                CoUninitialize();
+                if self.owns_com_init {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -407,45 +434,43 @@ mod native {
                             (scale * source_height as f64).round().max(1.0) as usize,
                         )
                     });
-                let frame = with_sample(&sample, |bytes| {
-                    let stride = self.stride.unsigned_abs() as usize;
-                    ensure!(
-                        stride >= source_width * 4 && bytes.len() >= stride * source_height,
-                        "Truncated video frame"
-                    );
-                    let mut rgba = vec![0; width * height * 4];
-                    for y in 0..height {
-                        let row = y * source_height / height;
-                        let row = if self.stride < 0 {
-                            source_height - row - 1
-                        } else {
-                            row
-                        };
-                        let from = &bytes[row * stride..row * stride + source_width * 4];
-                        let to = &mut rgba[y * width * 4..(y + 1) * width * 4];
-                        if source_width == width {
-                            for (input, output) in from.chunks_exact(4).zip(to.chunks_exact_mut(4))
-                            {
-                                output.copy_from_slice(&[input[2], input[1], input[0], 255]);
-                            }
-                        } else {
-                            for (x, output) in to.chunks_exact_mut(4).enumerate() {
-                                let offset = (x * source_width / width) * 4;
-                                output.copy_from_slice(&[
-                                    from[offset + 2],
-                                    from[offset + 1],
-                                    from[offset],
-                                    255,
-                                ]);
+                let frame = with_video_rows(
+                    &sample,
+                    source_width * 4,
+                    source_height,
+                    self.stride,
+                    |bytes, top, pitch| {
+                        let mut rgba = vec![0; width * height * 4];
+                        for y in 0..height {
+                            let row = y * source_height / height;
+                            let offset = (top + pitch * row as i64) as usize;
+                            let from = &bytes[offset..offset + source_width * 4];
+                            let to = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                            if source_width == width {
+                                for (input, output) in
+                                    from.chunks_exact(4).zip(to.chunks_exact_mut(4))
+                                {
+                                    output.copy_from_slice(&[input[2], input[1], input[0], 255]);
+                                }
+                            } else {
+                                for (x, output) in to.chunks_exact_mut(4).enumerate() {
+                                    let offset = (x * source_width / width) * 4;
+                                    output.copy_from_slice(&[
+                                        from[offset + 2],
+                                        from[offset + 1],
+                                        from[offset],
+                                        255,
+                                    ]);
+                                }
                             }
                         }
-                    }
-                    Ok(Frame {
-                        width,
-                        height,
-                        rgba: rgba.into(),
-                    })
-                })?;
+                        Ok(Frame {
+                            width,
+                            height,
+                            rgba: rgba.into(),
+                        })
+                    },
+                )?;
                 self.last = Some((position, frame.clone()));
                 return Ok(frame);
             }
@@ -454,6 +479,77 @@ mod native {
             }
             bail!("Video reached its end")
         }
+    }
+
+    fn with_video_rows<T>(
+        sample: &IMFSample,
+        row_bytes: usize,
+        rows: usize,
+        default_pitch: i32,
+        consume: impl FnOnce(&[u8], i64, i64) -> Result<T>,
+    ) -> Result<T> {
+        let read = |bytes: &[u8], top: i64, pitch: i64| {
+            let last = top + pitch * (rows as i64 - 1);
+            ensure!(
+                pitch.unsigned_abs() >= row_bytes as u64
+                    && top.min(last) >= 0
+                    && top.max(last) as u64 + row_bytes as u64 <= bytes.len() as u64,
+                "Truncated video frame"
+            );
+            consume(bytes, top, pitch)
+        };
+        // Source-reader frames can have padding between lines on the GPU. Query
+        // the actual surface pitch before asking for a linear buffer copy.
+        unsafe {
+            if sample.GetBufferCount()? == 1
+                && let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMF2DBuffer2>()
+            {
+                let (mut scan, mut start, mut len, mut pitch) =
+                    (ptr::null_mut(), ptr::null_mut(), 0, 0);
+                if surface
+                    .Lock2DSize(
+                        MF2DBuffer_LockFlags_Read,
+                        &mut scan,
+                        &mut pitch,
+                        &mut start,
+                        &mut len,
+                    )
+                    .is_ok()
+                {
+                    let outcome = if let Some(top) = scan.addr().checked_sub(start.addr())
+                        && !start.is_null()
+                        && top < len as usize
+                    {
+                        read(
+                            std::slice::from_raw_parts(start, len as usize),
+                            top as i64,
+                            i64::from(pitch),
+                        )
+                    } else {
+                        Err(anyhow::anyhow!("Invalid video surface coordinates"))
+                    };
+                    surface.Unlock2D()?;
+                    return outcome;
+                }
+            }
+        }
+        with_sample(sample, |bytes| {
+            let declared = default_pitch.unsigned_abs() as usize;
+            let packed = bytes.len() / rows;
+            let stride = if bytes.len() == row_bytes * rows {
+                row_bytes
+            } else if bytes.len() % rows == 0 && packed >= row_bytes && packed <= row_bytes + 1024 {
+                packed
+            } else {
+                declared
+            } as i64;
+            let (top, pitch) = if default_pitch < 0 {
+                ((rows as i64 - 1) * stride, -stride)
+            } else {
+                (0, stride)
+            };
+            read(bytes, top, pitch)
+        })
     }
 
     fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
@@ -589,6 +685,123 @@ mod native {
         Ok(format)
     }
 
+    fn add_aac(writer: &IMFSinkWriter) -> Result<u32> {
+        let aac = media_type(MFMediaType_Audio, MFAudioFormat_AAC)?;
+        let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
+        set_pcm(&pcm, 2, RATE)?;
+        unsafe {
+            aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            let audio = writer.AddStream(&aac)?;
+            writer.SetInputMediaType(audio, &pcm, None)?;
+            Ok(audio)
+        }
+    }
+
+    struct AudioMux<'a> {
+        mixer: &'a mut Mixer,
+        stream: u32,
+        source_start: u64,
+        cursor: u64,
+        mixed: Vec<Stereo>,
+        bytes: Vec<u8>,
+    }
+
+    impl<'a> AudioMux<'a> {
+        fn new(mixer: &'a mut Mixer, stream: u32, source_start: u64) -> Self {
+            Self {
+                mixer,
+                stream,
+                source_start,
+                cursor: 0,
+                mixed: Vec::new(),
+                bytes: Vec::new(),
+            }
+        }
+
+        fn advance(&mut self, writer: &IMFSinkWriter, target: u64) -> Result<()> {
+            while self.cursor < target {
+                let first = self.cursor;
+                let end = target.min(first + 4096);
+                self.mixed.resize((end - first) as usize, [0.; 2]);
+                self.mixer
+                    .render(self.source_start + first, &mut self.mixed)?;
+                self.bytes.clear();
+                for sample in self.mixed.iter().flatten() {
+                    self.bytes.extend(pcm16(*sample).to_le_bytes());
+                }
+                let audio = sink_sample(
+                    &self.bytes,
+                    audio_ticks(first),
+                    audio_ticks(end) - audio_ticks(first),
+                )?;
+                unsafe {
+                    writer.WriteSample(self.stream, &audio)?;
+                }
+                self.cursor = end;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn copy_h264(
+        path: &Path,
+        input: &Path,
+        mixer: &mut Mixer,
+        duration: f64,
+        progress: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        let _mf = Mf::new()?;
+        let reader = source(input, false, false)?;
+        let info = info(&reader)?;
+        ensure!(
+            (info.duration - duration).abs() < 0.12,
+            "Video-copy export requires the complete source"
+        );
+        let format = unsafe { reader.GetNativeMediaType(VIDEO, 0)? };
+        unsafe {
+            ensure!(
+                format.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264,
+                "Video-copy export currently requires H.264"
+            );
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(VIDEO, true)?;
+            reader.SetCurrentMediaType(VIDEO, None, &format)?;
+        }
+        let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
+        let temp = dir.path().join("copy.mp4");
+        let url = wide(&temp);
+        let options = attrs()?;
+        let (writer, video, audio) = unsafe {
+            options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            let writer = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?;
+            let video = writer.AddStream(&format)?;
+            writer.SetInputMediaType(video, &format, None)?;
+            let audio = add_aac(&writer)?;
+            writer.BeginWriting()?;
+            (writer, video, audio)
+        };
+        let mut audio = AudioMux::new(mixer, audio, 0);
+        let last_audio = (duration * f64::from(RATE)).round() as u64;
+        let mut samples = 0;
+        while let Some((sample, stamp)) = read(&reader, VIDEO)? {
+            unsafe {
+                writer.WriteSample(video, &sample)?;
+            }
+            let seconds = stamp as f64 / TICKS;
+            let frames = ((seconds * f64::from(RATE)).round() as u64).min(last_audio);
+            audio.advance(&writer, frames)?;
+            progress((seconds / duration).clamp(0., 1.) as f32)?;
+            samples += 1;
+        }
+        ensure!(samples > 0, "Source video has no samples");
+        audio.advance(&writer, last_audio)?;
+        progress(1.0)?;
+        finish_mp4(path, &temp, writer)
+    }
+
     pub fn encode(
         path: &Path,
         source: &Path,
@@ -604,6 +817,7 @@ mod native {
             fps,
             bitrate,
             acceleration,
+            ..
         } = settings;
         ensure!(
             (2..=3840).contains(&width)
@@ -636,27 +850,18 @@ mod native {
         };
         let h264 = video_type(MFVideoFormat_H264, settings)?;
         let nv12 = video_type(MFVideoFormat_NV12, settings)?;
-        let aac = media_type(MFMediaType_Audio, MFAudioFormat_AAC)?;
-        let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
-        set_pcm(&pcm, 2, RATE)?;
         let (video_stream, audio_stream) = unsafe {
             h264.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-            aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
-            aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
             let video = writer.AddStream(&h264)?;
-            let audio = writer.AddStream(&aac)?;
             writer.SetInputMediaType(video, &nv12, None)?;
-            writer.SetInputMediaType(audio, &pcm, None)?;
+            let audio = add_aac(&writer)?;
             writer.BeginWriting()?;
             (video, audio)
         };
         let count = ((to - from) * f64::from(fps)).ceil() as u64;
-        let mut mixed = Vec::new();
-        let mut pcm_data = Vec::new();
         let mut pixels = vec![0; (width * height * 3 / 2) as usize];
         let first_audio = (from * f64::from(RATE)).round() as u64;
+        let mut audio = AudioMux::new(mixer, audio_stream, first_audio);
         let last_audio = ((to - from) * f64::from(RATE)).round() as u64;
         for i in 0..count {
             let at = i as f64 / f64::from(fps);
@@ -667,23 +872,15 @@ mod native {
             unsafe {
                 writer.WriteSample(video_stream, &sample)?;
             }
-            let a = i * u64::from(RATE) / u64::from(fps);
             let b = ((i + 1) * u64::from(RATE) / u64::from(fps)).min(last_audio);
-            if a < b {
-                mixed.resize((b - a) as usize, [0.0; 2]);
-                mixer.render(first_audio + a, &mut mixed)?;
-                pcm_data.clear();
-                for sample in mixed.iter().flatten() {
-                    pcm_data.extend(pcm16(*sample).to_le_bytes());
-                }
-                let sample =
-                    sink_sample(&pcm_data, audio_ticks(a), audio_ticks(b) - audio_ticks(a))?;
-                unsafe {
-                    writer.WriteSample(audio_stream, &sample)?;
-                }
-            }
+            audio.advance(&writer, b)?;
             progress((i + 1) as f32 / count as f32)?;
         }
+        audio.advance(&writer, last_audio)?;
+        finish_mp4(path, &temp, writer)
+    }
+
+    fn finish_mp4(path: &Path, temp: &Path, writer: IMFSinkWriter) -> Result<()> {
         unsafe {
             writer.Finalize()?;
         }
@@ -733,6 +930,8 @@ mod native {
     #[cfg(test)]
     #[test]
     fn decodes_and_exports_a_synthetic_clip() -> Result<()> {
+        const WIDTH: usize = 322;
+        const HEIGHT: usize = 240;
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("source.mp4");
         let output = dir.path().join("export.mp4");
@@ -741,11 +940,12 @@ mod native {
         let settings = VideoOptions {
             from: 0.0,
             to: 1.0,
-            width: 320,
-            height: 240,
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
             fps: 24,
             bitrate: 1_000_000,
             acceleration: Acceleration::Off,
+            copy_video: false,
         };
         let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(path.as_ptr()), None, None)? };
         let h264 = video_type(MFVideoFormat_H264, settings)?;
@@ -757,9 +957,12 @@ mod native {
             writer.BeginWriting()?;
             stream
         };
-        let mut image = vec![128; 320 * 240 * 3 / 2];
-        image[..320 * 120].fill(196);
-        image[320 * 120..320 * 240].fill(40);
+        let mut image = vec![128; WIDTH * HEIGHT * 3 / 2];
+        for y in 0..HEIGHT {
+            let row = &mut image[y * WIDTH..(y + 1) * WIDTH];
+            row[..WIDTH / 2].fill(if y < HEIGHT / 2 { 208 } else { 44 });
+            row[WIDTH / 2..].fill(120);
+        }
         for i in 0..24 {
             let at = ticks(f64::from(i) / 24.0);
             let end = ticks(f64::from(i + 1) / 24.0);
@@ -773,16 +976,34 @@ mod native {
         drop(writer);
         let mut reader = Reader::open(&input, false)?;
         let frame = reader.frame(0.3, None)?;
-        assert_eq!((frame.width, frame.height), (320, 240));
+        assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
+        let sample = |x, y| frame.rgba[(y * WIDTH + x) * 4];
+        assert!(sample(20, 12) > sample(20, 220), "Frame is upside down");
         assert!(
-            frame.rgba[12 * 320 * 4] > frame.rgba[220 * 320 * 4],
-            "Frame is upside down"
+            sample(20, 80) > sample(250, 80) + 35,
+            "Decoder skewed a row with padded pitch"
         );
         let store = crate::archive::Store::new(dir.path().join("workspace"))?;
         let mut scene = crate::model::Scene::new("Synthetic video".into());
         scene.media.video = Some(store.add(&input, false)?);
         scene.media.video_has_audio = Some(false);
         let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+        let passthrough = dir.path().join("passthrough.mp4");
+        copy_h264(&passthrough, &input, &mut mixer, 1., |_| Ok(()))?;
+        assert!(probe(&passthrough)?.has_audio);
+        let hash = |path: &Path| -> Result<Vec<Vec<u8>>> {
+            let reader = source(path, false, false)?;
+            let mut samples = Vec::new();
+            while let Some((sample, _)) = read(&reader, VIDEO)? {
+                samples.push(with_sample(&sample, |bytes| Ok(bytes.to_vec()))?);
+            }
+            Ok(samples)
+        };
+        assert_eq!(
+            hash(&input)?,
+            hash(&passthrough)?,
+            "Compressed H.264 transfer changed the video bytes"
+        );
         encode(
             &output,
             &input,

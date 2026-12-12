@@ -1,7 +1,10 @@
 pub mod archive;
 pub mod audio;
+pub mod editor;
 pub mod media;
 pub mod model;
+pub mod relay;
 pub mod room;
 pub mod subtitles;
 pub mod voxalike;
+pub mod workspace;

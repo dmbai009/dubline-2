@@ -3,11 +3,14 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use dubline::{
     archive::{self, Store},
     audio::{self, Capture, Mixer, Output},
+    editor,
     media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
     model::{self, Chain, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
+    relay::Published,
     room::{Edit, Guest, Host, Snapshot},
     subtitles::{self, Format},
     voxalike,
+    workspace::{self, Entry as SceneEntry, Library},
 };
 use eframe::egui::{
     self, Color32, Context, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, Vec2,
@@ -24,12 +27,23 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod layout;
+mod timeline;
+use layout::{Locale, StudioLayout};
+use timeline::Drag;
+
 const MINT: Color32 = Color32::from_rgb(113, 236, 199);
 const LAVENDER: Color32 = Color32::from_rgb(170, 164, 252);
-const BG: Color32 = Color32::from_rgb(18, 21, 30);
-const PANEL: Color32 = Color32::from_rgb(26, 31, 43);
-const SECONDARY: Color32 = Color32::from_rgb(174, 183, 200);
-const RECORD: Color32 = Color32::from_rgb(255, 137, 148);
+const BG: Color32 = Color32::from_rgb(17, 19, 21);
+const PANEL: Color32 = Color32::from_rgb(25, 28, 31);
+const PANEL_RAISED: Color32 = Color32::from_rgb(32, 36, 40);
+const CONTROL: Color32 = Color32::from_rgb(41, 46, 51);
+const BORDER: Color32 = Color32::from_rgb(51, 57, 64);
+const SECONDARY: Color32 = Color32::from_rgb(162, 169, 176);
+const MUTED: Color32 = Color32::from_rgb(111, 120, 129);
+const ACCENT: Color32 = Color32::from_rgb(232, 121, 36);
+const ACCENT_TEXT: Color32 = Color32::from_rgb(251, 154, 74);
+const RECORD: Color32 = Color32::from_rgb(239, 68, 68);
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +56,12 @@ struct Preferences {
     adr_volume: f32,
     zoom: f32,
     workspace: Option<PathBuf>,
+    active_scene: Option<String>,
+    locale: Locale,
+    layout: StudioLayout,
+    captions: bool,
+    monitor_volume: f32,
+    relay_address: String,
 }
 
 impl Default for Preferences {
@@ -55,6 +75,12 @@ impl Default for Preferences {
             adr_volume: 0.25,
             zoom: 45.0,
             workspace: None,
+            active_scene: None,
+            locale: Locale::Russian,
+            layout: StudioLayout::default(),
+            captions: true,
+            monitor_volume: 1.0,
+            relay_address: String::new(),
         }
     }
 }
@@ -66,6 +92,9 @@ enum Window {
     Audio,
     Settings,
     Effects,
+    Characters,
+    Trash,
+    Scenes,
 }
 
 struct EffectDraft {
@@ -109,6 +138,7 @@ enum Event {
     Output(u64, Result<Mixer>, f64, f64, bool),
     Joined(Result<(Guest, Snapshot)>),
     GuestSnapshot(u64, Result<Option<Snapshot>>),
+    WorkspaceCopied(Result<PathBuf>),
     Operation(Result<String>),
     Progress(f32),
 }
@@ -122,9 +152,14 @@ pub struct Studio {
     frame_count: u8,
     settings_path: PathBuf,
     store: Store,
+    library: Library,
     prefs: Preferences,
     scene: Scene,
+    library_entries: Vec<SceneEntry>,
+    scene_title: String,
+    workspace_moving: bool,
     host: Option<Host>,
+    published: Option<Published>,
     host_revision: u64,
     guest: Option<Guest>,
     guest_pending: bool,
@@ -132,6 +167,7 @@ pub struct Studio {
     guest_generation: u64,
     last_poll: Instant,
     participants: Vec<String>,
+    moderators: BTreeSet<String>,
     messages: Vec<dubline::room::Message>,
     message: String,
     invite_address: String,
@@ -141,6 +177,7 @@ pub struct Studio {
     info: Option<VideoInfo>,
     preview: Preview,
     texture: Option<TextureHandle>,
+    logo: Option<TextureHandle>,
     preview_failed: bool,
     position: f64,
     range: Option<(f64, f64)>,
@@ -153,10 +190,16 @@ pub struct Studio {
     selected: BTreeSet<u64>,
     selected_role: Option<String>,
     draft: Option<Line>,
+    draft_base: Option<Line>,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     role_name: String,
+    rename_role: Option<(String, String)>,
     filter: String,
+    show_search: bool,
+    focus_search: bool,
+    trash: Vec<Line>,
+    clip_drag: Option<Drag>,
     only_missing: bool,
     window: Window,
     effect_draft: Option<EffectDraft>,
@@ -167,6 +210,7 @@ pub struct Studio {
     output_devices: Vec<String>,
     fullscreen: bool,
     timeline_drag: Option<f64>,
+    timeline_seek: bool,
     status: String,
     error: bool,
     task: Option<RenderTask>,
@@ -191,7 +235,7 @@ impl Studio {
         };
         fs::create_dir_all(&data)?;
         let settings_path = data.join("settings.json");
-        let prefs: Preferences = fs::read(&settings_path)
+        let mut prefs: Preferences = fs::read(&settings_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -201,27 +245,37 @@ impl Studio {
                 .clone()
                 .unwrap_or_else(|| data.join("workspace")),
         )?;
-        let scene: Scene = fs::read(store.root().join("scene.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Scene>(&bytes).ok())
-            .filter(|scene| {
-                scene.validate().is_ok() && scene.asset_refs().into_iter().all(archive::safe_asset)
-            })
-            .unwrap_or_else(|| Scene::new("Untitled scene".into()));
+        let library = Library::open(&store)?;
+        let record = prefs
+            .active_scene
+            .as_deref()
+            .and_then(|id| library.read(id).ok());
+        let (scene, trash) = if let Some(record) = record {
+            (record.scene, record.trash)
+        } else {
+            prefs.active_scene = Some(Uuid::new_v4().to_string());
+            (
+                workspace::read_legacy(&store)
+                    .unwrap_or_else(|_| Scene::new(prefs.locale.t("Untitled scene").into())),
+                Vec::new(),
+            )
+        };
         let context = ctx.clone();
         let preview = Preview::new(move || context.request_repaint());
         let (events, queue) = unbounded();
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG;
-        visuals.window_fill = PANEL;
-        visuals.extreme_bg_color = Color32::from_rgb(13, 16, 24);
-        visuals.selection.bg_fill = Color32::from_rgb(54, 94, 94);
-        visuals.selection.stroke.color = MINT;
-        visuals.override_text_color = Some(Color32::from_rgb(234, 239, 247));
-        ctx.set_visuals(visuals);
-        ctx.style_mut_of(egui::Theme::Dark, |style| {
-            style.spacing.item_spacing = Vec2::new(8.0, 7.0);
-        });
+        layout::apply_style(&ctx);
+        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/dubline.png"))
+            .ok()
+            .map(|icon| {
+                ctx.load_texture(
+                    "dubline-logo",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
         let mut app = Self {
             ctx,
             gpu,
@@ -229,9 +283,14 @@ impl Studio {
             frame_count: 0,
             settings_path,
             store,
+            library,
             prefs,
             scene,
+            library_entries: Vec::new(),
+            scene_title: String::new(),
+            workspace_moving: false,
             host: None,
+            published: None,
             host_revision: 0,
             guest: None,
             guest_revision: 0,
@@ -239,6 +298,7 @@ impl Studio {
             guest_pending: false,
             last_poll: Instant::now(),
             participants: Vec::new(),
+            moderators: BTreeSet::new(),
             messages: Vec::new(),
             message: String::new(),
             invite_address: local_address(),
@@ -248,6 +308,7 @@ impl Studio {
             info: None,
             preview,
             texture: None,
+            logo,
             preview_failed: false,
             position: 0.0,
             range: None,
@@ -260,10 +321,16 @@ impl Studio {
             selected: BTreeSet::new(),
             selected_role: None,
             draft: None,
+            draft_base: None,
             undo: Vec::new(),
             redo: Vec::new(),
             role_name: String::new(),
+            rename_role: None,
             filter: String::new(),
+            show_search: false,
+            focus_search: false,
+            trash,
+            clip_drag: None,
             only_missing: false,
             window: Window::None,
             effect_draft: None,
@@ -274,6 +341,7 @@ impl Studio {
             output_devices: Vec::new(),
             fullscreen: false,
             timeline_drag: None,
+            timeline_seek: false,
             status: "Ready".into(),
             error: false,
             task: None,
@@ -294,6 +362,10 @@ impl Studio {
     fn local(&self) -> bool {
         self.host.is_none() && self.guest.is_none()
     }
+
+    fn can_moderate(&self) -> bool {
+        !self.guest() || self.moderators.contains(&self.prefs.name)
+    }
     fn duration(&self) -> f64 {
         self.info.map(|video| video.duration).unwrap_or_else(|| {
             self.scene
@@ -305,7 +377,7 @@ impl Studio {
     }
     fn status(&mut self, message: impl Into<String>) {
         self.error = false;
-        self.status = message.into();
+        self.status = self.prefs.locale.t(&message.into()).to_owned();
     }
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
@@ -332,9 +404,40 @@ impl Studio {
         if self.guest() {
             return Ok(());
         }
-        archive::atomic_write(&self.store.root().join("scene.json"), |file| {
-            Ok(serde_json::to_writer(file, &self.scene)?)
-        })
+        let id = self
+            .prefs
+            .active_scene
+            .as_deref()
+            .context("No active scene")?;
+        self.library.save(id, &self.scene, &self.trash)?;
+        self.save_prefs()
+    }
+
+    fn switch_document(&mut self, id: String, scene: Scene, trash: Vec<Line>) -> Result<()> {
+        ensure!(
+            !self.guest() && self.recording.is_none() && !self.workspace_moving,
+            "Close the current operation before switching scenes"
+        );
+        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() {
+            self.persist()?;
+        }
+        self.library.save(&id, &scene, &trash)?;
+        if let Some(host) = &self.host {
+            self.host_revision = host.replace(self.host_revision, scene.clone())?;
+        }
+        self.prefs.active_scene = Some(id);
+        self.scene = scene;
+        self.trash = trash;
+        self.selected.clear();
+        self.selected_role = None;
+        self.draft = None;
+        self.draft_base = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.clip_drag = None;
+        self.invalidate_mix();
+        self.reload_video();
+        self.save_prefs()
     }
 
     fn reload_video(&mut self) {
@@ -415,10 +518,12 @@ impl Studio {
         };
         self.scene = snapshot.scene;
         self.participants = snapshot.participants;
+        self.moderators = snapshot.moderators;
         self.messages = snapshot.chat;
         if untouched {
             self.draft = current_line
                 .and_then(|id| self.scene.lines.iter().find(|line| line.id == id).cloned());
+            self.draft_base = self.draft.clone();
         }
         if video_changed {
             self.reload_video();
@@ -481,7 +586,47 @@ impl Studio {
                 });
             }
             Edit::Chat(_) => {}
+            Edit::PatchLines(patches) => self.edit_scene(|scene| editor::apply(scene, &patches)),
+            Edit::UndoCaptionEdit => self.undo_edit(false),
+            Edit::SetEditMode(edit) => self.edit_scene(|scene| {
+                scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+                Ok(())
+            }),
+            Edit::ProtectTimings(enabled) => self.edit_scene(|scene| {
+                scene.protect_timings = enabled;
+                Ok(())
+            }),
+            Edit::SetModerator { .. } | Edit::DisconnectParticipant(_) => {}
         }
+    }
+
+    fn submit_editor_lines(&mut self, lines: &[(&Line, Line)]) -> Result<()> {
+        let patches: Vec<_> = lines
+            .iter()
+            .map(|(current, edit)| editor::Patch::line(current, edit))
+            .filter(|patch| patch.expected != patch.value)
+            .collect();
+        if patches.is_empty() {
+            return Ok(());
+        }
+        if let Some(guest) = self.guest.clone() {
+            self.job(move || {
+                Event::Operation(
+                    guest
+                        .edit(Edit::PatchLines(patches))
+                        .map(|()| "Room updated".into()),
+                )
+            });
+        } else if let Some(host) = &self.host {
+            host.apply(Edit::PatchLines(patches))?;
+            let snapshot = host.snapshot();
+            self.take_snapshot(snapshot);
+        } else {
+            let mut scene = self.scene.clone();
+            editor::apply(&mut scene, &patches)?;
+            self.set_scene(scene, true)?;
+        }
+        Ok(())
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -702,6 +847,8 @@ impl Studio {
                                 fps: (info.fps.round() as u32).clamp(1, 60),
                                 bitrate: (width * height * 3).clamp(1_000_000, 24_000_000),
                                 acceleration: Acceleration::Auto,
+                                copy_video: !selected
+                                    && (original || width == info.width && height == info.height),
                             },
                             progress,
                         )?;
@@ -769,6 +916,7 @@ impl Studio {
             self.stop();
             match Output::start(mixer, from, until, &self.prefs.output) {
                 Ok(output) => {
+                    output.set_volume(self.prefs.monitor_volume);
                     self.playback = Some(Playback {
                         output,
                         start: from,
@@ -846,6 +994,7 @@ impl Studio {
         }
         if let Some(line) = self.scene.lines.iter().find(|line| line.id == id) {
             self.draft = Some(line.clone());
+            self.draft_base = self.draft.clone();
             self.selected_role = Some(line.character.clone());
         }
     }
@@ -885,12 +1034,17 @@ impl Studio {
             let (id, start) = (line.id, line.start);
             self.select(id, false);
             self.seek(start);
+            self.timeline_seek = true;
         }
     }
 
     fn start_recording(&mut self) {
         if self.recording.is_some() {
             self.stop_recording();
+            return;
+        }
+        if self.scene.editor_mode == "edit" {
+            self.status(self.prefs.locale.t("Switch to Dub mode to record"));
             return;
         }
         let Some(line) = self
@@ -1038,11 +1192,14 @@ impl Studio {
             match event {
                 Event::NewScene(result) => {
                     self.task = None;
-                    match result.and_then(|scene| self.set_scene(scene, true)) {
+                    match result.and_then(|scene| {
+                        self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
+                    }) {
                         Ok(()) => {
                             self.selected.clear();
                             self.selected_role = None;
                             self.draft = None;
+                            self.draft_base = None;
                             self.status("Scene loaded");
                         }
                         Err(error) => self.failure(error),
@@ -1060,6 +1217,7 @@ impl Studio {
                     });
                     match output {
                         Ok(output) => {
+                            output.set_volume(self.prefs.monitor_volume);
                             self.playback = Some(Playback {
                                 output,
                                 start: from,
@@ -1088,6 +1246,27 @@ impl Studio {
                     match result {
                         Ok(Some(snapshot)) => self.take_snapshot(snapshot),
                         Ok(None) => {}
+                        Err(error) => self.failure(error),
+                    }
+                }
+                Event::WorkspaceCopied(result) => {
+                    self.workspace_moving = false;
+                    self.task = None;
+                    match result.and_then(|path| {
+                        let store = Store::new(path.clone())?;
+                        let library = Library::open(&store)?;
+                        let previous = self.prefs.workspace.replace(path);
+                        if let Err(error) = self.save_prefs() {
+                            self.prefs.workspace = previous;
+                            return Err(error);
+                        }
+                        self.store = store;
+                        self.library = library;
+                        self.invalidate_mix();
+                        self.reload_video();
+                        Ok(())
+                    }) {
+                        Ok(()) => self.status(self.prefs.locale.t("Workspace moved")),
                         Err(error) => self.failure(error),
                     }
                 }
@@ -1310,120 +1489,110 @@ impl eframe::App for Studio {
             }
             ctx.request_repaint();
         }
-        if !ctx.egui_wants_keyboard_input() && self.window == Window::None {
+        if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None
+        {
             self.hotkeys(&ctx);
         }
         if self.fullscreen {
             egui::CentralPanel::default().show(ui, |ui| self.video(ui));
             return;
         }
-        egui::Panel::top("main-menu")
-            .exact_size(58.0)
-            .frame(panel_frame(PANEL, 14))
-            .show(ui, |ui| self.header(ui));
-        egui::Panel::bottom("status")
-            .exact_size(31.0)
-            .frame(panel_frame(PANEL, 7))
-            .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("timeline")
-            .default_size(253.0)
-            .min_size(150.0)
-            .max_size(370.0)
-            .resizable(true)
-            .frame(panel_frame(PANEL, 12))
-            .show(ui, |ui| self.timeline(ui));
-        egui::Panel::left("roles")
-            .default_size(222.0)
-            .min_size(175.0)
-            .max_size(350.0)
-            .resizable(true)
-            .frame(panel_frame(PANEL, 14))
-            .show(ui, |ui| self.roles(ui));
-        egui::Panel::right("inspector")
-            .default_size(315.0)
-            .min_size(245.0)
-            .max_size(480.0)
-            .resizable(true)
-            .frame(panel_frame(PANEL, 14))
-            .show(ui, |ui| self.inspector(ui));
-        egui::CentralPanel::default()
-            .frame(panel_frame(BG, 12))
-            .show(ui, |ui| self.viewer(ui));
-        self.dialogs(&ctx);
+        if self.workspace_moving {
+            ui.add_enabled_ui(false, |ui| self.workspace(ui));
+        } else {
+            self.workspace(ui);
+            self.dialogs(&ctx);
+        }
     }
 }
 
 impl Studio {
     fn header(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("DUBLINE").size(21.0).strong().color(MINT));
-            ui.add_space(12.0);
-            ui.menu_button("Files", |ui| self.file_menu(ui));
-            if ui.button("Room").clicked() {
+            if let Some(logo) = &self.logo {
+                ui.image((logo.id(), Vec2::splat(24.0)));
+            }
+            ui.label(RichText::new("Dubline").size(19.0).strong());
+            ui.label(
+                RichText::new("STUDIO")
+                    .size(10.0)
+                    .strong()
+                    .color(ACCENT_TEXT),
+            );
+            ui.add_space(5.0);
+            let invite = if self.local() {
+                lang.t("Room")
+            } else {
+                lang.t("Invitation")
+            };
+            if ui.button(invite).clicked() {
                 self.window = Window::Room;
             }
-            if ui.button("Audio").clicked() {
-                self.mix_draft = None;
-                self.window = Window::Audio;
-            }
-            if ui.button("Settings").clicked() {
-                self.refresh_devices();
-                self.window = Window::Settings;
-            }
-            ui.separator();
-            ui.add(egui::Label::new(RichText::new(&self.scene.title).strong()).truncate());
+            let mode = if self.guest() {
+                "Guest"
+            } else if self.host.is_some() {
+                "Host"
+            } else {
+                "Single player"
+            };
+            ui.label(RichText::new(lang.t(mode)).color(if self.local() {
+                SECONDARY
+            } else {
+                ACCENT_TEXT
+            }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mode = if self.guest() {
-                    "Guest"
-                } else if self.host.is_some() {
-                    "Host"
-                } else {
-                    "Single player"
-                };
-                ui.label(RichText::new(mode).color(SECONDARY));
-                let editing = self.scene.editor_mode == "edit";
                 if ui
-                    .add_enabled(
-                        !self.guest(),
-                        egui::Button::selectable(editing, "Edit mode"),
-                    )
+                    .add(egui::Button::selectable(
+                        self.prefs.layout.chat,
+                        lang.t("Chat"),
+                    ))
                     .clicked()
                 {
-                    self.edit_scene(|scene| {
-                        scene.editor_mode = if editing { "dub".into() } else { "edit".into() };
-                        Ok(())
-                    });
+                    self.prefs.layout.chat = !self.prefs.layout.chat;
+                    let _ = self.save_prefs();
+                }
+                if ui.button(lang.t("Settings")).clicked() {
+                    self.refresh_devices();
+                    self.window = Window::Settings;
+                }
+                ui.menu_button(lang.t("Files"), |ui| self.file_menu(ui));
+                let title = egui::Button::new(RichText::new(&self.scene.title).strong()).truncate();
+                if ui
+                    .add_sized([ui.available_width().min(210.0), 25.0], title)
+                    .on_hover_text(lang.t("Scene library"))
+                    .clicked()
+                {
+                    match self.library.list() {
+                        Ok(entries) => self.library_entries = entries,
+                        Err(error) => self.failure(error),
+                    }
+                    self.scene_title = self.scene.title.clone();
+                    self.window = Window::Scenes;
                 }
             });
         });
     }
 
     fn file_menu(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         let busy = self.task.is_some() || self.recording.is_some();
         let source = self.scene.media.video.is_some();
         let has_captions = !self.scene.lines.is_empty();
         if ui
             .add_enabled(
                 !busy && !self.guest(),
-                egui::Button::new("Open video, project or Voxalike pack…"),
+                egui::Button::new(lang.t("Open video, project or Voxalike pack…")),
             )
             .clicked()
         {
             ui.close();
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter(
-                    "Video, project or pack",
-                    &["mp4", "webm", "mkv", "dubline", "zip"],
-                )
-                .pick_file()
-            {
-                self.open_path(path);
-            }
+            self.open_scene_dialog();
         }
         if ui
             .add_enabled(
                 !busy && !self.guest(),
-                egui::Button::new("Import subtitles…"),
+                egui::Button::new(lang.t("Import subtitles…")),
             )
             .clicked()
         {
@@ -1433,7 +1602,7 @@ impl Studio {
         if ui
             .add_enabled(
                 !busy && !self.guest() && source,
-                egui::Button::new("Save project…"),
+                egui::Button::new(lang.t("Save project…")),
             )
             .clicked()
         {
@@ -1442,7 +1611,7 @@ impl Studio {
         }
         ui.separator();
         if ui
-            .add_enabled(!busy && source, egui::Button::new("Export MP4…"))
+            .add_enabled(!busy && source, egui::Button::new(lang.t("Export MP4…")))
             .clicked()
         {
             ui.close();
@@ -1451,7 +1620,7 @@ impl Studio {
         if ui
             .add_enabled(
                 !busy && source && self.range.is_some(),
-                egui::Button::new("Export selected range…"),
+                egui::Button::new(lang.t("Export selected range…")),
             )
             .clicked()
         {
@@ -1461,7 +1630,7 @@ impl Studio {
         if ui
             .add_enabled(
                 !busy && !self.guest() && self.scene.media.original_video.is_some(),
-                egui::Button::new("Export from original video…"),
+                egui::Button::new(lang.t("Export from original video…")),
             )
             .clicked()
         {
@@ -1469,7 +1638,10 @@ impl Studio {
             self.export_media(true, false, false, true);
         }
         if ui
-            .add_enabled(!busy && source, egui::Button::new("Export audio mix…"))
+            .add_enabled(
+                !busy && source,
+                egui::Button::new(lang.t("Export audio mix…")),
+            )
             .clicked()
         {
             ui.close();
@@ -1483,7 +1655,7 @@ impl Studio {
                         .lines
                         .iter()
                         .any(|line| line.take.asset.is_some()),
-                egui::Button::new("Export character stems…"),
+                egui::Button::new(lang.t("Export character stems…")),
             )
             .clicked()
         {
@@ -1491,7 +1663,7 @@ impl Studio {
             self.export_media(false, true, false, false);
         }
         ui.add_enabled_ui(!busy && has_captions, |ui| {
-            ui.menu_button("Export subtitles", |ui| {
+            ui.menu_button(lang.t("Export subtitles"), |ui| {
                 for (format, text) in [
                     (Format::Srt, "SubRip (.srt)"),
                     (Format::Ass, "ASS (.ass)"),
@@ -1505,7 +1677,10 @@ impl Studio {
             });
         });
         if ui
-            .add_enabled(!busy && source, egui::Button::new("Export Voxalike pack…"))
+            .add_enabled(
+                !busy && source,
+                egui::Button::new(lang.t("Export Voxalike pack…")),
+            )
             .clicked()
         {
             ui.close();
@@ -1513,7 +1688,22 @@ impl Studio {
         }
     }
 
+    fn open_scene_dialog(&mut self) {
+        if self.task.is_none()
+            && self.recording.is_none()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "Video, project or pack",
+                    &["mp4", "webm", "mkv", "dubline", "zip"],
+                )
+                .pick_file()
+        {
+            self.open_path(path);
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         ui.horizontal_centered(|ui| {
             let color = if self.error || self.recording.is_some() {
                 RECORD
@@ -1525,13 +1715,15 @@ impl Studio {
                 ui.add(
                     egui::ProgressBar::new(task.progress)
                         .desired_width(185.0)
-                        .text(&task.description),
+                        .text(lang.t(&task.description)),
                 );
-                if task.description.starts_with("Exporting") && ui.button("Cancel").clicked() {
+                if task.description.starts_with("Exporting")
+                    && ui.button(lang.t("Cancel")).clicked()
+                {
                     task.cancel.store(true, Ordering::Relaxed);
                 }
             }
-            if self.pending_take.is_some() && ui.button("Retry take upload").clicked() {
+            if self.pending_take.is_some() && ui.button(lang.t("Retry take upload")).clicked() {
                 if let (Some(guest), Some((id, previous, take))) =
                     (self.guest.clone(), self.pending_take.clone())
                 {
@@ -1552,7 +1744,8 @@ impl Studio {
     }
 
     fn roles(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Characters").strong().size(17.0));
+        let lang = self.prefs.locale;
+        ui.label(RichText::new(lang.t("Characters")).strong().size(17.0));
         let recorded = self
             .scene
             .lines
@@ -1568,20 +1761,20 @@ impl Studio {
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Find a caption or role")
+                .hint_text(lang.t("Find a caption or role"))
                 .desired_width(f32::INFINITY),
         );
-        ui.checkbox(&mut self.only_missing, "Needs recording");
+        ui.checkbox(&mut self.only_missing, lang.t("Needs recording"));
         ui.separator();
         ui.add_enabled_ui(!self.guest(), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 44.0).max(70.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.role_name)
-                        .hint_text("New role")
+                        .hint_text(lang.t("New role"))
                         .desired_width(width),
                 );
-                if ui.button("Add").clicked() {
+                if ui.button(lang.t("Add")).clicked() {
                     let name = self.role_name.trim().to_owned();
                     if !name.is_empty() && !self.scene.roles.contains(&name) {
                         self.edit_scene(|scene| {
@@ -1594,6 +1787,35 @@ impl Studio {
                 }
             });
         });
+        if let Some((role, mut proposed)) = self.rename_role.take() {
+            let mut completed = false;
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut proposed).char_limit(40));
+                if ui.button(lang.t("Rename")).clicked() {
+                    let to = proposed.trim();
+                    let mut scene = self.scene.clone();
+                    match editor::rename_role(&mut scene, &role, to)
+                        .and_then(|()| self.set_scene(scene, true))
+                    {
+                        Ok(()) => {
+                            for line in self.trash.iter_mut().filter(|line| line.character == role)
+                            {
+                                line.character = to.into();
+                            }
+                            let _ = self.persist();
+                            self.selected_role = Some(to.to_owned());
+                            self.refresh_draft();
+                            completed = true;
+                        }
+                        Err(error) => self.failure(error),
+                    }
+                }
+                completed |= ui.small_button(lang.t("Cancel")).clicked();
+            });
+            if !completed {
+                self.rename_role = Some((role, proposed));
+            }
+        }
         let roles = self.scene.roles.clone();
         egui::ScrollArea::vertical()
             .id_salt("roles-list")
@@ -1626,11 +1848,15 @@ impl Studio {
                         self.selected_role = (!selected).then(|| role.clone());
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Role effects…").clicked() {
+                        if ui.button(lang.t("Role effects…")).clicked() {
                             ui.close();
                             self.open_effects(FxTarget::Role(role.clone()));
                         }
-                        if !self.guest() && index > 0 && ui.button("Move up").clicked() {
+                        if !self.guest() && ui.button(lang.t("Rename")).clicked() {
+                            ui.close();
+                            self.rename_role = Some((role.clone(), role.clone()));
+                        }
+                        if !self.guest() && index > 0 && ui.button(lang.t("Move up")).clicked() {
                             ui.close();
                             self.edit_scene(|scene| {
                                 scene.roles.swap(index, index - 1);
@@ -1639,7 +1865,7 @@ impl Studio {
                         }
                         if !self.guest()
                             && index + 1 < roles.len()
-                            && ui.button("Move down").clicked()
+                            && ui.button(lang.t("Move down")).clicked()
                         {
                             ui.close();
                             self.edit_scene(|scene| {
@@ -1650,13 +1876,17 @@ impl Studio {
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(owner.as_deref().unwrap_or("Unassigned"))
+                            RichText::new(owner.as_deref().unwrap_or(lang.t("Unassigned")))
                                 .small()
                                 .color(SECONDARY),
                         );
                         if !self.local()
                             && ui
-                                .small_button(if owner.is_some() { "Release" } else { "Claim" })
+                                .small_button(if owner.is_some() {
+                                    lang.t("Release")
+                                } else {
+                                    lang.t("Claim")
+                                })
                                 .clicked()
                         {
                             self.edit_room(Edit::ClaimRole {
@@ -1670,50 +1900,87 @@ impl Studio {
     }
 
     fn viewer(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Scene monitor").size(16.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Fullscreen").clicked() {
-                    self.toggle_fullscreen();
-                }
-                if let Some(info) = self.info {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} × {} · {:.2} fps",
-                            info.width, info.height, info.fps
-                        ))
-                        .small()
-                        .color(SECONDARY),
-                    );
-                }
-            });
-        });
         self.video(ui);
         let duration = self.duration();
+        let lang = self.prefs.locale;
+        let (timeline, scrub) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(10.), 16.),
+            Sense::click_and_drag(),
+        );
+        let bar = timeline.shrink2(Vec2::new(6., 5.));
+        let progress = (self.position / duration.max(0.001)).clamp(0.0, 1.0) as f32;
+        let x = egui::lerp(bar.x_range(), progress);
+        ui.painter().rect_filled(bar, 4, CONTROL);
+        ui.painter().rect_filled(
+            Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())),
+            4,
+            ACCENT,
+        );
+        ui.painter()
+            .circle_filled(Pos2::new(x, bar.center().y), 6., ACCENT);
+        if (scrub.clicked() || scrub.dragged())
+            && let Some(pointer) = scrub.interact_pointer_pos()
+        {
+            self.seek(f64::from(((pointer.x - bar.left()) / bar.width()).clamp(0., 1.)) * duration);
+        }
         ui.horizontal(|ui| {
             let active = self.playback.is_some() || self.playback_pending;
-            if ui.button(if active { "Pause" } else { "Play" }).clicked() {
-                self.toggle_play();
-            }
-            if ui.button("−3 s").clicked() {
+            if ui.button("−3").clicked() {
                 self.seek(self.position - 3.0);
             }
-            if ui.button("+3 s").clicked() {
-                self.seek(self.position + 3.0);
-            }
-            let mut t = self.position;
             if ui
                 .add(
-                    egui::Slider::new(&mut t, 0.0..=duration)
-                        .show_value(false)
-                        .trailing_fill(true),
+                    egui::Button::new(if active { "Ⅱ" } else { "▶" })
+                        .fill(Color32::from_rgb(12, 150, 108)),
                 )
-                .changed()
-                && !active
+                .on_hover_text(lang.t(if active { "Pause" } else { "Play" }))
+                .clicked()
             {
-                self.seek(t);
+                self.toggle_play();
             }
-            ui.monospace(format!("{} / {}", clock(self.position), clock(duration)));
+            if ui.button("+3").clicked() {
+                self.seek(self.position + 3.0);
+            }
+            ui.monospace(format!(
+                "{} / {}",
+                transport_clock(self.position),
+                transport_clock(duration)
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("⛶")
+                    .on_hover_text(lang.t("Fullscreen"))
+                    .clicked()
+                {
+                    self.toggle_fullscreen();
+                }
+                if ui
+                    .add(egui::Button::selectable(self.prefs.captions, "CC"))
+                    .on_hover_text(lang.t("Subtitles"))
+                    .clicked()
+                {
+                    self.prefs.captions = !self.prefs.captions;
+                    let _ = self.save_prefs();
+                }
+                if ui.available_width() > 63. {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 30.).clamp(32., 65.);
+                    let control = ui
+                        .add(
+                            egui::Slider::new(&mut self.prefs.monitor_volume, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text(lang.t("Monitoring volume"));
+                    if control.changed()
+                        && let Some(playback) = &self.playback
+                    {
+                        playback.output.set_volume(self.prefs.monitor_volume);
+                    }
+                    if control.drag_stopped() {
+                        let _ = self.save_prefs();
+                    }
+                }
+            });
         });
     }
 
@@ -1721,11 +1988,11 @@ impl Studio {
         let remaining = ui.available_size();
         let size = Vec2::new(
             remaining.x,
-            (remaining.y - if self.fullscreen { 0.0 } else { 37.0 }).max(85.0),
+            (remaining.y - if self.fullscreen { 0.0 } else { 55.0 }).max(55.0),
         );
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 7, Color32::from_rgb(10, 12, 18));
+        p.rect_filled(rect, 6, Color32::from_rgb(10, 11, 13));
         if let Some(texture) = &self.texture {
             let ts = texture.resolution_vec2();
             let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
@@ -1736,286 +2003,87 @@ impl Studio {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            let text = self
+            let active: Vec<_> = self
                 .scene
                 .lines
                 .iter()
-                .filter(|line| self.position >= line.start && self.position < line.end)
-                .take(4)
-                .map(|line| format!("{} · {}", line.character, line.caption))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !text.is_empty() {
-                let galley = p.layout(
-                    text,
-                    FontId::proportional((image.height() * 0.045).clamp(12.0, 31.0)),
-                    Color32::WHITE,
-                    image.width() * 0.9,
-                );
+                .filter(|line| {
+                    self.prefs.captions
+                        && self.position >= line.start
+                        && self.position < line.end
+                        && !line.caption.is_empty()
+                })
+                .take(3)
+                .collect();
+            if let Some(main) = active.first() {
+                let mut caption = egui::text::LayoutJob::default();
+                caption.halign = egui::Align::Center;
+                caption.wrap.max_width = image.width() * 0.79;
+                let font = FontId::proportional((image.height() * 0.057).clamp(13.0, 31.0));
+                for (index, line) in active.iter().enumerate() {
+                    caption.append(
+                        &format!("{}{}: ", if index > 0 { "\n" } else { "" }, line.character),
+                        0.0,
+                        egui::TextFormat {
+                            color: ACCENT_TEXT,
+                            font_id: font.clone(),
+                            ..Default::default()
+                        },
+                    );
+                    caption.append(
+                        &line.caption,
+                        0.0,
+                        egui::TextFormat {
+                            color: Color32::WHITE,
+                            font_id: font.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let galley = p.layout_job(caption);
                 let pos = Pos2::new(
-                    image.center().x - galley.size().x / 2.0,
-                    image.bottom() - galley.size().y - 15.0,
+                    image.center().x - galley.rect.center().x,
+                    image.bottom() - galley.rect.max.y - 23.0,
                 );
-                p.rect_filled(
-                    Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(8.0, 3.0)),
-                    4,
-                    Color32::from_black_alpha(175),
+                let caption_box = galley
+                    .rect
+                    .translate(pos.to_vec2())
+                    .expand2(Vec2::new(11.0, 8.0));
+                p.rect(
+                    caption_box,
+                    8,
+                    Color32::from_black_alpha(216),
+                    Stroke::new(1.0, BORDER),
+                    egui::StrokeKind::Inside,
                 );
                 p.galley(pos, galley, Color32::WHITE);
+                let width = caption_box.width() - 20.;
+                let amount =
+                    ((self.position - main.start) / (main.end - main.start)).clamp(0., 1.) as f32;
+                let start = caption_box.left_bottom() + Vec2::new(10., -5.);
+                p.line_segment(
+                    [start, start + Vec2::new(width * amount, 0.)],
+                    Stroke::new(2., ACCENT),
+                );
             }
         } else {
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                if self.scene.media.video.is_some() {
+                self.prefs.locale.t(if self.scene.media.video.is_some() {
                     "Preparing video"
                 } else {
                     "Open a video, .dubline project or Voxalike pack"
-                },
+                }),
                 FontId::proportional(15.0),
                 SECONDARY,
             );
         }
-        if response.double_clicked() {
+        if response.clicked() && self.scene.media.video.is_none() && !self.guest() {
+            self.open_scene_dialog();
+        } else if response.double_clicked() {
             self.toggle_fullscreen();
         }
-    }
-
-    fn timeline(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Timeline").size(17.0).strong());
-            if ui.button("＋ Line").clicked() && !self.guest() {
-                self.add_line();
-            }
-            if ui.button("Next unrecorded").clicked() {
-                self.next_line();
-            }
-            if let Some((start, end)) = self.range {
-                ui.label(format!("{} – {}", clock(start), clock(end)));
-                if ui.small_button("Clear").clicked() {
-                    self.range = None;
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.prefs.zoom, 4.0..=250.0)
-                            .logarithmic(true)
-                            .text("Zoom"),
-                    )
-                    .drag_stopped()
-                {
-                    let _ = self.save_prefs();
-                }
-            });
-        });
-        let row_h = 38.0;
-        let label_w = 136.0;
-        let head_h = 26.0;
-        let duration = self.duration();
-        let zoom = self.prefs.zoom;
-        let roles = self.scene.roles.clone();
-        egui::ScrollArea::both()
-            .id_salt("timeline-scroll")
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                let width = (label_w + duration as f32 * zoom + 24.0).max(ui.available_width());
-                let height = head_h + roles.len().max(2) as f32 * row_h + 4.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                let p = ui.painter().clone();
-                let visible = viewport
-                    .translate(rect.min.to_vec2())
-                    .intersect(p.clip_rect());
-                let x = |seconds: f64| rect.left() + label_w + seconds as f32 * zoom;
-                let t = |pos: Pos2| {
-                    f64::from((pos.x - rect.left() - label_w) / zoom).clamp(0.0, duration)
-                };
-                let ruler = Rect::from_min_max(
-                    Pos2::new(x(0.0), rect.top()),
-                    Pos2::new(rect.right(), rect.top() + head_h),
-                );
-                p.rect_filled(rect, 4, BG);
-                let step = [0.1_f64, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0]
-                    .into_iter()
-                    .find(|step| *step * f64::from(zoom) >= 64.0)
-                    .unwrap_or(120.0);
-                let first = (t(visible.min) / step).floor();
-                let last = (t(visible.max) / step).ceil();
-                for mark in first as u64..=last as u64 {
-                    let seconds = mark as f64 * step;
-                    let xx = x(seconds);
-                    p.vline(
-                        xx,
-                        rect.top() + head_h..=rect.bottom(),
-                        Stroke::new(1.0, PANEL),
-                    );
-                    p.text(
-                        Pos2::new(xx + 4.0, rect.top() + 7.0),
-                        egui::Align2::LEFT_TOP,
-                        clock(seconds),
-                        FontId::monospace(11.0),
-                        SECONDARY,
-                    );
-                }
-                for (index, role) in roles.iter().enumerate() {
-                    let y = rect.top() + head_h + index as f32 * row_h;
-                    if y > visible.bottom() || y + row_h < visible.top() {
-                        continue;
-                    }
-                    p.line_segment(
-                        [
-                            Pos2::new(rect.left(), y + row_h),
-                            Pos2::new(rect.right(), y + row_h),
-                        ],
-                        Stroke::new(1.0, PANEL),
-                    );
-                    p.text(
-                        Pos2::new(rect.left() + 8.0, y + row_h / 2.0),
-                        egui::Align2::LEFT_CENTER,
-                        role,
-                        FontId::proportional(12.0),
-                        role_color(index),
-                    );
-                }
-                let body = Rect::from_min_max(ruler.left_bottom(), rect.right_bottom());
-                let blank = ui.interact(
-                    body,
-                    ui.scope_id().with("unoccupied"),
-                    Sense::click_and_drag(),
-                );
-                let ruler_response =
-                    ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
-                let filter = self.filter.to_lowercase();
-                let visible_lines: Vec<_> = self
-                    .scene
-                    .lines
-                    .iter()
-                    .filter(|line| {
-                        (!self.only_missing || line.take.asset.is_none() || line.needs_retake)
-                            && (filter.is_empty()
-                                || line.caption.to_lowercase().contains(&filter)
-                                || line.character.to_lowercase().contains(&filter)
-                                || line.id.to_string() == filter)
-                            && x(line.end) >= visible.left()
-                            && x(line.start) <= visible.right()
-                    })
-                    .cloned()
-                    .collect();
-                let mut picked = None;
-                for line in visible_lines {
-                    let Some(index) = roles.iter().position(|role| role == &line.character) else {
-                        continue;
-                    };
-                    let y = rect.top() + head_h + index as f32 * row_h;
-                    if y > visible.bottom() || y + row_h < visible.top() {
-                        continue;
-                    }
-                    let card = Rect::from_min_max(
-                        Pos2::new(x(line.start), y + 4.0),
-                        Pos2::new(x(line.end).max(x(line.start) + 6.0), y + row_h - 4.0),
-                    );
-                    let response =
-                        ui.interact(card, ui.scope_id().with(("line", line.id)), Sense::click());
-                    let selected = self.selected.contains(&line.id);
-                    let color = if line.needs_retake {
-                        RECORD
-                    } else if line.take.asset.is_some() {
-                        MINT
-                    } else {
-                        role_color(index)
-                    };
-                    p.rect_filled(
-                        card,
-                        4,
-                        color.gamma_multiply(if selected { 0.38 } else { 0.19 }),
-                    );
-                    p.rect_stroke(
-                        card,
-                        4,
-                        Stroke::new(
-                            if selected { 2.0 } else { 1.0 },
-                            color.gamma_multiply(if selected { 1.0 } else { 0.62 }),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    if card.width() > 11.0 {
-                        let caption = line.caption.lines().next().unwrap_or_default();
-                        p.with_clip_rect(card.shrink2(Vec2::new(3.0, 1.0)).intersect(visible))
-                            .text(
-                                card.left_center() + Vec2::new(5.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                caption,
-                                FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
-                    }
-                    if response.clicked() || response.double_clicked() {
-                        picked = Some((line.id, line.start, response.double_clicked()));
-                    }
-                    response.on_hover_text(format!(
-                        "{} · {}–{}\n{}",
-                        line.character,
-                        clock(line.start),
-                        clock(line.end),
-                        line.caption
-                    ));
-                }
-                if let Some((id, start, twice)) = picked {
-                    let (multiple, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-                    if shift {
-                        self.select_range(id);
-                    } else {
-                        self.select(id, multiple);
-                    }
-                    if twice {
-                        self.seek(start);
-                    }
-                } else if let Some(pointer) = ruler_response.interact_pointer_pos()
-                    && (ruler_response.clicked() || ruler_response.dragged())
-                {
-                    self.seek(t(pointer));
-                } else if let Some(pointer) = blank.interact_pointer_pos() {
-                    if blank.double_clicked() {
-                        self.range = Some((0.0, duration));
-                    } else if blank.drag_started() {
-                        self.timeline_drag = Some(t(pointer));
-                    } else if blank.dragged()
-                        && let Some(start) = self.timeline_drag
-                    {
-                        let end = t(pointer);
-                        if (end - start).abs() >= 0.02 {
-                            self.range = Some((start.min(end), start.max(end)));
-                        }
-                    } else if blank.clicked() {
-                        self.seek(t(pointer));
-                    }
-                }
-                if blank.drag_stopped() {
-                    self.timeline_drag = None;
-                }
-                if let Some((a, b)) = self.range {
-                    p.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(x(a), rect.top()),
-                            Pos2::new(x(b), rect.bottom()),
-                        ),
-                        0,
-                        Color32::from_rgba_unmultiplied(113, 236, 199, 28),
-                    );
-                }
-                p.vline(
-                    x(self.position),
-                    rect.top()..=rect.bottom(),
-                    Stroke::new(
-                        2.0,
-                        if self.recording.is_some() {
-                            RECORD
-                        } else {
-                            MINT
-                        },
-                    ),
-                );
-            });
     }
 
     fn select_range(&mut self, id: u64) {
@@ -2063,7 +2131,13 @@ impl Studio {
             .unwrap_or_else(|| "Character".into());
         let duration = self.duration();
         let start = self.position.min((duration - 0.05).max(0.0));
-        let id = self.scene.next_id();
+        let id = self.scene.next_id().max(
+            self.trash
+                .iter()
+                .map(|line| line.id.saturating_add(1))
+                .max()
+                .unwrap_or(1),
+        );
         self.edit_scene(|scene| {
             if !scene.roles.contains(&role) {
                 scene.roles.push(role.clone());
@@ -2082,9 +2156,14 @@ impl Studio {
     }
 
     fn inspector(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Line inspector").size(17.0).strong());
+        if self.scene.editor_mode == "edit" {
+            self.edit_inspector(ui);
+            return;
+        }
+        let lang = self.prefs.locale;
+        ui.label(RichText::new(lang.t("Line inspector")).size(15.0).strong());
         let Some(mut draft) = self.draft.clone() else {
-            ui.label(RichText::new("Select a line on the timeline").color(SECONDARY));
+            ui.label(RichText::new(lang.t("Select a line on the timeline")).color(SECONDARY));
             return;
         };
         let Some(current) = self
@@ -2099,7 +2178,6 @@ impl Studio {
         };
         let mut save = false;
         let mut reset = false;
-        let duration = self.duration();
         egui::ScrollArea::vertical()
             .id_salt("inspector-content")
             .show(ui, |ui| {
@@ -2109,53 +2187,15 @@ impl Studio {
                             .strong()
                             .color(LAVENDER),
                     );
-                    if ui.small_button("Go to").clicked() {
+                    if ui.small_button(lang.t("Go to")).clicked() {
                         self.seek(draft.start);
+                        self.timeline_seek = true;
                     }
                 });
                 if self.selected.len() > 1 {
                     ui.label(format!("{} selected", self.selected.len()));
                 }
-                let editing = self.scene.editor_mode == "edit";
-                ui.add_enabled_ui(editing, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.caption)
-                            .hint_text("Caption")
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .char_limit(2000),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("In");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.start)
-                                .speed(0.01)
-                                .range(0.0..=duration)
-                                .max_decimals(3)
-                                .suffix(" s"),
-                        );
-                        ui.label("Out");
-                        ui.add(
-                            egui::DragValue::new(&mut draft.end)
-                                .speed(0.01)
-                                .range(0.0..=duration)
-                                .max_decimals(3)
-                                .suffix(" s"),
-                        );
-                    });
-                    if !self.guest() {
-                        egui::ComboBox::from_id_salt("line-role")
-                            .selected_text(&draft.character)
-                            .show_ui(ui, |ui| {
-                                for role in &self.scene.roles {
-                                    ui.selectable_value(&mut draft.character, role.clone(), role);
-                                }
-                            });
-                    }
-                });
-                if !editing {
-                    ui.label(&draft.caption);
-                }
+                ui.label(&draft.caption);
                 let claimed = current
                     .claimed_by
                     .clone()
@@ -2163,9 +2203,9 @@ impl Studio {
                 if !self.local()
                     && ui
                         .small_button(if current.claimed_by.is_some() {
-                            "Release line"
+                            lang.t("Release line")
                         } else {
-                            "Claim line"
+                            lang.t("Claim line")
                         })
                         .clicked()
                 {
@@ -2183,9 +2223,9 @@ impl Studio {
                     if ui
                         .add(egui::Button::new(
                             RichText::new(if recording {
-                                "Stop recording"
+                                lang.t("Stop recording")
                             } else {
-                                "Record · R"
+                                lang.t("Record · R")
                             })
                             .color(RECORD),
                         ))
@@ -2193,40 +2233,45 @@ impl Studio {
                     {
                         self.start_recording();
                     }
-                    if ui.button("Original").clicked() {
+                    if ui.button(lang.t("Original")).clicked() {
                         self.reference(&current);
                     }
                     if ui
-                        .add_enabled(current.take.asset.is_some(), egui::Button::new("Play take"))
+                        .add_enabled(
+                            current.take.asset.is_some(),
+                            egui::Button::new(lang.t("Play take")),
+                        )
                         .clicked()
                     {
                         self.audition(draft.clone(), draft.take.clone());
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Take mix").strong());
-                    if ui.small_button("Effects…").clicked() {
+                    ui.label(RichText::new(lang.t("Take mix")).strong());
+                    if ui.small_button(lang.t("Effects…")).clicked() {
                         self.open_effects(FxTarget::Line(draft.id));
                     }
                 });
                 if draft.take.asset.is_some() {
-                    ui.add(egui::Slider::new(&mut draft.take.volume, 0.0..=3.0).text("Volume"));
-                    ui.add(egui::Slider::new(&mut draft.take.pan, -1.0..=1.0).text("Pan"));
-                    ui.checkbox(&mut draft.take.trim_enabled, "Trim silence");
+                    ui.add(
+                        egui::Slider::new(&mut draft.take.volume, 0.0..=3.0).text(lang.t("Volume")),
+                    );
+                    ui.add(egui::Slider::new(&mut draft.take.pan, -1.0..=1.0).text(lang.t("Pan")));
+                    ui.checkbox(&mut draft.take.trim_enabled, lang.t("Trim silence"));
                     let start = draft.take.audio_start.get_or_insert(draft.start);
                     ui.horizontal(|ui| {
-                        ui.label("Take starts");
+                        ui.label(lang.t("Take starts"));
                         ui.add(
                             egui::DragValue::new(start)
                                 .speed(0.01)
                                 .max_decimals(3)
                                 .suffix(" s"),
                         );
-                        if ui.small_button("Reset").clicked() {
+                        if ui.small_button(lang.t("Reset")).clicked() {
                             *start = draft.take.recorded_start.unwrap_or(draft.start);
                         }
                     });
-                    ui.checkbox(&mut draft.take.pinned, "Pin current take");
+                    ui.checkbox(&mut draft.take.pinned, lang.t("Pin current take"));
                     if let Some(check) = &draft.take.quality
                         && !check.warnings.is_empty()
                     {
@@ -2236,13 +2281,13 @@ impl Studio {
                                 .color(RECORD),
                         );
                     }
-                    ui.checkbox(&mut draft.needs_retake, "Needs retake");
+                    ui.checkbox(&mut draft.needs_retake, lang.t("Needs retake"));
                     if draft.needs_retake {
                         ui.add(
                             egui::TextEdit::multiline(
                                 draft.retake_comment.get_or_insert_with(String::new),
                             )
-                            .hint_text("Retake comment")
+                            .hint_text(lang.t("Retake comment"))
                             .desired_rows(2)
                             .char_limit(1000),
                         );
@@ -2251,22 +2296,27 @@ impl Studio {
                     }
                 }
                 if !draft.take_history.is_empty() {
-                    ui.collapsing("Previous takes", |ui| {
+                    ui.collapsing(lang.t("Previous takes"), |ui| {
                         let mut action = None;
                         for (index, historical) in draft.take_history.iter_mut().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    historical.recorded_by.as_deref().unwrap_or("Previous take"),
+                                    historical
+                                        .recorded_by
+                                        .as_deref()
+                                        .unwrap_or(lang.t("Previous take")),
                                 );
-                                if ui.small_button("Play").clicked() {
+                                if ui.small_button(lang.t("Play")).clicked() {
                                     action = Some((index, 0));
                                 }
                                 if !self.guest() {
-                                    ui.checkbox(&mut historical.pinned, "Pin");
-                                    if ui.small_button("Restore").clicked() {
+                                    ui.checkbox(&mut historical.pinned, lang.t("Pin"));
+                                    if ui.small_button(lang.t("Restore")).clicked() {
                                         action = Some((index, 1));
                                     }
-                                    if !historical.pinned && ui.small_button("Delete").clicked() {
+                                    if !historical.pinned
+                                        && ui.small_button(lang.t("Delete")).clicked()
+                                    {
                                         action = Some((index, 2));
                                     }
                                 }
@@ -2292,7 +2342,7 @@ impl Studio {
                 if !self.guest()
                     && draft.take.asset.is_some()
                     && !draft.take.pinned
-                    && ui.small_button("Remove current take").clicked()
+                    && ui.small_button(lang.t("Remove current take")).clicked()
                 {
                     draft.take = Take::default();
                     draft.needs_retake = false;
@@ -2304,21 +2354,29 @@ impl Studio {
                     save = ui
                         .add_enabled(
                             changed,
-                            egui::Button::new("Apply changes").fill(MINT.gamma_multiply(0.2)),
+                            egui::Button::new(lang.t("Apply changes"))
+                                .fill(MINT.gamma_multiply(0.2)),
                         )
                         .clicked();
                     reset = ui
-                        .add_enabled(changed, egui::Button::new("Discard"))
+                        .add_enabled(changed, egui::Button::new(lang.t("Discard")))
                         .clicked();
                 });
             });
         if save {
             self.edit_room(Edit::UpdateLine {
-                expected: current.clone(),
+                expected: self
+                    .draft_base
+                    .clone()
+                    .filter(|base| base.id == draft.id)
+                    .unwrap_or(current),
                 line: draft.clone(),
             });
             self.draft = Some(draft);
         } else {
+            if reset || draft == current {
+                self.draft_base = Some(current.clone());
+            }
             self.draft = Some(if reset { current } else { draft });
         }
     }
@@ -2349,7 +2407,11 @@ impl Studio {
                 self.range = None;
             }
         }
-        let editing = self.scene.editor_mode == "edit" && !self.guest() && self.recording.is_none();
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.show_search = true;
+            self.focus_search = true;
+        }
+        let editing = self.scene.editor_mode == "edit" && self.recording.is_none();
         let step: f64 = ctx.input(|i| if i.modifiers.shift { 1.0 } else { 0.1 });
         let delta = ctx.input(|i| {
             if i.key_pressed(egui::Key::ArrowLeft) {
@@ -2361,28 +2423,8 @@ impl Studio {
             }
         });
         if delta != 0.0 {
-            if editing && !self.selected.is_empty() {
-                let ids = self.selected.clone();
-                let duration = self.duration();
-                let bound = self
-                    .scene
-                    .lines
-                    .iter()
-                    .filter(|line| ids.contains(&line.id))
-                    .fold(delta, |delta, line| {
-                        delta.max(-line.start).min((duration - line.end).max(0.0))
-                    });
-                self.edit_scene(|scene| {
-                    for line in scene.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
-                        line.start += bound;
-                        line.end += bound;
-                        if let Some(start) = &mut line.take.audio_start {
-                            *start += bound;
-                        }
-                    }
-                    Ok(())
-                });
-                self.refresh_draft();
+            if editing && !self.scene.protect_timings && !self.selected.is_empty() {
+                self.nudge_selection(delta, None);
             } else {
                 self.seek(self.position + delta);
             }
@@ -2392,50 +2434,230 @@ impl Studio {
                 .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             && !self.selected.is_empty()
         {
-            let ids = self.selected.clone();
-            self.edit_scene(|scene| {
-                scene.lines.retain(|line| !ids.contains(&line.id));
-                Ok(())
-            });
-            self.refresh_draft();
+            self.delete_lines(self.selected.clone());
         }
-        if !self.guest()
-            && self.recording.is_none()
+        if editing {
+            let direction = ctx.input(|i| {
+                if i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp) {
+                    -1
+                } else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown) {
+                    1
+                } else {
+                    0
+                }
+            });
+            if direction != 0
+                && let Some(role) = self.draft.as_ref().map(|line| &line.character)
+                && let Some(index) = self.scene.roles.iter().position(|name| name == role)
+                && let Some(target) = index
+                    .checked_add_signed(direction)
+                    .and_then(|index| self.scene.roles.get(index))
+            {
+                self.nudge_selection(0., Some(target.clone()));
+            }
+        }
+        if self.recording.is_none()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z))
         {
-            let redo = ctx.input(|i| i.modifiers.shift);
-            let before = self.scene.clone();
-            let next = if redo {
-                self.redo.pop()
-            } else {
-                self.undo.pop()
-            };
-            if let Some(next) = next {
-                match self.set_scene(next.clone(), false) {
-                    Ok(()) => {
-                        if redo {
-                            self.undo.push(before);
-                        } else {
-                            self.redo.push(before);
+            self.undo_edit(ctx.input(|i| i.modifiers.shift));
+        }
+    }
+
+    fn undo_edit(&mut self, redo: bool) {
+        if self.guest() || self.host.is_some() && self.scene.editor_mode == "edit" {
+            if !redo {
+                self.edit_room(Edit::UndoCaptionEdit);
+            }
+            return;
+        }
+        let before = self.scene.clone();
+        let mut history = if redo { &mut self.redo } else { &mut self.undo };
+        let Some(next) = history.pop() else { return };
+        match self.set_scene(next.clone(), false) {
+            Ok(()) => {
+                if redo {
+                    self.undo.push(before);
+                } else {
+                    self.redo.push(before);
+                }
+                self.refresh_draft();
+            }
+            Err(error) => {
+                history = if redo { &mut self.redo } else { &mut self.undo };
+                history.push(next);
+                self.failure(error);
+            }
+        }
+    }
+
+    fn delete_lines(&mut self, ids: BTreeSet<u64>) {
+        if self.scene.protect_timings
+            || self.scene.editor_mode != "edit"
+            || self.guest()
+            || self.recording.is_some()
+        {
+            return;
+        }
+        let mut scene = self.scene.clone();
+        let removed: Vec<_> = scene
+            .lines
+            .iter()
+            .filter(|line| ids.contains(&line.id))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        scene.lines.retain(|line| !ids.contains(&line.id));
+        let previous = self.trash.clone();
+        self.trash.retain(|line| !ids.contains(&line.id));
+        self.trash.extend(removed);
+        if self.trash.len() > model::MAX_LINES {
+            self.trash.drain(..self.trash.len() - model::MAX_LINES);
+        }
+        match self.set_scene(scene, true) {
+            Ok(()) => self.refresh_draft(),
+            Err(error) => {
+                if self.scene.lines.iter().any(|line| ids.contains(&line.id)) {
+                    self.trash = previous;
+                }
+                self.failure(error);
+            }
+        }
+    }
+
+    fn trash_dialog(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let active: BTreeSet<_> = self.scene.lines.iter().map(|line| line.id).collect();
+        let mut restore = None;
+        egui::ScrollArea::vertical()
+            .max_height(420.)
+            .show(ui, |ui| {
+                if self.trash.iter().all(|line| active.contains(&line.id)) {
+                    ui.label(lang.t("No deleted lines"));
+                }
+                for (index, line) in self
+                    .trash
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, line)| !active.contains(&line.id))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!("#{} · {}", line.id, clock(line.start)));
+                        ui.label(RichText::new(&line.character).color(ACCENT_TEXT));
+                        ui.label(&line.caption);
+                        if ui
+                            .add_enabled(
+                                !self.guest() && !self.scene.protect_timings,
+                                egui::Button::new(lang.t("Restore")),
+                            )
+                            .clicked()
+                        {
+                            restore = Some(index);
                         }
-                        self.refresh_draft();
+                    });
+                    ui.separator();
+                }
+            });
+        if let Some(index) = restore {
+            let line = self.trash[index].clone();
+            let mut scene = self.scene.clone();
+            if !scene.roles.contains(&line.character) {
+                scene.roles.push(line.character.clone());
+            }
+            scene.lines.push(line.clone());
+            let removed = self.trash.remove(index);
+            match self.set_scene(scene, true) {
+                Ok(()) => self.select(line.id, false),
+                Err(error) => {
+                    if !self.scene.lines.iter().any(|current| current.id == line.id) {
+                        self.trash.insert(index, removed);
                     }
-                    Err(error) => {
-                        if redo {
-                            self.redo.push(next);
-                        } else {
-                            self.undo.push(next);
-                        }
-                        self.failure(error);
-                    }
+                    self.failure(error);
                 }
             }
         }
     }
 
+    fn scene_library(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        let mut selected = None;
+        if !self.guest() {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.scene_title).char_limit(200));
+                if ui.button(lang.t("Rename")).clicked() && !self.scene_title.trim().is_empty() {
+                    let name = self.scene_title.trim().to_owned();
+                    self.edit_scene(|scene| {
+                        scene.title = name;
+                        Ok(())
+                    });
+                    if let Ok(entries) = self.library.list() {
+                        self.library_entries = entries;
+                    }
+                }
+            });
+            if ui.button(lang.t("New scene")).clicked() {
+                let scene = Scene::new(lang.t("Untitled scene").into());
+                match self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new()) {
+                    Ok(()) => self.window = Window::None,
+                    Err(error) => self.failure(error),
+                }
+            }
+            ui.separator();
+        }
+        egui::ScrollArea::vertical()
+            .max_height(360.)
+            .show(ui, |ui| {
+                for entry in &self.library_entries {
+                    let active = self.prefs.active_scene.as_deref() == Some(&entry.id);
+                    if ui
+                        .add_enabled(
+                            !active
+                                && !self.guest()
+                                && self.task.is_none()
+                                && self.recording.is_none(),
+                            egui::Button::selectable(active, &entry.title),
+                        )
+                        .clicked()
+                    {
+                        selected = Some(entry.id.clone());
+                    }
+                }
+            });
+        if let Some(id) = selected {
+            match self
+                .library
+                .read(&id)
+                .and_then(|document| self.switch_document(id, document.scene, document.trash))
+            {
+                Ok(()) => self.window = Window::None,
+                Err(error) => self.failure(error),
+            }
+        }
+    }
+
+    fn choose_workspace(&mut self) {
+        let Some(path) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        if let Err(error) = self.persist() {
+            self.failure(error);
+            return;
+        }
+        self.workspace_moving = true;
+        self.begin(self.prefs.locale.t("Copying workspace"));
+        self.stop();
+        let source = self.store.clone();
+        self.job(move || {
+            Event::WorkspaceCopied(workspace::copy_workspace(&source, &path).map(|()| path))
+        });
+    }
+
     fn refresh_draft(&mut self) {
         let id = self.draft.as_ref().map(|line| line.id);
         self.draft = id.and_then(|id| self.scene.lines.iter().find(|line| id == line.id).cloned());
+        self.draft_base = self.draft.clone();
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -2455,12 +2677,6 @@ fn role_color(index: usize) -> Color32 {
     ][index % 5]
 }
 
-fn panel_frame(fill: Color32, margin: i8) -> egui::Frame {
-    egui::Frame::new()
-        .fill(fill)
-        .inner_margin(egui::Margin::same(margin))
-}
-
 fn clock(seconds: f64) -> String {
     let millis = (seconds.max(0.0) * 1000.0).round() as u64;
     format!(
@@ -2471,6 +2687,20 @@ fn clock(seconds: f64) -> String {
     )
 }
 
+fn transport_clock(seconds: f64) -> String {
+    let second = seconds.max(0.0).floor() as u64;
+    if second >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            second / 3600,
+            (second / 60) % 60,
+            second % 60
+        )
+    } else {
+        format!("{:02}:{:02}", second / 60, second % 60)
+    }
+}
+
 impl Studio {
     fn dialogs(&mut self, ctx: &Context) {
         let view = self.window;
@@ -2478,13 +2708,16 @@ impl Studio {
             return;
         }
         let mut open = true;
-        let title = match view {
+        let title = self.prefs.locale.t(match view {
             Window::Room => "Multiplayer room",
             Window::Audio => "Audio mixer",
             Window::Settings => "Settings",
             Window::Effects => "Voice effects",
+            Window::Characters => "Characters",
+            Window::Trash => "Trash",
+            Window::Scenes => "Scene library",
             Window::None => return,
-        };
+        });
         egui::Window::new(title)
             .open(&mut open)
             .resizable(true)
@@ -2499,6 +2732,9 @@ impl Studio {
                 Window::Audio => self.audio_dialog(ui),
                 Window::Settings => self.settings(ui),
                 Window::Effects => self.effects(ui),
+                Window::Characters => self.roles(ui),
+                Window::Trash => self.trash_dialog(ui),
+                Window::Scenes => self.scene_library(ui),
                 Window::None => {}
             });
         if !open {
@@ -2507,31 +2743,78 @@ impl Studio {
     }
 
     fn room_dialog(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         if let Some(host) = &self.host {
-            ui.label("Send the invitation and room code to participants who have Dubline 2.");
+            ui.label(
+                lang.t("Send the invitation and room code to participants who have Dubline 2."),
+            );
             ui.horizontal(|ui| {
-                ui.label("Host address");
+                ui.label(lang.t("Host address"));
                 ui.text_edit_singleline(&mut self.invite_address);
-                if ui.small_button("Copy invitation").clicked() {
+                if ui.small_button(lang.t("Copy invitation")).clicked() {
                     ui.ctx().copy_text(host.invite(&self.invite_address));
                 }
             });
+            ui.separator();
+            ui.label(RichText::new(lang.t("Internet relay")).strong());
+            let public_key = host.public_key.clone();
+            let port = host.port;
+            let code = host.code.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    self.published.is_none(),
+                    egui::TextEdit::singleline(&mut self.prefs.relay_address)
+                        .hint_text(lang.t("Relay host:port"))
+                        .desired_width(180.0),
+                );
+                if let Some(published) = &self.published {
+                    let ready = published.ready();
+                    let invitation = published.invitation(&public_key);
+                    if ui
+                        .add_enabled(ready, egui::Button::new(lang.t("Copy relay invitation")))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(invitation);
+                    }
+                    if !ready {
+                        ui.label(lang.t("Waiting for relay"));
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    }
+                    if ui.small_button(lang.t("Stop relay")).clicked() {
+                        self.published = None;
+                    }
+                } else if ui
+                    .add_enabled(
+                        !self.prefs.relay_address.trim().is_empty(),
+                        egui::Button::new(lang.t("Enable relay")),
+                    )
+                    .clicked()
+                {
+                    match Published::start(self.prefs.relay_address.trim().to_owned(), port) {
+                        Ok(published) => {
+                            self.published = Some(published);
+                            let _ = self.save_prefs();
+                        }
+                        Err(error) => self.failure(error),
+                    }
+                }
+            });
             ui.horizontal(|ui| {
-                ui.monospace(&host.code);
-                if ui.small_button("Copy code").clicked() {
-                    ui.ctx().copy_text(host.code.clone());
+                ui.monospace(&code);
+                if ui.small_button(lang.t("Copy code")).clicked() {
+                    ui.ctx().copy_text(code.clone());
                 }
             });
         } else if !self.guest() {
             ui.horizontal(|ui| {
-                ui.label("Nickname");
+                ui.label(lang.t("Nickname"));
                 ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
             });
             ui.horizontal(|ui| {
-                ui.label("Listen port");
+                ui.label(lang.t("Listen port"));
                 ui.add(egui::DragValue::new(&mut self.port));
                 if ui
-                    .add_enabled(self.task.is_none(), egui::Button::new("Host room"))
+                    .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Host room")))
                     .clicked()
                 {
                     match Host::start(
@@ -2554,16 +2837,16 @@ impl Studio {
             ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_input)
-                    .hint_text("Host invitation")
+                    .hint_text(lang.t("Host invitation"))
                     .desired_width(f32::INFINITY),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.invite_code)
-                    .hint_text("Room code")
+                    .hint_text(lang.t("Room code"))
                     .password(true),
             );
             if ui
-                .add_enabled(self.task.is_none(), egui::Button::new("Join room"))
+                .add_enabled(self.task.is_none(), egui::Button::new(lang.t("Join room")))
                 .clicked()
             {
                 let (invite, code, name, store) = (
@@ -2598,11 +2881,11 @@ impl Studio {
         ui.horizontal(|ui| {
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.message)
-                    .hint_text("Message")
+                    .hint_text(lang.t("Message… (Enter)"))
                     .char_limit(1000),
             );
             if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Send").clicked()
+                || ui.button(lang.t("Send")).clicked()
             {
                 let text = std::mem::take(&mut self.message);
                 if !text.trim().is_empty() {
@@ -2614,26 +2897,48 @@ impl Studio {
         if ui
             .add_enabled(
                 self.recording.is_none(),
-                egui::Button::new(if guest { "Leave room" } else { "Close room" }),
+                egui::Button::new(if guest {
+                    lang.t("Leave room")
+                } else {
+                    lang.t("Close room")
+                }),
             )
             .clicked()
         {
             self.host = None;
-            self.guest = None;
+            self.published = None;
+            if let Some(guest) = self.guest.take() {
+                std::thread::spawn(move || {
+                    let _ = guest.leave();
+                });
+            }
             self.guest_generation += 1;
             self.guest_pending = false;
             self.guest_revision = 0;
             self.host_revision = 0;
             self.participants.clear();
+            self.moderators.clear();
             self.messages.clear();
             if guest {
-                self.scene = fs::read(self.store.root().join("scene.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    .unwrap_or_else(|| Scene::new("Untitled scene".into()));
+                let record = self
+                    .prefs
+                    .active_scene
+                    .as_deref()
+                    .and_then(|id| self.library.read(id).ok());
+                (self.scene, self.trash) = record
+                    .map(|document| (document.scene, document.trash))
+                    .unwrap_or_else(|| {
+                        (
+                            workspace::read_legacy(&self.store).unwrap_or_else(|_| {
+                                Scene::new(self.prefs.locale.t("Untitled scene").into())
+                            }),
+                            Vec::new(),
+                        )
+                    });
                 self.reload_video();
                 self.selected.clear();
                 self.draft = None;
+                self.draft_base = None;
                 self.monitor = None;
             }
             self.status("Room closed");
@@ -2641,21 +2946,25 @@ impl Studio {
     }
 
     fn audio_dialog(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         let monitor = self.monitor.is_some();
         ui.horizontal(|ui| {
-            if ui.selectable_label(!monitor, "Project mix").clicked() {
+            if ui
+                .selectable_label(!monitor, lang.t("Project mix"))
+                .clicked()
+            {
                 self.monitor = None;
                 self.invalidate_mix();
             }
             if ui
-                .selectable_label(monitor, "Personal monitoring")
+                .selectable_label(monitor, lang.t("Personal monitoring"))
                 .clicked()
                 && self.monitor.is_none()
             {
                 self.monitor = Some(self.scene.mix.clone());
                 self.invalidate_mix();
             }
-            if monitor && ui.small_button("Reset").clicked() {
+            if monitor && ui.small_button(lang.t("Reset")).clicked() {
                 self.monitor = Some(self.scene.mix.clone());
                 self.mix_draft = None;
                 self.invalidate_mix();
@@ -2678,8 +2987,8 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
                     ui.add(egui::Slider::new(&mut channel.volume, 0.0..=1.5));
-                    ui.checkbox(&mut channel.muted, "Mute");
-                    ui.checkbox(&mut channel.solo, "Solo");
+                    ui.checkbox(&mut channel.muted, lang.t("Mute"));
+                    ui.checkbox(&mut channel.solo, lang.t("Solo"));
                     if offset {
                         ui.add(
                             egui::DragValue::new(&mut channel.offset)
@@ -2690,13 +2999,13 @@ impl Studio {
                     }
                 });
             }
-            ui.checkbox(&mut mix.auto_duck_enabled, "Auto-duck source audio");
+            ui.checkbox(&mut mix.auto_duck_enabled, lang.t("Auto-duck source audio"));
             ui.add_enabled(
                 mix.auto_duck_enabled,
-                egui::Slider::new(&mut mix.auto_duck_amount, 0.0..=0.8).text("Depth"),
+                egui::Slider::new(&mut mix.auto_duck_amount, 0.0..=0.8).text(lang.t("Depth")),
             );
-            ui.checkbox(&mut mix.normalize_voices, "Level voices");
-            if ui.button("Apply mix").clicked() {
+            ui.checkbox(&mut mix.normalize_voices, lang.t("Level voices"));
+            if ui.button(lang.t("Apply mix")).clicked() {
                 applied = true;
                 if monitor {
                     self.monitor = Some(mix.clone());
@@ -2736,7 +3045,7 @@ impl Studio {
                     } else {
                         self.scene.media.original.is_some()
                     };
-                    if present && ui.small_button("Remove").clicked() {
+                    if present && ui.small_button(lang.t("Remove")).clicked() {
                         self.edit_scene(|scene| {
                             if backing {
                                 scene.media.backing = scene.media.base_backing.clone();
@@ -2757,10 +3066,29 @@ impl Studio {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
+        ui.horizontal(|ui| {
+            ui.label(lang.t("Language"));
+            let label = match lang {
+                Locale::English => "English",
+                Locale::Russian => "Русский",
+                Locale::Ukrainian => "Українська",
+            };
+            egui::ComboBox::from_id_salt("ui-language")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.prefs.locale, Locale::English, "English");
+                    ui.selectable_value(&mut self.prefs.locale, Locale::Russian, "Русский");
+                    ui.selectable_value(&mut self.prefs.locale, Locale::Ukrainian, "Українська");
+                });
+        });
+        if lang != self.prefs.locale {
+            let _ = self.save_prefs();
+        }
         ui.label(RichText::new(&self.gpu).color(SECONDARY));
         ui.add_enabled_ui(self.local(), |ui| {
             ui.horizontal(|ui| {
-                ui.label("Nickname");
+                ui.label(lang.t("Nickname"));
                 ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
             });
         });
@@ -2772,19 +3100,23 @@ impl Studio {
             &mut self.prefs.output,
             &self.output_devices,
         );
-        if ui.small_button("Refresh devices").clicked() {
+        if ui.small_button(lang.t("Refresh devices")).clicked() {
             self.refresh_devices();
         }
         if was_input != self.prefs.input {
             self.status("Input selection will apply to the next recording");
         }
-        ui.add(egui::Slider::new(&mut self.prefs.mic_gain, 0.0..=3.0).text("Microphone gain"));
+        ui.add(
+            egui::Slider::new(&mut self.prefs.mic_gain, 0.0..=3.0).text(lang.t("Microphone gain")),
+        );
         ui.add(
             egui::Slider::new(&mut self.prefs.preroll, 0.0..=5.0)
-                .text("ADR pre-roll")
+                .text(lang.t("ADR pre-roll"))
                 .suffix(" s"),
         );
-        ui.add(egui::Slider::new(&mut self.prefs.adr_volume, 0.0..=1.0).text("ADR cue volume"));
+        ui.add(
+            egui::Slider::new(&mut self.prefs.adr_volume, 0.0..=1.0).text(lang.t("ADR cue volume")),
+        );
         if !self.guest() {
             ui.separator();
             let actor = self.prefs.name.clone();
@@ -2795,8 +3127,8 @@ impl Studio {
                 .get(&actor)
                 .cloned()
                 .unwrap_or_default();
-            ui.checkbox(&mut noise.enabled, "RNNoise for my takes");
-            ui.add(egui::Slider::new(&mut noise.strength, 0.0..=1.0).text("Strength"));
+            ui.checkbox(&mut noise.enabled, lang.t("RNNoise for my takes"));
+            ui.add(egui::Slider::new(&mut noise.strength, 0.0..=1.0).text(lang.t("Strength")));
             let mut delay = self
                 .scene
                 .take_latency
@@ -2809,7 +3141,7 @@ impl Studio {
                     .range(-1000.0..=1000.0)
                     .suffix(" ms"),
             );
-            if ui.button("Apply scene voice settings").clicked() {
+            if ui.button(lang.t("Apply scene voice settings")).clicked() {
                 self.edit_scene(|scene| {
                     scene.noise_reduction.actors.insert(actor.clone(), noise);
                     scene.take_latency.insert(actor, delay);
@@ -2819,7 +3151,16 @@ impl Studio {
         }
         ui.separator();
         ui.label(format!("Workspace\n{}", self.store.root().display()));
-        if ui.button("Save preferences").clicked() {
+        if ui
+            .add_enabled(
+                self.local() && self.task.is_none() && self.recording.is_none(),
+                egui::Button::new(lang.t("Move workspace…")),
+            )
+            .clicked()
+        {
+            self.choose_workspace();
+        }
+        if ui.button(lang.t("Save preferences")).clicked() {
             match self.save_prefs() {
                 Ok(()) => {
                     self.status("Preferences saved");
@@ -2873,6 +3214,7 @@ impl Studio {
     }
 
     fn effects(&mut self, ui: &mut Ui) {
+        let lang = self.prefs.locale;
         let Some(mut draft) = self.effect_draft.take() else {
             return;
         };
@@ -2896,7 +3238,7 @@ impl Studio {
                     .iter()
                     .find(|item| Some(&item.id) == draft.preset.as_ref())
                     .map(|preset| preset.name.as_str())
-                    .unwrap_or("Choose a preset"),
+                    .unwrap_or(lang.t("Choose a preset")),
             )
             .show_ui(ui, |ui| {
                 for preset in presets {
@@ -2930,7 +3272,7 @@ impl Studio {
                             if index + 1 < count && ui.small_button("↓").clicked() {
                                 movement = Some((index, Some(index + 1)));
                             }
-                            if ui.small_button("Remove").clicked() {
+                            if ui.small_button(lang.t("Remove")).clicked() {
                                 movement = Some((index, None));
                             }
                         });
@@ -2941,7 +3283,7 @@ impl Studio {
                                         effect.parameters.semitones.get_or_insert(0.0),
                                         -12.0..=12.0,
                                     )
-                                    .text("Semitones"),
+                                    .text(lang.t("Semitones")),
                                 );
                             }
                             EffectKind::Equalizer => {
@@ -2960,7 +3302,7 @@ impl Studio {
                             _ => {
                                 ui.add(
                                     egui::Slider::new(&mut effect.amount, 0.0..=1.0)
-                                        .text("Dry / wet"),
+                                        .text(lang.t("Dry / wet")),
                                 );
                                 if effect.kind == EffectKind::Echo {
                                     ui.add(
@@ -2968,7 +3310,7 @@ impl Studio {
                                             effect.parameters.delay.get_or_insert(0.22),
                                             0.03..=0.8,
                                         )
-                                        .text("Delay")
+                                        .text(lang.t("Delay"))
                                         .suffix(" s"),
                                     );
                                     ui.add(
@@ -2976,7 +3318,7 @@ impl Studio {
                                             effect.parameters.feedback.get_or_insert(0.35),
                                             0.0..=0.7,
                                         )
-                                        .text("Feedback"),
+                                        .text(lang.t("Feedback")),
                                     );
                                 }
                             }
@@ -3001,7 +3343,10 @@ impl Studio {
                     }
                 });
             if ui
-                .add_enabled(draft.effects.len() < 8, egui::Button::new("Add effect"))
+                .add_enabled(
+                    draft.effects.len() < 8,
+                    egui::Button::new(lang.t("Add effect")),
+                )
                 .clicked()
             {
                 draft.effects.push(Effect::new(self.effect_add));
@@ -3009,12 +3354,15 @@ impl Studio {
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Apply chain").clicked() {
+            if ui.button(lang.t("Apply chain")).clicked() {
                 self.apply_effects(&draft, false);
                 self.window = Window::None;
             }
             if ui
-                .add_enabled(draft.preset.is_some(), egui::Button::new("Link preset"))
+                .add_enabled(
+                    draft.preset.is_some(),
+                    egui::Button::new(lang.t("Link preset")),
+                )
                 .clicked()
             {
                 self.apply_effects(&draft, true);
@@ -3027,7 +3375,7 @@ impl Studio {
                     .iter()
                     .find(|line| line.id == id && line.take.asset.is_some())
                     .cloned()
-                && ui.button("Preview chain").clicked()
+                && ui.button(lang.t("Preview chain")).clicked()
             {
                 line.take.effects = Some(draft.effects.clone());
                 line.take.pitch = 0.0;
@@ -3040,10 +3388,12 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.author_name)
-                        .hint_text("Preset name")
+                        .hint_text(lang.t("Preset name"))
                         .char_limit(80),
                 );
-                if ui.button("Save preset").clicked() && !draft.author_name.trim().is_empty() {
+                if ui.button(lang.t("Save preset")).clicked()
+                    && !draft.author_name.trim().is_empty()
+                {
                     let id = Uuid::new_v4().to_string();
                     let preset = Preset {
                         id: id.clone(),
@@ -3062,7 +3412,7 @@ impl Studio {
                     draft.preset = Some(id);
                 }
                 if let Some(id) = draft.preset.clone()
-                    && ui.small_button("Update linked preset").clicked()
+                    && ui.small_button(lang.t("Update linked preset")).clicked()
                 {
                     let effects = draft.effects.clone();
                     self.edit_scene(|scene| {

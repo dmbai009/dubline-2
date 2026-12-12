@@ -1,12 +1,14 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
+    editor::{self, Patch},
     model::{Line, Scene, Take, nickname, timestamp_ms},
+    relay,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use snow::{Builder, TransportState};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -28,6 +30,8 @@ pub struct Snapshot {
     pub revision: u64,
     pub scene: Scene,
     pub participants: Vec<String>,
+    #[serde(default)]
+    pub moderators: BTreeSet<String>,
     pub chat: Vec<Message>,
 }
 
@@ -43,6 +47,12 @@ pub enum Edit {
     ClaimRole { role: String, release: bool },
     ClaimLine { id: u64, release: bool },
     UpdateLine { expected: Line, line: Line },
+    PatchLines(Vec<Patch>),
+    UndoCaptionEdit,
+    SetEditMode(bool),
+    ProtectTimings(bool),
+    SetModerator { participant: String, enabled: bool },
+    DisconnectParticipant(String),
     Chat(String),
 }
 
@@ -56,6 +66,9 @@ enum Request {
     Poll {
         token: String,
         revision: u64,
+    },
+    Leave {
+        token: String,
     },
     Edit {
         token: String,
@@ -246,6 +259,8 @@ struct State {
     host: String,
     clients: BTreeMap<String, Peer>,
     chat: VecDeque<Message>,
+    caption_history: BTreeMap<String, Vec<Vec<Patch>>>,
+    moderators: BTreeSet<String>,
 }
 
 impl State {
@@ -254,6 +269,8 @@ impl State {
         self.clients
             .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
         if self.clients.len() != count {
+            self.moderators
+                .retain(|name| self.clients.values().any(|peer| &peer.author == name));
             self.revision += 1;
         }
     }
@@ -276,12 +293,67 @@ impl State {
             revision: self.revision,
             scene: self.scene.clone(),
             participants,
+            moderators: self.moderators.clone(),
             chat: self.chat.iter().cloned().collect(),
         }
     }
 
     fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
         match edit {
+            Edit::SetEditMode(edit) => {
+                ensure!(
+                    host || self.moderators.contains(author),
+                    "Only a moderator can change the room mode"
+                );
+                self.scene.editor_mode = if edit { "edit".into() } else { "dub".into() };
+            }
+            Edit::ProtectTimings(enabled) => {
+                ensure!(
+                    host || self.moderators.contains(author),
+                    "Only a moderator can protect timings"
+                );
+                self.scene.protect_timings = enabled;
+            }
+            Edit::SetModerator {
+                participant,
+                enabled,
+            } => {
+                ensure!(
+                    host && self.clients.values().any(|peer| peer.author == participant),
+                    "Only the host can change the moderation of an online participant"
+                );
+                if enabled {
+                    self.moderators.insert(participant);
+                } else {
+                    self.moderators.remove(&participant);
+                }
+            }
+            Edit::DisconnectParticipant(participant) => {
+                ensure!(
+                    host && self.clients.values().any(|peer| peer.author == participant),
+                    "Only the host can disconnect another participant"
+                );
+                self.clients.retain(|_, peer| peer.author != participant);
+                self.moderators.remove(&participant);
+                self.caption_history.remove(&participant);
+            }
+            Edit::PatchLines(patches) => {
+                editor::apply(&mut self.scene, &patches)?;
+                let history = self.caption_history.entry(author.to_owned()).or_default();
+                if history.len() == 40 {
+                    history.remove(0);
+                }
+                history.push(patches.iter().map(Patch::inverse).collect());
+            }
+            Edit::UndoCaptionEdit => {
+                let history = self
+                    .caption_history
+                    .get_mut(author)
+                    .context("No recent captions to undo")?;
+                let inverse = history.last().context("No recent captions to undo")?;
+                editor::apply(&mut self.scene, inverse)?;
+                history.pop();
+            }
             Edit::Chat(text) => {
                 ensure!(
                     !text.trim().is_empty() && text.chars().count() <= 1000,
@@ -389,6 +461,10 @@ impl State {
     }
 
     fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
+        ensure!(
+            self.scene.editor_mode == "dub",
+            "Switch to Dub mode to record"
+        );
         let line = self
             .scene
             .lines
@@ -439,6 +515,8 @@ impl Host {
             host: author,
             clients: BTreeMap::new(),
             chat: VecDeque::new(),
+            caption_history: BTreeMap::new(),
+            moderators: BTreeSet::new(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -521,6 +599,9 @@ impl Host {
             expected == state.revision,
             "A participant changed the scene. Retry after reviewing the update"
         );
+        if state.scene.media.video != scene.media.video {
+            state.caption_history.clear();
+        }
         state.scene = scene;
         state.revision += 1;
         Ok(state.revision)
@@ -540,7 +621,7 @@ fn respond(
     code: &str,
     shutdown: &AtomicBool,
 ) -> Result<()> {
-    let request: Request = wire.receive(128 * 1024)?;
+    let request: Request = wire.receive(MANIFEST_LIMIT)?;
     ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
     match request {
         Request::Join {
@@ -589,6 +670,17 @@ fn respond(
                 }))
             };
             wire.send(&response)?;
+        }
+        Request::Leave { token } => {
+            {
+                let mut state = state.lock().unwrap();
+                if let Some(peer) = state.clients.remove(&token) {
+                    state.moderators.remove(&peer.author);
+                    state.caption_history.remove(&peer.author);
+                    state.revision += 1;
+                }
+            }
+            wire.send(&Response::Ok)?;
         }
         Request::Edit { token, edit } => {
             {
@@ -676,6 +768,7 @@ fn respond(
 #[derive(Clone)]
 pub struct Guest {
     addresses: Vec<SocketAddr>,
+    relay_room: Option<Uuid>,
     key: Vec<u8>,
     token: String,
 }
@@ -687,12 +780,24 @@ impl Guest {
             .trim()
             .split_once('#')
             .context("Enter the invitation provided by the host")?;
+        let (address, relay_room) = if let Some(relayed) = address.strip_prefix("relay://") {
+            let (server, id) = relayed
+                .split_once('/')
+                .context("Invalid relay invitation")?;
+            (
+                server,
+                Some(Uuid::parse_str(id).context("Invalid relay room identifier")?),
+            )
+        } else {
+            (address, None)
+        };
         let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
         ensure!(!addresses.is_empty(), "Host address not found");
         let key = hex::decode(key)?;
         ensure!(key.len() == 32, "Invalid host public key");
         let mut guest = Self {
             addresses,
+            relay_room,
             key,
             token: String::new(),
         };
@@ -716,11 +821,16 @@ impl Guest {
     }
 
     fn connect(&self) -> Result<Wire> {
-        let socket = self
-            .addresses
-            .iter()
-            .find_map(|address| TcpStream::connect_timeout(address, Duration::from_secs(3)).ok())
-            .context("Could not reach the Dubline host")?;
+        let socket = if let Some(room) = self.relay_room {
+            relay::connect(&self.addresses, room)?
+        } else {
+            self.addresses
+                .iter()
+                .find_map(|address| {
+                    TcpStream::connect_timeout(address, Duration::from_secs(3)).ok()
+                })
+                .context("Could not reach the Dubline host")?
+        };
         Wire::connect(socket, &self.key, false)
     }
 
@@ -760,6 +870,18 @@ impl Guest {
         ensure!(
             matches!(wire.response()?, Response::Ok),
             "Room edit did not complete"
+        );
+        Ok(())
+    }
+
+    pub fn leave(&self) -> Result<()> {
+        let mut wire = self.connect()?;
+        wire.send(&Request::Leave {
+            token: self.token.clone(),
+        })?;
+        ensure!(
+            matches!(wire.response()?, Response::Ok),
+            "Could not leave the room"
         );
         Ok(())
     }
@@ -841,6 +963,13 @@ mod tests {
             .context("Polling the room")?
             .context("Missing snapshot")?;
         assert_eq!(first.participants, ["Alice", "Bob"]);
+        assert!(guest.edit(Edit::SetEditMode(true)).is_err());
+        host.apply(Edit::SetModerator {
+            participant: "Bob".into(),
+            enabled: true,
+        })?;
+        guest.edit(Edit::SetEditMode(true))?;
+        assert_eq!(host.snapshot().scene.editor_mode, "edit");
         guest
             .edit(Edit::ClaimRole {
                 role: "Narrator".into(),
@@ -848,6 +977,47 @@ mod tests {
             })
             .context("Claiming a role")?;
         assert_eq!(host.snapshot().scene.role_claims["Narrator"], "Bob");
+        guest.leave()?;
+        assert_eq!(host.snapshot().participants, ["Alice"]);
+        assert!(host.snapshot().moderators.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn guests_edit_shared_captions_and_cannot_undo_a_newer_edit() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.editor_mode = "edit".into();
+        scene.protect_timings = true;
+        scene.roles.push("Narrator".into());
+        let line = Line {
+            id: 1,
+            character: "Narrator".into(),
+            caption: "Original".into(),
+            start: 1.,
+            end: 2.,
+            ..Default::default()
+        };
+        scene.lines.push(line.clone());
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let invite = host.invite("127.0.0.1");
+        let bob = Guest::join(&invite, &host.code, "Bob")?;
+        let carla = Guest::join(&invite, &host.code, "Carla")?;
+        let mut bob_patch = Patch::line(&line, &line);
+        bob_patch.value.caption = "Bob's caption".into();
+        bob.edit(Edit::PatchLines(vec![bob_patch]))?;
+        let bob_line = carla.poll(0)?.context("No snapshot")?.scene.lines.remove(0);
+        let mut carla_patch = Patch::line(&bob_line, &bob_line);
+        carla_patch.value.caption = "Carla's caption".into();
+        carla.edit(Edit::PatchLines(vec![carla_patch]))?;
+        assert!(bob.edit(Edit::UndoCaptionEdit).is_err());
+        assert_eq!(host.snapshot().scene.lines[0].caption, "Carla's caption");
+        carla.edit(Edit::UndoCaptionEdit)?;
+        assert_eq!(host.snapshot().scene.lines[0].caption, "Bob's caption");
+        let mut timing = Patch::line(&bob_line, &bob_line);
+        timing.value.end += 1.;
+        assert!(carla.edit(Edit::PatchLines(vec![timing])).is_err());
         Ok(())
     }
 }

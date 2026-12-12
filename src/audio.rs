@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use symphonia::core::{
@@ -876,6 +876,7 @@ pub struct Output {
     done: Arc<AtomicBool>,
     rx_error: Receiver<String>,
     rate: u32,
+    volume: Arc<AtomicU32>,
 }
 
 impl Output {
@@ -891,6 +892,8 @@ impl Output {
         let done = Arc::new(AtomicBool::new(false));
         let callback_frames = frames.clone();
         let callback_done = done.clone();
+        let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let callback_volume = volume.clone();
         let errors = tx_error.clone();
         let mut block = Vec::new();
         let mut cursor = 0;
@@ -918,8 +921,9 @@ impl Output {
                 device.build_output_stream(
                     &config,
                     move |out: &mut [$ty], _| {
+                        let gain = f32::from_bits(callback_volume.load(Ordering::Relaxed));
                         for slot in out.chunks_exact_mut(channels) {
-                            let [left, right] = provide();
+                            let [left, right] = provide().map(|sample| sample * gain);
                             if channels == 1 {
                                 slot[0] = ($convert)((left + right) * 0.5);
                             } else {
@@ -982,7 +986,12 @@ impl Output {
             done,
             rx_error,
             rate,
+            volume,
         })
+    }
+    pub fn set_volume(&self, gain: f32) {
+        self.volume
+            .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
     pub fn elapsed(&self) -> Duration {
         Duration::from_secs_f64(self.frames.load(Ordering::Relaxed) as f64 / f64::from(self.rate))

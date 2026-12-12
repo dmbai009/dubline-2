@@ -1,0 +1,291 @@
+//! Optional TCP rendezvous for rooms on different networks. Room traffic stays
+//! encrypted between desktop clients and the host independently of the relay.
+use anyhow::{Context, Result, ensure};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const MAGIC: &[u8; 8] = b"DLINE2R1";
+const REGISTER: u8 = 1;
+const ATTACH: u8 = 2;
+const OK: u8 = 0;
+const UNAVAILABLE: u8 = 1;
+const MAX_ROOMS: usize = 200;
+const WORKERS: usize = 6;
+const MAX_CONNECTIONS: usize = 128;
+const SLOT_LIFETIME: Duration = Duration::from_secs(24);
+
+struct Slot {
+    socket: TcpStream,
+    since: Instant,
+}
+
+struct Waiting {
+    secret: [u8; 16],
+    slots: VecDeque<Slot>,
+    since: Instant,
+}
+
+/// Accepts outbound connections from both sides of a Dubline room. The listener
+/// controls which interface and port are exposed. Run it on a reachable server.
+pub fn serve(listener: TcpListener, closed: Arc<AtomicBool>) -> Result<()> {
+    listener.set_nonblocking(true)?;
+    let rooms = Arc::new(Mutex::new(BTreeMap::<[u8; 16], Waiting>::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let mut prune_at = Instant::now();
+    while !closed.load(Ordering::Acquire) {
+        if prune_at.elapsed() >= Duration::from_secs(5) {
+            let mut rooms = rooms.lock().unwrap();
+            rooms.retain(|_, room| {
+                room.slots
+                    .retain(|slot| slot.since.elapsed() < SLOT_LIFETIME);
+                !room.slots.is_empty() || room.since.elapsed() < Duration::from_secs(90)
+            });
+            prune_at = Instant::now();
+        }
+        match listener.accept() {
+            Ok((socket, _)) if connections.load(Ordering::Relaxed) < MAX_CONNECTIONS => {
+                connections.fetch_add(1, Ordering::Relaxed);
+                let (rooms, connections) = (rooms.clone(), connections.clone());
+                std::thread::spawn(move || {
+                    let _ = request(socket, &rooms);
+                    connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn request(mut socket: TcpStream, rooms: &Mutex<BTreeMap<[u8; 16], Waiting>>) -> Result<()> {
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_nodelay(true)?;
+    let mut header = [0; 25];
+    socket.read_exact(&mut header)?;
+    ensure!(&header[..8] == MAGIC, "Unknown relay protocol");
+    let id: [u8; 16] = header[9..].try_into()?;
+    match header[8] {
+        REGISTER => {
+            let mut secret = [0; 16];
+            socket.read_exact(&mut secret)?;
+            let mut rooms = rooms.lock().unwrap();
+            if !rooms.contains_key(&id) && rooms.len() >= MAX_ROOMS {
+                socket.write_all(&[UNAVAILABLE])?;
+                return Ok(());
+            }
+            let room = rooms.entry(id).or_insert_with(|| Waiting {
+                secret,
+                slots: VecDeque::new(),
+                since: Instant::now(),
+            });
+            room.slots
+                .retain(|slot| slot.since.elapsed() < SLOT_LIFETIME);
+            if room.secret != secret || room.slots.len() >= WORKERS {
+                socket.write_all(&[UNAVAILABLE])?;
+                return Ok(());
+            }
+            socket.write_all(&[OK])?;
+            room.since = Instant::now();
+            room.slots.push_back(Slot {
+                socket,
+                since: room.since,
+            });
+        }
+        ATTACH => loop {
+            let slot = rooms
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .and_then(|room| room.slots.pop_front());
+            let Some(mut slot) = slot else {
+                socket.write_all(&[UNAVAILABLE])?;
+                return Ok(());
+            };
+            if slot.since.elapsed() >= SLOT_LIFETIME || slot.socket.write_all(&[OK]).is_err() {
+                continue;
+            }
+            socket.write_all(&[OK])?;
+            bridge(socket, slot.socket)?;
+            break;
+        },
+        _ => anyhow::bail!("Unknown relay request"),
+    }
+    Ok(())
+}
+
+fn socket(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let socket = addrs
+        .iter()
+        .find_map(|addr| TcpStream::connect_timeout(addr, Duration::from_secs(2)).ok())
+        .context("Could not reach the relay")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_nodelay(true)?;
+    Ok(socket)
+}
+
+fn handshake(socket: &mut TcpStream, command: u8, id: Uuid, secret: Option<Uuid>) -> Result<()> {
+    let mut header = Vec::with_capacity(41);
+    header.extend_from_slice(MAGIC);
+    header.push(command);
+    header.extend_from_slice(id.as_bytes());
+    if let Some(secret) = secret {
+        header.extend_from_slice(secret.as_bytes());
+    }
+    socket.write_all(&header)?;
+    accepted(socket)
+}
+
+fn accepted(socket: &mut TcpStream) -> Result<()> {
+    let mut status = [UNAVAILABLE];
+    socket.read_exact(&mut status)?;
+    ensure!(
+        status == [OK],
+        "No room connection is available at the relay"
+    );
+    Ok(())
+}
+
+fn bridge(mut left: TcpStream, mut right: TcpStream) -> Result<()> {
+    for stream in [&left, &right] {
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+    }
+    let mut from_right = right.try_clone()?;
+    let mut to_left = left.try_clone()?;
+    let back = std::thread::spawn(move || {
+        let _ = io::copy(&mut from_right, &mut to_left);
+        let _ = to_left.shutdown(Shutdown::Write);
+    });
+    let _ = io::copy(&mut left, &mut right);
+    let _ = right.shutdown(Shutdown::Write);
+    let _ = back.join();
+    Ok(())
+}
+
+pub(crate) fn connect(addrs: &[SocketAddr], room: Uuid) -> Result<TcpStream> {
+    let mut stream = socket(addrs)?;
+    handshake(&mut stream, ATTACH, room, None)?;
+    Ok(stream)
+}
+
+pub struct Published {
+    address: String,
+    id: Uuid,
+    closed: Arc<AtomicBool>,
+    ready: Arc<AtomicUsize>,
+}
+
+impl Published {
+    pub fn start(address: String, port: u16) -> Result<Self> {
+        ensure!(
+            !address.is_empty() && !address.contains(['/', '#', '\\']) && address.len() <= 253,
+            "Use a relay host and port"
+        );
+        let id = Uuid::new_v4();
+        let secret = Uuid::new_v4();
+        let closed = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        for _ in 0..WORKERS {
+            let (address, closed, ready) = (address.clone(), closed.clone(), ready.clone());
+            std::thread::spawn(move || {
+                while !closed.load(Ordering::Acquire) {
+                    let step = || -> Result<()> {
+                        let addrs = address.to_socket_addrs()?.collect::<Vec<_>>();
+                        let mut stream = socket(&addrs)?;
+                        handshake(&mut stream, REGISTER, id, Some(secret))?;
+                        stream.set_read_timeout(Some(SLOT_LIFETIME + Duration::from_secs(1)))?;
+                        ready.fetch_add(1, Ordering::Release);
+                        let paired = accepted(&mut stream);
+                        ready.fetch_sub(1, Ordering::Release);
+                        paired?;
+                        if !closed.load(Ordering::Acquire) {
+                            let local = TcpStream::connect(("127.0.0.1", port))?;
+                            bridge(stream, local)?;
+                        }
+                        Ok(())
+                    };
+                    if step().is_err() {
+                        std::thread::sleep(Duration::from_millis(750));
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            address,
+            id,
+            closed,
+            ready,
+        })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) > 0
+    }
+
+    pub fn invitation(&self, public_key: &str) -> String {
+        format!("relay://{}/{}#{public_key}", self.address, self.id)
+    }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        archive::Store,
+        model::Scene,
+        room::{Guest, Host},
+    };
+
+    #[test]
+    fn joins_a_native_room_through_the_relay() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = Host::start(
+            0,
+            "Alice".into(),
+            Scene::new("Remote scene".into()),
+            Store::new(directory.path().into())?,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+        let closed = Arc::new(AtomicBool::new(false));
+        let shutdown = closed.clone();
+        let server = std::thread::spawn(move || serve(listener, shutdown));
+        let published = Published::start(address, host.port)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !published.ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result = (|| {
+            ensure!(published.ready(), "Host did not register");
+            let guest = Guest::join(&published.invitation(&host.public_key), &host.code, "Bob")?;
+            let snapshot = guest.poll(0)?.context("Missing remote scene")?;
+            assert_eq!(snapshot.scene.title, "Remote scene");
+            assert_eq!(snapshot.participants, ["Alice", "Bob"]);
+            Ok(())
+        })();
+        drop(published);
+        closed.store(true, Ordering::Release);
+        server.join().expect("Relay server panicked")?;
+        result
+    }
+}
