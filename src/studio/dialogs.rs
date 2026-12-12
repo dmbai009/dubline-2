@@ -361,7 +361,7 @@ impl Studio {
     fn review_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let numbers = super::timeline::numbers(&self.scene.lines);
+        let numbers = self.line_numbers();
         let recorded = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
         let retakes = self
             .scene

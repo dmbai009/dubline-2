@@ -257,6 +257,9 @@ pub struct Studio {
     info: Option<VideoInfo>,
     preview: Preview,
     texture: Option<TextureHandle>,
+    /// Counts replacements of `scene`, for data derived from it ([`timeline::Derived`]).
+    scene_generation: u64,
+    derived: std::cell::RefCell<timeline::Derived>,
     /// Pixels of the frame last uploaded to `texture`.
     uploaded: Option<Arc<[u8]>>,
     logo: Option<TextureHandle>,
@@ -467,6 +470,8 @@ impl Studio {
             preview,
             texture: None,
             uploaded: None,
+            scene_generation: 0,
+            derived: Default::default(),
             logo,
             preview_failed: false,
             position: 0.0,
@@ -825,6 +830,7 @@ impl Studio {
         }
         self.prefs.active_scene = Some(id);
         self.scene = scene;
+        self.scene_generation += 1;
         self.local_video = None;
         self.trash = trash;
         self.selected.clear();
@@ -879,6 +885,7 @@ impl Studio {
             self.invalidate_mix();
         }
         self.scene = scene;
+        self.scene_generation += 1;
         self.selected
             .retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
         if video_changed {
@@ -919,6 +926,7 @@ impl Studio {
             self.guest_revision
         };
         self.scene = snapshot.scene;
+        self.scene_generation += 1;
         self.participants = snapshot.participants;
         self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
         self.moderators = snapshot.moderators;
@@ -1695,7 +1703,7 @@ impl Studio {
                     .lines
                     .iter()
                     .find(|line| line.id == notice.line)
-                    .map(|line| (line.character.clone(), timeline::numbers(&self.scene.lines).get(&line.id).copied().unwrap_or(0)))
+                    .map(|line| (line.character.clone(), self.line_numbers().get(&line.id).copied().unwrap_or(0)))
                     .unwrap_or_default();
                 let text = self.prefs.locale.tf(
                     "retake.notice",
@@ -3723,6 +3731,7 @@ impl Studio {
                     .active_scene
                     .as_deref()
                     .and_then(|id| self.library.read(id).ok());
+                self.scene_generation += 1;
                 (self.scene, self.trash) = record
                     .map(|document| (document.scene, document.trash))
                     .unwrap_or_else(|| {
