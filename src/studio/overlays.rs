@@ -7,6 +7,7 @@ use egui::{Align, Align2, CornerRadius, Layout};
 pub(super) struct Toast {
     text: String,
     until: Instant,
+    action: Option<(String, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,16 @@ impl Overlays {
         self.toast = Some(Toast {
             text,
             until: Instant::now() + Duration::from_secs_f32(seconds),
+            action: None,
+        });
+    }
+
+    /// A toast with a button that opens a line, kept for 7 seconds like the original.
+    pub(super) fn toast_action(&mut self, text: String, label: String, line: u64) {
+        self.toast = Some(Toast {
+            text,
+            until: Instant::now() + Duration::from_secs(7),
+            action: Some((label, line)),
         });
     }
 
@@ -215,36 +226,36 @@ impl Studio {
             if Instant::now() >= toast.until {
                 self.overlays.toast = None;
             } else {
-                let galley = ctx.fonts_mut(|fonts| {
-                    fonts.layout(
-                        toast.text.clone(),
-                        semibold(13.0),
-                        palette.text,
-                        (screen.width() * 0.9 - 32.0).max(100.0),
-                    )
-                });
-                let size = galley.size() + Vec2::new(32.0, 20.0);
-                let rect = Rect::from_center_size(
-                    Pos2::new(screen.center().x, screen.bottom() - 28.0 - size.y / 2.0),
-                    size,
-                );
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    egui::Id::unique("dubline-toast"),
-                ));
-                painter.add(egui::Shape::Rect(
-                    egui::epaint::RectShape::filled(rect.translate(Vec2::new(0.0, 10.0)), 99, Color32::from_black_alpha(115))
-                        .with_blur_width(30.0),
-                ));
-                painter.rect(
-                    rect,
-                    CornerRadius::same(99),
-                    palette.panel,
-                    Stroke::new(1.0, palette.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(rect.center() - galley.size() / 2.0, galley, palette.text);
-                let _ = Align2::CENTER_CENTER;
+                let text = toast.text.clone();
+                let action = toast.action.clone();
+                let mut open = None;
+                let area = egui::Area::new(egui::Id::unique("dubline-toast"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -28.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(palette.panel)
+                            .stroke(Stroke::new(1.0, palette.border_strong))
+                            .corner_radius(CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(16, 10))
+                            .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) })
+                            .show(ui, |ui| {
+                                ui.set_max_width((screen.width() * 0.9 - 32.0).max(100.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(palette.text)).wrap());
+                                    if let Some((label, line)) = &action
+                                        && ui.add(CssButton::new(Kind::Record, label.clone()).padding(10.0, 3.0)).clicked()
+                                    {
+                                        open = Some(*line);
+                                    }
+                                });
+                            });
+                    });
+                let _ = area;
+                if let Some(line) = open {
+                    self.overlays.toast = None;
+                    self.reveal_line(line);
+                }
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }

@@ -79,6 +79,7 @@ struct Preferences {
     monitor_mix: Option<Mix>,
     monitor_volume: f32,
     relay_address: String,
+    device: String,
 }
 
 impl Default for Preferences {
@@ -106,6 +107,7 @@ impl Default for Preferences {
             monitor_mix: None,
             monitor_volume: 1.0,
             relay_address: String::new(),
+            device: Uuid::new_v4().to_string(),
         }
     }
 }
@@ -173,6 +175,7 @@ enum Event {
     Operation(Result<String>),
     Progress(f32),
     Wave(String, Result<waves::Wave>),
+    Rejoined(u64, Result<Guest>),
 }
 
 type Job = Box<dyn FnOnce() -> Event + Send>;
@@ -258,6 +261,12 @@ pub struct Studio {
     rate: f64,
     muted: bool,
     pause_serial: Option<u64>,
+    notice_serial: Option<u64>,
+    live: BTreeMap<String, u64>,
+    banned: usize,
+    offline: u32,
+    removed: bool,
+    sent_recording: Option<u64>,
     watch: Option<crate::room::Watch>,
     watch_left: bool,
     watch_started: Option<u64>,
@@ -419,6 +428,12 @@ impl Studio {
             rate: 1.0,
             muted: false,
             pause_serial: None,
+            notice_serial: None,
+            live: BTreeMap::new(),
+            banned: 0,
+            offline: 0,
+            removed: false,
+            sent_recording: None,
             watch: None,
             watch_left: false,
             watch_started: None,
@@ -703,7 +718,10 @@ impl Studio {
             | Edit::ForcePause
             | Edit::WatchStart { .. }
             | Edit::WatchSync { .. }
-            | Edit::WatchStop => {}
+            | Edit::WatchStop
+            | Edit::Recording(_)
+            | Edit::UnbanAll => {}
+            Edit::Rename(name) => self.prefs.name = name,
             Edit::Scene(op) => {
                 self.scene_op(op);
             }
@@ -741,6 +759,28 @@ impl Studio {
         }
     }
 
+    fn removed_dialog(&mut self, ctx: &Context) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let modal = egui::Modal::new(egui::Id::unique("removed-from-room"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(5, 5, 10, 191))
+            .frame(egui::Frame::new().fill(palette.panel).stroke(Stroke::new(1.0, palette.border)).corner_radius(14).inner_margin(24))
+            .show(ctx, |ui| {
+                ui.set_width(392.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(lang.tr("kicked.title")).font(layout::bold(18.0)).color(palette.text));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(lang.tr("kicked.help")).color(palette.secondary));
+                    ui.add_space(12.0);
+                    ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("close"))).clicked()
+                })
+                .inner
+            });
+        if modal.inner || modal.should_close() {
+            self.removed = false;
+        }
+    }
+
     fn watching(&self) -> bool {
         self.watch.is_some() && !self.watch_left
     }
@@ -761,7 +801,14 @@ impl Studio {
             HostCommand::RandomCast => {
                 self.ask(Prompt::confirm(lang.tr("randomCast.confirm").into(), PromptAction::RandomCast))
             }
-            HostCommand::PauseEveryone => self.edit_room(Edit::ForcePause),
+            HostCommand::PauseEveryone => {
+                let others: Vec<String> = self.live.keys().filter(|name| **name != self.prefs.name).cloned().collect();
+                if others.is_empty() {
+                    self.edit_room(Edit::ForcePause);
+                } else {
+                    self.ask(Prompt::confirm(lang.tf("host.pauseConfirm", &[("names", &others.join(", "))]), PromptAction::ForcePause));
+                }
+            }
             HostCommand::ResetRoles => {
                 self.ask(Prompt::confirm(lang.tr("confirm.reset").into(), PromptAction::ResetRoles))
             }
@@ -1222,6 +1269,26 @@ impl Studio {
             self.stop();
         }
         self.pause_serial = Some(signals.pause);
+        let seen = self.notice_serial;
+        for notice in signals.notices.iter().filter(|notice| seen.is_some_and(|seen| notice.serial > seen)) {
+            if notice.to == self.prefs.name {
+                let (role, number) = self
+                    .scene
+                    .lines
+                    .iter()
+                    .find(|line| line.id == notice.line)
+                    .map(|line| (line.character.clone(), timeline::numbers(&self.scene.lines).get(&line.id).copied().unwrap_or(0)))
+                    .unwrap_or_default();
+                let text = self.prefs.locale.tf(
+                    "retake.notice",
+                    &[("by", &notice.by), ("id", &number), ("role", &role), ("comment", &notice.comment)],
+                );
+                self.overlays.toast_action(text, self.prefs.locale.tr("retake.open").into(), notice.line);
+            }
+        }
+        self.notice_serial = Some(signals.notices.last().map_or(0, |notice| notice.serial).max(seen.unwrap_or(0)));
+        self.live = signals.recording.clone();
+        self.banned = signals.banned;
         let previous = self.watch.as_ref().map(|watch| watch.serial);
         match &signals.watch {
             Some(watch) if previous != Some(watch.serial) => {
@@ -1565,9 +1632,31 @@ impl Studio {
                 Event::GuestSnapshot(generation, result) if generation == self.guest_generation => {
                     self.guest_pending = false;
                     match result {
-                        Ok(Some(snapshot)) => self.take_snapshot(snapshot),
-                        Ok(None) => {}
-                        Err(error) => self.failure(error),
+                        Ok(snapshot) => {
+                            if self.offline > 0 {
+                                self.offline = 0;
+                                self.overlays.toast(self.prefs.locale.tr("conn.restored"));
+                            }
+                            if let Some(snapshot) = snapshot {
+                                self.take_snapshot(snapshot);
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            if message.contains(crate::room::REMOVED) {
+                                self.removed = true;
+                                self.leave_room();
+                            } else if message.contains("session expired") && !self.invite_input.is_empty() {
+                                // The host forgot this guest after a long outage: join again.
+                                self.offline += 1;
+                                self.rejoin();
+                            } else {
+                                self.offline += 1;
+                                if self.offline == 3 {
+                                    self.overlays.toast(self.prefs.locale.tr("conn.lost"));
+                                }
+                            }
+                        }
                     }
                 }
                 Event::WorkspaceCopied(result) => {
@@ -1603,6 +1692,22 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
+                Event::Rejoined(generation, result) if generation == self.guest_generation => {
+                    self.guest_pending = false;
+                    match result {
+                        Ok(guest) => {
+                            self.guest = Some(guest);
+                            self.guest_revision = 0;
+                        }
+                        Err(error) => {
+                            if format!("{error:#}").contains(crate::room::REMOVED) {
+                                self.removed = true;
+                                self.leave_room();
+                            }
+                        }
+                    }
+                }
+                Event::Rejoined(..) => {}
                 Event::Wave(key, result) => {
                     self.waves.states.insert(
                         key,
@@ -1770,6 +1875,14 @@ impl eframe::App for Studio {
             self.open_path(path);
         }
         self.follow_watch(ctx);
+        let recording = self.recording.as_ref().map(|recording| recording.line);
+        if recording != self.sent_recording && (self.host.is_some() || self.guest()) {
+            self.sent_recording = recording;
+            self.edit_room(Edit::Recording(recording));
+        }
+        if self.removed {
+            self.removed_dialog(ctx);
+        }
         if self.host.is_some() || self.guest() {
             self.poll();
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2608,14 +2721,30 @@ impl Studio {
             self.prefs.name.clone(),
             self.store.clone(),
         );
+        let device = self.prefs.device.clone();
         self.begin("Joining room");
         self.job(move || {
             Event::Joined((|| {
-                let guest = Guest::join(&invite, &code, &name)?;
+                let guest = Guest::join_as(&invite, &code, &name, &device)?;
                 let snapshot = guest.poll(0)?.context("Room snapshot is missing")?;
                 guest.sync(&store, &snapshot.scene)?;
                 Ok((guest, snapshot))
             })())
+        });
+    }
+
+    /// Rejoins the current room with the same invitation after the session expired.
+    fn rejoin(&mut self) {
+        let (invite, code, name, device) = (
+            self.invite_input.trim().to_owned(),
+            self.invite_code.trim().to_owned(),
+            self.prefs.name.clone(),
+            self.prefs.device.clone(),
+        );
+        let generation = self.guest_generation;
+        self.guest_pending = true;
+        self.job(move || {
+            Event::Rejoined(generation, Guest::join_as(&invite, &code, &name, &device))
         });
     }
 

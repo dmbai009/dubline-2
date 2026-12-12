@@ -378,7 +378,8 @@ impl Studio {
         let lang = self.prefs.locale;
         let me = online && name == self.prefs.name;
         let moderator = online && self.moderators.contains(name);
-        let recording = me && self.recording.is_some();
+        let live_line = if me { self.recording.as_ref().map(|recording| recording.line) } else { online.then(|| self.live.get(name).copied()).flatten() };
+        let recording = live_line.is_some();
         let opacity = if online { 1.0 } else { 0.55 };
         let pct = if stats.claimed > 0 {
             stats.recorded as f32 / stats.claimed as f32
@@ -495,15 +496,9 @@ impl Studio {
                     });
                 });
                 progress(ui, ui.available_width(), pct, None);
-                if recording {
-                    if let Some(line) = &self.recording {
-                        tag(
-                            ui,
-                            &lang.tf("lobby.recording", &[("id", &line.line)]),
-                            rgba(0xef4444, 0.2),
-                            rgb(0xfca5a5),
-                        );
-                    }
+                if let Some(line) = live_line {
+                    let number = timeline::numbers(&self.scene.lines).get(&line).copied().unwrap_or(0);
+                    tag(ui, &lang.tf("lobby.recording", &[("id", &number)]), rgba(0xef4444, 0.2), rgb(0xfca5a5));
                 } else if me && self.info.is_some() && !self.local() {
                     tag(ui, lang.tr("media.ready"), rgba(0x22d3ee, 0.14), rgb(0x67e8f9));
                 }

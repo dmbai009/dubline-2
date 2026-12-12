@@ -413,6 +413,20 @@ impl Studio {
             self.show_search = true;
             self.focus_search = true;
         }
+        let retakes = self
+            .scene
+            .lines
+            .iter()
+            .filter(|line| line.take.asset.is_some() && line.needs_retake && self.owner_of(line).as_deref() == Some(self.prefs.name.as_str()))
+            .count();
+        if retakes > 0
+            && ui
+                .add(CssButton::new(Kind::Outline, lang.tf("retake.counter", &[("n", &retakes)])).min_size(Vec2::new(0.0, 32.0)).hint(lang.tf("retake.summary", &[("n", &retakes)])))
+                .clicked()
+        {
+            self.tl.scope = Scope::Mine;
+            self.tl.status = Status::Retake;
+        }
         if self.info.is_some() {
             let recorded = self.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
             if ui
@@ -1945,7 +1959,7 @@ impl Studio {
         } else if multi {
             dashed_rect(painter, clip.expand(2.0), palette.accent_text);
         }
-        if self.recording.as_ref().is_some_and(|recording| recording.line == line.id) {
+        if self.recording.as_ref().is_some_and(|recording| recording.line == line.id) || self.live.values().any(|id| *id == line.id) {
             painter.rect_stroke(clip.expand(1.0), CornerRadius::same(9), Stroke::new(2.0, rgba(0xef4444, 0.6)), StrokeKind::Outside);
         }
         let inner = clip.shrink2(Vec2::new(8.0, 4.0));
@@ -1960,8 +1974,11 @@ impl Studio {
         text_painter.galley(inner.left_top(), head, text);
         // Owner or live badge on the right of the header row.
         let live = self.recording.as_ref().is_some_and(|recording| recording.line == line.id);
+        let other_live = self.live.iter().find(|(name, id)| **id == line.id && **name != self.prefs.name).map(|(name, _)| name.clone());
         let badge = if live {
             Some((format!("🔴 {}", lang.tr("you")), palette.danger))
+        } else if let Some(name) = &other_live {
+            Some((format!("🔴 {name}"), palette.danger))
         } else {
             owner.as_ref().map(|owner| {
                 if *owner == self.prefs.name {

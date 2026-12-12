@@ -279,15 +279,19 @@ impl Studio {
         ui.columns(2, |columns| {
             let left = &mut columns[0];
             section(left, lang.choose(("Your nickname", "Ваш никнейм в комнате", "Ваш нікнейм у кімнаті")), |ui| {
-                muted(ui, lang.choose(("Displayed on your takes and in chat. Change it before joining or hosting a room.", "Отображается на дублях и в чате. Меняется до входа в комнату или её создания.", "Відображається в дублях і чаті. Змінюється до входу в кімнату або її створення.")));
-                ui.add_enabled_ui(self.local(), |ui| {
+                muted(ui, lang.choose(("Displayed on your takes and in chat. In a room your claims, delay and noise settings move to the new name.", "Отображается на дублях и в чате. В комнате ваши роли, задержка и шумоподавление переходят на новое имя.", "Відображається в дублях і чаті. У кімнаті ваші ролі, затримка й шумозаглушення переходять на нове ім’я.")));
+                ui.add_enabled_ui(true, |ui| {
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 100.0).max(80.0);
                         let text = ui.add(egui::TextEdit::singleline(&mut self.dialogs.nickname).desired_width(width).char_limit(16));
                         let valid = model::nickname(self.dialogs.nickname.trim());
                         let enter = text.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         if ui.add_enabled(valid, primary(lang.t("Save"))).clicked() || (valid && enter) {
-                            self.prefs.name = self.dialogs.nickname.trim().to_owned();
+                            let next = self.dialogs.nickname.trim().to_owned();
+                            if !self.local() && next != self.prefs.name {
+                                self.edit_room(Edit::Rename(next.clone()));
+                            }
+                            self.prefs.name = next;
                             self.dialogs.nickname.clone_from(&self.prefs.name);
                             self.persist_settings();
                         }
@@ -384,6 +388,16 @@ impl Studio {
 
     fn project_room_settings(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
+        if self.host.is_some() {
+            section(ui, lang.tr("kick.button"), |ui| {
+                if ui
+                    .add_enabled(self.banned > 0, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tf("pw.unban", &[("n", &self.banned)])))
+                    .clicked()
+                {
+                    self.edit_room(Edit::UnbanAll);
+                }
+            });
+        }
         ui.columns(2, |cols| {
             section(&mut cols[0], "", |ui| {
                 let mut blind = self.scene.blind_mode;

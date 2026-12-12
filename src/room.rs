@@ -58,6 +58,24 @@ pub struct Signals {
     pub pause: u64,
     pub pause_by: String,
     pub watch: Option<Watch>,
+    /// Participant → line they are recording right now.
+    #[serde(default)]
+    pub recording: BTreeMap<String, u64>,
+    /// Retake requests addressed to line owners.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+    /// Devices removed from the room by the host.
+    #[serde(default)]
+    pub banned: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub serial: u64,
+    pub to: String,
+    pub line: u64,
+    pub by: String,
+    pub comment: String,
 }
 
 /// A watch-together screening. Clients start `position` at `at` (epoch milliseconds).
@@ -95,6 +113,11 @@ pub enum Edit {
     WatchSync { playing: bool, position: f64, rate: f64 },
     WatchStop,
     Scene(SceneOp),
+    /// Tells the room which line the author is recording (`None` when stopped).
+    Recording(Option<u64>),
+    /// Changes the author's nickname, keeping claims and settings.
+    Rename(String),
+    UnbanAll,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +126,8 @@ enum Request {
         version: u16,
         code: String,
         author: String,
+        #[serde(default)]
+        device: String,
     },
     Poll {
         token: String,
@@ -292,7 +317,13 @@ impl Wire {
 struct Peer {
     author: String,
     seen: Instant,
+    device: String,
 }
+
+/// Error text a removed guest receives; the studio shows the removal screen for it.
+pub const REMOVED: &str = "You were removed from the room";
+const FAILURE_LIMIT: usize = 20;
+const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 
 struct State {
     scene: Scene,
@@ -304,6 +335,10 @@ struct State {
     moderators: BTreeSet<String>,
     signals: Signals,
     trash: Vec<Line>,
+    banned: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    failures: VecDeque<Instant>,
+    recording: BTreeMap<String, (u64, Instant)>,
 }
 
 /// Fisher-Yates shuffle seeded from the operating system's UUID generator.
@@ -353,6 +388,7 @@ impl State {
     }
 
     fn authorize(&mut self, token: &str) -> Result<String> {
+        ensure!(!self.removed.contains(token), REMOVED);
         self.refresh_presence();
         let peer = self
             .clients
@@ -372,7 +408,17 @@ impl State {
             participants,
             moderators: self.moderators.clone(),
             chat: self.chat.iter().cloned().collect(),
-            signals: self.signals.clone(),
+            signals: {
+                let mut signals = self.signals.clone();
+                signals.recording = self
+                    .recording
+                    .iter()
+                    .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
+                    .map(|(name, (line, _))| (name.clone(), *line))
+                    .collect();
+                signals.banned = self.banned.len();
+                signals
+            },
             trash: self.trash.clone(),
         }
     }
@@ -380,6 +426,60 @@ impl State {
     fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
         let moderator = host || self.moderators.contains(author);
         match edit {
+            Edit::Recording(line) => {
+                match line {
+                    Some(id) => {
+                        ensure!(self.scene.lines.iter().any(|line| line.id == id), "Line is unavailable");
+                        self.recording.insert(author.into(), (id, Instant::now()));
+                    }
+                    None => {
+                        self.recording.remove(author);
+                    }
+                }
+            }
+            Edit::Rename(next) => {
+                let next = next.trim().to_owned();
+                ensure!(nickname(&next), "Enter a nickname from 1 to 16 characters");
+                let taken = !next.eq_ignore_ascii_case(author)
+                    && (self.host.eq_ignore_ascii_case(&next)
+                        || self.clients.values().any(|peer| peer.author.eq_ignore_ascii_case(&next)));
+                ensure!(!taken, "That name is in use or the room is full");
+                if host {
+                    self.host = next.clone();
+                } else {
+                    for peer in self.clients.values_mut().filter(|peer| peer.author == author) {
+                        peer.author = next.clone();
+                    }
+                }
+                for owner in self.scene.role_claims.values_mut().filter(|owner| *owner == author) {
+                    *owner = next.clone();
+                }
+                for line in &mut self.scene.lines {
+                    if line.claimed_by.as_deref() == Some(author) {
+                        line.claimed_by = Some(next.clone());
+                    }
+                }
+                if let Some(value) = self.scene.take_latency.remove(author) {
+                    self.scene.take_latency.insert(next.clone(), value);
+                }
+                if let Some(value) = self.scene.noise_reduction.actors.remove(author) {
+                    self.scene.noise_reduction.actors.insert(next.clone(), value);
+                }
+                if self.moderators.remove(author) {
+                    self.moderators.insert(next.clone());
+                }
+                if let Some(value) = self.recording.remove(author) {
+                    self.recording.insert(next.clone(), value);
+                }
+                if let Some(history) = self.caption_history.remove(author) {
+                    self.caption_history.insert(next.clone(), history);
+                }
+                self.system("system.renamed", &[("from", author), ("to", &next)], format!("{author} is now {next}"));
+            }
+            Edit::UnbanAll => {
+                ensure!(host, "Only the host can let removed participants back");
+                self.banned.clear();
+            }
             Edit::Scene(op) => {
                 let editing = self.scene.editor_mode == "edit";
                 let allowed = match &op {
@@ -560,7 +660,21 @@ impl State {
                     host && self.clients.values().any(|peer| peer.author == participant),
                     "Only the host can disconnect another participant"
                 );
+                let removed: Vec<(String, String)> = self
+                    .clients
+                    .iter()
+                    .filter(|(_, peer)| peer.author == participant)
+                    .map(|(token, peer)| (token.clone(), peer.device.clone()))
+                    .collect();
+                for (token, device) in removed {
+                    self.removed.insert(token);
+                    if !device.is_empty() {
+                        self.banned.insert(device);
+                    }
+                }
+                self.recording.remove(&participant);
                 self.clients.retain(|_, peer| peer.author != participant);
+                self.system("system.kicked", &[("nick", &participant)], format!("⛔ {participant} was removed from the room"));
                 self.moderators.remove(&participant);
                 self.caption_history.remove(&participant);
             }
@@ -692,7 +806,25 @@ impl State {
                         line.caption = previous.caption.clone();
                     }
                 }
+                let notice = (!previous.needs_retake && line.needs_retake).then(|| {
+                    let owner = previous
+                        .take
+                        .recorded_by
+                        .clone()
+                        .or_else(|| previous.claimed_by.clone())
+                        .or_else(|| self.scene.role_claims.get(&previous.character).cloned());
+                    (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
+                });
                 let original = std::mem::replace(previous, line);
+                if let Some((Some(owner), id, comment)) = notice
+                    && owner != author
+                {
+                    let serial = self.signals.notices.last().map_or(0, |notice| notice.serial) + 1;
+                    self.signals.notices.push(Notice { serial, to: owner, line: id, by: author.into(), comment });
+                    if self.signals.notices.len() > 30 {
+                        self.signals.notices.remove(0);
+                    }
+                }
                 if let Err(error) = self.scene.validate() {
                     if let Some(previous) = self
                         .scene
@@ -774,6 +906,10 @@ impl Host {
             moderators: BTreeSet::new(),
             signals: Signals::default(),
             trash,
+            banned: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            failures: VecDeque::new(),
+            recording: BTreeMap::new(),
         }));
         let closed = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -885,15 +1021,27 @@ fn respond(
             version,
             code: candidate,
             author,
+            device,
         } => {
             ensure!(version == PROTOCOL, "Incompatible Dubline room protocol");
-            ensure!(
-                candidate == code && nickname(&author),
-                "Invalid invitation code or nickname"
-            );
             let token = Uuid::new_v4().simple().to_string();
             {
                 let mut state = state.lock().unwrap();
+                while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
+                    state.failures.pop_front();
+                }
+                ensure!(
+                    state.failures.len() < FAILURE_LIMIT,
+                    "Too many wrong room codes. Try again in a few minutes"
+                );
+                if candidate != code {
+                    state.failures.push_back(Instant::now());
+                }
+                ensure!(
+                    candidate == code && nickname(&author),
+                    "Invalid invitation code or nickname"
+                );
+                ensure!(device.is_empty() || !state.banned.contains(&device), REMOVED);
                 state.refresh_presence();
                 ensure!(
                     state.clients.len() < MAX_CONNECTIONS
@@ -909,6 +1057,7 @@ fn respond(
                     Peer {
                         author,
                         seen: Instant::now(),
+                        device,
                     },
                 );
                 state.revision += 1;
@@ -1032,6 +1181,11 @@ pub struct Guest {
 
 impl Guest {
     pub fn join(invite: &str, code: &str, author: &str) -> Result<Self> {
+        Self::join_as(invite, code, author, &Uuid::new_v4().to_string())
+    }
+
+    /// Joins with a stable device identifier, which the host uses for removals.
+    pub fn join_as(invite: &str, code: &str, author: &str, device: &str) -> Result<Self> {
         ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
         let (address, key) = invite
             .trim()
@@ -1065,6 +1219,7 @@ impl Guest {
             version: PROTOCOL,
             code: code.into(),
             author: author.into(),
+            device: device.into(),
         })
         .context("Sending the room admission request")?;
         let Response::Joined(token) = wire
@@ -1204,6 +1359,48 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_rename_presence_and_retake_notices() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("assets"))?;
+        let mut scene = Scene::new("Studio".into());
+        scene.roles = vec!["Hero".into()];
+        scene.lines.push(Line { id: 1, character: "Hero".into(), caption: "Hi".into(), start: 1.0, end: 2.0, ..Line::default() });
+        scene.lines[0].take = Take { asset: Some("recordings/a.wav".into()), id: Some("t".into()), recorded_by: Some("Bob".into()), ..Take::default() };
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let invite = host.invite("127.0.0.1");
+        let bob = Guest::join_as(&invite, &host.code, "Bob", "device-b")?;
+        bob.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+        bob.edit(Edit::Recording(Some(1)))?;
+        assert_eq!(host.snapshot().signals.recording.get("Bob"), Some(&1));
+        bob.edit(Edit::Rename("Robert".into()))?;
+        let renamed = host.snapshot();
+        assert_eq!(renamed.scene.role_claims.get("Hero").map(String::as_str), Some("Robert"));
+        assert_eq!(renamed.signals.recording.get("Robert"), Some(&1));
+        assert!(renamed.participants.contains(&"Robert".to_owned()));
+        // The host asks for a retake: the take author gets a notice.
+        let line = renamed.scene.lines[0].clone();
+        let mut flagged = line.clone();
+        flagged.needs_retake = true;
+        flagged.retake_comment = Some("Louder".into());
+        host.apply(Edit::UpdateLine { expected: line, line: flagged })?;
+        let notice = host.snapshot().signals.notices.last().cloned().context("notice")?;
+        assert_eq!((notice.to.as_str(), notice.by.as_str(), notice.comment.as_str()), ("Bob", "Alice", "Louder"));
+        // Removal bans the device until the host lets it back.
+        host.apply(Edit::DisconnectParticipant("Robert".into()))?;
+        assert!(format!("{:#}", bob.poll(0).unwrap_err()).contains(REMOVED));
+        assert!(Guest::join_as(&invite, &host.code, "Bob", "device-b").err().is_some_and(|error| format!("{error:#}").contains(REMOVED)));
+        assert_eq!(host.snapshot().signals.banned, 1);
+        host.apply(Edit::UnbanAll)?;
+        Guest::join_as(&invite, &host.code, "Bob", "device-b")?;
+        // Wrong codes are throttled for everyone.
+        for _ in 0..FAILURE_LIMIT {
+            assert!(Guest::join(&invite, "wrong", "Eve").is_err());
+        }
+        assert!(Guest::join(&invite, &host.code, "Eve").err().is_some_and(|error| format!("{error:#}").contains("Too many")));
+        Ok(())
+    }
 
     #[test]
     fn guests_edit_structure_in_edit_mode_and_manage_own_takes() -> Result<()> {

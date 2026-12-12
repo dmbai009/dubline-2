@@ -19,6 +19,7 @@ pub(super) enum PromptAction {
     DeleteTrack(String),
     TrashTrack(String),
     PurgeTrash(Vec<u64>),
+    ForcePause,
 }
 
 pub(super) struct Prompt {
@@ -205,6 +206,7 @@ impl Studio {
                 self.tl.follow = true;
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
+            PromptAction::ForcePause => self.edit_room(Edit::ForcePause),
             PromptAction::ResetRoles => self.edit_room(Edit::ResetClaims),
             PromptAction::WatchStart => {
                 self.stop();
