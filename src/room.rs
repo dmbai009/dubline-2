@@ -168,13 +168,15 @@ pub enum Edit {
 }
 
 impl Edit {
-    /// Whether the edit changes the scene and becomes an undo step of its author.
+    /// Whether the edit changes the scene and becomes an undo step of its author. A
+    /// participant's own settings (name, hidden takes, microphone delay) are not undone.
     fn undoable(&self) -> bool {
         !matches!(
             self,
             Edit::Recording(_)
                 | Edit::Rename(_)
                 | Edit::BlindPreference(_)
+                | Edit::ActorAudio { .. }
                 | Edit::Chat(_)
                 | Edit::ForcePause
                 | Edit::WatchStart { .. }
