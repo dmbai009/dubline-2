@@ -75,6 +75,22 @@ const REMOVE_ASK: (&str, &str, &str) = (
 const REMOVE: (&str, &str, &str) = ("Remove", "Удалить", "Видалити");
 const REMOVED: (&str, &str, &str) = ("Dubline 2 has been removed.", "Dubline 2 удалён.", "Dubline 2 видалено.");
 const CLOSE: (&str, &str, &str) = ("Close", "Закрыть", "Закрити");
+const OCCUPIED: (&str, &str, &str) = (
+    "This folder already holds other files. Removing Dubline 2 later takes only its own files, but a folder of its own is tidier.",
+    "В этой папке уже есть другие файлы. Удаление Dubline 2 позже затронет только его собственные файлы, но лучше выбрать отдельную папку.",
+    "У цій теці вже є інші файли. Видалення Dubline 2 згодом торкнеться лише його власних файлів, але краще вибрати окрему теку.",
+);
+const OCCUPIED_CONFIRM: (&str, &str, &str) = ("Install into this folder anyway", "Всё равно установить в эту папку", "Усе одно встановити в цю теку");
+const KEPT: (&str, &str, &str) = (
+    "These items in the folder were not installed by Dubline 2 and were kept:",
+    "Эти объекты в папке установил не Dubline 2, они сохранены:",
+    "Ці об’єкти в теці встановив не Dubline 2, їх збережено:",
+);
+const IN_USE: (&str, &str, &str) = (
+    "These files are in use and could not be removed:",
+    "Эти файлы заняты и не были удалены:",
+    "Ці файли зайняті й не були видалені:",
+);
 
 #[derive(Clone, PartialEq)]
 enum Page {
@@ -97,7 +113,11 @@ pub struct Setup {
     start_menu: bool,
     associate: bool,
     run: bool,
-    progress: Arc<Mutex<(f32, Option<Result<(), String>>)>>,
+    /// The person confirmed installing into a folder with other files.
+    occupied_confirmed: bool,
+    /// What the removal left: files in use and items that were never Dubline 2's.
+    left: install::Removal,
+    progress: Arc<Mutex<(f32, Option<Result<install::Removal, String>>)>>,
     running: bool,
     logo: Option<Option<egui::TextureHandle>>,
 }
@@ -114,6 +134,8 @@ impl Setup {
             start_menu: true,
             associate: true,
             run: true,
+            occupied_confirmed: false,
+            left: install::Removal::default(),
             progress: Arc::new(Mutex::new((0.0, None))),
             running: false,
             logo: None,
@@ -138,6 +160,12 @@ fn secondary(text: &str) -> egui::Button<'_> {
 }
 
 impl Setup {
+    /// Whether the chosen folder holds files that are not a Dubline 2 installation.
+    fn occupied(&self) -> bool {
+        let dir = self.dir.trim();
+        !dir.is_empty() && install::target(Path::new(dir)) == install::Target::Occupied
+    }
+
     fn start(&mut self, ctx: &egui::Context) {
         if crate::desktop::running() {
             self.running = true;
@@ -148,16 +176,25 @@ impl Setup {
         let progress = self.progress.clone();
         let ctx = ctx.clone();
         let uninstall = self.uninstall;
-        let options = Options { dir: PathBuf::from(self.dir.trim()), desktop: self.desktop, start_menu: self.start_menu, associate: self.associate };
+        let options = Options {
+            dir: PathBuf::from(self.dir.trim()),
+            desktop: self.desktop,
+            start_menu: self.start_menu,
+            associate: self.associate,
+            allow_occupied: self.occupied_confirmed,
+        };
         std::thread::spawn(move || {
             let report = |value: f32| {
                 progress.lock().unwrap().0 = value;
                 ctx.request_repaint();
             };
             let result = if uninstall {
-                install::uninstall(&options.dir).map(|_| ())
+                install::uninstall(&options.dir)
             } else {
-                std::env::current_exe().map_err(Into::into).and_then(|exe| install::install(&exe, &options, &report))
+                std::env::current_exe()
+                    .map_err(Into::into)
+                    .and_then(|exe| install::install(&exe, &options, &report))
+                    .map(|()| install::Removal::default())
             };
             progress.lock().unwrap().1 = Some(result.map_err(|error| format!("{error:#}")));
             ctx.request_repaint();
@@ -173,8 +210,11 @@ impl eframe::App for Setup {
             && let Some(result) = self.progress.lock().unwrap().1.take()
         {
             self.page = match (result, self.uninstall) {
-                (Ok(()), false) => Page::Done,
-                (Ok(()), true) => Page::Removed,
+                (Ok(_), false) => Page::Done,
+                (Ok(left), true) => {
+                    self.left = left;
+                    Page::Removed
+                }
                 (Err(error), _) => Page::Failed(error),
             };
         }
@@ -251,6 +291,11 @@ impl eframe::App for Setup {
                     ui.checkbox(&mut self.associate, lang.t(ASSOCIATE));
                     ui.add_space(10.0);
                     ui.label(RichText::new(lang.t(PER_USER)).color(Color32::GRAY));
+                    if self.occupied() {
+                        ui.add_space(8.0);
+                        ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(OCCUPIED));
+                        ui.checkbox(&mut self.occupied_confirmed, lang.t(OCCUPIED_CONFIRM));
+                    }
                     if self.running {
                         ui.add_space(8.0);
                         ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(RUNNING));
@@ -285,6 +330,19 @@ impl eframe::App for Setup {
                 Page::Removed => {
                     ui.add_space(30.0);
                     ui.label(RichText::new(lang.t(REMOVED)).size(16.0));
+                    for (title, paths) in [(IN_USE, &self.left.in_use), (KEPT, &self.left.kept)] {
+                        if paths.is_empty() {
+                            continue;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(lang.t(title));
+                        for path in paths.iter().take(6) {
+                            ui.label(RichText::new(path.display().to_string()).color(Color32::GRAY));
+                        }
+                        if paths.len() > 6 {
+                            ui.label(RichText::new(format!("+{}", paths.len() - 6)).color(Color32::GRAY));
+                        }
+                    }
                 }
             }
         });
@@ -306,7 +364,8 @@ impl Setup {
                 }
                 Page::Options => {
                     let label = if self.running { RETRY } else { INSTALL };
-                    if ui.add_enabled(!self.dir.trim().is_empty(), primary(lang.t(label))).clicked() {
+                    let ready = !self.dir.trim().is_empty() && (self.occupied_confirmed || !self.occupied());
+                    if ui.add_enabled(ready, primary(lang.t(label))).clicked() {
                         self.start(&ctx);
                     }
                     if ui.add(secondary(lang.t(BACK))).clicked() {

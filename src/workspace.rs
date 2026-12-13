@@ -344,6 +344,49 @@ pub fn free_space(path: &Path) -> Option<u64> {
     }
 }
 
+/// A drive lacks room for what an export or an import would write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoSpace {
+    /// Bytes the operation may write, with the safety margin.
+    pub needed: u64,
+    /// Bytes free on the drive.
+    pub free: u64,
+}
+
+impl std::fmt::Display for NoSpace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Not enough free space: about {} needed, {} available", size_text(self.needed), size_text(self.free))
+    }
+}
+
+impl std::error::Error for NoSpace {}
+
+/// Room left free beyond an estimate, for the file system and everything else running.
+pub const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Whether `needed` bytes fit into `free` bytes (unknown: assumed to fit) with the margin.
+pub fn check_space(needed: u64, free: Option<u64>) -> std::result::Result<(), NoSpace> {
+    let needed = needed.saturating_add(SPACE_MARGIN);
+    match free {
+        Some(free) if free < needed => Err(NoSpace { needed, free }),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses to start writing about `needed` bytes into the folder `dir` when its drive lacks
+/// the room. A folder that does not exist yet is measured at its nearest existing parent.
+pub fn ensure_space(dir: &Path, needed: u64) -> Result<()> {
+    let existing = dir.ancestors().find(|path| path.is_dir()).unwrap_or(dir);
+    Ok(check_space(needed, free_space(existing))?)
+}
+
+/// A byte count for people: megabytes below a gigabyte, gigabytes above.
+pub fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= 1024.0 * MB { format!("{:.1} GB", value / (1024.0 * MB)) } else { format!("{:.0} MB", (value / MB).ceil()) }
+}
+
 /// The project files of a workspace: media, recordings and the scene library.
 fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
     let mut files = Vec::new();
@@ -429,7 +472,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
             std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
             file.as_file().sync_all()?;
             let target = to.join(path.file_name().context("Unnamed file")?);
-            file.persist_noclobber(&target)?;
+            file.persist_noclobber(&target).map_err(|failed| failed.error)?;
             written.push(target);
             done += size;
             progress(done, total)?;
@@ -502,9 +545,9 @@ pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
                 if scene {
-                    file.persist(&target)?;
+                    file.persist(&target).map_err(|failed| failed.error)?;
                 } else {
-                    file.persist_noclobber(&target)?;
+                    file.persist_noclobber(&target).map_err(|failed| failed.error)?;
                 }
                 Ok(())
             })()

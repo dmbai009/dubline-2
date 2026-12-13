@@ -18,6 +18,31 @@ pub fn running() -> bool {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)).is_ok()
 }
 
+/// The project a launch opens (`projectPathsFromArgs`): the first argument naming an
+/// existing, regular, non-empty `.dubline` file, relative ones resolved against `cwd`.
+/// Flags, other files, folders, links and missing paths are passed over.
+pub fn project_from_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &std::path::Path) -> Option<PathBuf> {
+    args.into_iter().take(128).find_map(|raw| {
+        let text = raw.to_string_lossy();
+        if text.is_empty() || text.starts_with('-') || text.len() > 32_760 {
+            return None;
+        }
+        let unquoted = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+        let path = match unquoted {
+            Some(inner) => PathBuf::from(inner),
+            None => PathBuf::from(raw),
+        };
+        let path = cwd.join(path);
+        project_file(&path).then_some(path)
+    })
+}
+
+/// Whether `path` is an existing, regular, non-empty `.dubline` file.
+fn project_file(path: &std::path::Path) -> bool {
+    let dubline = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dubline"));
+    dubline && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 /// Hands `open` to an already running Dubline 2. Returns `true` when another
 /// instance accepted it, so this process should exit.
 pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
@@ -61,8 +86,9 @@ fn serve(listener: TcpListener, tx: Sender<Option<PathBuf>>, wake: impl Fn() + S
             if reader.read_line(&mut magic).is_err() || magic.trim() != MAGIC || reader.read_line(&mut path).is_err() {
                 continue;
             }
-            let path = path.trim();
-            let _ = tx.send((!path.is_empty()).then(|| PathBuf::from(path)));
+            // Only a project file opens; anything else just brings the window forward.
+            let path = PathBuf::from(path.trim());
+            let _ = tx.send(project_file(&path).then_some(path));
             let _ = (&stream).write_all(b"OK\n");
             wake();
         }
@@ -213,7 +239,12 @@ fn parse_release(release: &serde_json::Value, current: &str) -> Result<Option<Re
             sha256: asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).map(str::to_owned),
         })
     });
-    Ok(Some(Release { version: tag.trim_start_matches('v').to_owned(), setup: setup.filter(|asset| asset.url.starts_with("https://")) }))
+    // Only a file published with this project's own releases on GitHub is downloaded.
+    let ours = |url: &str| {
+        download_target(url, &DOWNLOAD_HOSTS)
+            .is_ok_and(|(host, path)| host == "github.com" && path.starts_with(RELEASE_DOWNLOADS))
+    };
+    Ok(Some(Release { version: tag.trim_start_matches('v').to_owned(), setup: setup.filter(|asset| ours(&asset.url)) }))
 }
 
 /// A newer Dubline 2 release.
@@ -278,19 +309,55 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 }
 
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
-    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {})
+    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {}, &["api.github.com"])
 }
 
-/// Downloads an `https://` URL (redirects included) up to `limit` bytes,
-/// reporting received and expected bytes.
-pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+/// Where releases of Dubline 2 publish their files.
+const RELEASE_DOWNLOADS: &str = "/dmbai009/dubline-2/releases/download/";
+
+/// Hosts downloads may come from: GitHub release downloads and the storage GitHub
+/// redirects them to (`release-assets` today, `objects` before it).
+const DOWNLOAD_HOSTS: [&str; 3] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+
+/// The host and resource of an `https://` URL on one of `hosts`.
+fn download_target(url: &str, hosts: &[&'static str]) -> Result<(&'static str, String)> {
     let rest = url.strip_prefix("https://").context("Only HTTPS downloads are supported")?;
-    let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(host, path)| (host, format!("/{path}")));
-    https(host, &path, "application/octet-stream", limit, progress)
+    ensure!(
+        !rest.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b'\\'),
+        "Invalid download address"
+    );
+    let rest = rest.split('#').next().unwrap_or_default();
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, resource) = rest.split_at(split);
+    // A user name or a port could make the address mean another server.
+    let host = hosts
+        .iter()
+        .copied()
+        .find(|host| host.eq_ignore_ascii_case(authority))
+        .with_context(|| format!("Downloads from {authority} are not allowed"))?;
+    let resource = if resource.starts_with('/') { resource.to_owned() } else { format!("/{resource}") };
+    Ok((host, resource))
 }
 
+/// Where a redirect from `host` leads, when it stays on `hosts`.
+fn redirect_target(host: &'static str, location: &str, hosts: &[&'static str]) -> Result<(&'static str, String)> {
+    let location = location.trim_end_matches('\0').trim();
+    if location.starts_with('/') && !location.starts_with("//") {
+        return download_target(&format!("https://{host}{location}"), hosts);
+    }
+    download_target(location, hosts)
+}
+
+/// Downloads an `https://` URL from GitHub (redirects included, as long as they stay on
+/// GitHub's download hosts) up to `limit` bytes, reporting received and expected bytes.
+pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+    let (host, path) = download_target(url, &DOWNLOAD_HOSTS)?;
+    https(host, &path, "application/octet-stream", limit, progress, &DOWNLOAD_HOSTS)
+}
+
+/// A GET request over HTTPS that follows redirects only to `hosts`.
 #[cfg(windows)]
-fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64), hosts: &[&'static str]) -> Result<Vec<u8>> {
     use std::{ffi::c_void, ptr};
     use windows::{
         Win32::Networking::WinHttp::*,
@@ -308,42 +375,57 @@ fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u
         ensure!(!handle.is_null(), windows::core::Error::from_thread());
         Ok(Http(handle))
     };
-    let host: Vec<u16> = host.encode_utf16().chain([0]).collect();
-    let resource: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let null = PCWSTR::null();
     unsafe {
         let session = open(WinHttpOpen(w!("Dubline/2"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null, null, 0))?;
         WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 15_000)?;
-        let connection = open(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
-        let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(resource.as_ptr()), null, null, ptr::null(), WINHTTP_FLAG_SECURE))?;
-        let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
-        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, ptr::null_mut())?;
-        let mut status = 0u32;
-        let mut length = 4;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut status).cast()), &mut length, ptr::null_mut())?;
-        ensure!(status == 200, "HTTP {status}");
-        let mut expected = 0u32;
-        let mut size = 4;
-        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut expected).cast()), &mut size, ptr::null_mut());
-        let mut body = Vec::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let mut count = 0;
-            WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count)?;
-            if count == 0 {
-                break;
+        let (mut host, mut path) = download_target(&format!("https://{host}{path}"), hosts)?;
+        for redirect in 0..=5 {
+            let wide_host: Vec<u16> = host.encode_utf16().chain([0]).collect();
+            let resource: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let connection = open(WinHttpConnect(session.0, PCWSTR(wide_host.as_ptr()), 443, 0))?;
+            let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(resource.as_ptr()), null, null, ptr::null(), WINHTTP_FLAG_SECURE))?;
+            // Redirects are checked here before anything is fetched from where they lead.
+            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))?;
+            let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
+            WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request.0, ptr::null_mut())?;
+            let mut status = 0u32;
+            let mut length = 4;
+            WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut status).cast()), &mut length, ptr::null_mut())?;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                ensure!(redirect < 5, "Too many redirects");
+                let mut location = vec![0u16; 8192];
+                let mut length = (location.len() * 2) as u32;
+                WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, null, Some(location.as_mut_ptr().cast()), &mut length, ptr::null_mut())?;
+                let location = String::from_utf16(&location[..(length as usize / 2).min(location.len())])?;
+                (host, path) = redirect_target(host, &location, hosts)?;
+                continue;
             }
-            body.extend_from_slice(&buffer[..count as usize]);
-            ensure!(body.len() < limit, "Response is too large");
-            progress(body.len() as u64, u64::from(expected));
+            ensure!(status == 200, "HTTP {status}");
+            let mut expected = 0u32;
+            let mut size = 4;
+            let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut expected).cast()), &mut size, ptr::null_mut());
+            let mut body = Vec::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let mut count = 0;
+                WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count)?;
+                if count == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..count as usize]);
+                ensure!(body.len() < limit, "Response is too large");
+                progress(body.len() as u64, u64::from(expected));
+            }
+            return Ok(body);
         }
-        Ok(body)
+        anyhow::bail!("Too many redirects")
     }
 }
 
 #[cfg(not(windows))]
-fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64), _: &[&'static str]) -> Result<Vec<u8>> {
     anyhow::bail!("Downloads require Windows")
 }
 
@@ -499,8 +581,8 @@ mod tests {
         let json = serde_json::json!({
             "tag_name": "v2.1.0",
             "assets": [
-                { "name": "Dubline-2-2.1.0-Windows-x64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10 },
-                { "name": "Dubline-2-2.1.0-Setup.exe", "browser_download_url": "https://github.com/x/s.exe", "size": 42, "digest": "sha256:abc" }
+                { "name": "Dubline-2-2.1.0-Windows-x64.zip", "browser_download_url": "https://github.com/dmbai009/dubline-2/releases/download/v2.1.0/a.zip", "size": 10 },
+                { "name": "Dubline-2-2.1.0-Setup.exe", "browser_download_url": "https://github.com/dmbai009/dubline-2/releases/download/v2.1.0/s.exe", "size": 42, "digest": "sha256:abc" }
             ]
         });
         let release = parse_release(&json, "2.0.0-dev.2")?.context("newer")?;
@@ -571,9 +653,53 @@ mod tests {
         for name in ["Dubline-2-../../evil-Setup.exe", "Dubline-2-..\\..\\evil-Setup.exe", "Dubline-2-C:\\evil-Setup.exe", "Dubline-2-a/b-Setup.exe", "Dubline-2-x:stream-Setup.exe"] {
             assert_eq!(setup(name, url, serde_json::Value::Null)?, None, "{name}");
         }
-        for url in ["http://github.com/x/Dubline-2-2.1.0-Setup.exe", "file:///C:/Dubline-2-2.1.0-Setup.exe", "//github.com/x.exe", ""] {
+        for url in [
+            "http://github.com/x/Dubline-2-2.1.0-Setup.exe",
+            "file:///C:/Dubline-2-2.1.0-Setup.exe",
+            "//github.com/x.exe",
+            "",
+            // Only this project's own releases on GitHub.
+            "https://example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com.example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com@example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com:8443/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com/someone/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://release-assets.githubusercontent.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+        ] {
             assert_eq!(setup("Dubline-2-2.1.0-Setup.exe", url, serde_json::Value::Null)?, None, "{url}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_follow_redirects_only_to_github_storage() -> Result<()> {
+        let hosts = &DOWNLOAD_HOSTS;
+        let (host, path) = download_target("https://GitHub.com/dmbai009/dubline-2/releases/download/v2.1.0/x.exe", hosts)?;
+        assert_eq!((host, path.as_str()), ("github.com", "/dmbai009/dubline-2/releases/download/v2.1.0/x.exe"));
+        // What GitHub answers today, and what it answered before.
+        let signed = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sv=2018-11-09&sig=a%2Fb";
+        assert_eq!(redirect_target(host, signed, hosts)?, ("release-assets.githubusercontent.com", "/github-production-release-asset/1/2?sp=r&sv=2018-11-09&sig=a%2Fb".to_owned()));
+        assert_eq!(redirect_target(host, "https://objects.githubusercontent.com/a?b=c\0", hosts)?.0, "objects.githubusercontent.com");
+        assert_eq!(redirect_target(host, "/dmbai009/dubline-2/x", hosts)?, ("github.com", "/dmbai009/dubline-2/x".to_owned()));
+        assert_eq!(download_target("https://github.com", hosts)?, ("github.com", "/".to_owned()));
+        for location in [
+            "https://example.com/x.exe",
+            "http://release-assets.githubusercontent.com/x",
+            "//example.com/x.exe",
+            "https://githubusercontent.com/x",
+            "https://evil.release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com.evil.com/x",
+            "https://user@github.com/x",
+            "https://github.com:443/x",
+            "https://github.com/x y",
+            "https://github.com\\@example.com/x",
+            "relative/path",
+            "",
+        ] {
+            assert!(redirect_target(host, location, hosts).is_err(), "{location}");
+        }
+        // The release list comes from the API host alone.
+        assert!(redirect_target("api.github.com", "https://github.com/x", &["api.github.com"]).is_err());
         Ok(())
     }
 
@@ -600,7 +726,9 @@ mod tests {
         serve(listener, tx, move || {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let project = std::path::Path::new(r"D:\Проєкти\Сцена з пробілами.DUBLINE");
+        let dir = tempfile::tempdir()?;
+        let project = &dir.path().join("Сцена з пробілами.DUBLINE");
+        std::fs::write(project, b"project")?;
         assert!(forward(port, Some(project)));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
         // A launch without a file only brings the window forward.
@@ -615,15 +743,40 @@ mod tests {
         assert!(answer.is_empty() && rx.try_recv().is_err());
         assert!(forward(port, Some(project)), "The listener survives strangers");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
+        // A path that is not a project only brings the window forward.
+        assert!(forward(port, Some(std::path::Path::new(r"C:\Windows\win.ini"))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, None);
         // The window is woken for each request (just after the answer).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while woken.load(std::sync::atomic::Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+        while woken.load(std::sync::atomic::Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 4);
         // Nobody listening: this launch opens a window of its own.
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
         assert!(!forward(free, Some(project)));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_arguments_open_only_existing_project_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        let project = cwd.join("Проєкт з пробілами.DUBLINE");
+        std::fs::write(&project, b"project")?;
+        std::fs::create_dir(cwd.join("directory.dubline"))?;
+        std::fs::write(cwd.join("empty.dubline"), b"")?;
+        std::fs::write(cwd.join("clip.mp4"), b"video")?;
+        let args = |list: &[&str]| list.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        // Flags never count as files, even when a file of that name exists.
+        std::fs::write(cwd.join("--bad=missing.dubline"), b"x")?;
+        let picked = |list: &[&str]| project_from_args(args(list), cwd);
+        assert_eq!(picked(&["--bad=missing.dubline", "-silent", "Проєкт з пробілами.DUBLINE"]), Some(project.clone()));
+        assert_eq!(picked(&["directory.dubline", "missing.dubline", "empty.dubline", "clip.mp4", &project.to_string_lossy()]), Some(project.clone()));
+        assert_eq!(picked(&[&format!("\"{}\"", project.display())]), Some(project.clone()));
+        for list in [&[][..], &["--squirrel-firstrun"], &["--allow-file-access", "clip.mp4"], &["directory.dubline", "empty.dubline", ""]] {
+            assert_eq!(picked(list), None, "{list:?}");
+        }
         Ok(())
     }
 }

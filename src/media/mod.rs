@@ -377,6 +377,17 @@ pub struct VideoOptions {
     pub copy_video: bool,
 }
 
+/// What a video export may write at most: the picture at its bitrate with room for the
+/// encoder to overshoot (or the whole source when it is copied), and the sound.
+pub fn video_bytes(settings: &VideoOptions, source_bytes: u64) -> u64 {
+    let seconds = (settings.to - settings.from).max(0.0);
+    let picture = f64::from(settings.bitrate) / 8.0 * seconds * 1.25;
+    let picture = if settings.copy_video { picture.max(source_bytes as f64) } else { picture };
+    // AAC at up to 320 kbit/s, and the container.
+    let sound = 40_000.0 * seconds;
+    (picture + sound) as u64 + (1 << 20)
+}
+
 pub fn export(
     path: &Path,
     source: &Path,
@@ -384,6 +395,7 @@ pub fn export(
     settings: VideoOptions,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
+    crate::audio::check_range(settings.from, settings.to)?;
     if settings.copy_video && settings.from == 0.0 {
         match native::copy_h264(path, source, mixer, settings.to, &progress) {
             Ok(()) => return Ok(()),

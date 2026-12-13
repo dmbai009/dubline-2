@@ -577,6 +577,47 @@ fn voxalike_packs_keep_milliseconds_and_take_open_lengths_from_the_voice() -> Re
     Ok(())
 }
 
+#[test]
+fn a_line_plays_its_own_voice_the_original_or_the_background_only_with_consent() -> Result<()> {
+    use crate::{archive::Store, model::Reference, voxalike};
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("store"))?;
+    let path = dir.path().join("pack.zip");
+    pack(&path, &[
+        ("dub_video.mp4", b"fixture video".to_vec()),
+        ("001.ini", b"caption=Voiced\ndub_timestamps=[1.0, 2.0]\n".to_vec()),
+        ("001.wav", wav(1.0)?),
+        ("002.ini", b"caption=Silent\ndub_timestamps=[4.0, 5.0]\n".to_vec()),
+        ("_backing_track.mp3", b"fixture backing".to_vec()),
+    ])?;
+    let pack = voxalike::import(&path, &store)?;
+    // A Voxalike line plays its own recording; one without it has no Original at all,
+    // neither the pack video's sound nor its backing.
+    let own = pack.reference(&pack.lines[0], 30.0).context("own voice")?;
+    assert!(own.own && !own.backing && Some(&own.asset) == pack.lines[0].reference.as_ref());
+    assert_eq!(pack.reference(&pack.lines[1], 30.0), None);
+    // A custom scene plays its original audio around the line, never the Background first.
+    let mut scene = Scene::new("Custom".into());
+    scene.media.video = Some("media/video.mp4".into());
+    scene.media.backing = Some("media/music.mp3".into());
+    scene.mix.original.offset = 2.0;
+    let line = |start: f64, end: f64| Line { id: 1, start, end, ..Line::default() };
+    let original = |from: f64, to: f64| Reference { asset: "media/video.mp4".into(), from, to, offset: 2.0, backing: false, own: false };
+    assert_eq!(scene.reference(&line(3.0, 4.0), 10.0), Some(original(2.5, 4.5)));
+    assert_eq!(scene.reference(&line(2.0, 3.0), 10.0), Some(original(2.0, 3.5)), "Not before the source starts");
+    assert_eq!(scene.reference(&line(0.0, 1.0), 10.0), None, "No sound exists before the source");
+    assert_eq!(scene.reference(&line(9.0, 10.0), 10.0), Some(original(8.5, 10.0)), "Not past the scene");
+    assert_eq!(scene.reference(&line(4.0, 3.0), 10.0), None);
+    assert_eq!(scene.reference(&line(f64::NAN, 3.0), 10.0), None);
+    // A video without sound leaves the Background, which needs the person's consent.
+    scene.media.video_has_audio = Some(false);
+    let background = scene.reference(&line(3.0, 4.0), 10.0).context("background")?;
+    assert!(background.backing && background.asset == "media/music.mp3" && background.offset == 0.0);
+    scene.media.backing = None;
+    assert_eq!(scene.reference(&line(3.0, 4.0), 10.0), None);
+    Ok(())
+}
+
 fn effect(id: &str, kind: EffectKind, amount: f32) -> Effect {
     Effect { id: id.into(), amount, ..Effect::new(kind) }
 }

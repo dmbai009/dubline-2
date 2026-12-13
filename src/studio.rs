@@ -33,6 +33,8 @@ mod fonts;
 mod header;
 mod i18n;
 mod import;
+#[cfg(test)]
+pub(crate) use import::import_space;
 mod inspector;
 mod launcher;
 mod layout;
@@ -377,6 +379,8 @@ pub struct Studio {
     pending: crate::recovery::PendingTakes,
     /// The list of unsent takes is open.
     unsent_open: bool,
+    /// Background sources the person agreed to hear as a line's Original.
+    reference_backing: BTreeSet<String>,
     selected: BTreeSet<u64>,
     selected_role: Option<String>,
     draft: Option<Line>,
@@ -590,6 +594,7 @@ impl Studio {
             recording: None,
             pending: crate::recovery::PendingTakes::open(&data),
             unsent_open: false,
+            reference_backing: BTreeSet::new(),
             selected: BTreeSet::new(),
             selected_role: None,
             draft: None,
@@ -812,9 +817,14 @@ impl Studio {
     }
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
-        self.status = match RoomError::find(&error) {
-            Some(RoomError::Locked { by }) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
-            Some(RoomError::NothingToUndo) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+        let space = error.chain().find_map(|cause| cause.downcast_ref::<workspace::NoSpace>().copied());
+        self.status = match (RoomError::find(&error), space) {
+            (Some(RoomError::Locked { by }), _) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
+            (Some(RoomError::NothingToUndo), _) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+            (_, Some(space)) => self.prefs.locale.tf(
+                "space.notEnough",
+                &[("needed", &workspace::size_text(space.needed)), ("free", &workspace::size_text(space.free))],
+            ),
             _ => format!("{error:#}"),
         };
         if self.task.is_none() && self.operation.is_none() {
@@ -1517,9 +1527,9 @@ impl Studio {
             };
             let result = (|| {
                 if stems {
-                    export_stems(&path, &scene, &store, &cache, duration, progress)?;
+                    export_stems(&path, &scene, &store, &cache, duration, &cancel, progress)?;
                 } else {
-                    let mut mixer = Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
+                    let mut mixer = Mixer::prepare_cancellable(&scene, &store, None, None, &cache, &cancel)?;
                     if let Some(video) = video {
                         let asset = if video.quality == VideoQuality::Original {
                             scene
@@ -1533,14 +1543,12 @@ impl Studio {
                         .context("Import scene video first")?;
                         let source = store.path(asset)?;
                         let info = media::probe(&source)?;
-                        media::export(
-                            &path,
-                            &source,
-                            &mut mixer,
-                            video.options(info, from, to, selected, acceleration),
-                            progress,
-                        )?;
+                        let options = video.options(info, from, to, selected, acceleration);
+                        workspace::ensure_space(archive::parent(&path), media::video_bytes(&options, fs::metadata(&source)?.len()))?;
+                        media::export(&path, &source, &mut mixer, options, progress)?;
                     } else {
+                        audio::check_range(from, to)?;
+                        workspace::ensure_space(archive::parent(&path), audio::wav_bytes(to - from))?;
                         archive::atomic_write(&path, |file| {
                             mixer.output_wav(file, from, to, progress)
                         })?;
@@ -1614,35 +1622,22 @@ impl Studio {
     }
 
     fn reference(&mut self, line: &Line) {
-        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
-        if let Some(asset) = &line.reference {
-            let asset = asset.clone();
-            self.queue_play(
-                0.0,
-                (line.end - line.start + 0.5).max(0.5),
-                false,
-                move || Mixer::reference_cached(&store.path(&asset)?, 0.0, &cache),
-            );
-            return;
-        }
-        let Some((asset, offset)) = self
-            .scene
-            .original_audio()
-            .map(|asset| (asset, self.scene.mix.original.offset))
-            .or_else(|| {
-                self.scene
-                    .backing_audio()
-                    .map(|asset| (asset, self.scene.mix.backing.offset))
-            })
-        else {
-            self.status("status.noReference");
+        let Some(reference) = self.scene.reference(line, self.duration()) else {
+            self.status("reference.unavailable");
             return;
         };
-        let asset = asset.to_owned();
-        let end = (line.end + 0.5).min(self.duration());
-        self.queue_play((line.start - 0.5).max(0.0), end, false, move || {
-            Mixer::reference_cached(&store.path(&asset)?, offset, &cache)
-        });
+        // `reference.useBacking`: the Background may hold only music, so it stands in for
+        // the original voice only once the person agrees (per scene source).
+        if reference.backing && !self.reference_backing.contains(&reference.asset) {
+            self.ask(prompt::Prompt::confirm(
+                self.prefs.locale.tr("reference.useBacking").to_owned(),
+                prompt::PromptAction::ReferenceBacking(line.id, reference.asset),
+            ));
+            return;
+        }
+        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
+        let (from, to, offset) = (reference.from, reference.to, reference.offset);
+        self.queue_play(from, to, false, move || Mixer::reference_cached(&store.path(&reference.asset)?, offset, &cache));
     }
 
     fn can_hear(&self, line: &Line, take: &Take) -> bool {
@@ -2584,14 +2579,21 @@ fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
     Ok(())
 }
 
+/// What a stem archive of `roles` stems lasting `duration` may take at most.
+pub(crate) fn stems_bytes(roles: usize, duration: f64) -> u64 {
+    roles as u64 * (audio::wav_bytes(duration) + 1024) + (1 << 20)
+}
+
 pub(crate) fn export_stems(
     path: &Path,
     scene: &Scene,
     store: &Store,
     cache: &audio::MixCache,
     duration: f64,
+    cancel: &AtomicBool,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
+    audio::check_range(0.0, duration)?;
     let roles: Vec<_> = scene
         .roles
         .iter()
@@ -2603,11 +2605,14 @@ pub(crate) fn export_stems(
         })
         .collect();
     ensure!(!roles.is_empty(), "No recorded roles to export");
+    // Stems are stored uncompressed when that is smaller; each is built in a temporary file.
+    workspace::ensure_space(archive::parent(path), stems_bytes(roles.len(), duration))?;
+    workspace::ensure_space(&std::env::temp_dir(), audio::wav_bytes(duration))?;
     archive::atomic_write(path, |file| {
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
-            let mut mixer = Mixer::prepare_cached(scene, store, None, Some(role), cache)?;
+            let mut mixer = Mixer::prepare_cancellable(scene, store, None, Some(role), cache, cancel)?;
             mixer.output_wav(&mut temp, 0.0, duration, |p| {
                 progress((index as f32 + p) / roles.len() as f32)
             })?;
@@ -2971,14 +2976,8 @@ impl Studio {
                     0
                 }
             });
-            if direction != 0
-                && let Some(role) = self.draft.as_ref().map(|line| &line.character)
-                && let Some(index) = self.scene.roles.iter().position(|name| name == role)
-                && let Some(target) = index
-                    .checked_add_signed(direction)
-                    .and_then(|index| self.scene.roles.get(index))
-            {
-                self.nudge_selection(0., Some(target.clone()));
+            if direction != 0 {
+                self.shift_tracks(direction);
             }
         }
         if self.recording.is_none() {
@@ -4758,7 +4757,7 @@ mod workflow_tests {
         key(&mut app, &ctx, egui::Key::Enter);
         assert_eq!(toast(&app), app.prefs.locale.tr("keys.noTake"));
         key(&mut app, &ctx, egui::Key::O);
-        assert_eq!(app.status, app.prefs.locale.tr("status.noReference"), "No original voice to play");
+        assert_eq!(app.status, app.prefs.locale.tr("reference.unavailable"), "No original voice to play");
         Ok(())
     }
 
@@ -4959,6 +4958,89 @@ mod workflow_tests {
             assert_eq!(created.character, "B");
             assert!((created.start - expected.0).abs() < 1e-9 && (created.end - expected.1).abs() < 1e-9, "{position}: {created:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_drive_is_reported_in_the_studio_language() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.prefs.locale = Locale::English;
+        let short = workspace::check_space(3 << 30, Some(1 << 30)).expect_err("short");
+        app.failure(anyhow::Error::new(short).context("Exporting the mix"));
+        assert!(app.error);
+        assert_eq!(app.status, "Not enough free space on the drive: about 3.1 GB needed, 1.0 GB available. Free up space or choose another folder.");
+        app.prefs.locale = Locale::Ukrainian;
+        app.failure(workspace::check_space(10 << 20, Some(20 << 20)).expect_err("short").into());
+        assert!(app.status.starts_with("На диску недостатньо вільного місця: потрібно близько 74 MB, доступно 20 MB."), "{}", app.status);
+        Ok(())
+    }
+
+    #[test]
+    fn the_background_plays_as_a_reference_only_after_the_person_agrees() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.prefs.locale = Locale::English;
+        let mut scene = scene();
+        scene.media.video = Some("media/video.mp4".into());
+        scene.media.video_has_audio = Some(false);
+        scene.media.backing = Some("media/music.mp3".into());
+        app.scene = scene;
+        let line = app.scene.lines[0].clone();
+        assert!(app.has_reference(&line), "The Original button offers the Background");
+        app.reference(&line);
+        let asked = app.prompt.take().context("A question")?;
+        assert_eq!(asked.title, Locale::English.tr("reference.useBacking"));
+        assert!(!app.transport.pending, "Nothing plays before the answer");
+        // Declining plays nothing and asks again next time.
+        app.answer(asked, false, false);
+        assert!(!app.transport.pending);
+        app.reference(&line);
+        let asked = app.prompt.take().context("Asked again")?;
+        app.answer(asked, true, false);
+        assert!(app.transport.pending, "The Background plays once agreed");
+        app.transport.stop();
+        // The answer holds for that source.
+        app.reference(&line);
+        assert!(app.prompt.is_none() && app.transport.pending);
+        app.transport.stop();
+        // A Voxalike line without its own recording has no Original.
+        app.scene.kind = "pack".into();
+        app.scene.media.video_has_audio = None;
+        assert!(!app.has_reference(&line));
+        app.reference(&line);
+        assert!(app.prompt.is_none() && !app.transport.pending);
+        assert_eq!(app.status, Locale::English.tr("reference.unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn alt_arrows_move_a_selection_across_tracks_line_by_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let mut three = scene();
+        three.roles.push("C".into());
+        app.adopt(three, Vec::new());
+        app.edit_room(Edit::SetEditMode(true));
+        let place = |app: &Studio, id: u64| app.scene.lines.iter().find(|line| line.id == id).map(|line| (line.character.clone(), line.start));
+        // Line 1 on A and line 5 on B each go one track down, keeping their times.
+        app.select(1, false);
+        app.select(5, true);
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        assert_eq!(app.selected, BTreeSet::from([1, 5]), "The selection stays");
+        // Line 5 is on the last track now: nothing moves, and the toast says why.
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        assert_eq!(toast(&app), app.prefs.locale.tr("timeline.trackBoundary"));
+        press(&mut app, &ctx, &[(egui::Key::ArrowUp, egui::Modifiers::ALT)]);
+        press(&mut app, &ctx, &[(egui::Key::ArrowUp, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("A".into(), 2.0)), Some(("B".into(), 1.0))), "The second move up stops at A");
+        // Each move is one undo step for the whole group.
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("A".into(), 2.0)), Some(("B".into(), 1.0))));
         Ok(())
     }
 }

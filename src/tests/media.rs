@@ -544,14 +544,97 @@ fn cancelled_or_refused_wav_exports_keep_the_previous_file() -> Result<()> {
     permissions.set_readonly(false);
     std::fs::set_permissions(&path, permissions)?;
     assert!(result.is_err(), "A read-only file was replaced");
-    // The failed rename keeps its temporary file inside the error until it is reported.
-    drop(result);
+    // The temporary file is gone while the error is still being reported.
     assert_eq!(std::fs::read(&path)?, b"previous mix");
     assert_eq!(names(dir.path())?, ["mix.wav"], "Temporary files remain");
+    drop(result);
     // A folder that does not exist is refused without creating it.
     let missing = dir.path().join("gone").join("mix.wav");
     assert!(crate::archive::atomic_write(&missing, |file| mixer.output_wav(file, 0.0, 0.5, |_| Ok(()))).is_err());
     assert!(!dir.path().join("gone").exists());
+    Ok(())
+}
+
+#[test]
+fn non_finite_export_ranges_are_refused_everywhere() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let path = dir.path().join("mix.wav");
+    let mut mixer = Mixer::samples(tone(1.0, 300.0, 0.5))?;
+    let bad = [(f64::NAN, 1.0), (0.0, f64::NAN), (f64::NEG_INFINITY, 1.0), (0.0, f64::INFINITY), (-0.5, 0.5), (0.5, 0.5)];
+    for (from, to) in bad {
+        let mut file = std::fs::File::create(&path)?;
+        let error = mixer.output_wav(&mut file, from, to, |_| Ok(())).expect_err("A WAV of an invalid range");
+        assert!(error.to_string().contains("Invalid export range"), "{from}..{to}: {error}");
+        assert_eq!(std::fs::metadata(&path)?.len(), 0, "{from}..{to} wrote audio");
+        let settings = media::VideoOptions {
+            from,
+            to,
+            width: 320,
+            height: 180,
+            fps: 24,
+            bitrate: 1_000_000,
+            acceleration: media::Acceleration::Off,
+            copy_video: true,
+        };
+        let video = dir.path().join("video.mp4");
+        let error = media::export(&video, &path, &mut mixer, settings, |_| Ok(())).expect_err("A video of an invalid range");
+        assert!(error.to_string().contains("Invalid export range"), "{from}..{to}: {error}");
+        assert!(!video.exists());
+    }
+    // The whole-scene length of a stem export.
+    let scene = recorded_scene(dir.path(), &store, &[("Hero", 0.0, Some(0.3))])?;
+    let stems = dir.path().join("Stems.zip");
+    for duration in [f64::NAN, f64::INFINITY, 0.0] {
+        let error = crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), duration, &std::sync::atomic::AtomicBool::new(false), |_| Ok(()));
+        assert!(error.expect_err("Stems of an invalid length").to_string().contains("Invalid export range"));
+        assert!(!stems.exists());
+    }
+    // A valid range still exports.
+    let mut file = std::fs::File::create(&path)?;
+    mixer.output_wav(&mut file, 0.25, 0.75, |_| Ok(()))?;
+    assert_eq!(std::fs::metadata(&path)?.len(), 44 + (RATE as u64 / 2) * 4);
+    Ok(())
+}
+
+#[test]
+fn exports_refuse_a_drive_without_room_for_their_estimate() -> Result<()> {
+    use crate::workspace::{NoSpace, SPACE_MARGIN, check_space};
+    // The decision: unknown free space never blocks; the margin is kept.
+    assert_eq!(check_space(1 << 30, None), Ok(()));
+    assert_eq!(check_space(1 << 30, Some((1 << 30) + SPACE_MARGIN)), Ok(()));
+    assert_eq!(check_space(1 << 30, Some(1 << 30)), Err(NoSpace { needed: (1 << 30) + SPACE_MARGIN, free: 1 << 30 }));
+    assert_eq!(check_space(u64::MAX, Some(u64::MAX - 1)), Err(NoSpace { needed: u64::MAX, free: u64::MAX - 1 }));
+    // A WAV estimate is the exact size of the file.
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let path = dir.path().join("mix.wav");
+    let mut mixer = Mixer::samples(tone(1.0, 300.0, 0.5))?;
+    mixer.output_wav(&mut std::fs::File::create(&path)?, 0.1, 0.85, |_| Ok(()))?;
+    assert_eq!(crate::audio::wav_bytes(0.75), std::fs::metadata(&path)?.len());
+    // Two hours of mix need about 1.4 GB: a drive with 1 GB free is refused.
+    let two_hours = crate::audio::wav_bytes(7200.0);
+    assert!(check_space(two_hours, Some(1 << 30)).is_err() && check_space(two_hours, Some(2 << 30)).is_ok());
+    // A stem archive never outgrows its estimate, even where the sound does not compress.
+    let scene = recorded_scene(dir.path(), &store, &[("Hero", 0.5, Some(0.3)), ("Villain", 1.0, Some(0.3))])?;
+    let stems = dir.path().join("Stems.zip");
+    crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), 3.0, &std::sync::atomic::AtomicBool::new(false), |_| Ok(()))?;
+    let written = std::fs::metadata(&stems)?.len();
+    let estimate = crate::studio::stems_bytes(2, 3.0);
+    assert!(written <= estimate && estimate >= 2 * crate::audio::wav_bytes(3.0), "{written} written, {estimate} estimated");
+    // A video is estimated from its bitrate with room for overshoot, or from the copied source.
+    let mut video = media::VideoOptions { from: 10.0, to: 70.0, width: 1280, height: 720, fps: 24, bitrate: 8_000_000, acceleration: media::Acceleration::Off, copy_video: false };
+    let encoded = media::video_bytes(&video, 5 << 30);
+    assert!(encoded >= 60 * 1_000_000 + 60 * 40_000 && encoded < 80 * 1_000_000, "{encoded}");
+    video.copy_video = true;
+    assert!(media::video_bytes(&video, 5 << 30) > 5 << 30);
+    // A working copy is encoded in the temporary folder, then stored next to the original.
+    let storage = dir.path().join("workspace");
+    let small = crate::studio::import_space(&storage, 100 << 20, false);
+    assert_eq!(small, [(storage.clone(), 100 << 20)]);
+    let large = crate::studio::import_space(&storage, 2 << 30, true);
+    assert_eq!(large.len(), 2);
+    assert!(large[0].0 == storage && large[0].1 > (2 << 30) + (300 << 20) && large[1].0 == std::env::temp_dir());
     Ok(())
 }
 
@@ -595,7 +678,7 @@ fn stems_hold_one_timed_wav_per_recorded_role_and_a_timeline() -> Result<()> {
     scene.mix.original.solo = true;
     let path = dir.path().join("Stems.zip");
     let reports = std::sync::Mutex::new(Vec::new());
-    crate::studio::export_stems(&path, &scene, &store, &crate::audio::MixCache::default(), 4.0, |value| {
+    crate::studio::export_stems(&path, &scene, &store, &crate::audio::MixCache::default(), 4.0, &std::sync::atomic::AtomicBool::new(false), |value| {
         reports.lock().unwrap().push(value);
         Ok(())
     })?;
@@ -637,10 +720,10 @@ fn stems_need_a_recording_and_stop_without_leaving_a_file() -> Result<()> {
     let path = out.join("Stems.zip");
     let cache = crate::audio::MixCache::default();
     let unrecorded = recorded_scene(dir.path(), &store, &[("Hero", 1.0, None)])?;
-    assert!(crate::studio::export_stems(&path, &unrecorded, &store, &cache, 4.0, |_| Ok(())).is_err());
+    assert!(crate::studio::export_stems(&path, &unrecorded, &store, &cache, 4.0, &std::sync::atomic::AtomicBool::new(false), |_| Ok(())).is_err());
     assert!(names(&out)?.is_empty());
     let scene = recorded_scene(dir.path(), &store, &[("Hero", 1.0, Some(0.3)), ("Villain", 2.0, Some(0.3))])?;
-    let result = crate::studio::export_stems(&path, &scene, &store, &cache, 4.0, |value| {
+    let result = crate::studio::export_stems(&path, &scene, &store, &cache, 4.0, &std::sync::atomic::AtomicBool::new(false), |value| {
         anyhow::ensure!(value < 0.7, "Export canceled");
         Ok(())
     });

@@ -612,7 +612,7 @@ impl Studio {
     }
 
     pub(super) fn has_reference(&self, line: &Line) -> bool {
-        line.reference.is_some() || self.scene.media.original.is_some() || self.scene.media.video_has_audio == Some(true)
+        self.scene.reference(line, self.duration()).is_some()
     }
 
     fn take_history(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {

@@ -791,6 +791,7 @@
  "storage.error.overlap": "Choose a folder outside the current storage folder.",
  "storage.error.missing": "The storage folder is unavailable. Connect the drive and retry.",
  "storage.error.space": "Not enough free space in the destination. Existing projects remain in their current folder.",
+ "space.notEnough": "Not enough free space on the drive: about {needed} needed, {free} available. Free up space or choose another folder.",
  "storage.error.unwritable": "This folder cannot be used: {message}. Choose another folder.",
  "storage.error.unavailable": "The project storage folder is unavailable: {message}. Dubline is using its default folder until you choose another one or reconnect the drive.",
  "storage.error.busy": "Wait for the current operation to finish.",

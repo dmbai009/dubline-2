@@ -3111,6 +3111,35 @@ impl Studio {
             .extend(drag.original.iter().map(|line| line.id));
     }
 
+    /// Alt+↑/↓: every selected line moves to the track just above or below its own
+    /// (`DublineTimeline.roles`), as one edit. Should any of them have no such track,
+    /// nothing moves and the boundary is explained.
+    pub(super) fn shift_tracks(&mut self, direction: isize) {
+        let Some(primary) = self.draft.as_ref().map(|line| line.id) else {
+            return;
+        };
+        let original: Vec<Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).cloned().collect();
+        let Some(targets) = track_shift(&original, &self.scene.roles, direction) else {
+            self.overlays.toast(self.prefs.locale.tr("timeline.trackBoundary"));
+            return;
+        };
+        let candidates: Vec<(&Line, Line)> = original
+            .iter()
+            .map(|line| {
+                let mut edited = line.clone();
+                edited.character = targets[&line.id].clone();
+                edited.claimed_by = None;
+                (line, edited)
+            })
+            .collect();
+        if let Err(error) = self.submit_editor_lines(&candidates) {
+            self.failure(error);
+            return;
+        }
+        self.select(primary, false);
+        self.selected.extend(original.iter().map(|line| line.id));
+    }
+
     pub(super) fn nudge_selection(&mut self, offset: f64, hovered_role: Option<String>) {
         let Some(primary) = self.draft.as_ref().map(|line| line.id) else {
             return;
@@ -3133,9 +3162,35 @@ impl Studio {
     }
 }
 
+/// The track each line lands on when it moves `delta` tracks from its own, in the order
+/// of `tracks`; `None` when one of them would leave the list (or has no known track).
+pub(super) fn track_shift(lines: &[Line], tracks: &[String], delta: isize) -> Option<BTreeMap<u64, String>> {
+    lines
+        .iter()
+        .map(|line| {
+            let index = tracks.iter().position(|track| *track == line.character)?;
+            let target = tracks.get(index.checked_add_signed(delta)?)?;
+            Some((line.id, target.clone()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_line_moves_relative_to_its_own_track() {
+        let tracks: Vec<String> = ["A", "B", "C"].map(String::from).into();
+        let line = |id: u64, character: &str| Line { id, character: character.into(), ..Line::default() };
+        let group = [line(1, "A"), line(2, "B")];
+        let moved = |delta| track_shift(&group, &tracks, delta).map(|map| map.into_iter().collect::<Vec<_>>());
+        assert_eq!(moved(1), Some(vec![(1, "B".into()), (2, "C".into())]));
+        assert_eq!(moved(-1), None, "The first track has nothing above");
+        assert_eq!(track_shift(&[line(1, "B"), line(2, "C")], &tracks, 1), None, "The last has nothing below");
+        assert_eq!(track_shift(&[line(1, "Gone")], &tracks, 1), None);
+        assert_eq!(track_shift(&[], &tracks, 1), Some(BTreeMap::new()));
+    }
 
     #[test]
     fn overlapping_subtitles_have_distinct_lanes() {

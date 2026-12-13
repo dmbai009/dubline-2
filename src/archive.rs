@@ -93,7 +93,7 @@ impl Store {
 
     pub fn commit(&self, name: &str, temp: NamedTempFile) -> Result<()> {
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.path(name)?)?;
+        temp.persist_noclobber(self.path(name)?).map_err(|failed| failed.error)?;
         Ok(())
     }
 
@@ -151,7 +151,8 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) ->
     let mut temp = NamedTempFile::new_in(parent(path))?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    // The error alone: the temporary file it carries would stay on disk until reported.
+    temp.persist(path).map_err(|failed| failed.error)?;
     Ok(())
 }
 
@@ -470,6 +471,36 @@ mod tests {
         zip.finish()?;
         assert!(open(&file, &store).is_err());
         assert!(!sandbox.path().join("unwanted.wav").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_replace_leaves_no_temporary_file_while_it_is_reported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listing = |dir: &Path| -> Result<Vec<String>> {
+            let mut names: Vec<String> = fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect::<Result<_>>()?;
+            names.sort();
+            Ok(names)
+        };
+        // A folder where the file should go cannot be replaced by it.
+        let target = dir.path().join("taken");
+        fs::create_dir(&target)?;
+        fs::write(target.join("inside.txt"), b"kept")?;
+        let error = atomic_write(&target, |file| Ok(file.write_all(b"new")?)).expect_err("A folder was replaced");
+        assert_eq!(listing(dir.path())?, ["taken"], "{error:#}");
+        assert_eq!(fs::read(target.join("inside.txt"))?, b"kept");
+        drop(error);
+        // A stored name that is taken is never overwritten, and nothing stays behind.
+        let store = Store::new(dir.path().join("store"))?;
+        let (name, mut temp) = store.allocate("wav", true)?;
+        temp.write_all(b"first")?;
+        store.commit(&name, temp)?;
+        let mut again = NamedTempFile::new_in(parent(&store.path(&name)?))?;
+        again.write_all(b"second")?;
+        let error = store.commit(&name, again).expect_err("A stored file was overwritten");
+        let folder = store.path(&name)?.parent().map(Path::to_path_buf).context("folder")?;
+        assert_eq!(listing(&folder)?.len(), 1, "{error:#}");
+        assert_eq!(fs::read(store.path(&name)?)?, b"first");
         Ok(())
     }
 }
