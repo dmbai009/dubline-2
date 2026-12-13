@@ -447,3 +447,38 @@ fn the_preview_settles_on_the_latest_request_while_scrubbing_decoded_frames() ->
     assert!(rgba, "The preview did not switch back to RGBA");
     Ok(())
 }
+
+/// Of the frames near `time`, how many frames away the one most like `frame` is.
+fn offset_of(engine: &mut Player, frame: &crate::media::Frame, time: f64, rate: f64) -> Result<i32> {
+    let mut best = (f64::MAX, 0);
+    for step in -6i32..=6 {
+        let at = time + f64::from(step) / rate;
+        let Ok(other) = engine.rgba_at(at.max(0.0), Some((frame.width, frame.height))) else { continue };
+        if other.rgba.len() != frame.rgba.len() {
+            continue;
+        }
+        let distance = frame.rgba.iter().zip(other.rgba.iter()).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / frame.rgba.len() as f64;
+        if distance < best.0 {
+            best = (distance, step);
+        }
+    }
+    Ok(best.1)
+}
+
+/// H.264 with B-frames in MP4 and MOV carries an edit list that moves the picture two frames
+/// earlier; Windows' source reader ignored it and showed every frame four frames late.
+#[test]
+fn every_video_shows_the_frame_its_time_says() -> Result<()> {
+    for name in ["h264_main.mp4", "h264.mov", "h264_fragmented.mp4", "hevc_main.mp4"] {
+        let path = clip(name);
+        for hardware in [false, true] {
+            let mut video = crate::media::open_video(&path, hardware)?;
+            let mut engine = Player::open(&path)?;
+            for time in [0.5, 1.0, 1.5] {
+                let frame = video.frame(time, Some((160, 90)))?;
+                assert_eq!(offset_of(&mut engine, &frame, time, 24.0)?, 0, "{name} at {time} s");
+            }
+        }
+    }
+    Ok(())
+}

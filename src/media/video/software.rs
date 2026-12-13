@@ -846,7 +846,10 @@ mod mpeg2 {
             for picture in pictures {
                 let times = if self.decode_order { self.pending.pop() } else { self.keyed.take(picture.pts) };
                 let (pts, duration) = times.unwrap_or((f64::NAN, self.nominal));
-                let colour = picture.info.colour.unwrap_or((2, 2, 2));
+                // MPEG-1/2 forbid the code 0 (H.264's RGB), which the decoder reports for a
+                // stream that does not say: it means unspecified here.
+                let said = |code: u8| if code == 0 { 2 } else { code };
+                let colour = picture.info.colour.map(|(primaries, transfer, matrix)| (said(primaries), said(transfer), said(matrix))).unwrap_or((2, 2, 2));
                 let mut color = ColorInfo::from_codes(colour.0, colour.1, colour.2, Some(false)).or(self.container);
                 color.chroma_location = if picture.info.mpeg2 { super::super::ChromaLocation::Left } else { super::super::ChromaLocation::Center };
                 let chroma = match picture.chroma {

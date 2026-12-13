@@ -1,5 +1,5 @@
 use crate::audio::{Mixer, Stereo};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use crossbeam_channel::{Receiver, bounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,6 +9,7 @@ pub mod audio;
 pub mod codecs;
 pub mod decode;
 pub mod demux;
+pub mod mux;
 pub mod video;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod nv12;
@@ -587,6 +588,10 @@ pub fn video_bytes(settings: &VideoOptions, source_bytes: u64) -> u64 {
     (picture + sound) as u64 + (1 << 20)
 }
 
+/// Writes the mix with the picture of `source` from `settings.from` to `settings.to` into
+/// `path`, as MP4 or (for `.mkv`) Matroska. With `copy_video` the picture is copied as it is
+/// when the file type holds its codec and the range starts on a keyframe; otherwise it is
+/// encoded as H.264 at the size, rate and bitrate of `settings`.
 pub fn export(
     path: &Path,
     source: &Path,
@@ -595,27 +600,58 @@ pub fn export(
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
     crate::audio::check_range(settings.from, settings.to)?;
-    if settings.copy_video && settings.from == 0.0 {
-        match native::copy_h264(path, source, mixer, settings.to, &progress) {
+    let format = mux::Format::of(path);
+    if settings.copy_video {
+        match copy_picture(path, source, mixer, settings, format, &progress) {
             Ok(()) => return Ok(()),
             Err(_) => progress(0.0)?,
         }
     }
+    match format {
+        mux::Format::Mp4 => encode_mp4(path, source, mixer, settings, &progress),
+        mux::Format::Matroska => {
+            // Media Foundation writes MP4 only: the encoded file is then copied into Matroska.
+            let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
+            let encoded = dir.path().join("encoded.mp4");
+            encode_mp4(&encoded, source, mixer, settings, &|value| progress(value * 0.97))?;
+            crate::archive::atomic_write(path, |file| {
+                mux::copy(file, format, &encoded, mux::Start::Beginning, None, Some(&encoded), false, &|value| progress(0.97 + value * 0.03))
+            })
+        }
+    }
+}
+
+/// Why `export` would encode the picture of `source` for these settings, or `None` when it
+/// copies it.
+pub fn copy_refusal(source: &Path, settings: &VideoOptions, format: mux::Format) -> Option<mux::Refusal> {
+    let stream = mux::inspect(source).ok()?;
+    stream.start(format, settings.from).err()
+}
+
+/// The copy of `export`: the sound is encoded first, then muxed with the source's packets.
+fn copy_picture(path: &Path, source: &Path, mixer: &mut Mixer, settings: VideoOptions, format: mux::Format, progress: &dyn Fn(f32) -> Result<()>) -> Result<()> {
+    let stream = mux::inspect(source)?;
+    let start = stream.start(format, settings.from)?;
+    let to = (!stream.reaches_end(settings.to)).then_some(settings.to);
+    let from = start.time();
+    let until = to.unwrap_or(settings.to.max(stream.duration));
+    ensure!(until > from, "The range holds no pictures");
+    let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
+    let sound = dir.path().join("sound.m4a");
+    // Encoding the sound takes most of the time; the copy reads and writes the file once.
+    native::encode_sound(&sound, mixer, from, until, |value| progress(value * 0.8))?;
+    crate::archive::atomic_write(path, |file| mux::copy(file, format, source, start, to, Some(&sound), false, &|value| progress(0.8 + value * 0.2)))
+}
+
+/// Encodes the picture as H.264 into an MP4 file, with the graphics driver's encoder first
+/// when acceleration is automatic.
+fn encode_mp4(path: &Path, source: &Path, mixer: &mut Mixer, settings: VideoOptions, progress: &dyn Fn(f32) -> Result<()>) -> Result<()> {
     if settings.acceleration == Acceleration::Auto {
-        match native::encode(path, source, mixer, settings, &progress) {
+        match native::encode(path, source, mixer, settings, progress) {
             Ok(()) => return Ok(()),
             Err(_) => progress(0.0)?,
         }
-        native::encode(
-            path,
-            source,
-            mixer,
-            VideoOptions {
-                acceleration: Acceleration::Off,
-                ..settings
-            },
-            progress,
-        )
+        native::encode(path, source, mixer, VideoOptions { acceleration: Acceleration::Off, ..settings }, progress)
     } else {
         native::encode(path, source, mixer, settings, progress)
     }
@@ -692,14 +728,8 @@ mod native {
     ) -> Result<()> {
         bail!("Video requires Windows Media Foundation")
     }
-    pub fn copy_h264(
-        _: &Path,
-        _: &Path,
-        _: &mut Mixer,
-        _: f64,
-        _: impl Fn(f32) -> Result<()>,
-    ) -> Result<()> {
-        bail!("Video requires Windows Media Foundation")
+    pub fn encode_sound(_: &Path, _: &mut Mixer, _: f64, _: f64, _: impl Fn(f32) -> Result<()>) -> Result<()> {
+        bail!("Audio encoding requires Windows Media Foundation")
     }
 }
 
@@ -1021,7 +1051,37 @@ mod native {
         /// planes ([`Reader::video_frame`]), with its colour description.
         planar: Option<video::ColorInfo>,
         last_planes: Option<video::VideoFrame>,
+        /// Seconds Media Foundation's times run ahead of the file's (see [`presentation_shift`]).
+        shift: f64,
         _mf: Mf,
+    }
+
+    /// How far Media Foundation's times of a file's pictures run ahead of the times the in-app
+    /// demuxer gives them, so that both readers show a file on one timeline: the MPEG-4 source
+    /// adds the media time of an edit list (B-frame delay, a cut start) where ISO subtracts it,
+    /// Measured on the first picture, so a Windows that agrees gets no shift.
+    fn presentation_shift(path: &Path) -> f64 {
+        let known = std::fs::File::open(path).ok().and_then(|mut file| {
+            use std::io::Read;
+            let mut head = [0u8; 4096];
+            let length = file.read(&mut head).ok()?;
+            super::demux::sniff(&head[..length])
+        });
+        // Media Foundation's transport stream times jump between keyframes until it decodes.
+        if !matches!(known, Some(super::demux::Container::Mp4 | super::demux::Container::QuickTime)) {
+            return 0.0;
+        }
+        let first = (|| {
+            let mut demuxer = super::demux::open(path).ok()?;
+            let track = demuxer.tracks().iter().find(|track| track.kind == super::demux::TrackKind::Video)?.index;
+            demuxer.select(&[track]);
+            demuxer.read().ok()?.map(|packet| packet.pts)
+        })();
+        let windows = source(path, false, false).ok().and_then(|reader| read(&reader, VIDEO).ok().flatten()).map(|(_, stamp)| stamp as f64 / TICKS);
+        match (first, windows) {
+            (Some(first), Some(windows)) if (windows - first).abs() > 0.002 => windows - first,
+            _ => 0.0,
+        }
     }
 
     impl Reader {
@@ -1057,6 +1117,7 @@ mod native {
                 last_nv12: None,
                 planar: None,
                 last_planes: None,
+                shift: presentation_shift(path),
                 _mf: mf,
             })
         }
@@ -1085,12 +1146,14 @@ mod native {
         pub fn video_frame(&mut self, time: f64) -> Result<video::VideoFrame> {
             let color = self.make_planar()?;
             let (target, tolerance) = self.clamp(time);
+            // Frames carry the file's times; `target` and the reader count in Media Foundation's.
+            let shift = self.shift;
             if let Some(frame) = &self.last_planes
-                && (target - frame.pts).abs() < tolerance
+                && (target - (frame.pts + shift)).abs() < tolerance
             {
                 return Ok(frame.clone());
             }
-            let (sought, found) = self.locate(target, tolerance, self.last_planes.as_ref().map(|frame| frame.pts))?;
+            let (sought, found) = self.locate(target, tolerance, self.last_planes.as_ref().map(|frame| frame.pts + shift))?;
             if sought {
                 self.last_planes = None;
             }
@@ -1118,7 +1181,7 @@ mod native {
                     height,
                     format: video::PixelFormat::Nv12,
                     planes: vec![video::Plane::packed(video::Samples::U8(Arc::new(luma)), width, height), video::Plane::packed(video::Samples::U8(Arc::new(chroma)), chroma_width, chroma_height)],
-                    pts: position,
+                    pts: (position - shift).max(0.0),
                     duration: 1.0 / fps,
                     color,
                 };
@@ -1178,13 +1241,16 @@ mod native {
                 last_nv12: None,
                 planar: None,
                 last_planes: None,
+                shift: presentation_shift(path),
                 _mf: mf,
             })
         }
 
+        /// The Media Foundation time of the frame shown at `time`, and how near a frame's
+        /// time must be to count.
         fn clamp(&self, time: f64) -> (f64, f64) {
             let fps = f64::from(self.info.fps.max(1.0));
-            (time.clamp(0.0, (self.info.duration - 1.0 / fps).max(0.0)), 0.48 / fps)
+            ((time.clamp(0.0, (self.info.duration - 1.0 / fps).max(0.0)) + self.shift).max(0.0), 0.48 / fps)
         }
 
         /// Reads on to the frame shown at `target`, seeking when it lies
@@ -1192,18 +1258,24 @@ mod native {
         fn locate(&mut self, target: f64, tolerance: f64, last: Option<f64>) -> Result<(bool, Option<(f64, IMFSample)>)> {
             let seek = last.is_none_or(|when| target < when || target - when > 0.5);
             if seek {
-                let position = PROPVARIANT::from(ticks(target));
+                // With a time shift the last pictures lie past the duration Windows reports,
+                // and it refuses to seek there: seek earlier and read on.
+                let fps = f64::from(self.info.fps.max(1.0));
+                let position = PROPVARIANT::from(ticks(target.min((self.info.duration - 1.0 / fps).max(0.0))));
                 unsafe {
                     self.source.SetCurrentPosition(&GUID::zeroed(), &position)?;
                 }
             }
+            let mut previous = None;
             while let Some((sample, stamp)) = read(&self.source, VIDEO)? {
                 let position = stamp as f64 / TICKS;
                 if position + tolerance >= target {
                     return Ok((seek, Some((position, sample))));
                 }
+                previous = Some((position, sample));
             }
-            Ok((seek, None))
+            // Past the last picture, the last one read stays on screen.
+            Ok((seek, if seek { previous } else { None }))
         }
 
         /// The NV12 frame at `time` (tightly packed), for a reader made by
@@ -1852,60 +1924,29 @@ mod native {
         }
     }
 
-    pub fn copy_h264(
-        path: &Path,
-        input: &Path,
-        mixer: &mut Mixer,
-        duration: f64,
-        progress: impl Fn(f32) -> Result<()>,
-    ) -> Result<()> {
+    /// Writes the mix from `from` to `to` (seconds) as AAC in the M4A file `out`.
+    pub fn encode_sound(out: &Path, mixer: &mut Mixer, from: f64, to: f64, progress: impl Fn(f32) -> Result<()>) -> Result<()> {
         let _mf = Mf::new()?;
-        let reader = source(input, false, false)?;
-        let info = info(&reader, input)?;
-        ensure!(
-            (info.duration - duration).abs() < 0.12,
-            "Video-copy export requires the complete source"
-        );
-        let format = unsafe { reader.GetNativeMediaType(VIDEO, 0)? };
-        unsafe {
-            ensure!(
-                format.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264,
-                "Video-copy export currently requires H.264"
-            );
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            reader.SetStreamSelection(VIDEO, true)?;
-            reader.SetCurrentMediaType(VIDEO, None, &format)?;
-        }
-        let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
-        let temp = dir.path().join("copy.mp4");
-        let url = wide(&temp);
+        let url = wide(out);
         let options = attrs()?;
-        let (writer, video, audio) = unsafe {
+        let (writer, stream) = unsafe {
             options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             let writer = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?;
-            let video = writer.AddStream(&format)?;
-            writer.SetInputMediaType(video, &format, None)?;
-            let audio = add_aac(&writer)?;
+            let stream = add_aac(&writer)?;
             writer.BeginWriting()?;
-            (writer, video, audio)
+            (writer, stream)
         };
-        let mut audio = AudioMux::new(mixer, audio, 0);
-        let last_audio = (duration * f64::from(RATE)).round() as u64;
-        let mut samples = 0;
-        while let Some((sample, stamp)) = read(&reader, VIDEO)? {
-            unsafe {
-                writer.WriteSample(video, &sample)?;
-            }
-            let seconds = stamp as f64 / TICKS;
-            let frames = ((seconds * f64::from(RATE)).round() as u64).min(last_audio);
-            audio.advance(&writer, frames)?;
-            progress((seconds / duration).clamp(0., 1.) as f32)?;
-            samples += 1;
+        let first = (from * f64::from(RATE)).round() as u64;
+        let frames = (((to - from) * f64::from(RATE)).round() as u64).max(1);
+        let mut audio = AudioMux::new(mixer, stream, first);
+        let mut done = 0;
+        while done < frames {
+            done = (done + u64::from(RATE)).min(frames);
+            audio.advance(&writer, done)?;
+            progress(done as f32 / frames as f32)?;
         }
-        ensure!(samples > 0, "Source video has no samples");
-        audio.advance(&writer, last_audio)?;
-        progress(1.0)?;
-        finish_mp4(path, &temp, writer)
+        unsafe { writer.Finalize()? };
+        Ok(())
     }
 
     pub fn encode(
@@ -1982,7 +2023,22 @@ mod native {
             progress((i + 1) as f32 / count as f32)?;
         }
         audio.advance(&writer, last_audio)?;
-        finish_mp4(path, &temp, writer)
+        let bt709 = feed.bt709();
+        drop(feed);
+        unsafe {
+            writer.Finalize()?;
+        }
+        drop(writer);
+        crate::archive::atomic_write(path, |target| {
+            if bt709 {
+                // Media Foundation's encoder leaves the colour out of the stream: the MP4
+                // `colr` box carries it instead.
+                super::mux::copy(target, super::mux::Format::Mp4, &temp, super::mux::Start::Beginning, None, Some(&temp), true, &|_| Ok(()))
+            } else {
+                std::io::copy(&mut std::fs::File::open(&temp)?, target)?;
+                Ok(())
+            }
+        })
     }
 
     /// Where the encoder's NV12 frames come from: Media Foundation's video processor, its RGB
@@ -2002,7 +2058,25 @@ mod native {
                     Reader::open(source, hardware).map(|reader| Feed::Rgb(reader, super::nv12::Converter::new(size.0, size.1), vec![0; size.0 * size.1 * 3 / 2]))
                 })
             };
+            // Media Foundation stamps the pictures of transport streams by their keyframes;
+            // the engine reads the whole stream to index it, which an encode does anyway.
+            let stream = std::fs::File::open(source).ok().and_then(|mut file| {
+                use std::io::Read;
+                let mut head = [0u8; 4096];
+                let length = file.read(&mut head).ok()?;
+                super::demux::sniff(&head[..length])
+            });
+            if matches!(stream, Some(super::demux::Container::MpegTs | super::demux::Container::MpegPs))
+                && let Ok(player) = super::demux::open(source).and_then(|demuxer| super::video::Player::from_demuxer(demuxer, super::video::default_factories()))
+            {
+                return Ok(Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
+            }
             super::Plan::new(source).run(source, windows, |plan, path| engine(plan, path))
+        }
+
+        /// Whether the frames are converted here, to BT.709 studio range.
+        fn bt709(&self) -> bool {
+            !matches!(self, Feed::Scaled(_))
         }
 
         fn duration(&self) -> f64 {
@@ -2027,17 +2101,6 @@ mod native {
                 }
             }
         }
-    }
-
-    fn finish_mp4(path: &Path, temp: &Path, writer: IMFSinkWriter) -> Result<()> {
-        unsafe {
-            writer.Finalize()?;
-        }
-        drop(writer);
-        crate::archive::atomic_write(path, |target| {
-            std::io::copy(&mut std::fs::File::open(temp)?, target)?;
-            Ok(())
-        })
     }
 
     #[cfg(test)]
@@ -2113,7 +2176,7 @@ mod native {
         scene.media.video_has_audio = Some(false);
         let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
         let passthrough = dir.path().join("passthrough.mp4");
-        copy_h264(&passthrough, &input, &mut mixer, 1., |_| Ok(()))?;
+        super::export(&passthrough, &input, &mut mixer, VideoOptions { copy_video: true, ..settings }, |_| Ok(()))?;
         assert!(probe(&passthrough)?.has_audio);
         let hash = |path: &Path| -> Result<Vec<Vec<u8>>> {
             let reader = source(path, false, false)?;
@@ -2239,6 +2302,12 @@ mod native {
 
 #[cfg(all(test, windows))]
 pub(crate) use native::{video_packets, write_test_clip};
+
+/// A video opened with Media Foundation only, as Windows' own players read it.
+#[cfg(all(test, windows))]
+pub(crate) fn windows_video(path: &Path) -> Result<Box<dyn VideoSource>> {
+    Ok(Box::new(native::Reader::open(path, false)?))
+}
 
 /// The frame number a frame of [`write_test_clip`] shows.
 #[cfg(all(test, windows))]

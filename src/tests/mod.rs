@@ -5,6 +5,8 @@ mod audio;
 mod data;
 mod display;
 mod engine;
+#[cfg(windows)]
+mod export;
 mod free;
 mod hardware;
 mod media;

@@ -36,13 +36,14 @@ const CLIPS: &[Clip] = &[
     // The edit list ends 704 samples before the media; FFmpeg plays them all the same.
     clip_of("aac_delayed.mov", 48_000, 76_800, 13_920, 70.0),
     clip_of("aac_fragmented.mp4", 48_000, 80_704, 17_120, 70.0),
-    clip_of("aac.ts", 48_000, 80_704, 17_120, 70.0),
+    // Transport streams count from the first picture or sound shown, as Windows does.
+    clip_of("aac.ts", 48_000, 73_728, 10_144, 70.0),
     clip_of("aac_51.mkv", 48_000, 72_704, 9_120, 70.0),
     clip_of("he_aac.m4a", 48_000, 72_000, 9_016, 60.0),
     clip_of("he_aac_v2.m4a", 48_000, 72_000, 8_812, 60.0),
     // MPEG audio: MP3 in AVI, MP2 in a transport stream and mono in Matroska.
     clip_of("mp3.avi", 48_000, 73_728, 10_225, 70.0),
-    clip_of("mp2.ts", 48_000, 76_095, 13_033, 60.0),
+    clip_of("mp2.ts", 48_000, 72_576, 9_514, 60.0),
     clip_of("mp2_mono.mkv", 48_000, 72_000, 9_020, 60.0),
     // Opus with its pre-skip (Matroska codec delay, MP4 edit list) and in 5.1.
     clip_of("opus.webm", 48_000, 72_000, 8_843, 60.0),
@@ -58,7 +59,7 @@ const CLIPS: &[Clip] = &[
     clip_of("pcm.avi", 11_025, 11_025, 2_096, 70.0),
     // Dolby and DTS.
     clip_of("ac3.avi", 48_000, 72_192, 9_376, 55.0),
-    clip_of("ac3.ts", 48_000, 79_936, 17_120, 55.0),
+    clip_of("ac3.ts", 48_000, 72_192, 9_376, 55.0),
     clip_of("ac3_51.mkv", 48_000, 71_936, 9_120, 55.0),
     clip_of("eac3_51.mp4", 48_000, 71_936, 9_120, 55.0),
     clip_of("dts_51.mkv", 48_000, 28_800, 9_633, 70.0),

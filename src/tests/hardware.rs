@@ -410,4 +410,3 @@ fn windows_reader_hands_the_preview_its_nv12_frames() -> Result<()> {
     assert_eq!(shown[0], shown[1], "The graphics card shows other frames than the processor");
     Ok(())
 }
-

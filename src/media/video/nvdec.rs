@@ -606,7 +606,10 @@ impl Session {
         let (left, top) = (left.clamp(0, coded_width - 1), top.clamp(0, coded_height - 1));
         let (right, bottom) = (if right > left { right.min(coded_width) } else { coded_width }, if bottom > top { bottom.min(coded_height) } else { coded_height });
         self.crop = (left as u32, top as u32, (right - left) as u32, (bottom - top) as u32);
-        self.color = ColorInfo::from_codes(video.color_primaries, video.transfer_characteristics, video.matrix_coefficients, Some(video.signal_flags & 0x08 != 0));
+        // MPEG-2 forbids the code 0 (H.264's RGB), which the parser reports for a stream that
+        // does not say: it means unspecified there.
+        let said = |code: u8| if code == 0 && video.codec == ffi::CODEC_MPEG2 { 2 } else { code };
+        self.color = ColorInfo::from_codes(said(video.color_primaries), said(video.transfer_characteristics), said(video.matrix_coefficients), Some(video.signal_flags & 0x08 != 0));
         let format = Format { codec: video.codec, bits, coded: (video.coded_width, video.coded_height), surfaces: needed };
         if let Some(current) = self.format {
             let same = Format { surfaces: current.surfaces, ..format } == current;

@@ -1,6 +1,7 @@
 # Test media
 
-Synthetic clips for the video engine tests (`src/tests/engine.rs` and the import tests).
+Synthetic clips for the video engine tests (`src/tests/engine.rs`), the export tests
+(`src/tests/export.rs`) and the import tests.
 Every clip was generated with FFmpeg from its `testsrc2` pattern (a running time and frame
 counter over moving colour bars): 320×180, 24 fps, 2 seconds (48 frames), a keyframe every
 12 frames. None of it is copyrighted material.
@@ -12,6 +13,7 @@ counter over moving colour bars): 320×180, 24 fps, 2 seconds (48 frames), a key
 | `h264_high422.mkv` | Matroska | H.264 High 4:2:2, 10-bit 4:2:2 | |
 | `h264.mov` | QuickTime | H.264 Main, 8-bit 4:2:0 | |
 | `h264_fragmented.mp4` | fragmented MP4 | H.264 Main, 8-bit 4:2:0 | empty `moov`, no edit list |
+| `h264_ts.ts` | MPEG transport stream | H.264 Main, 8-bit 4:2:0, 3 B-frames | parameter sets in band, as camcorders write |
 | `hevc_main.mp4` | MP4 (`hvc1`) | HEVC Main, 8-bit 4:2:0 | |
 | `hevc_main10_cra.mkv` | Matroska | HEVC Main 10, 10-bit 4:2:0 | open GOP: CRA keyframes with leading pictures; Opus sound |
 | `hevc_pq.mkv` | Matroska | HEVC Main 10, 10-bit 4:2:0 | BT.2020 primaries, PQ transfer, BT.2020 matrix in the VUI |
@@ -44,6 +46,7 @@ f $V -c:v libx264 -profile:v high10 -pix_fmt yuv420p10le $X264 -crf 30 h264_high
 f $V -c:v libx264 -profile:v high422 -pix_fmt yuv422p10le $X264 -crf 30 h264_high422.mkv
 f $V -c:v libx264 -profile:v main -pix_fmt yuv420p $X264 -crf 30 h264.mov
 f $V -c:v libx264 -profile:v main -pix_fmt yuv420p $X264 -crf 30 -movflags frag_keyframe+empty_moov+default_base_moof h264_fragmented.mp4
+f $V -c:v libx264 -profile:v main -pix_fmt yuv420p $X264 -crf 30 -f mpegts h264_ts.ts
 f $V -c:v libx265 -pix_fmt yuv420p -tag:v hvc1 -x265-params log-level=error:keyint=12:min-keyint=12:scenecut=0:bframes=3 -crf 32 hevc_main.mp4
 f $V $A -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=error:keyint=12:min-keyint=12:scenecut=0:open-gop=1:bframes=4 -crf 32 -c:a libopus -b:a 32k hevc_main10_cra.mkv
 f $V -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=error:keyint=12:min-keyint=12:scenecut=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -crf 32 hevc_pq.mkv

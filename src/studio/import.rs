@@ -88,7 +88,9 @@ pub(super) fn import_video(
     }
     if working {
         let audio = playable.first().map(AudioStream::pick);
-        scene.media.video = Some(working_video(store, path, info, audio, acceleration, progress)?);
+        // Portable H.264 that Windows reads only as a stream (camcorder `.m2ts`) is copied too.
+        let portable = report.portable || media::mux::inspect(path).is_ok_and(|stream| stream.portable && stream.holds(media::mux::Format::Mp4));
+        scene.media.video = Some(working_video(store, path, info, &report.video.tag, portable, audio, acceleration, progress)?);
         scene.media.original_video = Some(store.add(path, false)?);
         scene.media.original_video_name =
             path.file_name().map(|name| name.to_string_lossy().chars().take(200).collect());
@@ -158,45 +160,72 @@ pub(crate) fn import_space(storage: &Path, size: u64, working: bool) -> Vec<(std
     needs
 }
 
-/// A 720p H.264/AAC working copy within the 300 MB video budget
-/// (`video-proxy.createVideoProxy`), with `audio` as its sound.
+/// How a working copy is made (`video-proxy.createVideoProxy`), by the rules for every video:
+/// one that would be shared as it is but for its codec or container keeps its size and about
+/// its bitrate (the picture is copied when it is portable H.264 already); one above the video
+/// budget is compressed to 720p within it, as any large video is.
+fn proxy_options(info: media::VideoInfo, size: u64, codec: &str, portable: bool) -> media::VideoOptions {
+    let budget = (WORKING_COPY_ABOVE as f64 * 0.78 * 8.0 / info.duration.max(0.1)) - 96_000.0;
+    let compress = size > WORKING_COPY_ABOVE;
+    let (fit_width, fit_height) = if compress { (1280.0, 720.0) } else { (3840.0, 2160.0) };
+    let factor = (fit_width / f64::from(info.width)).min(fit_height / f64::from(info.height)).min(1.0);
+    let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
+    let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
+    let bitrate = if compress {
+        budget.clamp(64_000.0, 1_200_000.0)
+    } else {
+        // H.264 needs more bits than the newer codecs for the same picture.
+        let efficiency = match codec {
+            "hevc" | "vp9" => 1.6,
+            "av1" => 2.0,
+            "h264" | "vp8" | "mpeg4" => 1.2,
+            _ => 1.0,
+        };
+        let source = size as f64 * 8.0 / info.duration.max(0.1);
+        let ceiling = f64::from(width * height * 3).clamp(1_000_000.0, 24_000_000.0).min(budget.max(300_000.0));
+        (source * efficiency).clamp(300_000.0, ceiling)
+    };
+    media::VideoOptions {
+        from: 0.0,
+        to: info.duration,
+        width,
+        height,
+        fps: (info.fps.round() as u32).clamp(1, 60),
+        bitrate: bitrate as u32,
+        acceleration: media::Acceleration::Off,
+        copy_video: portable && !compress,
+    }
+}
+
+/// An H.264/AAC working copy (`video-proxy.createVideoProxy`) made by [`proxy_options`], with
+/// `audio` as its sound.
+#[allow(clippy::too_many_arguments)]
 fn working_video(
     store: &Store,
     path: &Path,
     info: media::VideoInfo,
+    codec: &str,
+    portable: bool,
     audio: Option<media::Pick>,
     acceleration: media::Acceleration,
     progress: &dyn Fn(f32) -> Result<()>,
 ) -> Result<String> {
     ensure!(info.duration > 0.0 && info.duration <= 86_400.0, "Cannot determine video duration");
-    let budget = WORKING_COPY_ABOVE as f64;
-    let bitrate = ((budget * 0.78 * 8.0 / info.duration) - 96_000.0).clamp(64_000.0, 1_200_000.0) as u32;
-    let factor = (1280.0 / f64::from(info.width)).min(720.0 / f64::from(info.height)).min(1.0);
-    let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
-    let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("dub_video.mp4");
     let mut mixer = match audio {
         Some(track) => Mixer::reference_track(path, track, 0.0)?,
         None => Mixer::prepare(&Scene::new(String::new()), store, None, None)?,
     };
-    let mut options = media::VideoOptions {
-        from: 0.0,
-        to: info.duration,
-        width,
-        height,
-        fps: (info.fps.round() as u32).clamp(1, 60),
-        bitrate,
-        acceleration,
-        copy_video: false,
-    };
+    let mut options = media::VideoOptions { acceleration, ..proxy_options(info, fs::metadata(path)?.len(), codec, portable) };
     for attempt in 0..2 {
         media::export(&out, path, &mut mixer, options, |value| progress(value))?;
         if fs::metadata(&out)?.len() <= WORKING_COPY_ABOVE {
             break;
         }
         ensure!(attempt == 0, "The working copy exceeds the video limit");
-        options.bitrate = (f64::from(bitrate) * 0.65) as u32;
+        options.copy_video = false;
+        options.bitrate = (f64::from(options.bitrate) * 0.65) as u32;
     }
     let copy = media::probe(&out)?;
     ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
@@ -364,49 +393,134 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn videos_windows_cannot_play_import_with_a_working_copy_from_the_app_decoders() -> Result<()> {
+    fn every_format_the_app_decodes_imports_with_a_portable_working_copy() -> Result<()> {
+        use crate::media::demux::{self, TrackKind};
+        use crate::media::video::{Matrix, Primaries, Transfer, nal};
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().join("workspace"))?;
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
-        for (name, sound) in [("hevc_main10_cra.mkv", true), ("av1_10.mp4", false), ("h264_high422.mkv", false), ("mpeg4.avi", false)] {
+        let clips = [
+            ("h264_high10.mkv", false),
+            ("h264_high422.mkv", false),
+            ("h264_ts.ts", false),
+            ("hevc_main.mp4", false),
+            ("hevc_main10_cra.mkv", true),
+            ("hevc_pq.mkv", false),
+            ("av1_8.webm", false),
+            ("av1_10.mp4", false),
+            ("vp9_8.webm", false),
+            ("vp9_10.mkv", false),
+            ("vp8.webm", false),
+            ("mpeg2.mkv", false),
+            ("mpeg2_ts.ts", false),
+            ("mpeg4.avi", false),
+            ("mjpeg.avi", false),
+        ];
+        for (name, sound) in clips {
+            let source = corpus.join(name);
             let notes = std::cell::RefCell::new(Vec::new());
-            let scene = import_video(&store, &corpus.join(name), VideoImport::default(), media::Acceleration::Off, &|_| Ok(()), &|problem| notes.borrow_mut().push(problem))?;
+            let reports = std::cell::RefCell::new(Vec::new());
+            let progress = |value: f32| {
+                reports.borrow_mut().push(value);
+                Ok(())
+            };
+            let scene = import_video(&store, &source, VideoImport::default(), media::Acceleration::Off, &progress, &|problem| notes.borrow_mut().push(problem)).with_context(|| name)?;
             assert!(notes.borrow().is_empty(), "{name}: {:?}", notes.borrow());
-            // The original is kept for exports; the room shares an H.264 working copy.
+            assert_eq!(reports.borrow().last(), Some(&1.0), "{name}");
+            // The original is kept for exports; the host and the room use an H.264 working copy.
             assert!(scene.media.original_video.is_some(), "{name}");
             let copy = store.path(scene.media.video.as_deref().unwrap())?;
             let report = media::check(&copy)?;
             assert!(report.portable && report.video.tag == "h264", "{name}");
+            // 8-bit 4:2:0 of a profile every decoder plays, at the size and timing of the source.
+            let mut demuxer = demux::open(&copy)?;
+            let track = demuxer.tracks().iter().find(|track| track.kind == TrackKind::Video).unwrap().clone();
+            let sps = nal::avcc(&track.private).and_then(|config| config.parameter_sets.iter().find_map(|unit| nal::h264_sps(unit))).unwrap();
+            assert!(matches!(sps.profile, 66 | 77 | 100) && sps.chroma_format == 1 && sps.bit_depth == 8, "{name}: {sps:?}");
             assert_eq!((report.info.width, report.info.height), (320, 180), "{name}");
-            assert!((report.info.duration - 2.0).abs() < 0.1, "{name}: {}", report.info.duration);
+            let info = media::check(&source)?.info;
+            assert!((report.info.duration - info.duration).abs() < 0.1, "{name}: {} vs {}", report.info.duration, info.duration);
+            demuxer.select(&[track.index]);
+            let mut pictures = 0;
+            let mut first = None;
+            while let Some(packet) = demuxer.read()? {
+                first.get_or_insert(packet);
+                pictures += 1;
+            }
+            // A camcorder stream of portable H.264 keeps its picture.
+            if name == "h264_ts.ts" {
+                let mut original = demux::open(&source)?;
+                let packet = original.read()?.unwrap();
+                assert_eq!(nal::annex_b(&packet.data), nal::units(&first.unwrap().data, 4), "{name}");
+            }
+            let expected = (info.duration * 24.0).round() as i64;
+            assert!((pictures - expected).abs() <= 1, "{name}: {pictures} pictures for {expected}");
             assert_eq!(scene.media.video_has_audio, Some(sound), "{name}");
-            // The copy shows the frame the original shows (testsrc2's counter: frame 30 at 1.25 s).
-            let mut original = media::open_video(&corpus.join(name), false)?;
-            let mut working = media::open_video(&copy, false)?;
-            let (a, b) = (original.frame(1.25, Some((64, 36)))?, working.frame(1.25, Some((64, 36)))?);
-            let difference = a.rgba.iter().zip(b.rgba.iter()).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.rgba.len() as f64;
-            assert!(difference < 12.0, "{name}: the working copy differs by {difference}");
+            // HDR is tone-mapped and said to be BT.709.
+            if name == "hevc_pq.mkv" {
+                let color = track.color.unwrap_or_default();
+                assert_eq!((color.primaries, color.transfer, color.matrix, color.full_range), (Primaries::Bt709, Transfer::Sdr, Matrix::Bt709, Some(false)), "{name}");
+            }
+            // The copy shows the frame the original shows (testsrc2's counter: frame 30 at 1.25 s),
+            // in the same colours; HDR within what tone mapping and encoding change.
+            let time = 1.25f64.min(info.duration - 0.1);
+            let difference = |a: &media::Frame, b: &media::Frame| a.rgba.iter().zip(b.rgba.iter()).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.rgba.len() as f64;
+            let original = crate::media::video::Player::open(&source)?.rgba_at(time, Some((64, 36)))?;
+            let working = crate::media::video::Player::open(&copy)?.rgba_at(time, Some((64, 36)))?;
+            let limit = if name == "hevc_pq.mkv" { 8.0 } else { 3.0 };
+            assert!(difference(&original, &working) < limit, "{name}: the working copy differs by {}", difference(&original, &working));
+            // Windows plays it at the same time. It takes an SD picture for BT.601, which the
+            // `colr` box does not change for it, so its colours are a little off.
+            let windows = media::open_video(&copy, false).and_then(|mut video| video.frame(time, Some((64, 36)))).with_context(|| format!("{name}: Windows"))?;
+            assert!(difference(&original, &windows) < 14.0, "{name}: Windows shows {}", difference(&original, &windows));
         }
         Ok(())
     }
 
+    #[test]
+    fn working_copies_follow_the_rules_for_every_video() {
+        let hd = media::VideoInfo { duration: 600.0, width: 1920, height: 1080, fps: 23.976, has_audio: true };
+        const MB: u64 = 1024 * 1024;
+        // Within the video budget the copy keeps the size, with more bits than an HEVC source.
+        let small = proxy_options(hd, 100 * MB, "hevc", false);
+        assert_eq!((small.width, small.height, small.fps, small.copy_video), (1920, 1080, 24, false));
+        let source = 100.0 * MB as f64 * 8.0 / 600.0;
+        assert!((f64::from(small.bitrate) - source * 1.6).abs() < 1_000.0, "{}", small.bitrate);
+        // Portable H.264 is copied; a copy of anything stays within the budget.
+        assert!(proxy_options(hd, 100 * MB, "h264", true).copy_video);
+        let budget = proxy_options(hd, 290 * MB, "mjpeg", false);
+        assert!(f64::from(budget.bitrate) * 600.0 / 8.0 < 0.8 * WORKING_COPY_ABOVE as f64, "{}", budget.bitrate);
+        // Above the budget it is compressed to 720p, as any large video is.
+        for portable in [true, false] {
+            let large = proxy_options(hd, 2_000 * MB, "h264", portable);
+            assert_eq!((large.width, large.height, large.copy_video), (1280, 720, false));
+            assert!(large.bitrate <= 1_200_000);
+        }
+        // Pictures larger than the encoder takes fit 4K.
+        let huge = proxy_options(media::VideoInfo { width: 7680, height: 4320, ..hd }, 200 * MB, "hevc", false);
+        assert_eq!((huge.width, huge.height), (3840, 2160));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn working_copies_fit_720p_and_keep_the_timing_and_sound() -> Result<()> {
+    fn working_copies_keep_the_size_timing_and_sound() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path().join("workspace"))?;
         let clip = dir.path().join("wide.mp4");
         media::write_test_clip(&clip, 1600, 900, 12, 12, &[&tone(0.4)])?;
         let info = media::probe(&clip)?;
-        for audio in [Some(media::Pick::First), None] {
+        let packets = media::video_packets(&clip)?;
+        // Portable H.264 keeps its picture; anything else is encoded at its size.
+        for (portable, audio) in [(true, Some(media::Pick::First)), (true, None), (false, Some(media::Pick::First))] {
             let reports = std::cell::RefCell::new(Vec::new());
-            let asset = working_video(&store, &clip, info, audio, media::Acceleration::Off, &|value| {
+            let asset = working_video(&store, &clip, info, "h264", portable, audio, media::Acceleration::Off, &|value| {
                 reports.borrow_mut().push(value);
                 Ok(())
             })?;
             let copy = store.path(&asset)?;
             let probed = media::probe(&copy)?;
-            assert_eq!((probed.width, probed.height), (1280, 720));
+            assert_eq!((probed.width, probed.height), (1600, 900));
+            assert_eq!(media::video_packets(&copy)? == packets, portable);
             assert!((probed.duration - info.duration).abs() < 0.06, "{} vs {}", probed.duration, info.duration);
             assert_eq!(reports.borrow().last(), Some(&1.0));
             let mut peak = 0.0f32;
@@ -418,11 +532,13 @@ mod tests {
         }
         // A cancelled working copy stores nothing.
         let stored = fs::read_dir(store.root().join("media"))?.count();
-        let cancelled = working_video(&store, &clip, info, Some(media::Pick::First), media::Acceleration::Off, &|value| {
-            ensure!(value < 0.3, "Import canceled");
-            Ok(())
-        });
-        assert!(cancelled.is_err());
+        for portable in [true, false] {
+            let cancelled = working_video(&store, &clip, info, "h264", portable, Some(media::Pick::First), media::Acceleration::Off, &|value| {
+                ensure!(value < 0.3, "Import canceled");
+                Ok(())
+            });
+            assert!(cancelled.is_err());
+        }
         assert_eq!(fs::read_dir(store.root().join("media"))?.count(), stored);
         Ok(())
     }

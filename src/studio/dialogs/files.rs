@@ -539,7 +539,10 @@ impl Studio {
                             });
                     }
                 });
-                if export.quality == VideoQuality::Custom {
+                let custom = export.quality == VideoQuality::Custom;
+                self.export_picture_note(ui);
+                let export = &mut self.dialogs.export;
+                if custom {
                     ui.horizontal_wrapped(|ui| {
                         choose_number(
                             ui,
@@ -681,6 +684,86 @@ impl Studio {
         });
     }
 
+    /// The video an export of this quality reads.
+    fn export_source(&self, quality: VideoQuality) -> Option<PathBuf> {
+        let media = &self.scene.media;
+        let asset = match quality {
+            VideoQuality::Original => media.original_video.as_deref().or(media.video.as_deref()),
+            _ => media.video.as_deref(),
+        }?;
+        self.store.path(asset).ok()
+    }
+
+    /// The file types a video export offers, the one that keeps the picture as it is first.
+    pub(in crate::studio) fn video_file_types(&self, quality: VideoQuality) -> [(media::mux::Format, &'static str); 2] {
+        use media::mux::Format;
+        let lang = self.prefs.locale;
+        let keeps = (quality != VideoQuality::Custom)
+            .then(|| self.export_source(quality))
+            .flatten()
+            .and_then(|path| self.dialogs.picture.ready(&path))
+            .and_then(Result::ok)
+            .map_or(Format::Mp4, |stream| stream.preferred());
+        let mp4 = (Format::Mp4, lang.tr("exportVideo.mp4File"));
+        let mkv = (Format::Matroska, lang.tr("exportVideo.mkvFile"));
+        if keeps == Format::Matroska { [mkv, mp4] } else { [mp4, mkv] }
+    }
+
+    /// The file type and codecs a video export writes: the source's picture where it is copied.
+    fn export_output(&self) -> String {
+        let kept = self.info.and_then(|info| {
+            let export = self.dialogs.export;
+            let range = self.transport.range.filter(|_| self.dialogs.export_range);
+            let (from, to) = range.unwrap_or((0.0, info.duration));
+            if !export.options(info, from, to, self.prefs.acceleration).copy_video {
+                return None;
+            }
+            let stream = self.dialogs.picture.ready(&self.export_source(export.quality)?)?.ok()?;
+            stream.start(stream.preferred(), from).ok()?;
+            Some(format!("{} · {} / AAC", stream.preferred().extension().to_uppercase(), stream.codec))
+        });
+        kept.unwrap_or_else(|| "MP4 · H.264 / AAC".into())
+    }
+
+    /// What the export does with the picture: keeps it as it is, or why it encodes it, with a
+    /// way to start the range on a keyframe instead.
+    fn export_picture_note(&mut self, ui: &mut Ui) {
+        use media::mux::{Format, Refusal};
+        let lang = self.prefs.locale;
+        let Some(info) = self.info else { return };
+        let export = self.dialogs.export;
+        let range = self.transport.range.filter(|_| self.dialogs.export_range);
+        let (from, to) = range.unwrap_or((0.0, info.duration));
+        if !export.options(info, from, to, self.prefs.acceleration).copy_video {
+            return;
+        }
+        let Some(source) = self.export_source(export.quality) else { return };
+        let Some(stream) = self.dialogs.picture.check(&source, ui.ctx()) else {
+            muted(ui, lang.tr("exportVideo.checking"));
+            return;
+        };
+        // An unreadable source says nothing here: the export encodes it.
+        let Ok(stream) = stream else { return };
+        let format = stream.preferred();
+        match stream.start(format, from) {
+            Ok(_) if format == Format::Mp4 => muted(ui, lang.tf("exportVideo.copyKeeps", &[("codec", &stream.codec)])),
+            Ok(_) => muted(ui, lang.tf("exportVideo.copyKeepsMkv", &[("codec", &stream.codec)])),
+            Err(Refusal::Keyframe { before, after }) => {
+                muted(ui, lang.tr("exportVideo.reencodeKeyframe"));
+                ui.horizontal_wrapped(|ui| {
+                    for keyframe in [Some(before), after].into_iter().flatten().filter(|keyframe| *keyframe < to) {
+                        let text = lang.tf("exportVideo.startAtKeyframe", &[("time", &super::super::timeline::clock_text(keyframe))]);
+                        if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, &text)).clicked() {
+                            self.transport.range = Some((keyframe, to));
+                        }
+                    }
+                });
+            }
+            Err(Refusal::Unindexed) => muted(ui, lang.tr("exportVideo.reencodeIndex")),
+            Err(Refusal::Codec(codec) | Refusal::Container(codec, _)) => muted(ui, lang.tf("exportVideo.reencodeCodec", &[("codec", &codec)])),
+        }
+    }
+
     fn export_metadata(&self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let Some(info) = self.info else { return };
@@ -729,10 +812,7 @@ impl Studio {
                     })
                     .unwrap_or_default(),
             ),
-            (
-                "files.output",
-                "MP4 · H.264 / AAC".into(),
-            ),
+            ("files.output", self.export_output()),
         ];
         ui.columns(3, |columns| {
             for (index, (label, value)) in labels.into_iter().enumerate() {
@@ -768,6 +848,40 @@ fn choose_number(
                 ui.selectable_value(value, option, label(option));
             }
         });
+}
+
+/// What the picture of a video allows an export to copy ([`media::mux::inspect`]), read on
+/// a thread of its own once per file: transport streams are read whole to find out.
+#[derive(Default)]
+pub(in crate::studio) struct PictureCheck {
+    path: Option<PathBuf>,
+    result: std::sync::Arc<std::sync::Mutex<Option<Result<media::mux::Stream, String>>>>,
+}
+
+impl PictureCheck {
+    /// The answer for `path`, once there is one; asking about another file starts over.
+    fn check(&mut self, path: &Path, ctx: &egui::Context) -> Option<Result<media::mux::Stream, String>> {
+        if self.path.as_deref() != Some(path) {
+            self.path = Some(path.to_owned());
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            self.result = slot.clone();
+            let (path, ctx) = (path.to_owned(), ctx.clone());
+            std::thread::spawn(move || {
+                let stream = media::mux::inspect(&path).map_err(|error| format!("{error:#}"));
+                *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(stream);
+                ctx.request_repaint();
+            });
+        }
+        self.ready(path)
+    }
+
+    /// The answer for `path` when it is known already.
+    fn ready(&self, path: &Path) -> Option<Result<media::mux::Stream, String>> {
+        if self.path.as_deref() != Some(path) {
+            return None;
+        }
+        self.result.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
 }
 
 fn clock(seconds: f64) -> String {

@@ -1591,11 +1591,16 @@ impl Studio {
         } else {
             ("wav", "Audio mix", "task.exportingMix")
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{label}.{ext}"))
-            .add_filter(label, &[ext])
-            .save_file()
-        else {
+        let dialog = match video {
+            // The file type that keeps the picture as it is comes first.
+            Some(video) => {
+                let types = self.video_file_types(video.quality);
+                let dialog = rfd::FileDialog::new().set_file_name(format!("{label}.{}", types[0].0.extension()));
+                types.into_iter().fold(dialog, |dialog, (format, name)| dialog.add_filter(name, &[format.extension()]))
+            }
+            None => rfd::FileDialog::new().set_file_name(format!("{label}.{ext}")).add_filter(label, &[ext]),
+        };
+        let Some(path) = dialog.save_file() else {
             return;
         };
         // A Free scene exports up to its last sound (or the end of its video).
@@ -1642,7 +1647,7 @@ impl Studio {
                         .context("Import scene video first")?;
                         let source = store.path(asset)?;
                         let info = media::probe(&source)?;
-                        let options = video.options(info, from, to, selected, acceleration);
+                        let options = video.options(info, from, to, acceleration);
                         workspace::ensure_space(archive::parent(&path), media::video_bytes(&options, fs::metadata(&source)?.len()))?;
                         media::export(&path, &source, &mut mixer, options, progress)?;
                     } else {

@@ -70,6 +70,22 @@ mod video {
     }
 
     #[test]
+    fn windows_shows_videos_with_an_edit_list_when_the_file_says() -> Result<()> {
+        // FFmpeg delays B-frame H.264 by two pictures and takes them back with an edit list,
+        // which Windows' MPEG-4 source applies the wrong way round.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/h264_main.mp4");
+        let mut windows = media::windows_video(&path)?;
+        let mut engine = media::video::Player::open(&path)?;
+        let difference = |a: &media::Frame, b: &media::Frame| a.rgba.iter().zip(b.rgba.iter()).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.rgba.len() as f64;
+        for time in [0.5, 1.0, 1.5] {
+            let shown = windows.frame(time, Some((64, 36)))?;
+            let gaps: Vec<f64> = [-4.0, -2.0, 0.0, 2.0].iter().map(|frames| Ok(difference(&shown, &engine.rgba_at(time + frames / 24.0, Some((64, 36)))?))).collect::<Result<_>>()?;
+            assert!(gaps[2] < gaps[0] && gaps[2] < gaps[1] && gaps[2] < gaps[3], "At {time} s Windows shows another picture: {gaps:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checks_clips_with_and_without_sound() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let silent = clip(dir.path(), "silent.mp4", false)?;
@@ -232,7 +248,10 @@ mod video {
         let whole = export("whole.mp4", 0.0, duration)?;
         assert_eq!(media::video_packets(&whole)?, packets, "The whole video is copied packet for packet");
         assert!(media::probe(&whole)?.has_audio);
-        // A part of the video cannot be copied: it is encoded, starting where asked.
+        // A range from the start (a keyframe) is copied up to its end; one starting between
+        // keyframes is encoded, starting where asked.
+        let head = media::video_packets(&export("head.mp4", 0.0, 0.5)?)?;
+        assert!(head.len() >= 12 && head.len() < packets.len() && head[..] == packets[..head.len()], "{} pictures", head.len());
         for (name, from, to) in [("head.mp4", 0.0, 0.5), ("middle.mp4", 0.25, duration)] {
             let out = export(name, from, to)?;
             assert_ne!(media::video_packets(&out)?, packets, "{name}");
