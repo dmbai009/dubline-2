@@ -24,12 +24,12 @@ Dubline 2 is the native successor of [Dubline](https://github.com/dmbai009/dubli
 ## What you can do
 
 - **Dub alone or together.** Record every role yourself, or host a room where each friend claims characters and records in parallel. Takes appear for everyone as soon as they are sent.
-- **Start from what you have.** Import a video with SRT, ASS or VTT subtitles (also the ones built into MKV files), videos with several audio languages, Voxalike packs, or open a `.dubline` project.
+- **Start from what you have.** Import almost any video — H.264, HEVC, AV1, VP9, VP8, MPEG-2 or MPEG-4 in MP4, MKV, WebM, MOV, AVI or TS, 8- or 10-bit and HDR, with AAC, AC-3, E-AC-3, DTS, TrueHD, Opus, FLAC and other sound — with no codec packs to install. Add SRT, ASS or VTT subtitles (also the ones built into MKV files), pick among several audio languages, bring Voxalike packs, or open a `.dubline` project.
 - **Record without fuss.** Select a line, press **R**, and a countdown and the prompter tell you when to speak. Re-record, keep a history of takes, mark lines for a retake and trim takes right on the waveform.
 - **Make voices sound right.** Effect chains (EQ, radio, telephone, robot, echo, cave, megaphone, pitch and more) with shared presets, automatic voice leveling and RNNoise noise reduction with a before/after preview.
 - **Edit the scene.** Add, delete, move and re-time lines, reassign characters and tracks, undo and redo everything; changes from everyone in the room stay in sync.
 - **Free Mode.** For podcasts, animatics or anything without subtitles: record anywhere on the timeline and edit the clips like in an audio editor. [More below.](#free-mode)
-- **Mix and export.** Balance the original, background and voices, then export the dubbed video, a selected fragment, a WAV mix, a WAV file per character, subtitles or a Voxalike pack.
+- **Mix and export.** Balance the original, background and voices, then export the dubbed video (keeping the original picture untouched), a selected fragment, a WAV mix, a WAV file per character, subtitles or a Voxalike pack.
 - **Keep your work safe.** Scenes save as you go, recordings survive crashes and lost connections, and `.dubline` projects carry the whole scene to another computer.
 
 ## Free Mode
@@ -94,7 +94,7 @@ While others are recording you can hide Dubline to the **notification area**: it
 
 - Windows 10 or 11, 64-bit. Windows *N* editions need Microsoft's Media Feature Pack.
 - A microphone; headphones are recommended so the video doesn't leak into your takes.
-- Some video formats (for example HEVC or AV1) need a free or inexpensive extension from the Microsoft Store — Dubline tells you which one and links to it when you import such a file.
+- No codec packs or Microsoft Store extensions: Dubline decodes video and sound itself, on the graphics card when it can (NVIDIA directly, AMD and Intel through Windows).
 
 ## Your data
 
@@ -102,7 +102,7 @@ Projects, recordings and media live in a folder you choose when installing (you 
 
 ## For developers
 
-Dubline 2 is written in Rust: the interface uses egui with wgpu, video goes through Windows Media Foundation, audio through CPAL, rooms use the Noise protocol. It ships no Electron, browser engine or FFmpeg.
+Dubline 2 is written in Rust: the interface uses egui with wgpu, video and sound are demuxed and decoded in the app (with NVDEC and Direct3D 11 hardware decoding, and Windows Media Foundation for encoding and as a fallback), audio plays through CPAL, rooms use the Noise protocol. It ships no Electron, browser engine or FFmpeg. The software decoders sit behind Cargo features (`sw-h264`, `sw-hevc`, `sw-av1`, …), all on by default.
 
 You need a Windows x64 Rust toolchain with the MSVC C++ Build Tools and the Windows SDK.
 
