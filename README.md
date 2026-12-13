@@ -18,7 +18,8 @@ Dubline is a studio for voicing videos: anime episodes, game cutscenes, film cli
 
 Dubline 2 is the native successor of [Dubline](https://github.com/dmbai009/dubline): the same studio and the same projects, rebuilt as a fast Windows application that starts instantly, plays video on the GPU and keeps working when the network doesn't.
 
-<p align="center"><img src="docs/images/studio.png" alt="The Dubline 2 studio: video, line inspector and the timeline with characters and recorded lines"></p>
+<p align="center"><img src="docs/images/studio.png" alt="A Dubline 2 room: three participants online, one of them recording, characters claimed by each actor, the prompter over the video and the room chat"></p>
+<p align="center"><sub>A room with three actors: everyone claims their characters, records their own lines and sees the others' takes appear.</sub></p>
 
 ## What you can do
 
@@ -33,7 +34,8 @@ Dubline 2 is the native successor of [Dubline](https://github.com/dmbai009/dubli
 
 ## Free Mode
 
-<p align="center"><img src="docs/images/free.png" alt="A Free Mode scene: tracks with recorded clips, fades and the clip inspector"></p>
+<p align="center"><img src="docs/images/free.png" alt="A Free Mode scene in a room: each participant records on their own track, clips show who recorded them"></p>
+<p align="center"><sub>Free Mode in a room: each person records on a track of their own.</sub></p>
 
 Choose **Free** when you create a scene and you get tracks instead of lines. Press **R** anywhere on the timeline to record on your track, then:
 
