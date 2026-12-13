@@ -79,6 +79,7 @@ impl Studio {
                 .layout(Layout::right_to_left(Align::Center)),
         );
         right.spacing_mut().item_spacing.x = 6.0;
+        self.notifications_button(&mut right);
         if !single {
             let chat = self.prefs.layout.chat;
             let mut toggle = CssButton::new(Kind::Header, lang.tr("chat"));
@@ -141,6 +142,69 @@ impl Studio {
                 middle.set_clip_rect(center);
                 self.host_panel(&mut middle);
             }
+        }
+    }
+
+    /// The bell: hiding in the notification area, Do not disturb and the settings.
+    fn notifications_button(&mut self, ui: &mut Ui) {
+        use super::notify::Quiet;
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let quiet = self.quiet_choice();
+        let glyph = if quiet == Quiet::Off { widgets::Glyph::Bell } else { widgets::Glyph::BellOff };
+        let mut button = CssButton::new(Kind::Header, "").glyph(glyph).padding(11.0, 7.0).hint(lang.tr("notify.button"));
+        if quiet != Quiet::Off {
+            button = button.color(palette.warning_text);
+        }
+        let response = ui.add(button);
+        let mut hide = false;
+        let mut settings = false;
+        let mut chosen = None;
+        egui::Popup::from_toggle_button_response(&response)
+            .id(egui::Id::unique("notifications-popover"))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(280.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.panel)
+                    .stroke(egui::Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(12)
+                    .inner_margin(12)
+                    .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: egui::Color32::from_black_alpha(110) }),
+            )
+            .show(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                hide = ui
+                    .add_enabled(
+                        self.background.port.is_some(),
+                        CssButton::new(Kind::Accent, lang.tr("tray.hideNow")).full_width().hint(lang.tr("tray.hideHint")),
+                    )
+                    .clicked();
+                ui.label(RichText::new(lang.tr("tray.hideHint")).size(11.0).color(palette.secondary));
+                ui.separator();
+                ui.label(RichText::new(lang.tr("notify.dnd")).font(semibold(12.0)).color(palette.text));
+                for choice in Quiet::ALL {
+                    if ui.radio(quiet == choice, lang.tr(choice.label())).clicked() {
+                        chosen = Some(choice);
+                    }
+                }
+                if let Some(time) = self.quiet_end() {
+                    ui.label(RichText::new(lang.tf("notify.dndUntil", &[("time", &time)])).size(11.0).color(palette.warning_text));
+                }
+                ui.separator();
+                settings = ui.add(CssButton::new(Kind::Outline, lang.tr("tray.settings")).full_width()).clicked();
+            });
+        if let Some(choice) = chosen {
+            self.set_quiet(choice);
+        }
+        if hide || settings {
+            egui::Popup::close_all(ui.ctx());
+        }
+        if hide {
+            self.hide_to_tray();
+        }
+        if settings {
+            self.open_notification_settings();
         }
     }
 

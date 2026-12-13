@@ -28,6 +28,7 @@ impl Studio {
                     (SettingsTab::Audio, AUDIO),
                     (SettingsTab::Interface, INTERFACE),
                     (SettingsTab::Storage, STORAGE),
+                    (SettingsTab::Notifications, "settings.category.notifications"),
                 ],
             ),
             SettingsScope::Room => (
@@ -77,6 +78,7 @@ impl Studio {
             (SettingsScope::Personal, SettingsTab::Audio, _) => self.audio_settings(ui),
             (SettingsScope::Personal, SettingsTab::Interface, _) => self.interface_settings(ui),
             (SettingsScope::Personal, SettingsTab::Storage, _) => self.storage_settings(ui),
+            (SettingsScope::Personal, SettingsTab::Notifications, _) => self.notification_settings(ui),
             (SettingsScope::Room, _, SettingsTab::Audio) => self.project_audio_settings(ui),
             (SettingsScope::Room, _, SettingsTab::Room) => self.project_room_settings(ui),
             _ => {}

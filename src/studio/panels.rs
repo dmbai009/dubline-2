@@ -584,7 +584,14 @@ impl Studio {
                         ui.label(RichText::new(lang.tr("chat.empty")).size(11.0).color(palette.muted));
                     });
                 }
-                for message in &self.messages {
+                let me = self.prefs.name.trim().to_owned();
+                let others: Vec<String> = self.participants.iter().filter(|name| name.trim() != me).cloned().collect();
+                let others: Vec<&str> = others.iter().map(String::as_str).collect();
+                let host = self.participants.first().cloned();
+                let moderators = self.moderators.clone();
+                let broadcast = |author: &String| host.as_ref() == Some(author) || moderators.contains(author);
+                let messages = std::mem::take(&mut self.messages);
+                for message in &messages {
                     let time = chat_time(message.stamp);
                     if let Some(key) = &message.system {
                         let params: Vec<(&str, &dyn std::fmt::Display)> = message
@@ -627,8 +634,27 @@ impl Studio {
                     );
                     job.append(" ", 0.0, format(FontId::proportional(12.0), palette.text));
                     job.append(&message.text, 0.0, format(FontId::proportional(12.0), palette.text));
-                    ui.add(egui::Label::new(job).wrap());
+                    // Messages for this participant stand out; the one a notification
+                    // opened is brought into view.
+                    let focused = self.background.chat_focus.is_some_and(|(stamp, _)| stamp == message.stamp);
+                    let mention = !mine && super::notify::mentions(&message.text, &self.prefs.name, &others, broadcast(&message.author));
+                    if focused || mention {
+                        let response = egui::Frame::new()
+                            .fill(if focused { palette.accent_soft } else { palette.accent_soft.gamma_multiply(0.5) })
+                            .stroke(Stroke::new(1.0, if focused { palette.accent } else { Color32::TRANSPARENT }))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| ui.add(egui::Label::new(job).wrap()))
+                            .response;
+                        if focused && !self.background.chat_scrolled {
+                            response.scroll_to_me(Some(Align::Center));
+                            self.background.chat_scrolled = true;
+                        }
+                    } else {
+                        ui.add(egui::Label::new(job).wrap());
+                    }
                 }
+                self.messages = messages;
             });
         let mut row = ui.new_child(
             UiBuilder::new()

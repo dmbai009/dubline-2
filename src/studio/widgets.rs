@@ -157,6 +157,10 @@ pub(super) enum Glyph {
     Pin,
     PopOut,
     Dock,
+    /// Notifications.
+    Bell,
+    /// Notifications held back: Do not disturb.
+    BellOff,
 }
 
 const GLYPH: f32 = 14.0;
@@ -181,6 +185,23 @@ pub(super) fn paint_glyph(painter: &egui::Painter, glyph: Glyph, origin: Pos2, c
             painter.add(Shape::closed_line(head, line));
             painter.line_segment([point(2.5, 7.5), point(11.5, 7.5)], line);
             painter.line_segment([point(7.0, 7.5), point(7.0, 13.0)], line);
+        }
+        Glyph::Bell | Glyph::BellOff => {
+            // The dome, its rim and the clapper.
+            let dome: Vec<Pos2> = (0..=12)
+                .map(|step| {
+                    let angle = std::f32::consts::PI * step as f32 / 12.0;
+                    point(7.0 - 3.6 * angle.cos(), 6.2 - 3.8 * angle.sin())
+                })
+                .collect();
+            let mut outline = vec![point(1.8, 10.5), point(3.4, 8.6)];
+            outline.extend(dome);
+            outline.extend([point(10.6, 8.6), point(12.2, 10.5)]);
+            painter.add(Shape::closed_line(outline, line));
+            painter.add(Shape::line(vec![point(5.6, 12.0), point(7.0, 13.0), point(8.4, 12.0)], line));
+            if glyph == Glyph::BellOff {
+                painter.line_segment([point(1.5, 1.5), point(12.5, 12.5)], Stroke::new(1.6, color));
+            }
         }
         Glyph::PopOut | Glyph::Dock => {
             painter.add(Shape::line(vec![point(6.0, 2.5), point(1.5, 2.5), point(1.5, 12.5), point(11.5, 12.5), point(11.5, 8.0)], line));

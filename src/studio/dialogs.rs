@@ -2,6 +2,7 @@ use super::*;
 use egui::{Align, Button, CornerRadius, Frame, Layout, Shadow};
 
 mod files;
+mod notifications;
 mod settings;
 mod workshop;
 
@@ -33,6 +34,7 @@ enum SettingsTab {
     Audio,
     Interface,
     Storage,
+    Notifications,
     Room,
 }
 
