@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub mod audio;
 pub mod codecs;
 pub mod decode;
 pub mod demux;
@@ -329,6 +330,8 @@ pub struct AudioStream {
     pub language: String,
     pub label: String,
     pub codec: String,
+    /// Channels, 0 when unknown.
+    pub channels: u16,
 }
 
 impl AudioStream {
@@ -1447,6 +1450,7 @@ mod native {
                 language: presentation_text(&reader, stream, &MF_SD_LANGUAGE),
                 label: presentation_text(&reader, stream, &MF_SD_STREAM_NAME),
                 codec: audio_codec(&native).tag,
+                channels: unsafe { native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.map_or(0, |channels| channels.min(64) as u16),
             })
             .collect())
     }
@@ -1541,6 +1545,7 @@ mod native {
             let width = bits as usize / 8;
             let mut resample = super::decode::Resample::new();
             let mut frame = vec![0.0_f32; channels as usize];
+            let mix = super::audio::Mix::new(&super::audio::layout::wave(channels as usize));
             loop {
                 let sample = match read(&reader, audio) {
                     Ok(Some((sample, _))) => sample,
@@ -1558,7 +1563,7 @@ mod native {
                                 _ => 0.0,
                             };
                         }
-                        resample.push(rate, super::decode::downmix(&frame), consume)?;
+                        resample.push(rate, mix.apply(&frame), consume)?;
                     }
                     Ok(())
                 })?;

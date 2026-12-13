@@ -1,6 +1,7 @@
 //! Cross-module scenario tests, grouped by area. Tests that need private items stay next
 //! to the code they test.
 
+mod audio;
 mod data;
 mod display;
 mod engine;

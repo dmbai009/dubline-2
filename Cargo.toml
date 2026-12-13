@@ -41,12 +41,22 @@ oxideav-mpeg4video = { version = "=0.1.11", optional = true }
 rust_h264 = { version = "=0.6.1", optional = true }
 rust_h265 = { version = "=0.4.1", optional = true }
 zune-jpeg = { version = "=0.4.21", optional = true }
+# In-app audio decoders, one feature each (see `[features]`).
+filmcraft-mpa = { version = "=0.9.0", optional = true }
+oxideav-ac3 = { version = "=0.0.12", optional = true }
+oxideav-core = { version = "=0.1.43", optional = true }
+oxideav-dts = { version = "=0.0.3", optional = true, default-features = false, features = ["registry"] }
+syom = { version = "=0.10.3", optional = true }
+truehd = { version = "=0.9.0", optional = true, default-features = false }
 
 [features]
 # Every software video decoder is built in by default. A build that relies on the graphics
 # driver and Windows for some codecs (HEVC and H.264 carry patent licensing duties) turns
 # their features off: those formats then decode only through Media Foundation.
-default = ["sw-h264", "sw-hevc", "sw-av1", "sw-vp9", "sw-vp8", "sw-mpeg2", "sw-mpeg4", "sw-mjpeg"]
+default = [
+    "sw-h264", "sw-hevc", "sw-av1", "sw-vp9", "sw-vp8", "sw-mpeg2", "sw-mpeg4", "sw-mjpeg",
+    "sw-symphonia", "sw-aac", "sw-ac3", "sw-dts", "sw-truehd", "sw-mpa",
+]
 sw-h264 = ["dep:rust_h264"]
 sw-hevc = ["dep:rust_h265"]
 sw-av1 = ["dep:filmcraft-av1"]
@@ -55,6 +65,20 @@ sw-vp8 = ["dep:filmcraft-vp8"]
 sw-mpeg2 = ["dep:filmcraft-mpeg2v"]
 sw-mpeg4 = ["dep:oxideav-mpeg4video"]
 sw-mjpeg = ["dep:zune-jpeg"]
+# Every in-app audio decoder is built in by default too. Without them a format decodes only
+# through Media Foundation (and Symphonia reading the file itself), as Windows allows.
+# Symphonia's AAC-LC, MP3, Vorbis, FLAC, ALAC and Opus decoders, fed by the in-app demuxers.
+sw-symphonia = []
+# AAC in 5.1 and HE-AAC (v1 and v2).
+sw-aac = ["dep:syom"]
+# AC-3 and E-AC-3.
+sw-ac3 = ["dep:oxideav-ac3", "dep:oxideav-core"]
+# DTS core (the lossy core of DTS-HD too).
+sw-dts = ["dep:oxideav-dts", "dep:oxideav-core"]
+# Dolby TrueHD.
+sw-truehd = ["dep:truehd"]
+# MPEG audio layers I and II.
+sw-mpa = ["dep:filmcraft-mpa"]
 
 [build-dependencies]
 cc = "1"
@@ -109,4 +133,22 @@ opt-level = 3
 [profile.dev.package.filmcraft-avi]
 opt-level = 3
 [profile.dev.package.filmcraft-mpegts]
+opt-level = 3
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.dev.package.symphonia-opus]
+opt-level = 3
+[profile.dev.package.syom]
+opt-level = 3
+[profile.dev.package.oxideav-ac3]
+opt-level = 3
+[profile.dev.package.oxideav-dts]
+opt-level = 3
+[profile.dev.package.truehd]
+opt-level = 3
+[profile.dev.package.filmcraft-mpa]
 opt-level = 3

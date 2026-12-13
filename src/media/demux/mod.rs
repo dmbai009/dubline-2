@@ -176,6 +176,21 @@ pub struct Track {
     /// Packet times count frames in decoding order (AVI): decoders hand them out to frames in
     /// display order instead of keeping each with its packet's picture.
     pub decode_order_times: bool,
+    /// Where the presentation of the track ends (an MP4 edit list): what decodes past it is
+    /// not played.
+    pub end: Option<f64>,
+    /// How uncompressed audio samples are stored.
+    pub pcm: Option<PcmFormat>,
+}
+
+/// The sample layout of uncompressed audio: interleaved, every channel `bits` wide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub bits: u16,
+    pub float: bool,
+    pub big_endian: bool,
+    /// Signed integers (8-bit WAVE samples are unsigned).
+    pub signed: bool,
 }
 
 /// One compressed frame (video) or block of frames (audio) of a track.
@@ -211,6 +226,11 @@ pub trait Demuxer: Send {
     fn duration(&self) -> Option<f64>;
     /// Presentation times of the keyframes of `track`, ascending, when the file has an index.
     fn keyframes(&self, track: usize) -> Option<Vec<f64>>;
+    /// Seconds of decoded audio at the end of the packet [`Demuxer::read`] returned last that
+    /// are not played (Matroska `DiscardPadding`, the encoder's padding of the last frame).
+    fn discard_padding(&self) -> f64 {
+        0.0
+    }
 }
 
 /// Opens a media file with the demuxer its first bytes call for. A demuxer that panics on a
@@ -279,6 +299,9 @@ impl Demuxer for Shielded {
     }
     fn keyframes(&self, track: usize) -> Option<Vec<f64>> {
         catch_unwind(AssertUnwindSafe(|| self.inner.keyframes(track))).ok().flatten()
+    }
+    fn discard_padding(&self) -> f64 {
+        self.inner.discard_padding()
     }
 }
 
