@@ -1506,9 +1506,9 @@ impl Studio {
             };
             let result = (|| {
                 if stems {
-                    export_stems(&path, &scene, &store, &cache, duration, progress)?;
+                    export_stems(&path, &scene, &store, &cache, duration, &cancel, progress)?;
                 } else {
-                    let mut mixer = Mixer::prepare_cached(&scene, &store, None, None, &cache)?;
+                    let mut mixer = Mixer::prepare_cancellable(&scene, &store, None, None, &cache, &cancel)?;
                     if let Some(video) = video {
                         let asset = if video.quality == VideoQuality::Original {
                             scene
@@ -2580,6 +2580,7 @@ pub(crate) fn export_stems(
     store: &Store,
     cache: &audio::MixCache,
     duration: f64,
+    cancel: &AtomicBool,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
     audio::check_range(0.0, duration)?;
@@ -2598,7 +2599,7 @@ pub(crate) fn export_stems(
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
-            let mut mixer = Mixer::prepare_cached(scene, store, None, Some(role), cache)?;
+            let mut mixer = Mixer::prepare_cancellable(scene, store, None, Some(role), cache, cancel)?;
             mixer.output_wav(&mut temp, 0.0, duration, |p| {
                 progress((index as f32 + p) / roles.len() as f32)
             })?;

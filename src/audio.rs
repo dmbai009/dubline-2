@@ -522,13 +522,14 @@ impl MixCache {
         self.state().entries.values().map(|entry| entry.frames * 8).sum()
     }
 
-    /// A decoded file, from the cache when it was decoded before.
-    fn source(&self, path: &Path) -> Result<Cached> {
+    /// A decoded file, from the cache when it was decoded before. A canceled decode
+    /// leaves no entry.
+    fn source(&self, path: &Path, cancel: &AtomicBool) -> Result<Cached> {
         let key = format!("source|{}", path.display());
         if let Some(entry) = self.get(&key) {
             return Ok(entry);
         }
-        let source = source_from_file(path, crate::media::Pick::First, 0.0, [1.0; 2])?;
+        let source = source_from_file(path, crate::media::Pick::First, 0.0, [1.0; 2], cancel)?;
         Ok(self.insert(key, source.file, source.frames, 1.0))
     }
 }
@@ -559,6 +560,21 @@ impl Mixer {
         role: Option<&str>,
         cache: &MixCache,
     ) -> Result<Self> {
+        Self::prepare_cancellable(scene, store, monitor, role, cache, &AtomicBool::new(false))
+    }
+
+    /// [`Self::prepare_cached`] that stops between takes, and while decoding, once `cancel`
+    /// is set, failing with [`PREPARATION_CANCELED`]. Takes finished by then stay cached;
+    /// nothing half-done does.
+    pub fn prepare_cancellable(
+        scene: &Scene,
+        store: &Store,
+        monitor: Option<&Mix>,
+        role: Option<&str>,
+        cache: &MixCache,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
         let mix = monitor.unwrap_or(&scene.mix);
         let original = scene.original_audio();
         let backing = scene.backing_audio();
@@ -610,17 +626,25 @@ impl Mixer {
         let (decoded, processed) = std::thread::scope(|scope| {
             let decoding: Vec<_> = plain
                 .iter()
-                .map(|(_, path, _, _)| scope.spawn(move || cache.source(path)))
+                .map(|(_, path, _, _)| scope.spawn(move || cache.source(path, cancel)))
                 .collect();
             let pool: Vec<_> = (0..workers(missing.len()).min(missing.len()))
                 .map(|_| {
                     scope.spawn(|| {
                         let mut done = Vec::new();
                         loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&index) = missing.get(slot) else { break };
                             let line = lines[index];
-                            let result = process_take(scene, store, line, &line.take, mix.normalize_voices);
+                            // A finished take is cached at once, so that it survives a cancel.
+                            let result = process_take(scene, store, line, &line.take, mix.normalize_voices, cancel)
+                                .map(|(file, frames, level)| {
+                                    let key = keys[index].clone().unwrap_or_default();
+                                    cache.insert(key, file, frames, level)
+                                });
                             let failed = result.is_err();
                             done.push((index, result));
                             if failed {
@@ -645,6 +669,7 @@ impl Mixer {
             }
             (decoded, processed)
         });
+        ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
         let mut sources = Vec::new();
         for ((asset, path, channel, tolerated), result) in plain.into_iter().zip(decoded) {
             match result {
@@ -667,16 +692,13 @@ impl Mixer {
         for (index, (line, key)) in lines.iter().zip(keys).enumerate() {
             let Some(key) = key else { continue };
             let entry = match processed.remove(&index) {
-                Some(result) => {
-                    let (file, frames, level) = result?;
-                    cache.insert(key.clone(), file, frames, level)
-                }
+                Some(result) => result?,
                 None => match cache.get(&key) {
                     Some(entry) => entry,
                     // Evicted meanwhile by another mix: process it here.
                     None => {
                         let (file, frames, level) =
-                            process_take(scene, store, line, &line.take, mix.normalize_voices)?;
+                            process_take(scene, store, line, &line.take, mix.normalize_voices, cancel)?;
                         cache.insert(key.clone(), file, frames, level)
                     }
                 },
@@ -737,7 +759,7 @@ impl Mixer {
 
     /// [`Self::reference`] that decodes the file once per cache.
     pub fn reference_cached(path: &Path, offset: f64, cache: &MixCache) -> Result<Self> {
-        let entry = cache.source(path)?;
+        let entry = cache.source(path, &AtomicBool::new(false))?;
         Ok(Self {
             sources: vec![Source {
                 file: entry.file,
@@ -760,7 +782,7 @@ impl Mixer {
     /// Plays one audio track of a file, such as a video's second language.
     pub fn reference_track(path: &Path, track: crate::media::Pick, offset: f64) -> Result<Self> {
         Ok(Self {
-            sources: vec![source_from_file(path, track, offset, [1.0; 2])?],
+            sources: vec![source_from_file(path, track, offset, [1.0; 2], &AtomicBool::new(false))?],
             intervals: Vec::new(),
             duck_amount: 0.0,
             scratch: Vec::new(),
@@ -787,7 +809,7 @@ impl Mixer {
         let entry = match cache.get(&key) {
             Some(entry) => entry,
             None => {
-                let (file, frames, level) = process_take(scene, store, line, take, normalize)?;
+                let (file, frames, level) = process_take(scene, store, line, take, normalize, &AtomicBool::new(false))?;
                 cache.insert(key, file, frames, level)
             }
         };
@@ -1007,6 +1029,44 @@ mod cache_tests {
         Ok(())
     }
 
+    #[test]
+    fn a_canceled_preparation_stops_between_takes_and_keeps_the_cache_sound() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = scene(&store, 48)?;
+        scene.mix.normalize_voices = true;
+        let cache = MixCache::default();
+        // Canceled before it starts: nothing is processed.
+        let error = Mixer::prepare_cancellable(&scene, &store, None, None, &cache, &AtomicBool::new(true)).err().context("canceled")?;
+        assert_eq!(error.to_string(), PREPARATION_CANCELED);
+        assert_eq!(cache.state().entries.len(), 0);
+        // Canceled once the first take is ready.
+        let cancel = AtomicBool::new(false);
+        let (result, stopped) = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                while cache.bytes() == 0 {
+                    std::thread::yield_now();
+                }
+                cancel.store(true, Ordering::Relaxed);
+                Instant::now()
+            });
+            let result = Mixer::prepare_cancellable(&scene, &store, None, None, &cache, &cancel);
+            (result, watcher.join().map(|at| at.elapsed()))
+        });
+        let error = result.err().context("A canceled preparation finished")?;
+        assert_eq!(error.to_string(), PREPARATION_CANCELED);
+        let stopped = stopped.map_err(|_| anyhow::anyhow!("watcher"))?;
+        let kept = cache.state().entries.len();
+        // Takes in progress finish; no new one starts.
+        assert!(kept < scene.lines.len() && kept <= workers(48) * 2, "{kept} takes were processed after the cancel");
+        assert!(stopped < Duration::from_secs(5), "{stopped:?}");
+        // The takes it finished are whole: the next preparation sounds like a fresh one.
+        let next = render(&mut Mixer::prepare_cached(&scene, &store, None, None, &cache)?)?;
+        assert_eq!(cache.state().entries.len(), scene.lines.len());
+        assert!(next == render(&mut Mixer::prepare(&scene, &store, None, None)?)?);
+        Ok(())
+    }
+
     /// `cargo test --release --lib mix_preparation_speed -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1149,11 +1209,29 @@ fn write_frame(file: &mut impl Write, sample: Stereo) -> std::io::Result<()> {
     file.write_all(&bytes)
 }
 
-fn source_from_file(path: &Path, track: crate::media::Pick, offset: f64, gain: Stereo) -> Result<Source> {
+/// The error of a mix preparation stopped by its task.
+pub const PREPARATION_CANCELED: &str = "Mix preparation canceled";
+
+/// Checks `cancel` every few thousand frames of a decode.
+fn decode_guard(cancel: &AtomicBool) -> impl FnMut() -> Result<()> + '_ {
+    let mut frames = 0u32;
+    move || {
+        frames = frames.wrapping_add(1);
+        ensure!(frames % 4096 != 0 || !cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
+        Ok(())
+    }
+}
+
+/// Decodes a file into an anonymous temporary file, removed with its last handle.
+fn source_from_file(path: &Path, track: crate::media::Pick, offset: f64, gain: Stereo, cancel: &AtomicBool) -> Result<Source> {
     let mut file = tempfile::tempfile()?;
+    let mut guard = decode_guard(cancel);
     let frames = {
         let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
-        let frames = crate::media::decode::decode(path, track, |sample| Ok(write_frame(&mut stream, sample)?))?;
+        let frames = crate::media::decode::decode(path, track, |sample| {
+            guard()?;
+            Ok(write_frame(&mut stream, sample)?)
+        })?;
         stream.flush()?;
         frames
     };
@@ -1207,11 +1285,14 @@ fn process_take(
     line: &Line,
     take: &Take,
     normalize: bool,
+    cancel: &AtomicBool,
 ) -> Result<(Arc<Mutex<File>>, u64, f32)> {
     let asset = take.asset.as_ref().context("No take")?;
     let file = store.path(asset)?;
     let mut audio = Vec::new();
+    let mut guard = decode_guard(cancel);
     decode(&file, |sample: Stereo| {
+        guard()?;
         ensure!(
             audio.len() < RATE as usize * 600,
             "Individual take exceeds ten minutes"

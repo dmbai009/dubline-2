@@ -586,7 +586,7 @@ fn non_finite_export_ranges_are_refused_everywhere() -> Result<()> {
     let scene = recorded_scene(dir.path(), &store, &[("Hero", 0.0, Some(0.3))])?;
     let stems = dir.path().join("Stems.zip");
     for duration in [f64::NAN, f64::INFINITY, 0.0] {
-        let error = crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), duration, |_| Ok(()));
+        let error = crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), duration, &std::sync::atomic::AtomicBool::new(false), |_| Ok(()));
         assert!(error.expect_err("Stems of an invalid length").to_string().contains("Invalid export range"));
         assert!(!stems.exists());
     }
@@ -637,7 +637,7 @@ fn stems_hold_one_timed_wav_per_recorded_role_and_a_timeline() -> Result<()> {
     scene.mix.original.solo = true;
     let path = dir.path().join("Stems.zip");
     let reports = std::sync::Mutex::new(Vec::new());
-    crate::studio::export_stems(&path, &scene, &store, &crate::audio::MixCache::default(), 4.0, |value| {
+    crate::studio::export_stems(&path, &scene, &store, &crate::audio::MixCache::default(), 4.0, &std::sync::atomic::AtomicBool::new(false), |value| {
         reports.lock().unwrap().push(value);
         Ok(())
     })?;
@@ -679,10 +679,10 @@ fn stems_need_a_recording_and_stop_without_leaving_a_file() -> Result<()> {
     let path = out.join("Stems.zip");
     let cache = crate::audio::MixCache::default();
     let unrecorded = recorded_scene(dir.path(), &store, &[("Hero", 1.0, None)])?;
-    assert!(crate::studio::export_stems(&path, &unrecorded, &store, &cache, 4.0, |_| Ok(())).is_err());
+    assert!(crate::studio::export_stems(&path, &unrecorded, &store, &cache, 4.0, &std::sync::atomic::AtomicBool::new(false), |_| Ok(())).is_err());
     assert!(names(&out)?.is_empty());
     let scene = recorded_scene(dir.path(), &store, &[("Hero", 1.0, Some(0.3)), ("Villain", 2.0, Some(0.3))])?;
-    let result = crate::studio::export_stems(&path, &scene, &store, &cache, 4.0, |value| {
+    let result = crate::studio::export_stems(&path, &scene, &store, &cache, 4.0, &std::sync::atomic::AtomicBool::new(false), |value| {
         anyhow::ensure!(value < 0.7, "Export canceled");
         Ok(())
     });
