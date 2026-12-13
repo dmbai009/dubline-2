@@ -392,11 +392,42 @@ fn the_preview_settles_on_the_latest_request_while_scrubbing() -> Result<()> {
     let mut settled = false;
     while std::time::Instant::now() < deadline && !settled {
         if let Some(frame) = preview.frame() {
-            let frame = frame?;
-            settled = frame.rgba == expected.rgba;
+            settled = matches!(frame?, crate::media::PreviewFrame::Rgba(frame) if frame.rgba == expected.rgba);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(settled, "The preview did not show the frame at 0.7 s");
+    Ok(())
+}
+
+#[test]
+fn the_preview_settles_on_the_latest_request_while_scrubbing_decoded_frames() -> Result<()> {
+    let path = clip("hevc_main10_cra.mkv");
+    let expected = crate::media::open_video(&path, false)?.video_frame(0.7)?;
+    let mut preview = crate::media::Preview::new(|| {});
+    preview.set_planes(true);
+    preview.load(Some(path));
+    for step in 0..40 {
+        preview.request(f64::from(step) * 0.05);
+    }
+    preview.request(0.7);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut settled = false;
+    while std::time::Instant::now() < deadline && !settled {
+        if let Some(frame) = preview.frame() {
+            settled = matches!(frame?, crate::media::PreviewFrame::Planes(frame) if frame.pts == expected.pts && hash(&frame) == hash(&expected));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(settled, "The preview did not show the frame at 0.7 s");
+    // Back to RGBA: the frame shown comes again in that form.
+    preview.set_planes(false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut rgba = false;
+    while std::time::Instant::now() < deadline && !rgba {
+        rgba = matches!(preview.frame(), Some(Ok(crate::media::PreviewFrame::Rgba(_))));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rgba, "The preview did not switch back to RGBA");
     Ok(())
 }

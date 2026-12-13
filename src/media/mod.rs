@@ -2,7 +2,7 @@ use crate::audio::{Mixer, Stereo};
 use anyhow::{Result, bail};
 use crossbeam_channel::{Receiver, bounded};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod codecs;
@@ -40,10 +40,19 @@ struct FrameRequest {
     closed: bool,
 }
 
+/// A frame the preview shows: RGBA scaled down on the CPU, or the decoded frame as it is for
+/// the GPU to convert (see [`Preview::set_planes`]).
+#[derive(Clone)]
+pub enum PreviewFrame {
+    Rgba(Frame),
+    Planes(video::VideoFrame),
+}
+
 pub struct Preview {
     latest: Arc<(Mutex<FrameRequest>, Condvar)>,
-    frames: Receiver<(u64, Result<Frame>)>,
+    frames: Receiver<(u64, Result<PreviewFrame>)>,
     source: u64,
+    planes: Arc<AtomicBool>,
 }
 
 impl Preview {
@@ -52,11 +61,16 @@ impl Preview {
         let worker = latest.clone();
         let (tx, frames) = bounded(1);
         let discard_old = frames.clone();
+        let planes = Arc::new(AtomicBool::new(false));
+        let want_planes = planes.clone();
         std::thread::spawn(move || {
             let (lock, changed) = &*worker;
             let mut last_serial = 0;
             let mut last_source = u64::MAX;
             let mut video = None;
+            // The decoded frame sent last, handed out again when the reader makes the same
+            // picture anew (so that it is not uploaded again).
+            let mut last_planes: Option<video::VideoFrame> = None;
             // The request being answered: a newer one interrupts a long decode.
             let wanted = Arc::new(AtomicU64::new(0));
             loop {
@@ -84,10 +98,19 @@ impl Preview {
                         })
                     });
                     last_source = source;
+                    last_planes = None;
                 }
                 wanted.store(last_serial, Ordering::Relaxed);
                 let result = match &mut video {
-                    Some(Ok(reader)) => reader.frame(time, Some((1280, 720))),
+                    Some(Ok(reader)) if want_planes.load(Ordering::Relaxed) => reader.video_frame(time).map(|frame| {
+                        let frame = match last_planes.take() {
+                            Some(last) if same_rgba(&last, &frame) => last,
+                            _ => frame,
+                        };
+                        last_planes = Some(frame.clone());
+                        PreviewFrame::Planes(frame)
+                    }),
+                    Some(Ok(reader)) => reader.frame(time, Some((1280, 720))).map(PreviewFrame::Rgba),
                     // Keeps a missing codec recognizable for the Store link.
                     Some(Err(error)) => Err(match Unsupported::find(error) {
                         Some(problem) => problem.clone().into(),
@@ -109,6 +132,17 @@ impl Preview {
             latest,
             frames,
             source: 0,
+            planes,
+        }
+    }
+
+    /// Hands out decoded frames as they are ([`PreviewFrame::Planes`]) instead of RGBA. The
+    /// frame shown is asked for again in the new form.
+    pub fn set_planes(&self, planes: bool) {
+        if self.planes.swap(planes, Ordering::Relaxed) != planes {
+            let (lock, signal) = &*self.latest;
+            lock.lock().unwrap().serial += 1;
+            signal.notify_one();
         }
     }
 
@@ -133,11 +167,26 @@ impl Preview {
         }
     }
 
-    pub fn frame(&self) -> Option<Result<Frame>> {
+    pub fn frame(&self) -> Option<Result<PreviewFrame>> {
         self.frames
             .try_iter()
             .filter_map(|(source, frame)| (source == self.source).then_some(frame))
             .last()
+    }
+}
+
+/// Whether two RGBA frames (from readers that make them anew each time) hold the same
+/// picture. Planar frames come from the engine, which hands out the very same frame again.
+fn same_rgba(a: &video::VideoFrame, b: &video::VideoFrame) -> bool {
+    match (a.format, b.format, a.planes.first(), b.planes.first()) {
+        (video::PixelFormat::Rgba8, video::PixelFormat::Rgba8, Some(first), Some(second)) => {
+            (a.width, a.height, first.offset, first.stride, first.width, first.height) == (b.width, b.height, second.offset, second.stride, second.width, second.height)
+                && match (&first.samples, &second.samples) {
+                    (video::Samples::U8(first), video::Samples::U8(second)) => first == second,
+                    _ => false,
+                }
+        }
+        _ => false,
     }
 }
 

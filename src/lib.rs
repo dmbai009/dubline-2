@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod audio;
 pub mod desktop;
+pub mod display;
 pub mod editor;
 pub mod free;
 pub mod fx;

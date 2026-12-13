@@ -740,6 +740,9 @@ impl Studio {
         self.preview.load(None);
         self.texture = None;
         self.uploaded = None;
+        if let Some(display) = &mut self.display {
+            display.clear();
+        }
         self.background.video_suspended = true;
         self.save_pending(true);
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

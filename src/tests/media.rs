@@ -940,7 +940,10 @@ fn the_preview_shows_only_the_latest_video() -> Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if let Some(frame) = preview.frame() {
-                return Some(frame);
+                return Some(frame.map(|frame| match frame {
+                    media::PreviewFrame::Rgba(frame) => frame,
+                    media::PreviewFrame::Planes(_) => unreachable!("The preview hands out RGBA unless asked"),
+                }));
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

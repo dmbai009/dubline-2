@@ -1,8 +1,10 @@
 //! Frames to RGBA (the preview texture) and to BT.709 studio-range NV12 (the H.264 encoder),
 //! scaled on the way: a triangle filter as wide as the scale factor, so downscaling averages
-//! instead of skipping. The source matrix and range are honoured; HDR (PQ, HLG) is tone
-//! mapped to SDR BT.709. Rows are split across threads.
-use super::{Chroma, ColorInfo, Matrix, PixelFormat, Primaries, Samples, Transfer, VideoFrame};
+//! instead of skipping. The source matrix, range and chroma siting are honoured; HDR (PQ,
+//! HLG) is tone mapped to SDR BT.709 (see [`Decoding`] and [`Tone`], which the GPU preview
+//! follows too). Rows are split across threads.
+use super::color::{self, Decoding, Tone};
+use super::{Chroma, Matrix, PixelFormat, Samples, VideoFrame};
 
 /// Converts `frame` to `width`×`height` RGBA (opaque).
 pub fn to_rgba(frame: &VideoFrame, width: usize, height: usize) -> Vec<u8> {
@@ -181,14 +183,10 @@ impl Taps {
 struct Prepared {
     /// Per plane component (Y, Cb, Cr or R, G, B): which plane, interleave step and position.
     access: [(usize, usize, usize); 3],
-    rgb: bool,
     columns: [Taps; 2],
     lines: [Taps; 2],
-    /// Sample value → normalised: `(value − offset) × scale`, luma and chroma.
-    luma: (f32, f32),
-    chroma: (f32, f32),
-    matrix: [f32; 4],
-    tone: Option<ToneMap>,
+    decoding: Decoding,
+    tone: Option<ToneTables>,
 }
 
 impl Prepared {
@@ -200,50 +198,30 @@ impl Prepared {
         };
         let chroma_width = (frame.width + (1 << shift_x) - 1) >> shift_x;
         let chroma_height = (frame.height + (1 << shift_y) - 1) >> shift_y;
-        let color = frame.color.guess(frame.height);
-        // Left-sited chroma (MPEG-2, H.264, HEVC 4:2:0) sits on even luma columns, a quarter
-        // chroma sample left of where centred chroma (JPEG, MPEG-1) would be.
-        let left = shift_x == 1 && matches!(color.chroma_location, super::ChromaLocation::Left | super::ChromaLocation::TopLeft | super::ChromaLocation::Unspecified);
-        let columns = [Taps::new(frame.width, width, 0.0), Taps::new(chroma_width, width, if left { 0.25 } else { 0.0 })];
-        let lines = [Taps::new(frame.height, height, 0.0), Taps::new(chroma_height, height, 0.0)];
-        let bits = frame.format.bit_depth();
-        let (access, rgb) = match frame.format {
+        let decoding = Decoding::new(frame.format, frame.color.guess(frame.height));
+        let (siting_x, siting_y) = decoding.siting;
+        let columns = [Taps::new(frame.width, width, 0.0), Taps::new(chroma_width, width, siting_x)];
+        let lines = [Taps::new(frame.height, height, 0.0), Taps::new(chroma_height, height, siting_y)];
+        let access = match frame.format {
+            PixelFormat::Rgba8 => [(0, 4, 0), (0, 4, 1), (0, 4, 2)],
             // Identity matrix (VP9 and AV1 sRGB): the planes are G, B, R.
-            PixelFormat::Yuv { chroma: Chroma::C444, .. } if color.matrix == Matrix::Rgb => ([(2, 1, 0), (0, 1, 0), (1, 1, 0)], true),
-            PixelFormat::Yuv { .. } => ([(0, 1, 0), (1, 1, 0), (2, 1, 0)], false),
-            PixelFormat::Nv12 | PixelFormat::P010 => ([(0, 1, 0), (1, 2, 0), (1, 2, 1)], false),
-            PixelFormat::Rgba8 => ([(0, 4, 0), (0, 4, 1), (0, 4, 2)], true),
+            PixelFormat::Yuv { .. } if decoding.rgb => [(2, 1, 0), (0, 1, 0), (1, 1, 0)],
+            PixelFormat::Yuv { .. } => [(0, 1, 0), (1, 1, 0), (2, 1, 0)],
+            PixelFormat::Nv12 | PixelFormat::P010 => [(0, 1, 0), (1, 2, 0), (1, 2, 1)],
         };
-        // P010 keeps 10 bits in the high bits.
-        let top = if frame.format == PixelFormat::P010 { 65_535.0 } else { f32::from((1u32 << bits) as u16 - 1).max(1.0) };
-        let unit = if frame.format == PixelFormat::P010 { 64.0 } else { f32::from(1u16 << (bits - 8)) };
-        let full = color.full_range == Some(true) || rgb;
-        let (luma, chroma) = if full {
-            ((0.0, 1.0 / top), (128.0 * unit, 1.0 / top))
-        } else {
-            ((16.0 * unit, 1.0 / (219.0 * unit)), (128.0 * unit, 1.0 / (224.0 * unit)))
-        };
-        let (kr, kb) = match color.matrix {
-            Matrix::Bt601 => (0.299, 0.114),
-            Matrix::Fcc => (0.30, 0.11),
-            Matrix::Smpte240 => (0.212, 0.087),
-            Matrix::Bt2020Ncl | Matrix::Bt2020Cl => (0.2627, 0.0593),
-            _ => (0.2126, 0.0722),
-        };
-        let kg = 1.0 - kr - kb;
-        let matrix = [2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb)];
-        let tone = color.is_hdr().then(|| ToneMap::new(color));
-        Self { access, rgb, columns, lines, luma, chroma, matrix, tone }
+        let tone = decoding.tone.map(ToneTables::new);
+        Self { access, columns, lines, decoding, tone }
     }
 
     /// Fills `row` with the resampled components of output row `y`.
     fn row(&self, frame: &VideoFrame, y: usize, row: &mut Row) {
+        let rgb = self.decoding.rgb;
         for component in 0..3 {
             let (plane_index, step, position) = self.access[component];
             let plane = &frame.planes[plane_index];
-            let kind = usize::from(component > 0 && !self.rgb);
+            let kind = usize::from(component > 0 && !rgb);
             let (lines, columns) = (&self.lines[kind], &self.columns[kind]);
-            let (offset, scale) = if component == 0 || self.rgb { self.luma } else { self.chroma };
+            let (offset, scale) = if component == 0 || rgb { self.decoding.luma } else { self.decoding.chroma };
             let source_width = (plane.width / step).max(1);
             // Vertical pass into a source-wide line, then horizontal taps.
             let scratch = &mut row.scratch[component];
@@ -285,11 +263,7 @@ impl Prepared {
     /// Gamma-encoded BT.709 R′G′B′ (0–1) of normalised Y, Cb, Cr.
     #[inline]
     fn rgb(&self, y: f32, u: f32, v: f32) -> [f32; 3] {
-        if self.rgb {
-            return [y, u, v];
-        }
-        let [rv, gu, gv, bu] = self.matrix;
-        let rgb = [y + rv * v, y - gu * u - gv * v, y + bu * u];
+        let rgb = self.decoding.matrix(y, u, v);
         match &self.tone {
             Some(tone) => tone.apply(rgb),
             None => rgb,
@@ -297,50 +271,36 @@ impl Prepared {
     }
 }
 
-/// HDR to SDR: linear light from PQ or HLG, BT.2020 to BT.709 primaries, a soft shoulder
-/// above SDR white (203 cd/m²), gamma 2.4.
-struct ToneMap {
-    /// Encoded value → linear light relative to SDR white.
+/// [`Tone::apply`] through tables: per-channel light, the tone curve's gain and the display
+/// gamma, interpolated.
+struct ToneTables {
+    tone: Tone,
+    /// Signal 0–1 → light in cd/m² (PQ) or scene light 0–1 (HLG).
     linear: Vec<f32>,
-    /// Linear 0–1 → gamma-encoded.
+    /// √(brightest light ÷ `range`) → the tone curve's gain, relative to SDR white.
+    gain: Vec<f32>,
+    range: f32,
+    /// √(light relative to SDR white, 0–1) → gamma-encoded.
     encode: Vec<f32>,
-    gamut: Option<[[f32; 3]; 3]>,
-    /// Peak brightness relative to SDR white.
-    peak: f32,
-    hlg: bool,
+    gamut: [[f32; 3]; 3],
 }
 
-const LUT: usize = 4096;
-/// Where the tone curve starts to bend, relative to SDR white.
-const KNEE: f32 = 0.8;
-const WHITE: f64 = 203.0;
+const LUT: usize = 8192;
 
-impl ToneMap {
-    fn new(color: ColorInfo) -> Self {
-        let hlg = color.transfer == Transfer::Hlg;
-        let linear = (0..=LUT)
+impl ToneTables {
+    fn new(tone: Tone) -> Self {
+        let position = |index: usize| index as f64 / LUT as f64;
+        let linear = (0..=LUT).map(|index| if tone.hlg { color::hlg_to_scene(position(index)) } else { color::pq_to_nits(position(index)) } as f32).collect();
+        let range = if tone.hlg { color::HDR_PEAK } else { 10_000.0 };
+        let gain = (0..=LUT)
             .map(|index| {
-                let value = index as f64 / LUT as f64;
-                let nits = if hlg {
-                    // HLG inverse OETF, scene light 0–1 (the OOTF is applied per pixel).
-                    let (a, b, c) = (0.178_832_77, 0.284_668_92, 0.559_910_73);
-                    if value <= 0.5 { value * value / 3.0 } else { (((value - c) / a).exp() + b) / 12.0 }
-                } else {
-                    let (m1, m2, c1, c2, c3) = (0.159_301_76, 78.843_75, 0.835_937_5, 18.851_562_5, 18.6875);
-                    let power = value.powf(1.0 / m2);
-                    10_000.0 * ((power - c1).max(0.0) / (c2 - c3 * power)).powf(1.0 / m1) / WHITE
-                };
-                nits as f32
+                let light = position(index).powi(2) * range;
+                (if light > 0.0 { color::tone_curve(light) / light } else { 1.0 } / color::SDR_WHITE) as f32
             })
             .collect();
-        let encode = (0..=LUT).map(|index| (index as f64 / LUT as f64).powf(1.0 / 2.4) as f32).collect();
-        let gamut = (color.primaries == Primaries::Bt2020).then_some([
-            [1.660_491, -0.587_641_1, -0.072_849_9],
-            [-0.124_550_5, 1.132_899_9, -0.008_349_4],
-            [-0.018_150_8, -0.100_578_9, 1.118_729_7],
-        ]);
-        // Mastering displays of both reach about 1000 cd/m².
-        Self { linear, encode, gamut, peak: (1000.0 / WHITE) as f32, hlg }
+        let encode = (0..=LUT).map(|index| position(index).powi(2).powf(1.0 / color::DISPLAY_GAMMA) as f32).collect();
+        let gamut = color::BT2020_TO_BT709.map(|row| row.map(|value| value as f32));
+        Self { tone, linear, gain, range: range as f32, encode, gamut }
     }
 
     fn lookup(table: &[f32], value: f32) -> f32 {
@@ -352,33 +312,26 @@ impl ToneMap {
 
     fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let mut light = rgb.map(|value| Self::lookup(&self.linear, value));
-        if self.hlg {
-            // OOTF for a 1000 cd/m² display: system gamma 1.2.
-            let luminance = (0.2627 * light[0] + 0.6780 * light[1] + 0.0593 * light[2]).max(1e-6);
-            let gain = 1000.0 / WHITE as f32 * luminance.powf(0.2);
+        if self.tone.hlg {
+            let [r, g, b] = color::BT2020_LUMA.map(|weight| weight as f32);
+            let luminance = r * light[0] + g * light[1] + b * light[2];
+            let gain = color::HDR_PEAK as f32 * luminance.max(0.0).powf((color::HLG_GAMMA - 1.0) as f32);
             light = light.map(|value| value * gain);
         }
-        if let Some(gamut) = &self.gamut {
+        let brightest = light[0].max(light[1]).max(light[2]);
+        let gain = Self::lookup(&self.gain, (brightest / self.range).sqrt());
+        light = light.map(|value| value * gain);
+        if self.tone.gamut {
+            let gamut = &self.gamut;
             light = [0, 1, 2].map(|row| gamut[row][0] * light[0] + gamut[row][1] * light[1] + gamut[row][2] * light[2]);
         }
-        // Below the knee light stays as it is; above, a Reinhard shoulder brings the peak
-        // down to white. Scaling every channel by the brightest one keeps hues.
-        let brightest = light[0].max(light[1]).max(light[2]);
-        if brightest > KNEE {
-            let span = 1.0 - KNEE;
-            let over = (brightest - KNEE) / span;
-            let peak = ((self.peak - KNEE) / span).max(1.0);
-            let mapped = KNEE + span * over * (1.0 + over / (peak * peak)) / (1.0 + over);
-            let gain = mapped / brightest;
-            light = light.map(|value| value * gain);
-        }
-        light.map(|value| Self::lookup(&self.encode, value.max(0.0)))
+        light.map(|value| Self::lookup(&self.encode, value.clamp(0.0, 1.0).sqrt()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Plane, Samples};
+    use super::super::{ColorInfo, Plane, Samples};
     use super::*;
     use std::sync::Arc;
 

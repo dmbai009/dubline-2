@@ -2,6 +2,7 @@
 //! to the code they test.
 
 mod data;
+mod display;
 mod engine;
 mod free;
 mod media;

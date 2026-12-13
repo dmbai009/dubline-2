@@ -8,6 +8,7 @@ default-run = "dubline"
 
 [dependencies]
 anyhow = "1"
+bytemuck = "=1.25.2"
 crossbeam-channel = "0.5"
 cpal = "0.15"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }

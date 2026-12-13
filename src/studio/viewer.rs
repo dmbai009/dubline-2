@@ -239,13 +239,13 @@ impl Studio {
         let response = ui.interact(rect, ui.scope_id().with("video-surface"), Sense::click());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, Color32::BLACK);
-        if let Some(texture) = &self.texture {
-            let ts = texture.resolution_vec2();
-            let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
-            let image = Rect::from_center_size(rect.center(), ts * scale);
+        let fit = |size: Vec2| Rect::from_center_size(rect.center(), size * (rect.width() / size.x).min(rect.height() / size.y));
+        if let Some((display, size)) = self.display.as_ref().and_then(|display| Some((display, display.size()?))) {
+            display.paint(&p, fit(size));
+        } else if let Some(texture) = &self.texture {
             p.image(
                 texture.id(),
-                image,
+                fit(texture.resolution_vec2()),
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );

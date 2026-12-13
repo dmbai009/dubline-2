@@ -5,7 +5,7 @@ use crate::{
     audio::{self, Capture, Mixer, Output},
     editor,
     free::{self, FreeOp, FreeRecording},
-    media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
+    media::{self, Acceleration, Preview, PreviewFrame, VideoInfo, VideoOptions},
     model::{self, Chain, Clip, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, SceneKind, Take},
     relay::Published,
     room::{Edit, Error as RoomError, Guest, Host, Snapshot},
@@ -389,6 +389,9 @@ pub struct Studio {
     info: Option<VideoInfo>,
     preview: Preview,
     texture: Option<TextureHandle>,
+    /// The preview on the GPU, once egui renders with wgpu: decoded frames go up as they
+    /// are instead of as RGBA in `texture`.
+    display: Option<crate::display::Display>,
     /// Counts replacements of `scene`, for data derived from it ([`timeline::Derived`]).
     scene_generation: u64,
     derived: std::cell::RefCell<timeline::Derived>,
@@ -632,6 +635,7 @@ impl Studio {
             info: None,
             preview,
             texture: None,
+            display: None,
             uploaded: None,
             scene_generation: 0,
             derived: Default::default(),
@@ -1078,6 +1082,9 @@ impl Studio {
         self.transport.range = None;
         self.preview_failed = false;
         self.texture = None;
+        if let Some(display) = &mut self.display {
+            display.clear();
+        }
         self.info = None;
         let path = self
             .scene
@@ -3072,14 +3079,30 @@ impl eframe::App for Studio {
             ctx.request_repaint_after(Duration::from_secs(if self.background.hidden { 5 } else { 1 }));
         }
         self.save_pending(false);
+        // With wgpu the GPU converts decoded frames itself; without (or before), RGBA.
+        if self.display.is_none()
+            && let Some(render_state) = frame.wgpu_render_state()
+        {
+            self.display = Some(crate::display::Display::new(render_state, egui::Id::unique("video-preview")));
+            self.preview.set_planes(true);
+        }
         // Hidden, the decoder is let go and no frame goes to the GPU.
         let frame = if self.background.hidden { None } else { self.preview.frame() };
         if let Some(result) = frame {
             match result {
+                // The display sends a frame up once, however often the reader hands it out.
+                Ok(PreviewFrame::Planes(frame)) => match &mut self.display {
+                    Some(display) => {
+                        display.show(frame);
+                        self.texture = None;
+                        self.uploaded = None;
+                    }
+                    None => self.preview.set_planes(false),
+                },
                 // The reader answers requests within one video frame with the same frame:
                 // it is uploaded once.
-                Ok(frame) if self.texture.is_some() && self.uploaded.as_ref().is_some_and(|last| Arc::ptr_eq(last, &frame.rgba)) => {}
-                Ok(frame) => {
+                Ok(PreviewFrame::Rgba(frame)) if self.texture.is_some() && self.uploaded.as_ref().is_some_and(|last| Arc::ptr_eq(last, &frame.rgba)) => {}
+                Ok(PreviewFrame::Rgba(frame)) => {
                     // Video frames are opaque, so their pixels are already premultiplied.
                     let image = egui::ColorImage::from_rgba_premultiplied(
                         [frame.width, frame.height],
