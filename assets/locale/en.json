@@ -2120,5 +2120,11 @@
  "free.mute": "Mute",
  "free.solo": "Solo",
  "free.emptyTrack": "Empty track: press ● or R to record here from the playhead, or paste clips (Ctrl+V).",
- "free.emptyHeld": "Empty track held by another participant."
+ "free.emptyHeld": "Empty track held by another participant.",
+ "room.openScene": "Open “{title}” as a room. Choose how friends will connect, then send them the invitation and PIN.",
+ "room.nicknameNeeded": "1 to 16 characters",
+ "room.advanced": "Advanced",
+ "room.portHint": "The port guests connect to for Direct, VPN and your own tunnel. Dubline picks a free one if it is taken.",
+ "room.joinInstead": "Joining someone else’s room?",
+ "room.people": "In the room · {count}"
 }

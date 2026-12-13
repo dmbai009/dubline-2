@@ -227,7 +227,8 @@ impl Studio {
                 lang.tr("desktop.hosting.title"),
                 570.0,
             ),
-            Window::Room => (lang.tr("dialog.multiplayerRoom"), 600.0),
+            // Wide enough for three connection cards in a row.
+            Window::Room => (lang.tr("dialog.multiplayerRoom"), 780.0),
             Window::Review => (lang.tr("review.title"), 620.0),
             Window::Effects => return,
             Window::Trash => (lang.tr("dialog.trash"), 650.0),

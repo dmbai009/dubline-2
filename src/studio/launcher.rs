@@ -268,7 +268,7 @@ impl Studio {
         });
     }
 
-    fn launcher_host(&mut self, ui: &mut Ui) {
+    pub(super) fn launcher_host(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         ui.label(RichText::new(text(lang, HOST_LEAD)).size(14.0).color(palette.secondary));

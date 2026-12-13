@@ -65,7 +65,6 @@ use theme::{Palette, Theme};
 use timeline::Drag;
 
 const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
-const MINT: Color32 = Color32::from_rgb(113, 236, 199);
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -4357,81 +4356,102 @@ impl Studio {
 
     fn room_dialog(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
-        if self.session.host().is_some() {
-            self.connection_card(ui);
-        } else if !self.guest() {
+        let palette = self.prefs.theme.palette();
+        if self.session.host().is_none() && !self.guest() {
+            // Open the scene that is open now as a room, with the launcher's connection choice.
+            if !self.launch.checked {
+                self.launch.checked = true;
+                self.launch.vpn = launcher::detect_vpn();
+                self.detect_tools();
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(lang.tf("room.openScene", &[("title", &self.scene.title)])).size(13.0).color(palette.secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(lang.tr("room.nickname"));
-                ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16));
-            });
-            ui.horizontal(|ui| {
-                ui.label(lang.tr("room.listenPort"));
-                ui.add(egui::DragValue::new(&mut self.port));
-                if ui
-                    .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.hostRoom")))
-                    .clicked()
-                {
-                    self.start_host();
+                ui.label(RichText::new(lang.tr("room.nickname")).strong());
+                ui.add(egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16).desired_width(220.0));
+                if !model::nickname(&self.prefs.name) {
+                    ui.label(RichText::new(lang.tr("room.nicknameNeeded")).size(12.0).color(palette.danger));
                 }
+            });
+            ui.add_space(6.0);
+            self.launcher_host(ui);
+            if !self.launch.error.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&self.launch.error).color(palette.danger)).wrap());
+            }
+            egui::CollapsingHeader::new(lang.tr("room.advanced")).id_salt("room-advanced").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(lang.tr("room.listenPort"));
+                    ui.add(egui::DragValue::new(&mut self.port).range(1024..=65535));
+                });
+                ui.add(egui::Label::new(RichText::new(lang.tr("room.portHint")).size(12.0).color(palette.secondary)).wrap());
             });
             ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.invite_input)
-                    .hint_text(lang.tr("room.hostInvitation"))
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.invite_code)
-                    .hint_text(lang.tr("room.roomCode"))
-                    .password(true),
-            );
-            if ui
-                .add_enabled(self.task.is_none(), egui::Button::new(lang.tr("room.joinRoom")))
-                .clicked()
-            {
-                self.join_room();
-            }
-            return;
-        }
-        ui.separator();
-        ui.label(RichText::new(self.participants.join(" · ")).color(MINT));
-        egui::ScrollArea::vertical()
-            .id_salt("chat-history")
-            .max_height(150.0)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for message in &self.messages {
-                    ui.label(format!("{}  {}", message.author, message.text));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(lang.tr("room.joinInstead")).color(palette.secondary));
+                if ui.link(lang.tr("entry.guest")).clicked() {
+                    self.window = Window::None;
+                    self.launching = true;
+                    self.enter_as(entry::Role::Guest);
                 }
             });
-        ui.horizontal(|ui| {
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut self.message)
-                    .hint_text(lang.tr("chat.placeholder"))
-                    .char_limit(1000),
-            );
-            if (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.add(widgets::CssButton::new(widgets::Kind::Outline, lang.tr("room.send"))).clicked()
-            {
-                let text = std::mem::take(&mut self.message);
-                if !text.trim().is_empty() {
-                    self.edit_room(Edit::Chat(text));
+            return;
+        }
+        if self.session.host().is_some() {
+            self.connection_card(ui);
+        }
+        // Who is here, with the host and moderators marked.
+        ui.add_space(4.0);
+        ui.label(RichText::new(lang.tf("room.people", &[("count", &self.participants.len().max(1))])).strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            // The host: this copy while hosting, else the first participant (as on the cards).
+            let host = if self.session.host().is_some() { Some(self.prefs.name.clone()) } else { self.participants.first().cloned() };
+            for name in self.participants.clone() {
+                let mut text = name.clone();
+                if Some(&name) == host.as_ref() {
+                    text = format!("👑 {text}");
+                } else if self.moderators.contains(&name) {
+                    text = format!("🛡 {text}");
                 }
+                if name == self.prefs.name {
+                    text = format!("{text} · {}", lang.tr("you"));
+                }
+                egui::Frame::new()
+                    .fill(palette.raised)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(99)
+                    .inner_margin(egui::Margin::symmetric(9, 3))
+                    .show(ui, |ui| ui.label(RichText::new(text).size(12.0)));
             }
         });
+        ui.add_space(6.0);
         let guest = self.guest();
-        if ui
-            .add_enabled(
-                self.recording.is_none(),
-                widgets::CssButton::new(
-                    widgets::Kind::Delete,
-                    if guest { lang.tr("room.leaveRoom") } else { lang.tr("room.closeRoom") },
-                ),
-            )
-            .clicked()
-        {
-            self.leave_room();
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .add(widgets::CssButton::new(widgets::Kind::Outline, format!("🎧  {}", lang.tr("soundSetup.run"))))
+                .clicked()
+            {
+                self.window = Window::None;
+                self.open_audio_setup();
+            }
+            if ui
+                .add_enabled(
+                    self.recording.is_none(),
+                    widgets::CssButton::new(
+                        widgets::Kind::Delete,
+                        if guest { lang.tr("room.leaveRoom") } else { lang.tr("room.closeRoom") },
+                    ),
+                )
+                .clicked()
+            {
+                self.leave_room();
+            }
+        });
     }
 
     /// Opens a room for the current scene on `self.port`.
