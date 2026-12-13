@@ -836,6 +836,19 @@ impl State {
                             && (line.claimed_by == previous.claimed_by || moderates && line.claimed_by.is_none()),
                         "This change requires the host"
                     );
+                    if !moderates {
+                        // Retake notes belong to the host and moderators (`set_needs_retake`);
+                        // a new active take answers the note, as a restore or deletion does.
+                        if line.take.id != previous.take.id || line.take.asset != previous.take.asset {
+                            line.needs_retake = false;
+                            line.retake_comment = None;
+                        } else {
+                            ensure!(
+                                line.needs_retake == previous.needs_retake && line.retake_comment == previous.retake_comment,
+                                "Only the host or a moderator can do this"
+                            );
+                        }
+                    }
                     if !(owns || took) {
                         // Moderators review lines: retake notes and releases only.
                         let mut kept = previous.clone();
@@ -1304,7 +1317,8 @@ mod tests {
             ("mark a missing line", Edit::Recording(Some(99)), "NNNN NNNN"),
             ("patch a caption", Edit::PatchLines(vec![patch]), "NNNN YYYY"),
             ("recaption an owned line", update(&first, &|line| line.caption = "Mine".into()), "YYYN YYYN"),
-            ("ask for a retake", update(&first, &|line| line.needs_retake = true), "YYYN YYYN"),
+            ("ask for a retake", update(&first, &|line| line.needs_retake = true), "YYNN YYNN"),
+            ("ask for a retake while recaptioning", update(&first, &|line| { line.caption = "Mine".into(); line.needs_retake = true; }), "YYNN YYNN"),
             ("remove the take", update(&first, &|line| line.take = Take::default()), "YYYN YYYN"),
             ("smuggle in a recording", update(&first, &|line| line.take = take("forged")), "YNNN YNNN"),
             ("recast through an update", update(&first, &|line| line.character = "Friend".into()), "YNNN YNNN"),

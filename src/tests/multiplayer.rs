@@ -709,3 +709,53 @@ fn only_the_owner_of_a_line_can_say_they_are_recording_it() -> Result<()> {
     assert!(!host.snapshot().signals.recording.contains_key("Bob"));
     Ok(())
 }
+
+#[test]
+fn only_the_host_and_moderators_set_or_clear_retake_notes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut scene = scene();
+    let take = |id: &str| Take { asset: Some(format!("recordings/{id}.wav")), id: Some(id.into()), recorded_by: Some("Bob".into()), ..Take::default() };
+    scene.lines[0].take = take("second");
+    scene.lines[0].take_history = vec![take("first")];
+    let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    let carol = Guest::join(&invite, &host.code, "Carol")?;
+    bob.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    let current = || host.snapshot().scene.lines[0].clone();
+    let note = |line: &Line, needs: bool, comment: Option<&str>| Edit::UpdateLine {
+        expected: line.clone(),
+        line: Line { needs_retake: needs, retake_comment: comment.map(str::to_owned), ..line.clone() },
+    };
+    // The owner who recorded the take cannot ask for a retake of it, even with another change.
+    assert!(refusal(bob.edit(note(&current(), true, Some("Mine")))).contains("host or a moderator"));
+    let line = current();
+    let mixed = Edit::UpdateLine { expected: line.clone(), line: Line { caption: "Louder now".into(), needs_retake: true, ..line } };
+    assert!(bob.edit(mixed).is_err());
+    assert!(!current().needs_retake && current().caption == "Line 1");
+    // A moderator asks; neither the owner nor another guest can change or clear the note.
+    host.apply(Edit::SetModerator { participant: "Carol".into(), enabled: true })?;
+    carol.edit(note(&current(), true, Some("Louder")))?;
+    assert_eq!(current().retake_comment.as_deref(), Some("Louder"));
+    assert!(bob.edit(note(&current(), false, None)).is_err());
+    assert!(bob.edit(note(&current(), true, Some("It was fine"))).is_err());
+    assert_eq!((current().needs_retake, current().retake_comment.as_deref()), (true, Some("Louder")));
+    // The owner still edits the line's text, and the note stays.
+    let line = current();
+    bob.edit(Edit::UpdateLine { expected: line.clone(), line: Line { caption: "Hello there".into(), ..line } })?;
+    assert_eq!((current().caption.as_str(), current().needs_retake), ("Hello there", true));
+    // Bringing back an earlier take answers the note, as in the original's take history.
+    let line = current();
+    let mut restored = line.clone();
+    restored.take_history[0].id = line.take.id.clone();
+    restored.take_history[0].asset = line.take.asset.clone();
+    restored.take = line.take_history[0].clone();
+    restored.needs_retake = true;
+    bob.edit(Edit::UpdateLine { expected: line, line: restored })?;
+    assert_eq!((current().take.id.as_deref(), current().needs_retake, current().retake_comment.clone()), (Some("first"), false, None));
+    // The host clears a note as well as setting it.
+    host.apply(note(&current(), true, None))?;
+    host.apply(note(&current(), false, None))?;
+    assert!(!current().needs_retake);
+    Ok(())
+}

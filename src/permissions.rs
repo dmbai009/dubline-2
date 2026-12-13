@@ -18,8 +18,8 @@ pub fn can_claim_line(scene: &Scene, line: &Line, actor: &str, host: bool) -> bo
     host || scene.owner(line).is_none_or(|owner| owner == actor)
 }
 
-/// Changing a line's take, retake note or timing: a moderator, the owner of the line or
-/// whoever recorded its take.
+/// Changing a line's take or timing: a moderator, the owner of the line or whoever
+/// recorded its take. Retake notes are for the host and moderators only.
 pub fn can_edit_line(scene: &Scene, line: &Line, actor: &str, moderator: bool) -> bool {
     moderator || owns(scene, line, actor) || line.take.recorded_by.as_deref() == Some(actor)
 }
