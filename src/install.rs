@@ -181,7 +181,13 @@ pub fn projects_dir(data: &Path) -> PathBuf {
 pub fn set_projects(data: &Path, parent: &Path) -> Result<PathBuf> {
     let destination = crate::workspace::destination_for(parent);
     let current = projects_dir(data);
-    if same(&destination, &current) {
+    // A move still waiting from an earlier choice is replaced by this one: keeping the current
+    // folder must also call off that move.
+    let pending = fs::read(data.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["pending_workspace"].as_str().is_some_and(|path| !path.is_empty()));
+    if same(&destination, &current) && !pending {
         return Ok(destination);
     }
     crate::workspace::check_writable(&destination)?;
@@ -836,6 +842,20 @@ mod tests {
         let settings = read(&data)?;
         assert_eq!(settings["workspace"], serde_json::json!(existing.join("Dubline")));
         assert!(settings.get("pending_workspace").is_none());
+
+        // Keeping the current folder calls off a move chosen earlier and not made yet.
+        let data = root.path().join("waiting");
+        let kept = root.path().join("Kept");
+        fs::create_dir_all(kept.join("Dubline").join("scenes"))?;
+        fs::write(kept.join("Dubline").join("scenes").join(format!("{}.json", uuid::Uuid::new_v4())), b"{}")?;
+        fs::create_dir_all(&data)?;
+        let stale = root.path().join("Gone");
+        fs::write(data.join("settings.json"), serde_json::to_vec(&serde_json::json!({ "workspace": kept.join("Dubline"), "pending_workspace": stale }))?)?;
+        assert_eq!(set_projects(&data, &kept)?, kept.join("Dubline"));
+        let settings = read(&data)?;
+        assert_eq!(settings["workspace"], serde_json::json!(kept.join("Dubline")));
+        assert!(settings.get("pending_workspace").is_none(), "The earlier move is called off");
+        assert!(!stale.exists());
 
         // A folder that cannot hold files is refused and the settings stay as they were.
         let blocker = root.path().join("file.txt");
