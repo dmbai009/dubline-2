@@ -16,6 +16,7 @@ pub mod rnnoise;
 pub mod room;
 pub mod setup_ui;
 pub mod shell;
+pub mod soundcheck;
 pub mod studio;
 pub mod subtitles;
 pub mod tray;
