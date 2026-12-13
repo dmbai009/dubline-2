@@ -81,13 +81,16 @@ impl Studio {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(RichText::new(lang.tr("kind.title")).font(layout::bold(17.0)).color(palette.text));
                 kind_cards(ui, lang, &mut kind);
-                ui.label(RichText::new(lang.tr("kind.fixed")).size(11.0).color(palette.muted));
+                // Dubbing is done over a video: a Dub scene always starts from one.
+                let dub = kind == SceneKind::Dub;
+                ui.label(RichText::new(lang.tr(if dub { "kind.dubNeedsVideo" } else { "kind.fixed" })).size(11.0).color(palette.muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Play, lang.tr("kind.empty"))).clicked() {
+                    if !dub && ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Play, lang.tr("kind.empty"))).clicked() {
                         result = Some(Some(false));
                     }
-                    if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("kind.fromVideo"))).clicked() {
+                    let video = if dub { super::super::widgets::Kind::Play } else { super::super::widgets::Kind::Outline };
+                    if ui.add(super::super::widgets::CssButton::new(video, lang.tr("kind.fromVideo"))).clicked() {
                         result = Some(Some(true));
                     }
                     if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("dialog.cancel"))).clicked() {
@@ -109,10 +112,11 @@ impl Studio {
         }
     }
 
-    /// Makes an empty scene of `kind`, or opens Files to make one from a video.
+    /// Makes an empty Free scene, or opens Files to make one from a video (a Dub scene always
+    /// starts from a video).
     pub(in crate::studio) fn start_new_scene(&mut self, from: NewSceneFrom, kind: SceneKind, video: bool) {
         self.dialogs.form.kind = kind;
-        if video {
+        if video || kind == SceneKind::Dub {
             self.launching = false;
             self.dialogs.files = FilesTab::Video;
             self.window = Window::Files;

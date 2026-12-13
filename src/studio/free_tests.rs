@@ -113,9 +113,12 @@ fn a_new_scene_is_dub_or_free_as_chosen_and_stays_so() -> Result<()> {
     app.start_new_scene(dialogs::NewSceneFrom::Launcher, SceneKind::Free, false);
     assert!(!app.launching && app.scene.free());
     assert_eq!(free::live_tracks(&app.scene).map(|track| track.claimed_by.clone()).collect::<Vec<_>>(), [Some("Ann".to_owned())]);
-    // A Dub scene from the library has no tracks.
+    // A Dub scene is never made empty: it starts from a video in Files.
+    let free_scene = app.scene.clone();
+    app.window = Window::None;
     app.start_new_scene(dialogs::NewSceneFrom::Library, SceneKind::Dub, false);
-    assert!(!app.scene.free() && app.scene.tracks.is_empty());
+    assert!(app.window == Window::Files && app.dialogs.form.kind == SceneKind::Dub);
+    assert_eq!(app.scene, free_scene, "No empty Dub scene was made");
     // A Free scene from subtitles alone: they become captions to read along.
     let srt = dir.path().join("lines.srt");
     fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nAgain\n")?;

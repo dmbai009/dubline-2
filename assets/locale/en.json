@@ -2111,6 +2111,7 @@
  "free.volume": "Volume",
  "kind.dub": "Dubbing",
  "kind.dubHelp": "Line by line over a video with subtitles: roles, lines, takes and review.",
+ "kind.dubNeedsVideo": "Dubbing is done over a video: pick the video to start from.",
  "kind.empty": "Empty scene",
  "kind.fixed": "The kind is chosen once and cannot be changed later.",
  "kind.free": "Free",

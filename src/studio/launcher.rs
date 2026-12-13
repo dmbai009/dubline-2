@@ -184,7 +184,7 @@ impl Studio {
                         .add(primary(lang.tr(CONTINUE).replace("{title}", &header::truncate_chars(&self.scene.title, 28))))
                         .clicked()
                 {
-                    self.launch_single(false);
+                    self.launch_single();
                 }
                 let single = CssButton::new(if has_scene { Kind::Outline } else { Kind::Accent }, text(lang, SINGLE)).padding(18.0, 10.0).size(14.0);
                 if ui.add(single).clicked() {
@@ -349,11 +349,7 @@ impl Studio {
         });
     }
 
-    fn launch_single(&mut self, fresh: bool) {
-        if fresh && let Err(error) = self.new_scene(crate::model::SceneKind::Dub) {
-            self.launch.error = format!("{error:#}");
-            return;
-        }
+    fn launch_single(&mut self) {
         self.launching = false;
     }
 
