@@ -1,6 +1,6 @@
 use crate::{
     archive::Store,
-    model::{Line, Mix, Quality, Scene, Take, timestamp_ms},
+    model::{Clip, FreeTrack, Line, Mix, Quality, Scene, Take, timestamp_ms},
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -209,7 +209,13 @@ impl Capture {
         f32::from_bits(self.level.swap(0, Ordering::Relaxed))
     }
 
+    /// Records a take: at most 215 seconds, what a take upload carries.
     pub fn start(store: &Store, microphone: &str, gain: f32) -> Result<(String, Self)> {
+        Self::start_limited(store, microphone, gain, 215)
+    }
+
+    /// Records at most `seconds` (Free recordings run up to [`crate::free::MAX_RECORDING`]).
+    pub fn start_limited(store: &Store, microphone: &str, gain: f32, seconds: u64) -> Result<(String, Self)> {
         let device = device(true, microphone)?;
         let supported = device.default_input_config()?;
         let config = supported.config();
@@ -291,7 +297,7 @@ impl Capture {
                 for &sample in &data {
                     stats.add(sample);
                 }
-                if stats.count >= u64::from(rate) * 215 {
+                if stats.count >= u64::from(rate) * seconds {
                     break;
                 }
             }
@@ -566,6 +572,9 @@ impl Mixer {
     /// [`Self::prepare_cached`] that stops between takes, and while decoding, once `cancel`
     /// is set, failing with [`PREPARATION_CANCELED`]. Takes finished by then stay cached;
     /// nothing half-done does.
+    ///
+    /// `role` makes a stem: the takes of that role, or in a Free scene the clips of the
+    /// track with that id, without the scene audio and whatever is muted or soloed.
     pub fn prepare_cancellable(
         scene: &Scene,
         store: &Store,
@@ -578,9 +587,13 @@ impl Mixer {
         let mix = monitor.unwrap_or(&scene.mix);
         let original = scene.original_audio();
         let backing = scene.backing_audio();
+        let tracks: std::collections::BTreeMap<&str, &FreeTrack> =
+            crate::free::live_tracks(scene).map(|track| (track.id.as_str(), track)).collect();
+        let track_solo = tracks.values().any(|track| track.solo);
         let solo = (original.is_some() && mix.original.solo)
             || (backing.is_some() && mix.backing.solo)
-            || mix.dub.solo;
+            || mix.dub.solo
+            || track_solo;
         let gain = |channel: &crate::model::Channel| {
             if channel.muted || (solo && !channel.solo) {
                 0.0
@@ -613,60 +626,83 @@ impl Mixer {
         } else {
             Vec::new()
         };
-        let keys = lines
+        // Free clips play through their track: its voice, volume, pan, mute and solo.
+        let track_gain = |track: &FreeTrack| -> f32 {
+            if role.is_some() {
+                mix.dub.volume * track.volume
+            } else if mix.dub.muted || track.muted || solo && !track.solo && !(mix.dub.solo && !track_solo) {
+                0.0
+            } else {
+                mix.dub.volume * track.volume
+            }
+        };
+        let clips: Vec<(&Clip, &FreeTrack)> = scene
+            .clips
             .iter()
-            .map(|line| take_key(scene, store, line, &line.take, mix.normalize_voices))
+            .filter_map(|clip| tracks.get(clip.track.as_str()).map(|track| (clip, *track)))
+            .filter(|(clip, track)| role.is_none_or(|role| clip.track == role) && track_gain(track) > 0.0)
+            .collect();
+        let voices: Vec<Voice> = lines.iter().map(|line| Voice::Take(line)).chain(clips.iter().map(|(clip, track)| Voice::Clip(clip, track))).collect();
+        let keys = voices
+            .iter()
+            .map(|voice| voice.key(scene, store, mix.normalize_voices))
             .collect::<Result<Vec<_>>>()?;
         // Everything missing from the cache is decoded and processed at the same time:
-        // the original and backing tracks on their own threads, takes on a small pool.
-        let missing: Vec<usize> = (0..lines.len())
+        // the original and backing tracks on their own threads, takes and clips on a small
+        // pool. The recordings of Free clips are prepared first, each once, however many
+        // clips share them.
+        let missing: Vec<usize> = (0..voices.len())
             .filter(|&index| keys[index].as_ref().is_some_and(|key| cache.get(key).is_none()))
             .collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let recordings: Vec<(String, std::path::PathBuf, Option<f32>)> = {
+            let mut seen = std::collections::BTreeSet::new();
+            missing
+                .iter()
+                .filter_map(|&index| match voices[index] {
+                    Voice::Clip(clip, _) => {
+                        let path = store.path(&clip.asset).ok()?;
+                        let noise = clip_noise(scene, clip);
+                        let key = recording_key(&path, noise, mix.normalize_voices);
+                        (cache.get(&key).is_none() && seen.insert(key.clone())).then_some((key, path, noise))
+                    }
+                    Voice::Take(_) => None,
+                })
+                .collect()
+        };
         let (decoded, processed) = std::thread::scope(|scope| {
             let decoding: Vec<_> = plain
                 .iter()
                 .map(|(_, path, _, _)| scope.spawn(move || cache.source(path, cancel)))
                 .collect();
-            let pool: Vec<_> = (0..workers(missing.len()).min(missing.len()))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let slot = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&index) = missing.get(slot) else { break };
-                            let line = lines[index];
-                            // A finished take is cached at once, so that it survives a cancel.
-                            let result = process_take(scene, store, line, &line.take, mix.normalize_voices, cancel)
-                                .map(|(file, frames, level)| {
-                                    let key = keys[index].clone().unwrap_or_default();
-                                    cache.insert(key, file, frames, level)
-                                });
-                            let failed = result.is_err();
-                            done.push((index, result));
-                            if failed {
-                                // The first failing line in order fails the mix; stop early.
-                                next.store(missing.len(), Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                        done
-                    })
+            let prepared = parallel(recordings.len(), cancel, |index| {
+                let (key, path, noise) = &recordings[index];
+                let (file, frames, level) = prepare_recording(path, *noise, mix.normalize_voices, cancel)?;
+                Ok(cache.insert(key.clone(), file, frames, level))
+            });
+            let failed = (0..recordings.len()).find_map(|index| match prepared.get(&index) {
+                Some(Err(error)) => Some(anyhow::anyhow!("{error:#}")),
+                _ => None,
+            });
+            let processed = match failed {
+                Some(error) => {
+                    // A recording that cannot be read fails the first clip that needs it.
+                    let first = missing.iter().copied().find(|&index| matches!(voices[index], Voice::Clip(..)));
+                    first.map(|index| (index, Err(error))).into_iter().collect()
+                }
+                None => parallel(missing.len(), cancel, |slot| {
+                    let index = missing[slot];
+                    // A finished take is cached at once, so that it survives a cancel.
+                    let (file, frames, level) = voices[index].process(scene, store, mix.normalize_voices, cache, cancel)?;
+                    Ok(cache.insert(keys[index].clone().unwrap_or_default(), file, frames, level))
                 })
-                .collect();
+                .into_iter()
+                .map(|(slot, result)| (missing[slot], result))
+                .collect(),
+            };
             let decoded: Vec<Result<Cached>> = decoding
                 .into_iter()
                 .map(|handle| handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Audio decoder failed"))))
                 .collect();
-            let mut processed = std::collections::HashMap::new();
-            for handle in pool {
-                for (index, result) in handle.join().unwrap_or_default() {
-                    processed.insert(index, result);
-                }
-            }
             (decoded, processed)
         });
         ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
@@ -687,9 +723,9 @@ impl Mixer {
                 Err(error) => return Err(error).with_context(|| format!("Decoding {asset}")),
             }
         }
-        let mut processed = processed;
+        let mut processed: std::collections::HashMap<usize, Result<Cached>> = processed;
         let mut intervals = Vec::new();
-        for (index, (line, key)) in lines.iter().zip(keys).enumerate() {
+        for (index, (voice, key)) in voices.iter().zip(keys).enumerate() {
             let Some(key) = key else { continue };
             let entry = match processed.remove(&index) {
                 Some(result) => result?,
@@ -697,14 +733,21 @@ impl Mixer {
                     Some(entry) => entry,
                     // Evicted meanwhile by another mix: process it here.
                     None => {
-                        let (file, frames, level) =
-                            process_take(scene, store, line, &line.take, mix.normalize_voices, cancel)?;
+                        let (file, frames, level) = voice.process(scene, store, mix.normalize_voices, cache, cancel)?;
                         cache.insert(key.clone(), file, frames, level)
                     }
                 },
             };
             used.insert(key);
-            let source = place_take(scene, line, &line.take, &entry, dub_gain);
+            if let Voice::Clip(clip, _) = voice
+                && let Ok(path) = store.path(&clip.asset)
+            {
+                used.insert(recording_key(&path, clip_noise(scene, clip), mix.normalize_voices));
+            }
+            let source = match voice {
+                Voice::Take(line) => place_take(scene, line, &line.take, &entry, dub_gain),
+                Voice::Clip(clip, track) => place_clip(clip, track, &entry, track_gain(track)),
+            };
             let start = source.offset as f64 / f64::from(RATE);
             intervals.push((start, start + source.frames as f64 / f64::from(RATE)));
             sources.push(source);
@@ -822,6 +865,24 @@ impl Mixer {
             scratch: Vec::new(),
             duck: Vec::new(),
         })
+    }
+
+    /// One Free clip as its track plays it, from the clip's start (auditioning a clip).
+    pub fn clip_cached(scene: &Scene, store: &Store, clip: &Clip, cache: &MixCache) -> Result<Self> {
+        let track = crate::free::track(scene, &clip.track).context("Track is unavailable")?;
+        let normalize = scene.mix.normalize_voices;
+        let voice = Voice::Clip(clip, track);
+        let key = voice.key(scene, store, normalize)?.context("No clip")?;
+        let entry = match cache.get(&key) {
+            Some(entry) => entry,
+            None => {
+                let (file, frames, level) = voice.process(scene, store, normalize, cache, &AtomicBool::new(false))?;
+                cache.insert(key, file, frames, level)
+            }
+        };
+        let mut source = place_clip(clip, track, &entry, track.volume);
+        source.offset = 0;
+        Ok(Self { sources: vec![source], intervals: Vec::new(), duck_amount: 0.0, scratch: Vec::new(), duck: Vec::new() })
     }
 
     pub fn render(&mut self, first: u64, out: &mut [Stereo]) -> Result<()> {
@@ -1337,6 +1398,213 @@ fn process_take(
         stream.flush()?;
     }
     Ok((Arc::new(Mutex::new(file)), frames, level))
+}
+
+/// A take or a Free clip, processed into the mix.
+#[derive(Clone, Copy)]
+enum Voice<'a> {
+    Take(&'a Line),
+    Clip(&'a Clip, &'a FreeTrack),
+}
+
+impl Voice<'_> {
+    /// Identifies everything processing depends on; `None` without a recording.
+    fn key(&self, scene: &Scene, store: &Store, normalize: bool) -> Result<Option<String>> {
+        match *self {
+            Voice::Take(line) => take_key(scene, store, line, &line.take, normalize),
+            Voice::Clip(clip, track) => clip_key(scene, store, clip, track, normalize).map(Some),
+        }
+    }
+
+    fn process(&self, scene: &Scene, store: &Store, normalize: bool, cache: &MixCache, cancel: &AtomicBool) -> Result<(Arc<Mutex<File>>, u64, f32)> {
+        match *self {
+            Voice::Take(line) => process_take(scene, store, line, &line.take, normalize, cancel),
+            Voice::Clip(clip, track) => process_clip(scene, store, clip, track, normalize, cache, cancel),
+        }
+    }
+}
+
+/// Runs `work` for `0..count` on a small pool; stops handing out work after the first
+/// failure or once `cancel` is set. Returns what was done by index.
+fn parallel<T: Send>(count: usize, cancel: &AtomicBool, work: impl Fn(usize) -> Result<T> + Sync) -> std::collections::HashMap<usize, Result<T>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let pool: Vec<_> = (0..workers(count).min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let result = work(index);
+                        let failed = result.is_err();
+                        done.push((index, result));
+                        if failed {
+                            // The first failure in order fails the mix; stop early.
+                            next.store(count, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    done
+                })
+            })
+            .collect();
+        let mut finished = std::collections::HashMap::new();
+        for handle in pool {
+            for (index, result) in handle.join().unwrap_or_default() {
+                finished.insert(index, result);
+            }
+        }
+        finished
+    })
+}
+
+/// The noise reduction of a clip's recorder, if any.
+fn clip_noise(scene: &Scene, clip: &Clip) -> Option<f32> {
+    scene
+        .noise_reduction
+        .actors
+        .get(&clip.recorded_by)
+        .filter(|setting| setting.enabled && setting.strength > 0.0)
+        .map(|setting| setting.strength)
+}
+
+/// Identifies a Free recording as the clips that share it start from.
+fn recording_key(path: &Path, noise: Option<f32>, normalize: bool) -> String {
+    format!("recording|{}|{noise:?}|{normalize}", path.display())
+}
+
+/// The frames of a clip's recording that play: from `source_in` to `source_out`.
+fn clip_frames(clip: &Clip) -> (u64, u64) {
+    let frame = |seconds: f64| (seconds.max(0.0) * f64::from(RATE)).round() as u64;
+    let first = frame(clip.source_in);
+    (first, frame(clip.source_out).max(first))
+}
+
+/// Identifies everything [`process_clip`] depends on. The clip gain, the track's volume and
+/// pan apply when the clip is placed, so they are not part of it: copies and gain changes
+/// reuse the processed audio.
+fn clip_key(scene: &Scene, store: &Store, clip: &Clip, track: &FreeTrack, normalize: bool) -> Result<String> {
+    let path = store.path(&clip.asset)?;
+    let (pitch, chain) = crate::free::track_voice(scene, track);
+    let active = crate::voice::active(&chain);
+    let (fade_in, fade_out) = crate::free::edge_fades(scene, clip);
+    Ok(format!(
+        "clip|{}|{:?}|{fade_in:?}|{fade_out:?}|{pitch}|{}",
+        recording_key(&path, clip_noise(scene, clip), normalize),
+        clip_frames(clip),
+        serde_json::to_string(&active)?
+    ))
+}
+
+/// Decodes a Free recording whole and cleans it with its recorder's noise reduction; the
+/// leveling gain is measured on the whole recording, so that every piece cut from it plays
+/// at the same level.
+fn prepare_recording(path: &Path, noise: Option<f32>, normalize: bool, cancel: &AtomicBool) -> Result<(Arc<Mutex<File>>, u64, f32)> {
+    let mut audio = Vec::new();
+    let mut guard = decode_guard(cancel);
+    decode(path, |sample: Stereo| {
+        guard()?;
+        ensure!(audio.len() < RATE as usize * (crate::free::MAX_RECORDING as usize + 60), "A recording exceeds the length limit");
+        audio.push(sample);
+        Ok(())
+    })?;
+    ensure!(!audio.is_empty(), "The recording is empty");
+    if let Some(strength) = noise {
+        denoise(&mut audio, strength);
+    }
+    let level = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
+    let frames = audio.len() as u64;
+    let mut file = tempfile::tempfile()?;
+    {
+        let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
+        for frame in audio {
+            write_frame(&mut stream, frame)?;
+        }
+        stream.flush()?;
+    }
+    Ok((Arc::new(Mutex::new(file)), frames, level))
+}
+
+/// Cuts a clip from its prepared recording, fades it and runs it through its track's
+/// voice. Fades shape the voice before the effects, as clip fades do in a studio, so that
+/// an echo or a room rings on past the clip's end instead of being cut off by its fade.
+fn process_clip(
+    scene: &Scene,
+    store: &Store,
+    clip: &Clip,
+    track: &FreeTrack,
+    normalize: bool,
+    cache: &MixCache,
+    cancel: &AtomicBool,
+) -> Result<(Arc<Mutex<File>>, u64, f32)> {
+    let path = store.path(&clip.asset)?;
+    let noise = clip_noise(scene, clip);
+    let key = recording_key(&path, noise, normalize);
+    let recording = match cache.get(&key) {
+        Some(entry) => entry,
+        None => {
+            let (file, frames, level) = prepare_recording(&path, noise, normalize, cancel)?;
+            cache.insert(key, file, frames, level)
+        }
+    };
+    let (first, end) = clip_frames(clip);
+    let (first, end) = (first.min(recording.frames), end.min(recording.frames));
+    ensure!(end > first, "The clip lies outside its recording");
+    let count = (end - first) as usize;
+    let mut bytes = vec![0u8; count * 8];
+    {
+        let mut file = recording.file.lock().map_err(|_| anyhow::anyhow!("Audio source lock failed"))?;
+        file.seek(SeekFrom::Start(first * 8))?;
+        file.read_exact(&mut bytes)?;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
+    let (fade_in, fade_out) = crate::free::edge_fades(scene, clip);
+    let length = count as f64 / f64::from(RATE);
+    let mut audio: Vec<Stereo> = bytes
+        .chunks_exact(8)
+        .enumerate()
+        .map(|(index, frame)| {
+            let gain = crate::free::envelope(index as f64 / f64::from(RATE), length, fade_in, fade_out) as f32;
+            let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            [left * gain, right * gain]
+        })
+        .collect();
+    let (pitch, chain) = crate::free::track_voice(scene, track);
+    let active = crate::voice::active(&chain);
+    if pitch != 0.0 || !active.is_empty() {
+        let mono: Vec<f32> = audio.iter().map(|[left, right]| (left + right) * 0.5).collect();
+        audio = crate::fx::render_chain(&mono, pitch, &active, RATE as f32).into_iter().map(|sample| [sample, sample]).collect();
+    }
+    let frames = audio.len() as u64;
+    let mut file = tempfile::tempfile()?;
+    {
+        let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
+        for frame in audio {
+            write_frame(&mut stream, frame)?;
+        }
+        stream.flush()?;
+    }
+    Ok((Arc::new(Mutex::new(file)), frames, recording.level))
+}
+
+/// Places a processed clip on the timeline with its gain and its track's pan; `track_gain`
+/// is the track's volume through the mix (0 when muted or soloed out).
+fn place_clip(clip: &Clip, track: &FreeTrack, processed: &Cached, track_gain: f32) -> Source {
+    let base = track_gain * clip.gain * processed.level;
+    Source {
+        file: processed.file.clone(),
+        frames: processed.frames,
+        offset: (clip.start * f64::from(RATE)).round() as i64,
+        gain: [base * (1.0 - track.pan.max(0.0)).sqrt(), base * (1.0 + track.pan.min(0.0)).sqrt()],
+        role: Some(track.id.clone()),
+    }
 }
 
 /// Places a processed take on the timeline with its volume and pan.

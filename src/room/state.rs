@@ -10,7 +10,8 @@ use super::{
 use crate::{
     archive::Asset,
     editor::{self, PresetOp, SceneOp},
-    model::{EditorMode, Line, Scene, nickname, timestamp_ms},
+    free::{self, FreeOp, FreeRecording},
+    model::{Clip, EditorMode, Line, Scene, nickname, timestamp_ms},
     permissions,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -59,6 +60,8 @@ pub struct State {
     /// Devices that joined with the right code: wrong codes of others do not lock them out.
     pub(super) admitted: BTreeSet<String>,
     pub(super) recording: BTreeMap<String, (u64, Instant)>,
+    /// Where participants record in a Free scene.
+    pub(super) free_recording: BTreeMap<String, (FreeRecording, Instant)>,
     pub(super) presence: BTreeMap<String, (Presence, Instant)>,
     pub(super) sessions: Vec<crate::workspace::Entry>,
     pub(super) active_session: Option<String>,
@@ -106,6 +109,7 @@ impl State {
             failures: VecDeque::new(),
             admitted: BTreeSet::new(),
             recording: BTreeMap::new(),
+            free_recording: BTreeMap::new(),
             presence: BTreeMap::new(),
             sessions: Vec::new(),
             active_session: None,
@@ -148,6 +152,19 @@ impl State {
         self.undo.clear();
         self.redo.clear();
         self.recording.clear();
+        self.free_recording.clear();
+        // Guests that do not know Free scenes leave; joining again tells them to update.
+        if self.scene.free() {
+            let outdated: Vec<String> = self
+                .clients
+                .iter()
+                .filter(|(_, peer)| peer.protocol < super::FREE_PROTOCOL)
+                .map(|(token, _)| token.clone())
+                .collect();
+            for token in outdated {
+                self.leave(&token);
+            }
+        }
         if self.signals.watch.take().is_some() {
             let host = self.host.clone();
             self.system("system.watchStop", &[("nick", &host)], format!("⏹ {host} stopped watch-together"));
@@ -183,8 +200,14 @@ impl State {
             Edit::Redo => return self.step(author, true),
             _ => {}
         }
-        let before = edit.undoable().then(|| (self.scene.clone(), self.trash.clone()));
-        self.apply(author, edit, host)?;
+        let undoable = edit.undoable();
+        self.change(author, undoable, |state| state.apply(author, edit, host))
+    }
+
+    /// Runs `apply`; when `undoable`, what it changed becomes the author's undo step.
+    fn change(&mut self, author: &str, undoable: bool, apply: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let before = undoable.then(|| (self.scene.clone(), self.trash.clone()));
+        apply(self)?;
         if let Some((scene, trash)) = before {
             let change = Change::between(&scene, &trash, &self.scene, &self.trash)?;
             if !change.is_empty() {
@@ -233,6 +256,27 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Who else holds an edit lease on any of the Free clips `ids` (in any mode).
+    pub(super) fn leased_clips(&self, author: &str, ids: &[&str]) -> Result<()> {
+        for (name, (presence, at)) in &self.presence {
+            if name != author && at.elapsed() < PRESENCE_TTL && presence.clips.iter().any(|id| ids.contains(&id.as_str())) {
+                bail!(Error::Locked { by: name.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    /// Participant → the Free track they record on now. A mark older than the longest
+    /// recording was left behind (a crash) and counts no more.
+    fn free_recorders(&self) -> BTreeMap<String, String> {
+        let stale = Duration::from_secs_f64(free::MAX_RECORDING + 60.0);
+        self.free_recording
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() < stale)
+            .map(|(name, (mark, _))| (name.clone(), mark.track.clone()))
+            .collect()
     }
 
     /// Fresh presence of everyone except `author`.
@@ -292,8 +336,9 @@ impl State {
 
     /// Drops what a participant who left still showed: a line being recorded, an edit
     /// lease and the media it offered.
-    fn forget_marks(&mut self, author: &str) {
+    pub(super) fn forget_marks(&mut self, author: &str) {
         self.recording.remove(author);
+        self.free_recording.remove(author);
         self.presence.remove(author);
         self.peers_info.remove(author);
     }
@@ -301,12 +346,23 @@ impl State {
     pub(super) fn authorize(&mut self, token: &str) -> Result<String> {
         ensure!(!self.removed.contains(token), Error::Removed);
         self.refresh_presence();
+        self.admits(token)?;
         let peer = self
             .clients
             .get_mut(token)
             .ok_or(Error::Expired)?;
         peer.seen = Instant::now();
         Ok(peer.author.clone())
+    }
+
+    /// Refuses a guest whose protocol cannot show the room's scene (Free scenes need 6).
+    pub(super) fn admits(&self, token: &str) -> Result<()> {
+        let peer = self.clients.get(token).ok_or(Error::Expired)?;
+        ensure!(
+            peer.protocol >= super::FREE_PROTOCOL || !self.scene.free(),
+            Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
+        );
+        Ok(())
     }
 
     pub(super) fn snapshot(&mut self) -> Snapshot {
@@ -327,6 +383,12 @@ impl State {
                     .iter()
                     .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
                     .map(|(name, (line, _))| (name.clone(), *line))
+                    .collect();
+                signals.free_recording = self
+                    .free_recording
+                    .iter()
+                    .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
+                    .map(|(name, (mark, _))| (name.clone(), mark.clone()))
                     .collect();
                 signals.banned = self.banned.len();
                 signals.peers = self.peers();
@@ -351,6 +413,7 @@ impl State {
         match edit {
             Edit::Recording(line) => {
                 match line {
+                    Some(_) if self.scene.free() => bail!("This scene records on tracks"),
                     Some(id) => {
                         let line = self.scene.lines.iter().find(|line| line.id == id).ok_or(Error::LineUnavailable)?;
                         // Only whoever may record the line says so (`recording_status`).
@@ -401,6 +464,16 @@ impl State {
                 if let Some(value) = self.recording.remove(author) {
                     self.recording.insert(next.clone(), value);
                 }
+                if let Some(value) = self.free_recording.remove(author) {
+                    self.free_recording.insert(next.clone(), value);
+                }
+                // Free tracks stay held and clips stay owned under the new name.
+                for track in self.scene.tracks.iter_mut().filter(|track| track.claimed_by.as_deref() == Some(author)) {
+                    track.claimed_by = Some(next.clone());
+                }
+                for clip in self.scene.clips.iter_mut().filter(|clip| clip.recorded_by == author) {
+                    clip.recorded_by = next.clone();
+                }
                 // An edit lease and offered media move with the name.
                 if let Some(value) = self.presence.remove(author) {
                     self.presence.insert(next.clone(), value);
@@ -422,6 +495,9 @@ impl State {
                     for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
                         line.take.blind_revealed = false;
                     }
+                    for clip in &mut self.scene.clips {
+                        clip.revealed = false;
+                    }
                 }
             }
             Edit::BlindPreference(enabled) => {
@@ -433,12 +509,18 @@ impl State {
                             line.take.blind_revealed = false;
                         }
                     }
+                    for clip in self.scene.clips.iter_mut().filter(|clip| clip.recorded_by == author) {
+                        clip.revealed = false;
+                    }
                 }
             }
             Edit::RevealTakes => {
                 ensure!(moderator, "Only the host or a moderator can do this");
                 for line in self.scene.lines.iter_mut().filter(|line| line.take.asset.is_some()) {
                     line.take.blind_revealed = true;
+                }
+                for clip in &mut self.scene.clips {
+                    clip.revealed = true;
                 }
                 self.system("system.takesRevealed", &[("nick", author)], format!("👁 {author} revealed the takes"));
             }
@@ -532,6 +614,13 @@ impl State {
                 self.scene.role_claims.clear();
                 for line in &mut self.scene.lines {
                     line.claimed_by = None;
+                }
+                // Free tracks are released too, except where someone is recording.
+                let recorders = self.free_recorders();
+                for track in &mut self.scene.tracks {
+                    if !recorders.values().any(|on| *on == track.id) {
+                        track.claimed_by = None;
+                    }
                 }
                 self.system(
                     "system.claimsResetBy",
@@ -714,9 +803,13 @@ impl State {
                 scene.validate()?;
                 self.scene = scene;
             }
+            Edit::Free(op) => {
+                self.apply_free(author, op, host)?;
+            }
             Edit::InstallTake { line, previous, take } => {
                 // Guests' takes arrive as uploads (`Request::Record`).
                 ensure!(host, "This change requires the host");
+                ensure!(!self.scene.free(), "This scene records on tracks");
                 let mut candidate = self.scene.clone();
                 let row = candidate.lines.iter_mut().find(|row| row.id == line).ok_or(Error::LineUnavailable)?;
                 ensure!(row.take.id == previous, Error::TakeChanged);
@@ -902,6 +995,72 @@ impl State {
         Ok(())
     }
 
+    /// Applies a change to a Free scene (without the revision, which [`Self::apply`] moves).
+    fn apply_free(&mut self, author: &str, op: FreeOp, host: bool) -> Result<()> {
+        ensure!(self.scene.free(), "This change needs a Free scene");
+        let moderator = host || self.moderators.contains(author);
+        let recording = self.free_recorders();
+        match op {
+            FreeOp::Recording(Some(mark)) => {
+                let known = BTreeSet::new;
+                let actor = free::Actor { name: author, moderator, recording: &recording, known: &known };
+                free::start_recording(&mut self.scene, &actor, &mark)?;
+                self.free_recording.insert(author.to_owned(), (mark, Instant::now()));
+            }
+            FreeOp::Recording(None) => {
+                self.free_recording.remove(author);
+            }
+            op => {
+                // Guests' recordings arrive as uploads (`Request::RecordClip`).
+                ensure!(host || !matches!(op, FreeOp::InstallClip(_)), "This change requires the host");
+                let mut leased: Vec<&str> = op.clips();
+                // A ripple also moves the later clips of the tracks it deletes from.
+                if let FreeOp::RippleDelete(ids) = &op {
+                    let tracks: BTreeSet<&str> = self.scene.clips.iter().filter(|clip| ids.contains(&clip.id)).map(|clip| clip.track.as_str()).collect();
+                    leased.extend(self.scene.clips.iter().filter(|clip| tracks.contains(clip.track.as_str())).map(|clip| clip.id.as_str()));
+                }
+                self.leased_clips(author, &leased)?;
+                let install = matches!(op, FreeOp::InstallClip(_));
+                let assets = || self.undo_assets();
+                let actor = free::Actor { name: author, moderator, recording: &recording, known: &assets };
+                let mut scene = self.scene.clone();
+                free::apply(&mut scene, &actor, op)?;
+                // A recording is acknowledged only once the scene that holds it is on disk.
+                if install && let Some(saver) = self.saver.clone() {
+                    saver(&scene, &self.trash)?;
+                }
+                self.scene = scene;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a guest's Free recording before it is uploaded when it could not be placed.
+    pub(super) fn check_clip(&self, author: &str, clip: &Clip) -> Result<()> {
+        let recording = self.free_recorders();
+        let known = BTreeSet::new;
+        let actor = free::Actor { name: author, moderator: self.moderators.contains(author), recording: &recording, known: &known };
+        free::apply(&mut self.scene.clone(), &actor, FreeOp::InstallClip(Box::new(clip.clone())))
+    }
+
+    /// Places a guest's uploaded Free recording as an undo step of the guest, saving the
+    /// scene before the upload is acknowledged.
+    pub(super) fn install_upload(&mut self, author: &str, clip: Clip) -> Result<()> {
+        self.change(author, true, |state| {
+            let recording = state.free_recorders();
+            let known = BTreeSet::new;
+            let actor = free::Actor { name: author, moderator: state.moderators.contains(author), recording: &recording, known: &known };
+            let mut scene = state.scene.clone();
+            free::apply(&mut scene, &actor, FreeOp::InstallClip(Box::new(clip)))?;
+            if let Some(saver) = state.saver.clone() {
+                saver(&scene, &state.trash)?;
+            }
+            state.scene = scene;
+            state.revision += 1;
+            Ok(())
+        })
+    }
+
     /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
     pub(super) fn guest_edit(&mut self, token: &str, edit: Edit, operation: Option<String>) -> Result<()> {
         let author = self.authorize(token)?;
@@ -980,6 +1139,7 @@ impl State {
     }
 
     pub(super) fn can_record(&self, id: u64, author: &str, previous: Option<&str>) -> Result<()> {
+        ensure!(!self.scene.free(), "This scene records on tracks");
         ensure!(
             self.scene.editor_mode == EditorMode::Dub,
             "Switch to Dub mode to record"

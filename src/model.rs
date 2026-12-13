@@ -32,6 +32,142 @@ pub enum EditorMode {
     Edit,
 }
 
+/// How a scene is recorded, chosen when it is created and never changed afterwards
+/// (`"dub"` / `"free"` as `sceneKind` in saved scenes and rooms).
+///
+/// A Dub scene is dubbed line by line: takes belong to subtitle lines. A Free scene is
+/// recorded anywhere on a timeline of [`FreeTrack`]s as [`Clip`]s, with video and subtitles
+/// optional; its lines, if any, are captions to read along and never hold takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SceneKind {
+    #[default]
+    Dub,
+    Free,
+}
+
+impl SceneKind {
+    pub fn is_dub(&self) -> bool {
+        *self == SceneKind::Dub
+    }
+}
+
+/// A track of a Free scene. A participant records and edits clips only on a track they
+/// hold (`claimed_by`); one participant holds a track at a time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeTrack {
+    /// Stable identity: names may repeat and change.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    /// The track's voice: an own chain or a link to a library preset, like a role's.
+    #[serde(default)]
+    pub voice: Chain,
+    /// Linear gain, 0 to [`crate::free::MAX_TRACK_VOLUME`].
+    #[serde(default = "one")]
+    pub volume: f32,
+    /// -1 (left) to 1 (right).
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solo: bool,
+    /// When the track went to the trash (epoch milliseconds); its clips stay with it and
+    /// are silent until it is restored. `None`: on the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
+}
+
+impl FreeTrack {
+    pub fn new(id: String, name: String) -> Self {
+        Self { id, name, claimed_by: None, voice: Chain::default(), volume: 1.0, pan: 0.0, muted: false, solo: false, deleted: None }
+    }
+}
+
+/// A piece of a recording placed on a Free track. Clips never change their recording:
+/// splitting, trimming and copying only change which part of it plays and where, so
+/// copies share the same file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    pub id: String,
+    /// The [`FreeTrack::id`] it lies on.
+    pub track: String,
+    /// The recording (`recordings/….wav`).
+    pub asset: String,
+    /// Length of the whole recording in seconds.
+    pub duration: f64,
+    /// The part of the recording that plays, in seconds of the recording.
+    pub source_in: f64,
+    pub source_out: f64,
+    /// Where it starts on the timeline, in seconds.
+    pub start: f64,
+    /// Linear clip gain, 0 to [`crate::free::MAX_GAIN`].
+    #[serde(default = "one")]
+    pub gain: f32,
+    /// Fade lengths in seconds; together at most the clip's length.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Whose voice it is: they own the clip, and their noise reduction applies.
+    pub recorded_by: String,
+    /// The upload that brought the recording, so that a retried send installs once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    /// When it was recorded (epoch milliseconds).
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Quality>,
+    /// Revealed to everyone by the host despite Blind Mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revealed: bool,
+}
+
+impl Clip {
+    /// Seconds it plays.
+    pub fn length(&self) -> f64 {
+        self.source_out - self.source_in
+    }
+
+    /// Where it ends on the timeline.
+    pub fn end(&self) -> f64 {
+        self.start + self.length()
+    }
+}
+
+/// Rows of a list matched by identity: lines, Free tracks and clips. Room updates and undo
+/// steps compare such lists row by row.
+pub trait Keyed: Clone + PartialEq + Serialize + serde::de::DeserializeOwned {
+    type Key: Ord + Clone + std::fmt::Debug + Serialize + serde::de::DeserializeOwned;
+    fn key(&self) -> Self::Key;
+}
+
+impl Keyed for Line {
+    type Key = u64;
+    fn key(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Keyed for FreeTrack {
+    type Key = String;
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+}
+
+impl Keyed for Clip {
+    type Key = String;
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+}
+
 /// The audio a line's Original plays, from [`Scene::reference`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reference {
@@ -79,6 +215,16 @@ pub struct Scene {
     pub mix: Mix,
     #[serde(default)]
     pub noise_reduction: Noise,
+    /// Dub or Free, fixed when the scene is created. Dub scenes do not write it, so that
+    /// they read and compare as before.
+    #[serde(default, skip_serializing_if = "SceneKind::is_dub")]
+    pub scene_kind: SceneKind,
+    /// The tracks of a Free scene, in their order on the timeline (trashed ones included).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<FreeTrack>,
+    /// The clips of a Free scene, by start time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<Clip>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -483,6 +629,16 @@ impl Scene {
         }
     }
 
+    /// A new scene of `kind` (see [`SceneKind`]).
+    pub fn with_kind(title: String, kind: SceneKind) -> Self {
+        Self { scene_kind: kind, ..Self::new(title) }
+    }
+
+    /// Whether this is a Free scene.
+    pub fn free(&self) -> bool {
+        self.scene_kind == SceneKind::Free
+    }
+
     pub fn next_id(&self) -> u64 {
         self.lines.iter().map(|line| line.id).max().unwrap_or(0) + 1
     }
@@ -518,6 +674,7 @@ impl Scene {
                     .filter_map(|take| take.asset.as_deref()),
             );
         }
+        refs.extend(self.clips.iter().map(|clip| clip.asset.as_str()));
         refs
     }
 
@@ -772,10 +929,10 @@ impl Scene {
                 );
             }
         }
-        Ok(())
+        crate::free::validate(self)
     }
 
-    fn valid_preset_ref(&self, id: Option<&str>, role: Option<&str>) -> bool {
+    pub(crate) fn valid_preset_ref(&self, id: Option<&str>, role: Option<&str>) -> bool {
         id.is_none_or(|id| {
             self.voice_presets.get(id).is_some_and(|preset| {
                 preset.role.as_deref().is_none() || preset.role.as_deref() == role
@@ -816,7 +973,7 @@ fn legacy_effect(name: &str) -> Option<EffectKind> {
     })
 }
 
-fn validate_effects(effects: &[Effect]) -> Result<()> {
+pub(crate) fn validate_effects(effects: &[Effect]) -> Result<()> {
     ensure!(effects.len() <= MAX_STORED_EFFECTS, "Too many stored effects");
     let mut ids = BTreeSet::new();
     for effect in effects {

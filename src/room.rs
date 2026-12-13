@@ -1,7 +1,8 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
     editor::{self, Patch, SceneOp},
-    model::{Line, NoiseSetting, Scene, SourceMetadata, Take, nickname, timestamp_ms},
+    free::{FreeOp, FreeRecording},
+    model::{Clip, Line, NoiseSetting, Scene, SourceMetadata, Take, nickname, timestamp_ms},
     relay,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -33,8 +34,12 @@ use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer, same_name};
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
 /// Version 4 adds live sessions ([`Request::Open`]); version 3 guests keep polling.
 /// Version 5 adds [`Edit::Redo`] and typed refusals ([`Response::Failed`]).
-const PROTOCOL: u16 = 5;
+/// Version 6 adds Free scenes ([`Edit::Free`], [`Request::RecordClip`]); a room with a Free
+/// scene admits guests of version 6 and newer only.
+const PROTOCOL: u16 = 6;
 const OLDEST_PROTOCOL: u16 = 3;
+/// The first protocol that knows Free scenes.
+pub(crate) const FREE_PROTOCOL: u16 = 6;
 const CHUNK: usize = 60 * 1024;
 /// Guests in a room, each with at most one live session.
 const MAX_SESSIONS: usize = 24;
@@ -86,6 +91,9 @@ pub struct Signals {
     /// Participant → line they are recording right now.
     #[serde(default)]
     pub recording: BTreeMap<String, u64>,
+    /// Participant → where they record in a Free scene right now (protocol 6).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub free_recording: BTreeMap<String, FreeRecording>,
     /// Retake requests addressed to line owners.
     #[serde(default)]
     pub notices: Vec<Notice>,
@@ -165,12 +173,17 @@ pub enum Edit {
     ImportLines(Vec<Line>),
     /// Installs a take recorded by the host, unless the line's active take changed since `previous`.
     InstallTake { line: u64, previous: Option<String>, take: Box<Take> },
+    /// A change to a Free scene (protocol 6); see [`crate::free`].
+    Free(FreeOp),
 }
 
 impl Edit {
     /// Whether the edit changes the scene and becomes an undo step of its author. A
     /// participant's own settings (name, hidden takes, microphone delay) are not undone.
     fn undoable(&self) -> bool {
+        if let Edit::Free(op) = self {
+            return op.undoable();
+        }
         !matches!(
             self,
             Edit::Recording(_)
@@ -242,6 +255,13 @@ enum Request {
         line: u64,
         previous: Option<String>,
         take: Box<Take>,
+        asset: Asset,
+    },
+    /// Uploads a Free recording and places it as `clip` (protocol 6). `clip.asset` names
+    /// the guest's file; the host stores it under a name of its own.
+    RecordClip {
+        token: String,
+        clip: Box<Clip>,
         asset: Asset,
     },
     /// Turns this connection into a live session ([`session`]). `epoch` and `revision` say
@@ -693,13 +713,17 @@ pub struct Presence {
     /// Lines whose text, timing or role this participant is changing (an edit lease).
     #[serde(default)]
     pub editing: Vec<u64>,
+    /// Free clips this participant is changing (an edit lease, protocol 6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<String>,
     /// Why this participant's changes may be missing from a saved snapshot
     /// (`snapshot.reason.*`: recording, pending, draft, gesture or upload).
     #[serde(default)]
     pub busy: Option<String>,
 }
 
-/// A timeline pointer: time, row (`role`, `audio` or `ruler`) and the height within it.
+/// A timeline pointer: time, row (`role`, `track` (a Free track id), `audio` or `ruler`)
+/// and the height within it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cursor {
     pub time: f64,
@@ -712,12 +736,15 @@ impl Presence {
     fn valid(&self, scene: &Scene) -> bool {
         self.selection.len() <= 2_000
             && self.editing.len() <= 2_000
+            && self.clips.len() <= 2_000
+            && self.clips.iter().all(|id| id.len() <= 64)
             && self.busy.as_deref().is_none_or(|reason| ["recording", "pending", "draft", "gesture", "upload"].contains(&reason))
             && self.cursor.as_ref().is_none_or(|cursor| {
                 (0.0..=43_200.0).contains(&cursor.time)
                     && (0.0..=1.0).contains(&cursor.y)
                     && match cursor.row_type.as_str() {
                         "role" => editor::track_order(scene).contains(&cursor.row_key),
+                        "track" => crate::free::track(scene, &cursor.row_key).is_some(),
                         "audio" => ["original", "backing", "dub"].contains(&cursor.row_key.as_str()),
                         "ruler" => cursor.row_key == "ruler",
                         _ => false,
@@ -772,7 +799,7 @@ fn refusal(error: &anyhow::Error, protocol: u16) -> Response {
     if protocol < 5 {
         return Response::Error(message);
     }
-    let error = Error::find(error).cloned().unwrap_or_else(|| Error::Other(message.clone()));
+    let error = Error::find(error).cloned().unwrap_or_else(|| Error::Other(message.clone())).for_protocol(protocol);
     Response::Failed { message, error }
 }
 
@@ -787,6 +814,7 @@ impl Request {
             | Request::Edit { token, .. }
             | Request::Download { token, .. }
             | Request::Record { token, .. }
+            | Request::RecordClip { token, .. }
             | Request::Open { token, .. } => token,
         };
         lock(state).clients.get(token).map_or(0, |peer| peer.protocol)
@@ -960,6 +988,12 @@ impl Host {
         self.apply(Edit::InstallTake { line, previous: previous.map(str::to_owned), take: Box::new(take) })
     }
 
+    /// Places a Free recording made by the host, whatever the room revision is now. A retried
+    /// install of the same `upload_id` changes nothing.
+    pub fn install_clip(&self, clip: Clip) -> Result<()> {
+        self.apply(Edit::Free(FreeOp::InstallClip(Box::new(clip))))
+    }
+
     /// Recordings and media that undo or redo can bring back.
     pub fn undo_assets(&self) -> BTreeSet<String> {
         lock(&self.state).undo_assets()
@@ -1124,6 +1158,11 @@ fn answer(
                 (OLDEST_PROTOCOL..=PROTOCOL).contains(&version),
                 Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
             );
+            // A guest that does not know Free scenes could not show or keep this one.
+            ensure!(
+                version >= FREE_PROTOCOL || !lock(state).scene.free(),
+                Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
+            );
             let token = Uuid::new_v4().simple().to_string();
             let author = author.trim().to_owned();
             {
@@ -1149,7 +1188,17 @@ fn answer(
                 // A device that comes back under its name (its app restarted) replaces its
                 // earlier place instead of waiting for the host to forget it.
                 if !device.is_empty() {
+                    let returning: Vec<String> = state
+                        .clients
+                        .values()
+                        .filter(|peer| peer.device == device && same_name(&peer.author, &author))
+                        .map(|peer| peer.author.clone())
+                        .collect();
                     state.clients.retain(|_, peer| !(peer.device == device && same_name(&peer.author, &author)));
+                    // What the earlier run was doing (recording, editing) ended with it.
+                    for name in returning {
+                        state.forget_marks(&name);
+                    }
                 }
                 ensure!(
                     state.clients.len() < MAX_SESSIONS
@@ -1315,6 +1364,57 @@ fn answer(
             drop(state);
             wire.send(&Response::Ok)?;
         }
+        Request::RecordClip { token, mut clip, asset } => {
+            ensure!(
+                archive::valid_asset(&asset)
+                    && asset.path.starts_with("recordings/")
+                    && asset.path.ends_with(".wav")
+                    && asset.size <= crate::free::MAX_RECORDING_BYTES,
+                Error::InvalidTake
+            );
+            let author = {
+                let mut state = lock(state);
+                let author = state.authorize(&token)?;
+                // A retried upload that already arrived is accepted once, never installed twice.
+                let duplicate = clip.upload_id.as_ref().is_some_and(|id| state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id)));
+                if duplicate {
+                    drop(state);
+                    wire.send(&Response::Ok)?;
+                    return Ok(());
+                }
+                // Refused before the file travels when it could not be placed anyway.
+                state.check_clip(&author, &clip)?;
+                author
+            };
+            let (name, mut temp) = store.allocate("wav", true)?;
+            wire.send(&Response::Ready)?;
+            wire.receive_file(&mut temp, &asset)?;
+            let wav = hound::WavReader::new(temp.reopen()?)?;
+            let spec = wav.spec();
+            ensure!(
+                wav.duration() > 0
+                    && (8_000..=192_000).contains(&spec.sample_rate)
+                    && spec.channels == 1
+                    && spec.bits_per_sample == 16,
+                Error::InvalidTake
+            );
+            let duration = f64::from(wav.duration()) / f64::from(spec.sample_rate);
+            ensure!(duration <= crate::free::MAX_RECORDING + 1.0, Error::InvalidTake);
+            clip.duration = duration;
+            clip.source_out = clip.source_out.min(duration);
+            clip.asset = name.clone();
+            clip.created = timestamp_ms();
+            let mut state = lock(state);
+            ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
+            state.authorize(&token)?;
+            state.check_clip(&author, &clip)?;
+            // The recording is on disk before the scene that refers to it, and the scene is
+            // saved (by the room's saver) before the guest hears that it arrived.
+            store.commit(&name, temp)?;
+            state.install_upload(&author, *clip)?;
+            drop(state);
+            wire.send(&Response::Ok)?;
+        }
     }
     Ok(())
 }
@@ -1363,7 +1463,7 @@ impl Guest {
     }
 
     /// Joins speaking at most `protocol`, as a guest of that release would.
-    fn join_at(invite: &str, code: &str, author: &str, device: &str, protocol: u16) -> Result<Self> {
+    pub(crate) fn join_at(invite: &str, code: &str, author: &str, device: &str, protocol: u16) -> Result<Self> {
         let author = author.trim();
         ensure!(nickname(author), "Enter a nickname from 1 to 16 characters");
         let (address, key) = invite
@@ -1435,6 +1535,11 @@ impl Guest {
     /// Whether the host keeps redo steps for guests.
     pub fn can_redo(&self) -> bool {
         self.protocol >= 5
+    }
+
+    /// The room protocol the host accepted.
+    pub fn protocol(&self) -> u16 {
+        self.protocol
     }
 
     /// Turns sharing media with other participants on or off. Turning it off withdraws
@@ -1732,6 +1837,26 @@ impl Guest {
     }
 }
 
+impl Guest {
+    /// Uploads a Free recording held in `store` (`clip.asset`) and places it as `clip`.
+    /// Sending it again after a lost answer installs it once (`clip.upload_id`).
+    pub fn upload_clip(&self, store: &Store, clip: Clip) -> Result<()> {
+        ensure!(self.protocol >= FREE_PROTOCOL, Error::Unsupported);
+        let asset = store.describe(&clip.asset)?;
+        let mut wire = self.connect()?;
+        wire.send(&Request::RecordClip { token: self.token.clone(), clip: Box::new(clip), asset: asset.clone() })?;
+        match wire.response()? {
+            Response::Ready => {}
+            // The host already has this upload.
+            Response::Ok => return Ok(()),
+            _ => bail!("Host refused the recording upload"),
+        }
+        wire.send_file(File::open(store.path(&asset.path)?)?, asset.size)?;
+        ensure!(matches!(wire.response()?, Response::Ok), "Recording upload did not complete");
+        Ok(())
+    }
+}
+
 /// Checks a room snapshot from the host before it is shown: a valid scene whose media
 /// stays inside the room's storage.
 fn verify(snapshot: &Snapshot) -> Result<()> {
@@ -1926,6 +2051,8 @@ mod tests {
             lines: 1,
             recorded: 0,
             takes: 0,
+            free: false,
+            clips: 0,
         };
         host.set_sessions(vec![entry(120_000)], Some("a".into()));
         let listed = host.snapshot().revision;
@@ -2069,6 +2196,7 @@ mod tests {
             selection: vec![1],
             cursor: Some(Cursor { time: 1.5, row_type: "role".into(), row_key: "Hero".into(), y: 0.5 }),
             editing: Vec::new(),
+            clips: Vec::new(),
             busy: None,
         };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(pointer.clone()))?;
@@ -2080,7 +2208,7 @@ mod tests {
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
         assert_eq!(others, vec![("Alice".to_owned(), Presence { selection: vec![1], ..Presence::default() })]);
         assert_eq!(host.presence(None)[0].1.cursor.as_ref().map(|cursor| cursor.row_key.as_str()), Some("Hero"), "Invalid pointers are ignored");
-        let entry = crate::workspace::Entry { id: "s1".into(), title: "Episode".into(), modified: 1, kind: "custom".into(), lines: 1, recorded: 0, takes: 0 };
+        let entry = crate::workspace::Entry { id: "s1".into(), title: "Episode".into(), modified: 1, kind: "custom".into(), lines: 1, recorded: 0, takes: 0, free: false, clips: 0 };
         host.set_sessions(vec![entry.clone()], Some("s1".into()));
         let snapshot = guest.poll(0)?.context("snapshot")?;
         assert_eq!((snapshot.sessions, snapshot.active_session), (vec![entry], Some("s1".to_owned())));

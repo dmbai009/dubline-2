@@ -1,7 +1,8 @@
 //! Why the room refused a request. The host sends the reason typed to guests of protocol
 //! 5 and newer, together with its English text, which is all that earlier guests read;
 //! from earlier hosts only the text arrives, and [`Error::from_text`] recognizes the
-//! reasons the studio acts on.
+//! reasons the studio acts on. Reasons added with protocol 6 (Free Mode) reach earlier
+//! guests as [`Error::Other`] ([`Error::for_protocol`]).
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -27,6 +28,18 @@ pub enum Error {
     NotOwner,
     /// The take upload or its recording is malformed.
     InvalidTake,
+    /// The Free track is gone or in the trash (protocol 6).
+    TrackUnavailable,
+    /// Another participant holds the Free track (protocol 6).
+    TrackClaimed { by: String },
+    /// Clips on one track would overlap (protocol 6).
+    Overlap,
+    /// The clip is gone (protocol 6).
+    ClipUnavailable,
+    /// The clip or track belongs to another participant (protocol 6).
+    NotYours,
+    /// The participant already records on another track (protocol 6).
+    AlreadyRecording,
     /// Any other refusal, as the host worded it.
     Other(String),
 }
@@ -46,6 +59,12 @@ impl fmt::Display for Error {
             Error::TakeChanged => formatter.write_str("The active take changed while you were recording"),
             Error::NotOwner => formatter.write_str("Claim this role or line before recording"),
             Error::InvalidTake => formatter.write_str("Invalid take upload"),
+            Error::TrackUnavailable => formatter.write_str("Track is unavailable"),
+            Error::TrackClaimed { by } => write!(formatter, "The track is held by {by}"),
+            Error::Overlap => formatter.write_str("Clips on one track cannot overlap"),
+            Error::ClipUnavailable => formatter.write_str("Clip is unavailable"),
+            Error::NotYours => formatter.write_str("This belongs to another participant"),
+            Error::AlreadyRecording => formatter.write_str("You are already recording on another track"),
             Error::Other(text) => formatter.write_str(text),
         }
     }
@@ -70,12 +89,20 @@ impl Error {
             Error::TakeChanged,
             Error::NotOwner,
             Error::InvalidTake,
+            Error::TrackUnavailable,
+            Error::Overlap,
+            Error::ClipUnavailable,
+            Error::NotYours,
+            Error::AlreadyRecording,
         ];
         if let Some(error) = plain.into_iter().find(|error| error.to_string() == text) {
             return error;
         }
         if let Some(by) = text.strip_prefix("editor.locked|") {
             return Error::Locked { by: by.to_owned() };
+        }
+        if let Some(by) = text.strip_prefix("The track is held by ") {
+            return Error::TrackClaimed { by: by.to_owned() };
         }
         if let Some(host) = text.strip_prefix("Incompatible Dubline room protocol (host ").and_then(|rest| rest.strip_suffix(')')) {
             return Error::Incompatible { host: host.to_owned() };
@@ -91,7 +118,28 @@ impl Error {
     /// Whether the room will refuse the same take upload again: it is kept for the
     /// person to decide instead of being retried.
     pub fn keeps_take(&self) -> bool {
-        matches!(self, Error::Removed | Error::LineUnavailable | Error::TakeChanged | Error::NotOwner | Error::InvalidTake)
+        matches!(
+            self,
+            Error::Removed
+                | Error::LineUnavailable
+                | Error::TakeChanged
+                | Error::NotOwner
+                | Error::InvalidTake
+                | Error::TrackUnavailable
+                | Error::TrackClaimed { .. }
+                | Error::Overlap
+                | Error::NotYours
+        )
+    }
+
+    /// The reason as a guest of `protocol` can read it: reasons newer than its protocol
+    /// travel as [`Error::Other`] with their text, which every guest decodes.
+    pub fn for_protocol(self, protocol: u16) -> Self {
+        let newer = matches!(
+            self,
+            Error::TrackUnavailable | Error::TrackClaimed { .. } | Error::Overlap | Error::ClipUnavailable | Error::NotYours | Error::AlreadyRecording
+        );
+        if newer && protocol < 6 { Error::Other(self.to_string()) } else { self }
     }
 
     /// Whether this guest's place in the room is gone (join again, or not at all).
@@ -117,6 +165,12 @@ mod tests {
             Error::TakeChanged,
             Error::NotOwner,
             Error::InvalidTake,
+            Error::TrackUnavailable,
+            Error::TrackClaimed { by: "Bob".into() },
+            Error::Overlap,
+            Error::ClipUnavailable,
+            Error::NotYours,
+            Error::AlreadyRecording,
             Error::Other("Timings are locked".into()),
         ]
     }
@@ -147,6 +201,11 @@ mod tests {
         assert!(Error::find(&anyhow::anyhow!("Connection reset")).is_none());
         assert!(Error::TakeChanged.keeps_take() && !Error::Other("Switch to Dub mode to record".into()).keeps_take());
         assert!(Error::Expired.ends_visit() && !Error::Conflict.ends_visit());
+        // Guests before protocol 6 cannot decode the Free reasons: they get the text.
+        assert_eq!(Error::Overlap.for_protocol(5), Error::Other(Error::Overlap.to_string()));
+        assert_eq!(Error::Overlap.for_protocol(6), Error::Overlap);
+        assert_eq!(Error::Conflict.for_protocol(5), Error::Conflict);
+        assert!(Error::Overlap.keeps_take() && Error::TrackClaimed { by: "Bob".into() }.keeps_take() && !Error::AlreadyRecording.keeps_take());
         Ok(())
     }
 }

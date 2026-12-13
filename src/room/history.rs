@@ -2,14 +2,16 @@
 //! fields and the lines (in the scene or in the trash) before and after it. Undoing puts
 //! the earlier values back only while everything the edit touched still holds the values
 //! it left, so a newer edit of another participant is never overwritten, and it yields the
-//! step that redoes it.
+//! step that redoes it. The tracks and clips of Free scenes are compared the same way,
+//! row by row, so that undoing one clip never touches another participant's.
 use super::{
     Error,
     delta::{object, scene_head},
 };
-use crate::model::{Line, MAX_LINES, Scene};
+use crate::model::{Clip, FreeTrack, Keyed, Line, MAX_LINES, Scene};
 use anyhow::{Result, ensure};
-use serde_json::{Map, Value};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a line is: its position in the scene or in the trash.
@@ -33,6 +35,80 @@ struct Row {
     after: Option<(Place, Line)>,
 }
 
+/// One row of a keyed list (a Free track or clip) before and after an edit, with its
+/// position (`None`: not in the list).
+#[derive(Clone, Debug, PartialEq)]
+struct Item<T: Keyed> {
+    key: T::Key,
+    before: Option<(usize, T)>,
+    after: Option<(usize, T)>,
+}
+
+impl<T: Keyed> Item<T> {
+    fn reversed(&self) -> Self {
+        Self { key: self.key.clone(), before: self.after.clone(), after: self.before.clone() }
+    }
+}
+
+/// The rows of `after` that differ from `before`, matched by key. A row that only moved
+/// is not among them: orders are kept apart.
+fn items<T: Keyed>(before: &[T], after: &[T]) -> Vec<Item<T>> {
+    let old: BTreeMap<T::Key, (usize, &T)> = before.iter().enumerate().map(|(index, row)| (row.key(), (index, row))).collect();
+    let new: BTreeMap<T::Key, (usize, &T)> = after.iter().enumerate().map(|(index, row)| (row.key(), (index, row))).collect();
+    let keys: BTreeSet<&T::Key> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let (from, to) = (old.get(key), new.get(key));
+            let same = matches!((from, to), (Some((_, x)), Some((_, y))) if x == y);
+            (!same).then(|| Item {
+                key: key.clone(),
+                before: from.map(|(index, row)| (*index, (*row).clone())),
+                after: to.map(|(index, row)| (*index, (*row).clone())),
+            })
+        })
+        .collect()
+}
+
+/// Puts back the rows the items replaced, field by field; fails when any of them changed
+/// since.
+fn revert_items<T: Keyed>(list: &mut Vec<T>, items: &[Item<T>]) -> Result<()> {
+    let mut leaving: BTreeSet<T::Key> = BTreeSet::new();
+    let mut arrivals: Vec<(usize, T)> = Vec::new();
+    for item in items {
+        let now = list.iter().position(|row| row.key() == item.key);
+        match (&item.before, &item.after) {
+            (before, None) => {
+                ensure!(now.is_none(), Error::Conflict);
+                arrivals.extend(before.clone());
+            }
+            (None, Some((_, after))) => {
+                let index = now.ok_or(Error::Conflict)?;
+                ensure!(list[index] == *after, Error::Conflict);
+                leaving.insert(item.key.clone());
+            }
+            (Some((_, before)), Some((_, after))) => {
+                let index = now.ok_or(Error::Conflict)?;
+                list[index] = merge(&list[index], before, after)?;
+            }
+        }
+    }
+    list.retain(|row| !leaving.contains(&row.key()));
+    arrivals.sort_by_key(|(index, _)| *index);
+    for (index, row) in arrivals {
+        list.insert(index.min(list.len()), row);
+    }
+    Ok(())
+}
+
+/// The relative order of the tracks found both before and after, when an edit changed it.
+fn track_order(before: &[FreeTrack], after: &[FreeTrack]) -> Option<(Vec<String>, Vec<String>)> {
+    let common = |list: &[FreeTrack], other: &[FreeTrack]| -> Vec<String> {
+        list.iter().filter(|row| other.iter().any(|item| item.id == row.id)).map(|row| row.id.clone()).collect()
+    };
+    let (from, to) = (common(before, after), common(after, before));
+    (from != to).then_some((from, to))
+}
+
 /// What one edit changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Change {
@@ -40,6 +116,10 @@ pub struct Change {
     /// (`Null` when the field is not serialized).
     fields: Vec<(String, Value, Value)>,
     rows: Vec<Row>,
+    tracks: Vec<Item<FreeTrack>>,
+    clips: Vec<Item<Clip>>,
+    /// The order of tracks before and after, when the edit moved any.
+    order: Option<(Vec<String>, Vec<String>)>,
 }
 
 fn places<'a>(scene: &'a Scene, trash: &'a [Line]) -> BTreeMap<u64, (Place, &'a Line)> {
@@ -51,10 +131,6 @@ fn places<'a>(scene: &'a Scene, trash: &'a [Line]) -> BTreeMap<u64, (Place, &'a 
         found.insert(line.id, (Place::Scene(index), line));
     }
     found
-}
-
-fn fields_of(line: &Line) -> Result<Map<String, Value>> {
-    object(line)
 }
 
 impl Change {
@@ -87,11 +163,17 @@ impl Change {
                 })
             })
             .collect();
-        Ok(Self { fields, rows })
+        Ok(Self {
+            fields,
+            rows,
+            tracks: items(&before.tracks, &after.tracks),
+            clips: items(&before.clips, &after.clips),
+            order: track_order(&before.tracks, &after.tracks),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.rows.is_empty()
+        self.fields.is_empty() && self.rows.is_empty() && self.tracks.is_empty() && self.clips.is_empty() && self.order.is_none()
     }
 
     /// The step that undoes this one.
@@ -99,6 +181,9 @@ impl Change {
         Self {
             fields: self.fields.iter().map(|(name, before, after)| (name.clone(), after.clone(), before.clone())).collect(),
             rows: self.rows.iter().map(|row| Row { id: row.id, before: row.after.clone(), after: row.before.clone() }).collect(),
+            tracks: self.tracks.iter().map(Item::reversed).collect(),
+            clips: self.clips.iter().map(Item::reversed).collect(),
+            order: self.order.as_ref().map(|(before, after)| (after.clone(), before.clone())),
         }
     }
 
@@ -107,6 +192,21 @@ impl Change {
     pub fn revert(&self, scene: &mut Scene, trash: &mut Vec<Line>) -> Result<Self> {
         let mut staged = scene.clone();
         let mut bin = trash.clone();
+        revert_items(&mut staged.tracks, &self.tracks)?;
+        revert_items(&mut staged.clips, &self.clips)?;
+        if let Some((before, after)) = &self.order {
+            // The moved tracks go back to their earlier order in the places they hold now.
+            let slots: Vec<usize> = staged.tracks.iter().enumerate().filter(|(_, row)| after.contains(&row.id)).map(|(index, _)| index).collect();
+            let now: Vec<&String> = slots.iter().map(|index| &staged.tracks[*index].id).collect();
+            ensure!(now.iter().copied().eq(after.iter()), Error::Conflict);
+            let mut rows: BTreeMap<String, FreeTrack> = slots.iter().map(|index| (staged.tracks[*index].id.clone(), staged.tracks[*index].clone())).collect();
+            for (slot, id) in slots.into_iter().zip(before) {
+                staged.tracks[slot] = rows.remove(id).ok_or(Error::Conflict)?;
+            }
+        }
+        if !self.clips.is_empty() {
+            crate::free::normalize(&mut staged);
+        }
         if !self.fields.is_empty() {
             let lines = std::mem::take(&mut staged.lines);
             let mut map = object(&staged)?;
@@ -186,14 +286,17 @@ impl Change {
             found.extend(line.reference.iter().cloned());
             found.extend(std::iter::once(&line.take).chain(&line.take_history).filter_map(|take| take.asset.clone()));
         }
+        for (_, clip) in self.clips.iter().flat_map(|item| item.before.iter().chain(&item.after)) {
+            found.push(clip.asset.clone());
+        }
         found
     }
 }
 
-/// `line` with the fields that differ between `before` and `after` set back to `before`,
+/// `row` with the fields that differ between `before` and `after` set back to `before`,
 /// provided they still hold their `after` values.
-fn merge(line: &Line, before: &Line, after: &Line) -> Result<Line> {
-    let (mut current, before, after) = (fields_of(line)?, fields_of(before)?, fields_of(after)?);
+fn merge<T: Serialize + DeserializeOwned>(row: &T, before: &T, after: &T) -> Result<T> {
+    let (mut current, before, after) = (object(row)?, object(before)?, object(after)?);
     let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for name in names {
         let (from, to) = (before.get(name), after.get(name));

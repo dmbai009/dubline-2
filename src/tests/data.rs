@@ -140,7 +140,7 @@ impl Opening {
 #[test]
 fn every_supported_project_version_opens_with_its_migrations() -> Result<()> {
     let opening = Opening::new()?;
-    for version in 1..=15 {
+    for version in 1..=16 {
         let (manifest, files) = minimal(version);
         let scene = opening.open(&project(&manifest, &files)?).with_context(|| format!("version {version}"))?;
         assert_eq!(scene.title, "Сцена «один»");
@@ -167,7 +167,7 @@ fn unknown_formats_and_versions_are_refused_without_touching_the_store() -> Resu
     let (manifest, files) = minimal(15);
     let changes: [(&str, Box<dyn Fn(&mut Value)>); 7] = [
         ("version 0", Box::new(|m| m["formatVersion"] = json!(0))),
-        ("a future version", Box::new(|m| m["formatVersion"] = json!(16))),
+        ("a future version", Box::new(|m| m["formatVersion"] = json!(17))),
         ("an out-of-range version", Box::new(|m| m["formatVersion"] = json!(256))),
         ("a version as text", Box::new(|m| m["formatVersion"] = json!("15"))),
         ("no version", Box::new(|m| drop(m.as_object_mut().map(|m| m.remove("formatVersion"))))),
@@ -1033,6 +1033,7 @@ fn pending(line: u64, scene: Option<&str>, recorded_at: u64) -> PendingTake {
         caption: String::new(),
         character: String::new(),
         held: None,
+        clip: None,
     }
 }
 

@@ -2,6 +2,7 @@
 //! to the code they test.
 
 mod data;
+mod free;
 mod media;
 mod multiplayer;
 mod workflow;

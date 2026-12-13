@@ -2,7 +2,7 @@
 //! reached the room yet.
 use crate::{
     archive,
-    model::{Take, timestamp_ms},
+    model::{Clip, Take, timestamp_ms},
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,10 @@ pub struct PendingTake {
     /// crash. The reason is shown with it.
     #[serde(default)]
     pub held: Option<String>,
+    /// A Free recording: where it goes (`line` is 0 then, and `take.asset` names the same
+    /// recording as `clip.asset`). Placing it by hand changes the clip's track and start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
 }
 
 impl PendingTake {
@@ -170,17 +174,20 @@ impl PendingTakes {
 
     /// Recordings the queue still needs.
     pub fn assets(&self) -> impl Iterator<Item = &String> {
-        self.items.iter().filter_map(|item| item.take.asset.as_ref())
+        self.items.iter().flat_map(|item| item.take.asset.iter().chain(item.clip.as_ref().map(|clip| &clip.asset)))
     }
 
     /// Adds a take. A newer take of the same line replaces an older one that has not been sent
-    /// (`in_flight` is being sent and stays); the replaced entries are returned.
+    /// (`in_flight` is being sent and stays); the replaced entries are returned. Free
+    /// recordings never replace each other: each is its own piece of the timeline.
     pub fn push(&mut self, entry: PendingTake, in_flight: Option<&str>) -> Result<Vec<PendingTake>> {
         let mut replaced = Vec::new();
         let mut index = 0;
         while index < self.items.len() {
             let item = &self.items[index];
             if item.line == entry.line
+                && item.clip.is_none()
+                && entry.clip.is_none()
                 && item.scene == entry.scene
                 && item.invite == entry.invite
                 && item.held.is_none()
@@ -257,6 +264,7 @@ fn legacy_entry(bytes: &[u8]) -> Option<PendingTake> {
         caption: String::new(),
         character: String::new(),
         held: None,
+        clip: None,
     })
 }
 
@@ -281,6 +289,7 @@ mod tests {
             caption: String::new(),
             character: String::new(),
             held: None,
+            clip: None,
         }
     }
 
@@ -304,6 +313,30 @@ mod tests {
         // Takes follow their scene, not the invitation, which changes when the host restarts.
         assert_eq!(reopened.next(Some("scene-a"), "other:2#new").map(|item| item.line), Some(2));
         assert!(reopened.next(Some("scene-b"), "host:1#key").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn free_recordings_queue_side_by_side_and_keep_their_placement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = PendingTakes::open(dir.path());
+        let free = |start: f64| {
+            let mut item = entry(0, "scene-a");
+            let asset = item.take.asset.clone().unwrap_or_default();
+            item.clip = Some(crate::free::recorded_clip("track", asset, 2.0, start, "Ann", item.take.upload_id.clone(), None));
+            item
+        };
+        let (first, second) = (free(1.0), free(5.0));
+        queue.push(first.clone(), None)?;
+        // Two recordings of the same scene are two clips: neither replaces the other.
+        assert!(queue.push(second.clone(), None)?.is_empty());
+        // Nor does a Free recording replace a line take, or the other way round.
+        assert!(queue.push(entry(0, "scene-a"), None)?.is_empty());
+        let reopened = PendingTakes::open(dir.path());
+        assert_eq!(reopened.items().len(), 3);
+        let kept = reopened.get(&second.upload_id).and_then(|item| item.clip.clone()).context("clip")?;
+        assert_eq!((kept.track.as_str(), kept.start), ("track", 5.0));
+        assert_eq!(reopened.assets().filter(|asset| **asset == kept.asset).count(), 2, "the clip and its take name one recording");
         Ok(())
     }
 
