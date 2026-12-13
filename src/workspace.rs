@@ -189,7 +189,15 @@ impl Library {
             trash,
             modified: timestamp_ms(),
         })?;
-        archive::atomic_write(&self.path(id)?, |file| Ok(file.write_all(&bytes)?))
+        let path = self.path(id)?;
+        // The scenes folder made again when it went missing (removed by hand, or a storage
+        // move), rather than every later save failing.
+        if let Some(folder) = path.parent()
+            && !folder.is_dir()
+        {
+            fs::create_dir_all(folder)?;
+        }
+        archive::atomic_write(&path, |file| Ok(file.write_all(&bytes)?))
     }
 }
 

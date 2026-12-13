@@ -1114,3 +1114,17 @@ fn an_earlier_single_pending_take_without_audio_or_already_queued_is_not_importe
     assert_eq!(reopened.items(), [queued]);
     Ok(())
 }
+
+/// A scenes folder that went missing (removed by hand, or left behind by a storage move) is
+/// made again by the next save, instead of every save failing with "path not found".
+#[test]
+fn a_scene_save_makes_its_folder_again_when_it_is_gone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("Dubline"))?;
+    let library = Library::open(&store)?;
+    fs::remove_dir_all(store.root().join("scenes"))?;
+    let id = Uuid::new_v4().to_string();
+    library.save(&id, &narrated("Kept", 1), &[])?;
+    assert!(store.root().join("scenes").join(format!("{id}.json")).is_file());
+    Ok(())
+}
