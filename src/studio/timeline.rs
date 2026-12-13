@@ -1989,7 +1989,9 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let available = ui.available_height();
-        let (second_row, third_row) = (available >= 40.0, available >= 62.0);
+        let second_row = available >= 40.0;
+        // The claim sits on the progress row: a row of its own was cut by a default lane's edge.
+        let claim = claims && row.total > 0 && !edit;
         let tools = self.can_moderate() || edit;
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         ui.horizontal(|ui| {
@@ -2050,7 +2052,9 @@ impl Studio {
             }
             let count = format!("{} / {}", row.recorded, row.total);
             let galley = ui.painter().layout_no_wrap(count.clone(), FontId::proportional(10.0), palette.secondary);
-            let (bar, response) = ui.allocate_exact_size(Vec2::new((ui.available_width() - galley.size().x - 6.0).max(12.0), 12.0), Sense::hover());
+            let claim_width = if claim { self.claim_width(ui, row) } else { 0.0 };
+            let reserve = if claim { claim_width } else { galley.size().x } + 6.0;
+            let (bar, response) = ui.allocate_exact_size(Vec2::new((ui.available_width() - reserve).max(12.0), 12.0), Sense::hover());
             let track = Rect::from_center_size(bar.center(), Vec2::new(bar.width(), 3.0));
             ui.painter().rect_filled(track, 3, palette.border_strong);
             let fraction = if row.total == 0 { 0.0 } else { row.recorded as f32 / row.total as f32 };
@@ -2060,14 +2064,34 @@ impl Studio {
                 &[("name", &row.role), ("recorded", &row.recorded), ("remaining", &(row.total - row.recorded)), ("total", &row.total)],
             ));
             ui.add_space(2.0);
-            ui.label(RichText::new(count).size(10.0).color(palette.secondary));
+            if claim {
+                self.claim_chip(ui, row, &palette, actions);
+            } else {
+                ui.label(RichText::new(count).size(10.0).color(palette.secondary));
+            }
         });
-        if !third_row {
-            return;
-        }
-        if claims && row.total > 0 {
+    }
+
+    /// The width [`Self::claim_chip`] takes.
+    fn claim_width(&self, ui: &Ui, row: &Row) -> f32 {
+        let lang = self.prefs.locale;
+        let text = match self.scene.role_claims.get(&row.role) {
+            None => lang.tr("claimRoleShort").to_owned(),
+            Some(owner) if *owner == self.prefs.name => format!("🎭 {}", lang.tr("you")),
+            Some(owner) => format!("🔒 {owner}"),
+        };
+        let release = self.scene.role_claims.get(&row.role).is_some_and(|owner| *owner == self.prefs.name || self.can_moderate());
+        let width = ui.painter().layout_no_wrap(text, bold(10.0), Color32::WHITE).size().x + 16.0;
+        width + if release { 26.0 } else { 0.0 }
+    }
+
+    /// Who holds the role, with claim / release buttons.
+    fn claim_chip(&mut self, ui: &mut Ui, row: &Row, palette: &Palette, actions: &mut Vec<Action>) {
+        let lang = self.prefs.locale;
+        let palette = *palette;
+        {
             let owner = self.scene.role_claims.get(&row.role).cloned();
-            ui.horizontal(|ui| {
+            {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 match owner {
                     None => {
@@ -2108,7 +2132,7 @@ impl Studio {
                         }
                     }
                 }
-            });
+            }
         }
     }
 
