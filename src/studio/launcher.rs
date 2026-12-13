@@ -412,14 +412,9 @@ impl Studio {
     }
 
     fn launch_single(&mut self, fresh: bool) {
-        if fresh {
-            let scene = Scene::new(self.prefs.locale.tr("studio.untitledScene").into());
-            if let Err(error) = self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new()) {
-                self.launch.error = format!("{error:#}");
-                return;
-            }
-            self.selected.clear();
-            self.draft = None;
+        if fresh && let Err(error) = self.new_scene(crate::model::SceneKind::Dub) {
+            self.launch.error = format!("{error:#}");
+            return;
         }
         self.launching = false;
     }

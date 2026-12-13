@@ -415,6 +415,7 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let mut retry = None;
         let mut export = None;
+        let mut place: Option<(String, String, f64)> = None;
         let mut discard = None;
         let mut toggle = false;
         egui::Area::new(egui::Id::unique("unsent-takes"))
@@ -467,6 +468,14 @@ impl Studio {
                                     if !actionable {
                                         response.on_disabled_hover_text(lang.tr("unsent.otherScene"));
                                     }
+                                    // A Free recording can go anywhere: to the playhead on the held track.
+                                    if let Some(clip) = &item.clip
+                                        && self.scene.free()
+                                        && ui.add_enabled(self.upload_in_flight.is_none() && self.recording.is_none(), button(lang.tr("unsent.placeHere"))).clicked()
+                                    {
+                                        let track = crate::free::held_track(&self.scene, &self.prefs.name).map_or_else(|| clip.track.clone(), |track| track.id.clone());
+                                        place = Some((item.upload_id.clone(), track, self.transport.position));
+                                    }
                                     if ui.add(button(lang.tr("unsent.export"))).clicked() {
                                         export = Some(item.upload_id.clone());
                                     }
@@ -483,6 +492,9 @@ impl Studio {
         }
         if let Some(id) = retry {
             self.retry_unsent(&id);
+        }
+        if let Some((id, track, start)) = place {
+            self.place_unsent_clip(&id, track, start);
         }
         if let Some(id) = export {
             self.export_unsent(&id);

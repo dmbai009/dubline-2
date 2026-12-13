@@ -142,6 +142,8 @@ struct SceneForm {
     backing: Option<PathBuf>,
     original: Option<PathBuf>,
     title: String,
+    /// Dub or Free, chosen when the scene is made.
+    pub(super) kind: crate::model::SceneKind,
 }
 
 #[derive(Default)]

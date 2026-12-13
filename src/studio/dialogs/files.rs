@@ -54,7 +54,8 @@ impl Studio {
                         muted(ui, lang.tr("files.saveSceneWithIts"));
                         if ui
                             .add_enabled(
-                                can_import && self.scene.media.video.is_some(),
+                                // Free scenes may be audio only.
+                                can_import && (self.scene.media.video.is_some() || self.scene.free()),
                                 super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("project.saveButton")),
                             )
                             .clicked()
@@ -562,11 +563,12 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            idle && self
+                            idle && (self
                                 .scene
                                 .lines
                                 .iter()
-                                .any(|line| line.take.asset.is_some()),
+                                .any(|line| line.take.asset.is_some())
+                                || !self.scene.clips.is_empty()),
                             super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.characterStemsZip")),
                         )
                         .clicked()
@@ -574,7 +576,8 @@ impl Studio {
                         self.export_media(None, true, false);
                     }
                     if ui
-                        .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportAudioMix")))
+                        // An audio-only Free scene exports its mix too.
+                        .add_enabled(exportable || idle && !self.scene.clips.is_empty(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportAudioMix")))
                         .clicked()
                     {
                         self.export_media(None, false, self.dialogs.export_range);
@@ -801,6 +804,7 @@ fn build_scene(
         embedded: form.embedded,
         original: form.original,
         backing: form.backing,
+        kind: form.kind,
     };
     super::super::import::import_video(store, &path, form, acceleration, progress, notice)
 }

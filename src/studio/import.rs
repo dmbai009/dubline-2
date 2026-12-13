@@ -26,6 +26,8 @@ pub(super) struct VideoImport {
     pub embedded: Embedded,
     pub original: Option<PathBuf>,
     pub backing: Option<PathBuf>,
+    /// Dub or Free: a Free scene keeps the video's subtitles as captions to read along.
+    pub kind: crate::model::SceneKind,
 }
 
 /// Builds a scene from a video. Codecs are checked before anything is
@@ -49,7 +51,7 @@ pub(super) fn import_video(
         || path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         |title| title.trim().to_owned(),
     );
-    let mut scene = Scene::new(title);
+    let mut scene = Scene::with_kind(title, form.kind);
     let lines = match form.lines {
         Some(lines) => lines,
         None if archive::is_matroska(path) => {

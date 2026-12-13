@@ -4,8 +4,9 @@ use crate::{
     archive::{self, Store},
     audio::{self, Capture, Mixer, Output},
     editor,
+    free::{self, FreeOp, FreeRecording},
     media::{self, Acceleration, Preview, VideoInfo, VideoOptions},
-    model::{self, Chain, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, Take},
+    model::{self, Chain, Clip, EditorMode, Effect, EffectKind, Line, Mix, Preset, Scene, SceneKind, Take},
     relay::Published,
     room::{Edit, Error as RoomError, Guest, Host, Snapshot},
     subtitles::{self, Format},
@@ -180,7 +181,10 @@ enum Window {
 struct Recording {
     key: String,
     input: Capture,
+    /// The line recorded into (0 for a Free recording).
     line: u64,
+    /// The Free track recorded on.
+    free: Option<String>,
     previous: Option<String>,
     start: f64,
     stop: f64,
@@ -377,6 +381,11 @@ pub struct Studio {
     recording: Option<Recording>,
     /// Takes the room has not accepted yet, oldest first, kept on disk.
     pending: crate::recovery::PendingTakes,
+    /// Free clips this participant is changing now (an edit lease the room shows others):
+    /// set it while a clip gesture or dialog is open, clear it when it ends.
+    pub(crate) free_leases: Vec<String>,
+    /// Free clips copied for pasting; their recordings are kept while they wait here.
+    pub(crate) free_clipboard: Vec<Clip>,
     /// The list of unsent takes is open.
     unsent_open: bool,
     /// Background sources the person agreed to hear as a line's Original.
@@ -421,6 +430,8 @@ pub struct Studio {
     /// The question whether to share room media with other participants, while open.
     consent: Option<sharing::ConsentPrompt>,
     sent_recording: Option<u64>,
+    /// Where this participant told the room it records in a Free scene.
+    sent_free_recording: Option<FreeRecording>,
     release: Option<crate::desktop::Release>,
     close_confirmed: bool,
     meter: std::collections::VecDeque<f32>,
@@ -593,6 +604,8 @@ impl Studio {
             mix_cache: audio::MixCache::default(),
             recording: None,
             pending: crate::recovery::PendingTakes::open(&data),
+            free_leases: Vec::new(),
+            free_clipboard: Vec::new(),
             unsent_open: false,
             reference_backing: BTreeSet::new(),
             selected: BTreeSet::new(),
@@ -633,6 +646,7 @@ impl Studio {
             removed: false,
             consent: None,
             sent_recording: None,
+            sent_free_recording: None,
             release: None,
             close_confirmed: false,
             meter: std::collections::VecDeque::new(),
@@ -723,7 +737,7 @@ impl Studio {
             selection,
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit),
             editing,
-            clips: Vec::new(),
+            clips: self.free_leases.clone(),
             busy: busy.map(str::to_owned),
         }
     }
@@ -797,6 +811,11 @@ impl Studio {
         !self.guest() || self.moderators.contains(&self.prefs.name)
     }
     fn duration(&self) -> f64 {
+        // A Free timeline is as long as its video or its clips, and grows while recording.
+        if self.scene.free() {
+            let recording = self.recording.as_ref().map(|recording| self.transport.position.max(recording.start));
+            return free::timeline_length(&self.scene, self.info.map(|video| video.duration), recording);
+        }
         self.info.map(|video| video.duration).unwrap_or_else(|| {
             self.scene
                 .lines
@@ -822,6 +841,12 @@ impl Studio {
         self.status = match (RoomError::find(&error), space) {
             (Some(RoomError::Locked { by }), _) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
             (Some(RoomError::NothingToUndo), _) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+            (Some(RoomError::TrackClaimed { by }), _) => self.prefs.locale.tf("free.trackClaimed", &[("name", by)]),
+            (Some(RoomError::TrackUnavailable), _) => self.prefs.locale.tr("free.trackUnavailable").to_owned(),
+            (Some(RoomError::Overlap), _) => self.prefs.locale.tr("free.overlap").to_owned(),
+            (Some(RoomError::ClipUnavailable), _) => self.prefs.locale.tr("free.clipUnavailable").to_owned(),
+            (Some(RoomError::NotYours), _) => self.prefs.locale.tr("free.notYours").to_owned(),
+            (Some(RoomError::AlreadyRecording), _) => self.prefs.locale.tr("free.alreadyRecording").to_owned(),
             (_, Some(space)) => self.prefs.locale.tf(
                 "space.notEnough",
                 &[("needed", &workspace::size_text(space.needed)), ("free", &workspace::size_text(space.free))],
@@ -953,6 +978,22 @@ impl Studio {
             Ok(entries) => self.library_entries = entries,
             Err(error) => self.failure(error),
         }
+    }
+
+    /// Starts a new, empty scene of `kind` and opens it (in the room too, when hosting).
+    /// Its kind never changes afterwards.
+    pub(crate) fn new_scene(&mut self, kind: SceneKind) -> Result<()> {
+        let mut scene = Scene::with_kind(self.prefs.locale.tr("studio.untitledScene").into(), kind);
+        if kind == SceneKind::Free {
+            // A Free scene starts with one track, held by whoever made it.
+            let mut track = model::FreeTrack::new(free::new_id(), free::next_track_name(&scene, self.prefs.locale.tr("free.track")));
+            track.claimed_by = Some(self.prefs.name.clone()).filter(|name| model::nickname(name));
+            scene.tracks.push(track);
+        }
+        self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())?;
+        self.selected.clear();
+        self.draft = None;
+        Ok(())
     }
 
     fn switch_document(&mut self, id: String, scene: Scene, trash: Vec<Line>) -> Result<()> {
@@ -1459,7 +1500,8 @@ impl Studio {
             .lines
             .iter()
             .filter(|line| line.take.asset.is_some() && !self.can_hear(line, &line.take))
-            .count();
+            .count()
+            + self.scene.clips.iter().filter(|clip| !free::can_hear(&self.scene, clip, &self.prefs.name, self.local())).count();
         if hidden > 0 {
             let lang = self.prefs.locale;
             self.ask(prompt::Prompt::confirm(
@@ -1486,7 +1528,8 @@ impl Studio {
         else {
             return;
         };
-        let duration = self.duration();
+        // A Free scene exports up to its last sound (or the end of its video).
+        let duration = if self.scene.free() { free::export_length(&self.scene, self.info.map(|video| video.duration)) } else { self.duration() };
         let (from, to) = if selected {
             self.transport.range.unwrap_or((0.0, duration))
         } else {
@@ -1643,6 +1686,7 @@ impl Studio {
                 line.take.asset = None;
             }
         }
+        scene.clips.retain(|clip| free::can_hear(&self.scene, clip, &self.prefs.name, self.local()));
         scene
     }
 
@@ -1806,6 +1850,10 @@ impl Studio {
             self.stop_recording();
             return;
         }
+        if self.scene.free() {
+            self.start_free_recording(None);
+            return;
+        }
         if self.scene.editor_mode == EditorMode::Edit {
             self.status("status.switchToDub");
             return;
@@ -1863,6 +1911,7 @@ impl Studio {
                 self.recording = Some(Recording {
                     key,
                     input,
+                    free: None,
                     line: line.id,
                     previous: line.take.id,
                     start,
@@ -1895,6 +1944,10 @@ impl Studio {
                 if !self.prefs.check_recordings {
                     take.quality = None;
                 }
+                if let Some(track) = recording.free {
+                    self.finish_free_recording(track, recording.start, take, partial);
+                    return;
+                }
                 let (line, previous) = (recording.line, recording.previous);
                 if self.guest() {
                     let entry = self.pending_entry(line, previous, take, None);
@@ -1918,6 +1971,136 @@ impl Studio {
             }
             Err(error) => self.failure(error),
         }
+    }
+
+    /// Starts recording a Free scene at the playhead on `track`: by default the track this
+    /// participant holds, else the first free one, else a new track they hold. The recording
+    /// stops by itself before the next clip of someone else on the track, or after
+    /// [`free::MAX_RECORDING`]; the timeline grows with it.
+    pub(crate) fn start_free_recording(&mut self, track: Option<String>) {
+        if self.recording.is_some() {
+            return;
+        }
+        let name = self.prefs.name.clone();
+        let track = match track.or_else(|| free::recording_track(&self.scene, &name)) {
+            Some(track) => track,
+            None => {
+                let id = free::new_id();
+                let title = free::next_track_name(&self.scene, self.prefs.locale.tr("free.track"));
+                if let Err(error) = self.apply_edit(Edit::Free(FreeOp::AddTrack { id: id.clone(), name: title, claim: true })) {
+                    self.failure(error);
+                    return;
+                }
+                id
+            }
+        };
+        let position = self.transport.position.max(0.0);
+        // A guest's new track may still be on its way to the host: the room checks it then.
+        let known = free::track(&self.scene, &track).is_some();
+        if known && let Err(error) = free::can_record_at(&self.scene, &track, position, &name) {
+            self.failure(error);
+            return;
+        }
+        self.stop();
+        match Capture::start_limited(&self.store, &self.prefs.input, self.prefs.mic_gain, free::MAX_RECORDING as u64) {
+            Ok((key, input)) => {
+                let latency = self.scene.take_latency.get(&name).copied().unwrap_or(0.0) / 1000.0;
+                // Where the recording goes, so that a crash in the middle can still place it.
+                let note = serde_json::json!({
+                    "track": track,
+                    "start": position,
+                    "freeStart": position - latency,
+                    "author": name,
+                    "guest": self.guest(),
+                    "scene": if self.guest() { self.room_sessions.1.clone() } else { self.prefs.active_scene.clone() },
+                    "invite": if self.guest() { self.invite_input.trim().to_owned() } else { String::new() },
+                });
+                if let Ok(path) = audio::partial_note(&self.store, &key) {
+                    let _ = fs::write(path, note.to_string());
+                }
+                let stop = if known { free::recording_limit(&self.scene, &track, position, &name) } else { position + free::MAX_RECORDING };
+                self.transport.position = position;
+                self.recording = Some(Recording {
+                    key,
+                    input,
+                    line: 0,
+                    free: Some(track),
+                    previous: None,
+                    start: position,
+                    stop,
+                    clock: Instant::now(),
+                });
+                self.status("status.recording");
+            }
+            Err(error) => self.failure(error),
+        }
+    }
+
+    /// Places a finished Free recording where it was recorded: through the room for a guest
+    /// (it waits among the unsent takes until the host has it), at once otherwise. One that
+    /// cannot be placed is kept among the unsent takes for placing by hand.
+    fn finish_free_recording(&mut self, track: String, position: f64, take: Take, partial: bool) {
+        let name = self.prefs.name.clone();
+        let latency = self.scene.take_latency.get(&name).copied().unwrap_or(0.0) / 1000.0;
+        let start = take.audio_start.unwrap_or(position) - latency;
+        let Some(asset) = take.asset.clone() else { return };
+        let clip = free::recorded_clip(&track, asset, take.duration.unwrap_or(0.0), start, &name, take.upload_id.clone(), take.quality.clone());
+        if self.guest() {
+            let entry = self.pending_clip_entry(clip, take, None);
+            if let Err(error) = self.pending.push(entry, self.upload_in_flight.as_deref()) {
+                self.failure(error.context("The take could not be kept for sending"));
+            }
+            self.send_pending(true);
+            return;
+        }
+        match self.apply_edit(Edit::Free(FreeOp::InstallClip(Box::new(clip.clone())))) {
+            Ok(()) => self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" }),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                let entry = self.pending_clip_entry(clip, take, Some(reason.clone()));
+                let _ = self.pending.push(entry, None);
+                self.failure(anyhow::anyhow!(self.prefs.locale.tf("unsent.kept", &[("reason", &reason)])));
+            }
+        }
+    }
+
+    /// A pending-take record for a Free recording of the room or scene open now.
+    fn pending_clip_entry(&self, clip: Clip, take: Take, held: Option<String>) -> crate::recovery::PendingTake {
+        let upload_id = clip.upload_id.clone().filter(|id| Uuid::parse_str(id).is_ok()).unwrap_or_else(|| Uuid::new_v4().to_string());
+        let track = free::track(&self.scene, &clip.track).map(|track| track.name.clone()).unwrap_or_default();
+        crate::recovery::PendingTake {
+            upload_id: upload_id.clone(),
+            scene: if self.guest() { self.room_sessions.1.clone() } else { self.prefs.active_scene.clone() },
+            invite: if self.guest() { self.invite_input.trim().to_owned() } else { String::new() },
+            line: 0,
+            previous: None,
+            take: Take { upload_id: Some(upload_id.clone()), asset: Some(clip.asset.clone()), ..take },
+            recorded_at: model::timestamp_ms(),
+            caption: String::new(),
+            character: track,
+            held,
+            clip: Some(Clip { upload_id: Some(upload_id), ..clip }),
+        }
+    }
+
+    /// Places an unsent Free recording by hand: on `track` from timeline second `start`,
+    /// then sends it (a guest) or installs it (alone or hosting).
+    pub(crate) fn place_unsent_clip(&mut self, id: &str, track: String, start: f64) {
+        let Some(entry) = self.pending.get(id).cloned() else { return };
+        if entry.clip.is_none() {
+            return;
+        }
+        let moved = self.pending.update(id, |item| {
+            if let Some(clip) = &mut item.clip {
+                clip.track = track;
+                clip.start = start.max(0.0);
+            }
+        });
+        if let Err(error) = moved {
+            self.failure(error);
+            return;
+        }
+        self.retry_unsent(id);
     }
 
     /// Installs a take recorded here on `line` of the local or hosted scene.
@@ -1958,9 +2141,10 @@ impl Studio {
     /// the retry interval).
     fn send_pending(&mut self, now: bool) {
         let Some(guest) = self.session.guest().cloned() else { return };
+        // Free scenes take recordings in either mode.
         if self.upload_in_flight.is_some()
             || self.recording.is_some()
-            || self.scene.editor_mode == EditorMode::Edit
+            || self.scene.editor_mode == EditorMode::Edit && !self.scene.free()
             || (!now && self.last_upload.elapsed() < Duration::from_secs(5))
         {
             return;
@@ -1968,6 +2152,18 @@ impl Studio {
         let Some(mut entry) = self.pending.next(self.room_sessions.1.as_deref(), &self.invite_input).cloned() else {
             return;
         };
+        if let Some(clip) = entry.clip.clone() {
+            // The new track or claim it needs goes to the host first.
+            if self.session.queued_edits() > 0 {
+                return;
+            }
+            self.upload_in_flight = Some(entry.upload_id.clone());
+            self.last_upload = Instant::now();
+            let store = self.store.clone();
+            let (id, failed) = (entry.upload_id.clone(), entry.upload_id.clone());
+            self.job_or(move || Event::Uploaded(id, guest.upload_clip(&store, clip)), move |error| Event::Uploaded(failed, Err(error)));
+            return;
+        }
         // A take recorded over this guest's own earlier take of the line follows it once the
         // room has installed that one.
         if let Some(row) = self.scene.lines.iter().find(|row| row.id == entry.line)
@@ -2004,7 +2200,7 @@ impl Studio {
             );
         }
         // Edit mode holds a finished take locally until the room is back in Dub mode.
-        let held = self.scene.editor_mode == EditorMode::Edit;
+        let held = self.scene.editor_mode == EditorMode::Edit && !self.scene.free();
         if held && self.guest() && self.room_has_unsent() && self.upload_failures == 0 {
             self.upload_failures = 1;
             self.overlays.toast(self.prefs.locale.tr("toast.takeQueued"));
@@ -2580,6 +2776,9 @@ pub(crate) fn export_stems(
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
     audio::check_range(0.0, duration)?;
+    if scene.free() {
+        return export_track_stems(path, scene, store, cache, duration, cancel, progress);
+    }
     let roles: Vec<_> = scene
         .roles
         .iter()
@@ -2629,6 +2828,60 @@ pub(crate) fn export_stems(
                 line.take.audio_start.unwrap_or(line.start),
                 quote(&line.caption)
             )?;
+        }
+        zip.finish()?;
+        Ok(())
+    })
+}
+
+/// A stem name safe for any file system.
+fn stem_name(name: &str) -> String {
+    let stem: String = name.chars().filter(|&char| !char.is_control() && !"/\\:*?\"<>|".contains(char)).take(72).collect();
+    stem.trim().to_owned()
+}
+
+/// Stems of a Free scene: one WAV per track with clips, in track order, and the clips.
+fn export_track_stems(
+    path: &Path,
+    scene: &Scene,
+    store: &Store,
+    cache: &audio::MixCache,
+    duration: f64,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32) -> Result<()>,
+) -> Result<()> {
+    let tracks: Vec<&model::FreeTrack> = free::live_tracks(scene).filter(|track| free::clips_on(scene, &track.id).next().is_some()).collect();
+    ensure!(!tracks.is_empty(), "No recorded tracks to export");
+    workspace::ensure_space(archive::parent(path), stems_bytes(tracks.len(), duration))?;
+    workspace::ensure_space(&std::env::temp_dir(), audio::wav_bytes(duration))?;
+    archive::atomic_write(path, |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        for (index, track) in tracks.iter().enumerate() {
+            let mut temp = tempfile::tempfile()?;
+            let mut mixer = Mixer::prepare_cancellable(scene, store, None, Some(&track.id), cache, cancel)?;
+            mixer.output_wav(&mut temp, 0.0, duration, |p| progress((index as f32 + p) / tracks.len() as f32))?;
+            zip.start_file(format!("{:02} {}.wav", index + 1, stem_name(&track.name)), archive::options(true, temp.metadata()?.len()))?;
+            use std::io::{Seek, SeekFrom};
+            temp.seek(SeekFrom::Start(0))?;
+            std::io::copy(&mut temp, &mut zip)?;
+        }
+        zip.start_file("timeline.tsv", archive::options(true, 0))?;
+        writeln!(zip, "track\tstart\tend\tsource_in\tsource_out\tgain\trecorded_by")?;
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        for track in &tracks {
+            for clip in free::clips_on(scene, &track.id) {
+                writeln!(
+                    zip,
+                    "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}",
+                    quote(&track.name),
+                    clip.start,
+                    clip.end(),
+                    clip.source_in,
+                    clip.source_out,
+                    clip.gain,
+                    quote(&clip.recorded_by)
+                )?;
+            }
         }
         zip.finish()?;
         Ok(())
@@ -2692,10 +2945,17 @@ impl eframe::App for Studio {
                 self.save_pending(true);
             }
         }
-        let recording = self.recording.as_ref().map(|recording| recording.line);
+        let recording = self.recording.as_ref().filter(|recording| recording.free.is_none()).map(|recording| recording.line);
         if recording != self.sent_recording && (self.session.host().is_some() || self.guest()) {
             self.sent_recording = recording;
             self.edit_room(Edit::Recording(recording));
+        }
+        let free_recording = self.recording.as_ref().and_then(|recording| {
+            recording.free.clone().map(|track| FreeRecording { track, start: recording.start })
+        });
+        if free_recording != self.sent_free_recording && (self.session.host().is_some() || self.guest()) {
+            self.sent_free_recording = free_recording.clone();
+            self.edit_room(Edit::Free(FreeOp::Recording(free_recording)));
         }
         if self.removed {
             self.removed_dialog(ctx);
@@ -3345,6 +3605,7 @@ impl Studio {
             keep.extend(host.undo_assets());
         }
         keep.extend(self.pending.assets().cloned());
+        keep.extend(self.free_clipboard.iter().map(|clip| clip.asset.clone()));
         if let Some(recording) = &self.recording {
             keep.insert(recording.key.clone());
         }
@@ -3497,6 +3758,26 @@ impl Studio {
     /// Sends a held take again, or places a take recorded here on its line now.
     fn retry_unsent(&mut self, id: &str) {
         let Some(entry) = self.pending.get(id).cloned() else { return };
+        if let Some(clip) = entry.clip.clone() {
+            if self.guest() {
+                if entry.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input) {
+                    let _ = self.pending.update(id, |item| item.held = None);
+                    self.send_pending(true);
+                }
+                return;
+            }
+            if entry.scene.is_none() || entry.scene != self.prefs.active_scene || !entry.invite.is_empty() {
+                return;
+            }
+            match self.apply_edit(Edit::Free(FreeOp::InstallClip(Box::new(clip)))) {
+                Ok(()) => {
+                    self.pending.remove(id);
+                    self.status("status.takeSaved");
+                }
+                Err(error) => self.failure(error),
+            }
+            return;
+        }
         // Sent or placed over the take the line has now: the person asked for it.
         let current = self.scene.lines.iter().find(|line| line.id == entry.line).map(|line| line.take.id.clone());
         if self.guest() {
@@ -3529,7 +3810,10 @@ impl Studio {
 
     /// Whether an unsent take can be sent or placed from here right now.
     fn unsent_actionable(&self, entry: &crate::recovery::PendingTake) -> bool {
-        let line = self.scene.lines.iter().any(|line| line.id == entry.line);
+        let line = match &entry.clip {
+            Some(clip) => self.scene.free() && free::track(&self.scene, &clip.track).is_some_and(|track| track.deleted.is_none()),
+            None => self.scene.lines.iter().any(|line| line.id == entry.line),
+        };
         if self.guest() {
             line && entry.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input)
         } else {
@@ -3574,6 +3858,12 @@ impl Studio {
                 ..Take::default()
             };
             let text = |key: &str| note[key].as_str().unwrap_or_default().to_owned();
+            // A Free recording keeps the place it was recorded at.
+            let clip = note["track"].as_str().map(|track| {
+                let author = take.recorded_by.clone().unwrap_or_default();
+                let asset = take.asset.clone().unwrap_or_default();
+                crate::free::recorded_clip(track, asset, recording.duration, note["freeStart"].as_f64().unwrap_or(0.0), &author, Some(upload_id.clone()), None)
+            });
             let entry = crate::recovery::PendingTake {
                 upload_id,
                 scene: note["scene"].as_str().map(str::to_owned),
@@ -3586,7 +3876,7 @@ impl Studio {
                 character: text("character"),
                 // Localized when shown.
                 held: Some("unsent.recovered".into()),
-                clip: None,
+                clip,
             };
             let _ = self.pending.push(entry, None);
         }
@@ -4148,6 +4438,78 @@ mod reliability_tests {
         let id = entry.upload_id.clone();
         app.pending.push(entry, app.upload_in_flight.as_deref())?;
         Ok(id)
+    }
+
+    /// A finished recording of `seconds` as the capture reports it, started at `start`.
+    fn captured(app: &Studio, start: f64, seconds: f64) -> Result<Take> {
+        let asset = recording(&app.store)?;
+        Ok(Take { asset: Some(asset), duration: Some(seconds), audio_start: Some(start), upload_id: Some(Uuid::new_v4().to_string()), ..Take::default() })
+    }
+
+    #[test]
+    fn a_free_recording_is_placed_where_it_was_made_or_kept_to_place_by_hand() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.new_scene(SceneKind::Free)?;
+        let track = free::held_track(&app.scene, "Bob").map(|track| track.id.clone()).context("A new Free scene has a track of its maker")?;
+        assert_eq!(app.duration(), free::HEADROOM);
+        // The microphone delay moves the recording back, as it moves takes.
+        app.apply_edit(Edit::ActorAudio { noise: Default::default(), delay: 100.0 })?;
+        let take = captured(&app, 2.0, 0.1)?;
+        app.finish_free_recording(track.clone(), 2.0, take, false);
+        let clip = app.scene.clips.first().cloned().context("placed")?;
+        assert_eq!((clip.track.as_str(), clip.recorded_by.as_str()), (track.as_str(), "Bob"));
+        assert!((clip.start - 1.9).abs() < 1e-9 && app.pending.is_empty());
+        assert!((app.duration() - (clip.end() + free::HEADROOM)).abs() < 1e-9, "The timeline grows with the clips");
+        // A recording for a track that is gone is kept, then placed by hand.
+        let take = captured(&app, 5.0, 0.1)?;
+        app.finish_free_recording("gone".into(), 5.0, take, false);
+        let kept = app.pending.items().first().cloned().context("kept among the unsent takes")?;
+        assert!(kept.held.is_some() && kept.clip.as_ref().is_some_and(|clip| clip.start == 4.9));
+        assert!(!app.unsent_actionable(&kept), "Its track is gone");
+        app.place_unsent_clip(&kept.upload_id, track.clone(), 3.0);
+        assert!(app.pending.is_empty());
+        assert_eq!(free::clips_on(&app.scene, &track).map(|clip| clip.start).collect::<Vec<_>>(), [1.9, 3.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_guests_free_recording_reaches_the_room_or_waits_to_be_placed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut room = Scene::with_kind("Free".into(), SceneKind::Free);
+        room.tracks = vec![model::FreeTrack::new("a".into(), "A".into())];
+        let host_store = Store::new(dir.path().join("host"))?;
+        let host = Host::start(0, "Alice".into(), room, host_store.clone())?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        app.invite_input = invite;
+        let take = captured(&app, 1.0, 0.1)?;
+        app.finish_free_recording("a".into(), 1.0, take, false);
+        wait(&mut app, |app| app.upload_in_flight.is_none());
+        assert!(app.pending.is_empty());
+        let placed = host.snapshot().scene.clips;
+        assert_eq!((placed.len(), placed[0].start, placed[0].recorded_by.as_str()), (1, 1.0, "Bob"));
+        // The host puts a clip where Bob's next recording goes: it waits, held, for Bob to place it.
+        let own = recording(&host_store)?;
+        host.install_clip(free::recorded_clip("a", own, 0.1, 3.0, "Alice", None, None)).err().context("Bob holds the track")?;
+        let own = recording(&host_store)?;
+        host.apply(Edit::Free(FreeOp::AddTrack { id: "b".into(), name: "B".into(), claim: false }))?;
+        host.install_clip(free::recorded_clip("b", own, 0.1, 3.0, "Alice", None, None))?;
+        let id = host.snapshot().scene.clips.iter().find(|clip| clip.track == "b").map(|clip| clip.id.clone()).context("clip")?;
+        host.apply(Edit::Free(FreeOp::MoveClips(vec![free::ClipMove { clip: id, track: "a".into(), start: 3.0 }])))?;
+        let take = captured(&app, 3.0, 0.1)?;
+        app.finish_free_recording("a".into(), 3.0, take, false);
+        wait(&mut app, |app| app.upload_in_flight.is_none());
+        let held = app.pending.items().first().cloned().context("kept")?;
+        assert!(held.held.is_some(), "Refused for good, not retried");
+        app.place_unsent_clip(&held.upload_id, "a".into(), 4.0);
+        wait(&mut app, |app| app.upload_in_flight.is_none());
+        assert!(app.pending.is_empty());
+        let mine: Vec<f64> = host.snapshot().scene.clips.iter().filter(|clip| clip.recorded_by == "Bob").map(|clip| clip.start).collect();
+        assert_eq!(mine, [1.0, 4.0]);
+        Ok(())
     }
 
     #[test]
