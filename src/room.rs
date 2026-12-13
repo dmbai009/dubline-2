@@ -308,6 +308,121 @@ impl Control {
     }
 }
 
+/// How long a new connection has to finish its handshake and send its first request.
+const FIRST_REQUEST_DEADLINE: Duration = Duration::from_secs(3);
+/// Connections at a time from one other computer. Relays and tunnels bring every guest
+/// from this computer, so loopback connections are limited only in total.
+const MAX_PER_ADDRESS: usize = 8;
+
+/// Admits incoming connections so that idle ones cannot keep others out: each has
+/// [`FIRST_REQUEST_DEADLINE`] to send its first request, one remote computer holds at most
+/// `per_address` of them, and when all `limit` places are taken the oldest connection still
+/// waiting for its first request gives up its place.
+struct Gate {
+    limit: usize,
+    per_address: usize,
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    serial: u64,
+    total: usize,
+    by_address: std::collections::HashMap<std::net::IpAddr, usize>,
+    /// Connections without a first request yet, oldest first, to end when they idle.
+    waiting: std::collections::VecDeque<(u64, Instant, Option<std::net::IpAddr>, TcpStream)>,
+    /// Connections already ended for idling, whose places were given back.
+    ended: BTreeSet<u64>,
+}
+
+impl GateState {
+    fn give_back(&mut self, address: Option<std::net::IpAddr>) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(address) = address
+            && let Some(count) = self.by_address.get_mut(&address)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.by_address.remove(&address);
+            }
+        }
+    }
+
+    /// Ends the oldest connection still waiting for its first request.
+    fn end_oldest(&mut self) -> bool {
+        let Some((serial, _, address, socket)) = self.waiting.pop_front() else { return false };
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        self.ended.insert(serial);
+        self.give_back(address);
+        true
+    }
+}
+
+/// A connection's place at a [`Gate`], given back when it is dropped.
+struct Ticket {
+    gate: Arc<Gate>,
+    serial: u64,
+    address: Option<std::net::IpAddr>,
+}
+
+impl Gate {
+    fn new(limit: usize, per_address: usize) -> Arc<Self> {
+        Arc::new(Self { limit, per_address, state: Mutex::new(GateState::default()) })
+    }
+
+    /// Ends connections that did not send their first request in time.
+    fn expire(&self) {
+        let mut state = lock(&self.state);
+        while state.waiting.front().is_some_and(|(_, since, _, _)| since.elapsed() >= FIRST_REQUEST_DEADLINE) {
+            state.end_oldest();
+        }
+    }
+
+    /// Lets `socket` from `remote` in, or refuses it (`None`).
+    fn admit(self: &Arc<Self>, socket: &TcpStream, remote: std::net::IpAddr) -> Option<Ticket> {
+        self.expire();
+        let watch = socket.try_clone().ok()?;
+        let mut state = lock(&self.state);
+        let address = (!remote.is_loopback()).then_some(remote);
+        if address.is_some_and(|address| state.by_address.get(&address).is_some_and(|count| *count >= self.per_address)) {
+            return None;
+        }
+        if state.total >= self.limit && !state.end_oldest() {
+            return None;
+        }
+        state.serial += 1;
+        let serial = state.serial;
+        state.total += 1;
+        if let Some(address) = address {
+            *state.by_address.entry(address).or_default() += 1;
+        }
+        state.waiting.push_back((serial, Instant::now(), address, watch));
+        Some(Ticket { gate: self.clone(), serial, address })
+    }
+
+    #[cfg(test)]
+    fn admitted(&self) -> usize {
+        lock(&self.state).total
+    }
+}
+
+impl Ticket {
+    /// The first request arrived: the connection no longer idles.
+    fn started(&self) {
+        lock(&self.gate.state).waiting.retain(|(serial, ..)| *serial != self.serial);
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut state = lock(&self.gate.state);
+        state.waiting.retain(|(serial, ..)| *serial != self.serial);
+        if !state.ended.remove(&self.serial) {
+            state.give_back(self.address);
+        }
+    }
+}
+
 /// The receiving half of an encrypted room connection. Each direction counts its own
 /// nonces, so one thread can receive while another sends.
 struct WireReader {
@@ -732,7 +847,7 @@ impl Host {
         let identity = Identity { private_key: hex::encode(&private_key), public_key: public_key.clone(), code: code.clone() };
         let state = Arc::new(Mutex::new(State::new(author, scene, trash)));
         let closed = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::new(MAX_BULK, MAX_PER_ADDRESS);
         let stores = Arc::new(Mutex::new(store));
         let current_store = stores.clone();
         let shared = state.clone();
@@ -743,15 +858,14 @@ impl Host {
         std::thread::spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
                 match server.accept() {
-                    Ok((socket, remote)) if active.load(Ordering::Relaxed) < MAX_BULK => {
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let (shared, hub, store, key, secret, active, shutdown) = (
+                    Ok((socket, remote)) => {
+                        let Some(ticket) = gate.admit(&socket, remote.ip()) else { continue };
+                        let (shared, hub, store, key, secret, shutdown) = (
                             shared.clone(),
                             publisher.clone(),
                             lock(&current_store).clone(),
                             private_key.clone(),
                             secret.clone(),
-                            active.clone(),
                             shutdown.clone(),
                         );
                         std::thread::spawn(move || {
@@ -759,11 +873,12 @@ impl Host {
                                 Ok(mut wire) => match wire.receive::<Request>(MANIFEST_LIMIT) {
                                     Ok(Request::Open { token, epoch, revision }) => {
                                         // A live session lasts: it counts against the session limit instead.
-                                        active.fetch_sub(1, Ordering::Relaxed);
+                                        drop(ticket);
                                         session::serve(wire, &shared, &hub, &token, epoch, revision, remote.ip());
                                         return;
                                     }
                                     request => {
+                                        ticket.started();
                                         let protocol = request.as_ref().map_or(0, |request| request.protocol(&shared));
                                         if let Err(error) = request.and_then(|request| {
                                             respond(&mut wire, request, &shared, &hub, &store, &secret, &shutdown, remote.ip())
@@ -779,11 +894,11 @@ impl Host {
                                     eprintln!("Room handshake failed: {_error:#}");
                                 }
                             }
-                            active.fetch_sub(1, Ordering::Relaxed);
+                            drop(ticket);
                         });
                     }
-                    Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        gate.expire();
                         std::thread::sleep(Duration::from_millis(20))
                     }
                     Err(_) => break,
@@ -1594,28 +1709,31 @@ impl PeerServer {
         let allowed = Arc::new(Mutex::new(BTreeSet::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (allowed.clone(), closed.clone());
-        let active = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::new(8, 4);
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 match server.accept() {
-                    Ok((socket, _)) if active.load(Ordering::Relaxed) < 8 => {
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let (store, key, allowed, active) = (store.clone(), keys.private.clone(), shared.clone(), active.clone());
+                    Ok((socket, remote)) => {
+                        let Some(ticket) = gate.admit(&socket, remote.ip()) else { continue };
+                        let (store, key, allowed) = (store.clone(), keys.private.clone(), shared.clone());
                         std::thread::spawn(move || {
                             let serve = || -> Result<()> {
                                 let mut wire = Wire::connect(socket, &key, true)?;
                                 let PeerRequest::Fetch { asset } = wire.receive(64 * 1024)?;
+                                ticket.started();
                                 ensure!(lock(&allowed).contains(&asset), "Asset is unavailable");
                                 let info = store.describe(&asset)?;
                                 wire.send(&Response::Asset(info.clone()))?;
                                 wire.send_file(File::open(store.path(&info.path)?)?, info.size)
                             };
                             let _ = serve();
-                            active.fetch_sub(1, Ordering::Relaxed);
+                            drop(ticket);
                         });
                     }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(30)),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        gate.expire();
+                        std::thread::sleep(Duration::from_millis(30))
+                    }
                     Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
@@ -2545,6 +2663,61 @@ mod tests {
             assert_eq!(std::fs::read(store.path(&name)?)?, vec![7u8; 150_000]);
         }
         assert_eq!(served.load(Ordering::Relaxed), 2, "Both guests tried the liar before the host");
+        Ok(())
+    }
+
+    #[test]
+    fn the_gate_limits_each_computer_and_makes_room_by_ending_idle_connections() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let mut sockets = Vec::new();
+        let connection = || -> Result<(TcpStream, TcpStream)> {
+            let client = TcpStream::connect(("127.0.0.1", port))?;
+            let (server, _) = listener.accept()?;
+            Ok((client, server))
+        };
+        let gate = Gate::new(4, 2);
+        let (far, other): (std::net::IpAddr, std::net::IpAddr) = ("192.0.2.1".parse()?, "192.0.2.2".parse()?);
+        // Two places for one other computer, then it is refused while another gets in.
+        let mut tickets = Vec::new();
+        for _ in 0..2 {
+            let (client, server) = connection()?;
+            tickets.push(gate.admit(&server, far).context("admitted")?);
+            sockets.push((client, server));
+        }
+        let (client, server) = connection()?;
+        assert!(gate.admit(&server, far).is_none(), "A third connection from one computer is refused");
+        tickets.push(gate.admit(&server, other).context("Another computer gets in")?);
+        sockets.push((client, server));
+        // Loopback connections come through relays and tunnels: only the total limits them.
+        let (client, server) = connection()?;
+        tickets.push(gate.admit(&server, "127.0.0.1".parse()?).context("loopback")?);
+        sockets.push((client, server));
+        assert_eq!(gate.admitted(), 4);
+        // Busy connections keep their places; the oldest idle one makes room for a newcomer.
+        tickets[0].started();
+        let (client, server) = connection()?;
+        tickets.push(gate.admit(&server, "127.0.0.1".parse()?).context("A newcomer gets the place of an idle one")?);
+        sockets.push((client, server));
+        assert_eq!(gate.admitted(), 4);
+        let mut byte = [0u8; 1];
+        sockets[1].0.set_read_timeout(Some(Duration::from_secs(5)))?;
+        assert!(matches!(sockets[1].0.read(&mut byte), Ok(0) | Err(_)), "The oldest idle connection was ended");
+        // Its place is not given back twice, and a connection that ends frees its place.
+        drop(tickets.remove(1));
+        assert_eq!(gate.admitted(), 4);
+        drop(tickets.remove(0));
+        assert_eq!(gate.admitted(), 3);
+        let (client, server) = connection()?;
+        tickets.push(gate.admit(&server, far).context("The first computer has a place again")?);
+        sockets.push((client, server));
+        // Connections that stay silent past the deadline are ended; busy ones stay.
+        tickets[0].started();
+        std::thread::sleep(FIRST_REQUEST_DEADLINE + Duration::from_millis(100));
+        gate.expire();
+        assert_eq!(gate.admitted(), 1, "Only the busy connection keeps its place");
+        drop(tickets);
+        assert_eq!(gate.admitted(), 0);
         Ok(())
     }
 }

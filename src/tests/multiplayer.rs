@@ -406,25 +406,75 @@ fn concurrent_edits_of_several_guests_converge_everywhere() -> Result<()> {
     Ok(())
 }
 
+/// A short mono recording in `store`, as a guest's take.
+fn recording(store: &Store) -> Result<String> {
+    let (name, mut temp) = store.allocate("wav", true)?;
+    {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+        for index in 0..4_800 {
+            writer.write_sample(((index % 100) as i16 - 50) * 100)?;
+        }
+        writer.finalize()?;
+    }
+    store.commit(&name, temp)?;
+    Ok(name)
+}
+
 #[test]
-fn a_saturated_connection_pool_spares_live_sessions_and_recovers() -> Result<()> {
+fn idle_connections_cannot_keep_guests_out_of_the_room() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
     let invite = host.invite("127.0.0.1");
     let live = Guest::join(&invite, &host.code, "Live")?;
     let polling = Guest::join(&invite, &host.code, "Poll")?;
+    polling.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
     let follower = follow(&live);
     eventually("the session opens", || follower.caught_up(&host))?;
-    // Connections that never say anything take every place for one-shot requests.
-    let idle = (0..24).map(|_| TcpStream::connect(("127.0.0.1", host.port))).collect::<std::io::Result<Vec<_>>>()?;
-    eventually("one-shot requests are turned away", || polling.poll(0).is_err())?;
-    // The live session still carries edits both ways.
+    // Far more connections than the room has places, all silent. They come over loopback,
+    // as relays and tunnels bring guests, so no limit per address applies to them.
+    let idle = (0..60).map(|_| TcpStream::connect(("127.0.0.1", host.port))).collect::<std::io::Result<Vec<_>>>()?;
+    std::thread::sleep(Duration::from_millis(200));
+    // Joins, polls, edits and uploads still go through.
+    let fresh = Guest::join(&invite, &host.code, "Fresh")?;
+    fresh.poll(0)?.context("The newcomer sees the room")?;
+    polling.poll(0)?.context("The poll is answered")?;
+    polling.edit(Edit::Chat("still here".into()))?;
+    let local = Store::new(directory.path().join("guest"))?;
+    let take = Take { asset: Some(recording(&local)?), upload_id: Some("upload".into()), ..Take::default() };
+    polling.upload(&local, 1, None, take)?;
+    assert_eq!(host.snapshot().scene.lines[0].take.recorded_by.as_deref(), Some("Poll"));
+    // The live session carries edits both ways.
     live.edit(Edit::Chat("through the session".into()))?;
     host.apply(Edit::Chat("pushed".into()))?;
     eventually("the push arrives", || follower.caught_up(&host))?;
-    // Once those connections go, the room answers again.
-    drop(idle);
-    eventually("one-shot requests work again", || polling.poll(0).is_ok())?;
+    // Connections that never send a request are closed within seconds.
+    let started = Instant::now();
+    for mut socket in idle {
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut byte = [0u8; 1];
+        let closed = matches!(std::io::Read::read(&mut socket, &mut byte), Ok(0) | Err(_));
+        assert!(closed, "An idle connection got an answer");
+    }
+    assert!(started.elapsed() < Duration::from_secs(6), "Idle connections lingered for {:?}", started.elapsed());
+    // A connection that trickles its handshake byte by byte is closed all the same.
+    let mut trickle = TcpStream::connect(("127.0.0.1", host.port))?;
+    trickle.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let started = Instant::now();
+    let mut answered = false;
+    while started.elapsed() < Duration::from_secs(8) {
+        if std::io::Write::write_all(&mut trickle, &[1]).is_err() {
+            break;
+        }
+        let mut byte = [0u8; 1];
+        match std::io::Read::read(&mut trickle, &mut byte) {
+            Ok(0) => break,
+            Ok(_) => answered = true,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!answered && started.elapsed() < Duration::from_secs(5), "A trickling connection stayed {:?}", started.elapsed());
     polling.edit(Edit::Chat("back".into()))?;
     Ok(())
 }
