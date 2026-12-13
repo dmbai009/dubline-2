@@ -18,6 +18,31 @@ pub fn running() -> bool {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)).is_ok()
 }
 
+/// The project a launch opens (`projectPathsFromArgs`): the first argument naming an
+/// existing, regular, non-empty `.dubline` file, relative ones resolved against `cwd`.
+/// Flags, other files, folders, links and missing paths are passed over.
+pub fn project_from_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &std::path::Path) -> Option<PathBuf> {
+    args.into_iter().take(128).find_map(|raw| {
+        let text = raw.to_string_lossy();
+        if text.is_empty() || text.starts_with('-') || text.len() > 32_760 {
+            return None;
+        }
+        let unquoted = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+        let path = match unquoted {
+            Some(inner) => PathBuf::from(inner),
+            None => PathBuf::from(raw),
+        };
+        let path = cwd.join(path);
+        project_file(&path).then_some(path)
+    })
+}
+
+/// Whether `path` is an existing, regular, non-empty `.dubline` file.
+fn project_file(path: &std::path::Path) -> bool {
+    let dubline = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dubline"));
+    dubline && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
 /// Hands `open` to an already running Dubline 2. Returns `true` when another
 /// instance accepted it, so this process should exit.
 pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
@@ -61,8 +86,9 @@ fn serve(listener: TcpListener, tx: Sender<Option<PathBuf>>, wake: impl Fn() + S
             if reader.read_line(&mut magic).is_err() || magic.trim() != MAGIC || reader.read_line(&mut path).is_err() {
                 continue;
             }
-            let path = path.trim();
-            let _ = tx.send((!path.is_empty()).then(|| PathBuf::from(path)));
+            // Only a project file opens; anything else just brings the window forward.
+            let path = PathBuf::from(path.trim());
+            let _ = tx.send(project_file(&path).then_some(path));
             let _ = (&stream).write_all(b"OK\n");
             wake();
         }
@@ -700,7 +726,9 @@ mod tests {
         serve(listener, tx, move || {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let project = std::path::Path::new(r"D:\Проєкти\Сцена з пробілами.DUBLINE");
+        let dir = tempfile::tempdir()?;
+        let project = &dir.path().join("Сцена з пробілами.DUBLINE");
+        std::fs::write(project, b"project")?;
         assert!(forward(port, Some(project)));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
         // A launch without a file only brings the window forward.
@@ -715,15 +743,40 @@ mod tests {
         assert!(answer.is_empty() && rx.try_recv().is_err());
         assert!(forward(port, Some(project)), "The listener survives strangers");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, Some(project.to_path_buf()));
+        // A path that is not a project only brings the window forward.
+        assert!(forward(port, Some(std::path::Path::new(r"C:\Windows\win.ini"))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, None);
         // The window is woken for each request (just after the answer).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while woken.load(std::sync::atomic::Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+        while woken.load(std::sync::atomic::Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 4);
         // Nobody listening: this launch opens a window of its own.
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
         assert!(!forward(free, Some(project)));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_arguments_open_only_existing_project_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        let project = cwd.join("Проєкт з пробілами.DUBLINE");
+        std::fs::write(&project, b"project")?;
+        std::fs::create_dir(cwd.join("directory.dubline"))?;
+        std::fs::write(cwd.join("empty.dubline"), b"")?;
+        std::fs::write(cwd.join("clip.mp4"), b"video")?;
+        let args = |list: &[&str]| list.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        // Flags never count as files, even when a file of that name exists.
+        std::fs::write(cwd.join("--bad=missing.dubline"), b"x")?;
+        let picked = |list: &[&str]| project_from_args(args(list), cwd);
+        assert_eq!(picked(&["--bad=missing.dubline", "-silent", "Проєкт з пробілами.DUBLINE"]), Some(project.clone()));
+        assert_eq!(picked(&["directory.dubline", "missing.dubline", "empty.dubline", "clip.mp4", &project.to_string_lossy()]), Some(project.clone()));
+        assert_eq!(picked(&[&format!("\"{}\"", project.display())]), Some(project.clone()));
+        for list in [&[][..], &["--squirrel-firstrun"], &["--allow-file-access", "clip.mp4"], &["directory.dubline", "empty.dubline", ""]] {
+            assert_eq!(picked(list), None, "{list:?}");
+        }
         Ok(())
     }
 }

@@ -4,7 +4,9 @@ use dubline::studio;
 use eframe::egui::{Vec2, ViewportBuilder};
 
 fn main() -> eframe::Result {
-    let open = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // Only an existing `.dubline` project opens; flags and other arguments are ignored.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let open = dubline::desktop::project_from_args(std::env::args_os().skip(1), &cwd);
     // A second launch hands its file to the running window and exits.
     if dubline::desktop::forward_to_running(open.as_deref()) {
         return Ok(());
