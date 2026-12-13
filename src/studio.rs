@@ -2965,14 +2965,8 @@ impl Studio {
                     0
                 }
             });
-            if direction != 0
-                && let Some(role) = self.draft.as_ref().map(|line| &line.character)
-                && let Some(index) = self.scene.roles.iter().position(|name| name == role)
-                && let Some(target) = index
-                    .checked_add_signed(direction)
-                    .and_then(|index| self.scene.roles.get(index))
-            {
-                self.nudge_selection(0., Some(target.clone()));
+            if direction != 0 {
+                self.shift_tracks(direction);
             }
         }
         if self.recording.is_none() {
@@ -5003,6 +4997,36 @@ mod workflow_tests {
         app.reference(&line);
         assert!(app.prompt.is_none() && !app.transport.pending);
         assert_eq!(app.status, Locale::English.tr("reference.unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn alt_arrows_move_a_selection_across_tracks_line_by_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let mut three = scene();
+        three.roles.push("C".into());
+        app.adopt(three, Vec::new());
+        app.edit_room(Edit::SetEditMode(true));
+        let place = |app: &Studio, id: u64| app.scene.lines.iter().find(|line| line.id == id).map(|line| (line.character.clone(), line.start));
+        // Line 1 on A and line 5 on B each go one track down, keeping their times.
+        app.select(1, false);
+        app.select(5, true);
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        assert_eq!(app.selected, BTreeSet::from([1, 5]), "The selection stays");
+        // Line 5 is on the last track now: nothing moves, and the toast says why.
+        press(&mut app, &ctx, &[(egui::Key::ArrowDown, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        assert_eq!(toast(&app), app.prefs.locale.tr("timeline.trackBoundary"));
+        press(&mut app, &ctx, &[(egui::Key::ArrowUp, egui::Modifiers::ALT)]);
+        press(&mut app, &ctx, &[(egui::Key::ArrowUp, egui::Modifiers::ALT)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("A".into(), 2.0)), Some(("B".into(), 1.0))), "The second move up stops at A");
+        // Each move is one undo step for the whole group.
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
+        press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        assert_eq!((place(&app, 1), place(&app, 5)), (Some(("A".into(), 2.0)), Some(("B".into(), 1.0))));
         Ok(())
     }
 }
