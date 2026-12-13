@@ -376,3 +376,27 @@ fn imports_check_and_preview_the_new_formats() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_preview_settles_on_the_latest_request_while_scrubbing() -> Result<()> {
+    let path = clip("hevc_main10_cra.mkv");
+    let expected = crate::media::open_video(&path, false)?.frame(0.7, Some((1280, 720)))?;
+    let mut preview = crate::media::Preview::new(|| {});
+    preview.load(Some(path));
+    // Requests faster than frames decode: older ones are dropped or interrupted.
+    for step in 0..40 {
+        preview.request(f64::from(step) * 0.05);
+    }
+    preview.request(0.7);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut settled = false;
+    while std::time::Instant::now() < deadline && !settled {
+        if let Some(frame) = preview.frame() {
+            let frame = frame?;
+            settled = frame.rgba == expected.rgba;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(settled, "The preview did not show the frame at 0.7 s");
+    Ok(())
+}
