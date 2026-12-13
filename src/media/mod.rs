@@ -384,6 +384,7 @@ pub fn export(
     settings: VideoOptions,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
+    crate::audio::check_range(settings.from, settings.to)?;
     if settings.copy_video && settings.from == 0.0 {
         match native::copy_h264(path, source, mixer, settings.to, &progress) {
             Ok(()) => return Ok(()),

@@ -865,6 +865,7 @@ impl Mixer {
         to: f64,
         mut progress: impl FnMut(f32) -> Result<()>,
     ) -> Result<()> {
+        check_range(from, to)?;
         let first = (from * f64::from(RATE)).round() as u64;
         let end = (to * f64::from(RATE)).round() as u64;
         ensure!(
@@ -895,6 +896,13 @@ impl Mixer {
         writer.finalize()?;
         Ok(())
     }
+}
+
+/// Refuses an export range that is not a finite, non-negative span: a NaN or infinite
+/// bound would otherwise turn into 0 or the largest frame number.
+pub fn check_range(from: f64, to: f64) -> Result<()> {
+    ensure!(from.is_finite() && to.is_finite() && from >= 0.0 && to > from, "Invalid export range");
+    Ok(())
 }
 
 #[cfg(test)]

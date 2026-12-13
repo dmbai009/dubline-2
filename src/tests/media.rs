@@ -555,6 +555,48 @@ fn cancelled_or_refused_wav_exports_keep_the_previous_file() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn non_finite_export_ranges_are_refused_everywhere() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let path = dir.path().join("mix.wav");
+    let mut mixer = Mixer::samples(tone(1.0, 300.0, 0.5))?;
+    let bad = [(f64::NAN, 1.0), (0.0, f64::NAN), (f64::NEG_INFINITY, 1.0), (0.0, f64::INFINITY), (-0.5, 0.5), (0.5, 0.5)];
+    for (from, to) in bad {
+        let mut file = std::fs::File::create(&path)?;
+        let error = mixer.output_wav(&mut file, from, to, |_| Ok(())).expect_err("A WAV of an invalid range");
+        assert!(error.to_string().contains("Invalid export range"), "{from}..{to}: {error}");
+        assert_eq!(std::fs::metadata(&path)?.len(), 0, "{from}..{to} wrote audio");
+        let settings = media::VideoOptions {
+            from,
+            to,
+            width: 320,
+            height: 180,
+            fps: 24,
+            bitrate: 1_000_000,
+            acceleration: media::Acceleration::Off,
+            copy_video: true,
+        };
+        let video = dir.path().join("video.mp4");
+        let error = media::export(&video, &path, &mut mixer, settings, |_| Ok(())).expect_err("A video of an invalid range");
+        assert!(error.to_string().contains("Invalid export range"), "{from}..{to}: {error}");
+        assert!(!video.exists());
+    }
+    // The whole-scene length of a stem export.
+    let scene = recorded_scene(dir.path(), &store, &[("Hero", 0.0, Some(0.3))])?;
+    let stems = dir.path().join("Stems.zip");
+    for duration in [f64::NAN, f64::INFINITY, 0.0] {
+        let error = crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), duration, |_| Ok(()));
+        assert!(error.expect_err("Stems of an invalid length").to_string().contains("Invalid export range"));
+        assert!(!stems.exists());
+    }
+    // A valid range still exports.
+    let mut file = std::fs::File::create(&path)?;
+    mixer.output_wav(&mut file, 0.25, 0.75, |_| Ok(()))?;
+    assert_eq!(std::fs::metadata(&path)?.len(), 44 + (RATE as u64 / 2) * 4);
+    Ok(())
+}
+
 /// A scene whose recorded lines each play a steady tone for half a second.
 fn recorded_scene(dir: &Path, store: &Store, lines: &[(&str, f64, Option<f32>)]) -> Result<Scene> {
     let mut scene = Scene::new("Stems".into());

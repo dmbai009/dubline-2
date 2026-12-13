@@ -2582,6 +2582,7 @@ pub(crate) fn export_stems(
     duration: f64,
     progress: impl Fn(f32) -> Result<()>,
 ) -> Result<()> {
+    audio::check_range(0.0, duration)?;
     let roles: Vec<_> = scene
         .roles
         .iter()
