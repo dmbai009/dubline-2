@@ -1305,8 +1305,12 @@ mod tests {
         let latest = lock(&hub.inner).latest.snapshot.revision;
         hub.attach(&slow, hub.epoch, latest);
         churn(hub, QUEUE + 3);
+        let last = lock(&hub.inner).latest.snapshot.revision;
         let Down::Snapshot { snapshot, .. } = decode(&slow.next(hub).context("snapshot")?)? else { bail!("expected a snapshot") };
-        assert_eq!(*snapshot, lock(&hub.inner).latest.snapshot);
+        // The room's own publisher may add a revision meanwhile; the snapshot holds at least
+        // everything published here.
+        assert!(snapshot.revision >= last, "{} < {last}", snapshot.revision);
+        assert!(snapshot.chat.iter().any(|message| message.text == last.to_string()));
         // Afterwards it follows deltas again.
         churn(hub, 1);
         assert!(matches!(decode(&slow.next(hub).context("delta")?)?, Down::Delta(_)));
