@@ -51,7 +51,8 @@ impl Studio {
     }
 
     pub(super) fn can_transport(&self) -> bool {
-        self.info.is_some() && self.recording.is_none() && (!self.watching() || self.session.host().is_some())
+        // A Free scene plays without a video too.
+        (self.info.is_some() || self.scene.free()) && self.recording.is_none() && (!self.watching() || self.session.host().is_some())
     }
 
     fn transport(&mut self, ui: &mut Ui) {
@@ -248,6 +249,11 @@ impl Studio {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        } else if self.scene.free() && self.scene.media.video.is_none() {
+            // A Free scene needs no video: the clock and what to do instead.
+            let lang = self.prefs.locale;
+            p.text(rect.center() - Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, short_clock(self.transport.position), FontId::monospace(34.0), palette.text.gamma_multiply(0.8));
+            p.text(rect.center() + Vec2::new(0.0, 22.0), egui::Align2::CENTER_CENTER, lang.tr("free.noVideo"), FontId::proportional(14.0), palette.secondary);
         } else {
             p.text(
                 rect.center(),
@@ -264,7 +270,7 @@ impl Studio {
         self.prompter(&p, rect);
         self.record_cue(&p, rect);
         self.watch_countdown(&p, rect);
-        if response.clicked() && self.scene.media.video.is_none() && !self.guest() {
+        if response.clicked() && self.scene.media.video.is_none() && !self.guest() && !self.scene.free() {
             self.open_scene_dialog();
         } else if response.double_clicked() {
             self.toggle_fullscreen();
@@ -398,6 +404,22 @@ impl Studio {
         let Some(recording) = &self.recording else {
             return;
         };
+        // A Free recording: where it goes, how long it runs and when it stops by itself.
+        if let Some(track) = recording.free.as_deref() {
+            let lang = self.prefs.locale;
+            let name = crate::free::track(&self.scene, track).map(|track| track.name.clone()).unwrap_or_default();
+            let elapsed = (self.transport.position - recording.start).max(0.0);
+            let left = recording.stop - self.transport.position;
+            let mut text = format!("● REC  {}  ·  {name}", short_clock(elapsed));
+            if left < 10.0 {
+                text += &format!("  ·  {}", lang.tf("free.stopsIn", &[("seconds", &(left.ceil().max(0.0) as i64))]));
+            }
+            let galley = p.layout_no_wrap(text, bold(14.0), Color32::WHITE);
+            let pill = Rect::from_min_size(rect.left_top() + Vec2::new(14.0, 14.0), galley.size() + Vec2::new(20.0, 10.0));
+            p.rect_filled(pill, 99, rgba(0xdc2626, 0.85));
+            p.galley(pill.min + Vec2::new(10.0, 5.0), galley, Color32::WHITE);
+            return;
+        }
         if !self.prefs.visual_countdown {
             return;
         }

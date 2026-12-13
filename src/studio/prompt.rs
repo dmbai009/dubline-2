@@ -37,6 +37,12 @@ pub(super) enum PromptAction {
     RetakeNote(u64),
     /// Play a line's Original from the Background (its asset), which may hold only music.
     ReferenceBacking(u64, String),
+    /// Rename a Free track (by id).
+    RenameFreeTrack(String),
+    /// Move a Free track and its clips to the trash.
+    TrashFreeTrack(String),
+    /// Remove a trashed Free track and its clips for good.
+    PurgeFreeTrack(String),
 }
 
 pub(super) struct Prompt {
@@ -218,6 +224,17 @@ impl Studio {
             }
             PromptAction::PurgeTrash(ids) => {
                 self.scene_op(editor::SceneOp::PurgeLines(ids));
+            }
+            PromptAction::RenameFreeTrack(track) => {
+                if !name.is_empty() {
+                    self.free_edit(crate::free::FreeOp::RenameTrack { track, name });
+                }
+            }
+            PromptAction::TrashFreeTrack(track) => {
+                self.free_edit(crate::free::FreeOp::DeleteTrack { track });
+            }
+            PromptAction::PurgeFreeTrack(track) => {
+                self.free_edit(crate::free::FreeOp::PurgeTrack { track });
             }
             PromptAction::RenameRole(role) => {
                 if !name.is_empty() {

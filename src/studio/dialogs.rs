@@ -379,7 +379,7 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let space = lang.tr("keys.space");
-        let groups: [(&str, Option<&str>, Vec<(Vec<&str>, &str)>); 4] = [
+        let groups: [(&str, Option<&str>, Vec<(Vec<&str>, &str)>); 5] = [
             (
                 "keys.group.playback",
                 None,
@@ -428,8 +428,36 @@ impl Studio {
                     (vec![space, "Enter"], "keys.activate"),
                 ],
             ),
+            (
+                "free.keys.group",
+                Some("free.keys.only"),
+                vec![
+                    (vec!["R"], "free.keys.record"),
+                    (vec!["S"], "free.keys.split"),
+                    (vec!["Ctrl+C / X / V"], "free.keys.copyPaste"),
+                    (vec!["Ctrl+D"], "free.keys.duplicate"),
+                    (vec!["Delete"], "free.keys.delete"),
+                    (vec!["Shift+Delete"], "free.keys.ripple"),
+                    (vec!["← / →", "Shift+← / →"], "free.keys.nudge"),
+                    (vec!["Alt+↑ / ↓"], "free.keys.moveTrack"),
+                    (vec!["Enter"], "free.keys.audition"),
+                    (vec!["N", "Shift+N"], "free.keys.step"),
+                    (vec!["Ctrl+A"], "free.keys.selectAll"),
+                    (vec!["Alt"], "free.keys.noSnap"),
+                    (vec!["Ctrl"], "free.keys.dragCopy"),
+                    (vec![lang.tr("free.keys.wheel")], "free.keys.gain"),
+                    (vec!["Esc"], "free.keys.escape"),
+                ],
+            ),
         ];
         let columns = if ui.available_width() >= 600.0 { 2 } else { 1 };
+        // A Free scene has no lines to play, find or walk through.
+        let mut groups = groups;
+        if self.scene.free() {
+            for (_, _, rows) in &mut groups[..4] {
+                rows.retain(|(_, action)| !matches!(*action, "keys.playTake" | "keys.playOriginal" | "keys.find"));
+            }
+        }
         let show = |ui: &mut Ui, (title, note, rows): &(&str, Option<&str>, Vec<(Vec<&str>, &str)>)| {
             section(ui, lang.tr(title), |ui| {
                 if let Some(note) = note {
@@ -453,16 +481,26 @@ impl Studio {
                 });
             });
         };
+        // A Free scene edits clips instead of lines: its keys come first and line editing goes.
+        let free = self.scene.free();
+        let order: &[usize] = if free { &[0, 4, 3] } else { &[0, 1, 2, 3, 4] };
         if columns == 1 {
-            for group in &groups {
-                show(ui, group);
+            for index in order {
+                show(ui, &groups[*index]);
             }
         } else {
             ui.columns(2, |cols| {
-                show(&mut cols[0], &groups[0]);
-                show(&mut cols[0], &groups[1]);
-                show(&mut cols[1], &groups[2]);
-                show(&mut cols[1], &groups[3]);
+                if free {
+                    show(&mut cols[0], &groups[0]);
+                    show(&mut cols[0], &groups[3]);
+                    show(&mut cols[1], &groups[4]);
+                } else {
+                    show(&mut cols[0], &groups[0]);
+                    show(&mut cols[0], &groups[1]);
+                    show(&mut cols[0], &groups[4]);
+                    show(&mut cols[1], &groups[2]);
+                    show(&mut cols[1], &groups[3]);
+                }
             });
         }
     }

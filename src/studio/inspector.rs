@@ -5,6 +5,8 @@ use super::widgets::{CssButton, Fill, Glyph, Kind, keycap, label_in, range, rgba
 use super::*;
 use egui::{Align, Layout};
 
+mod free;
+
 /// Grouped controls of the inspector grid.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -97,6 +99,11 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        // A Free scene shows its clips and tracks instead of lines.
+        if self.scene.free() {
+            self.free_inspector(ui);
+            return;
+        }
         if self.selected.len() >= 2 {
             self.multi_inspector(ui);
             return;

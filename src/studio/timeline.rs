@@ -4,6 +4,8 @@ use super::widgets::{CssButton, Fill, Kind, paint_fill, progress, rgb, rgba, sel
 use super::*;
 use egui::{Align, Align2, CornerRadius, CursorIcon, Layout, Shape, StrokeKind, UiBuilder};
 
+pub(super) mod free;
+
 const RULER: f32 = 26.;
 const AUDIO_HEADER: f32 = 34.;
 const AUDIO_SOURCES: f32 = 34.;
@@ -314,6 +316,10 @@ impl Studio {
     }
 
     fn timeline_seconds(&self) -> f64 {
+        // A Free timeline is as long as its video or its clips, and grows while recording.
+        if self.scene.free() {
+            return self.duration();
+        }
         let last = self.scene.lines.iter().map(|line| line.end).fold(0.0, f64::max);
         last.max(self.info.map_or(0.0, |info| info.duration)).max(30.0)
     }
@@ -335,8 +341,13 @@ impl Studio {
             palette.raised,
         );
         ui.painter().hline(toolbar.x_range(), toolbar.bottom() - 0.5, Stroke::new(1.0, palette.border));
-        self.timeline_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
-        if edit {
+        let free = self.scene.free();
+        if free {
+            self.free_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
+        } else {
+            self.timeline_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
+        }
+        if edit && !free {
             let banner = band(y, 24.0);
             y += 24.0;
             paint_fill(
@@ -354,7 +365,7 @@ impl Studio {
                 palette.warning_text,
             );
         }
-        if self.show_search {
+        if self.show_search && !free {
             let search = band(y, 42.0);
             y += 42.0;
             self.timeline_search(&mut row_ui(ui, search.shrink2(Vec2::new(10.0, 5.0)), "tl-search"));
@@ -362,7 +373,11 @@ impl Studio {
         let footer = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - FOOTER), rect.max);
         let container = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), footer.top()));
         if container.height() > 20.0 {
-            self.timeline_body(ui, container);
+            if free {
+                self.free_body(ui, container);
+            } else {
+                self.timeline_body(ui, container);
+            }
         }
         ui.painter().rect_filled(
             footer,
@@ -850,17 +865,22 @@ impl Studio {
                 let _ = self.save_prefs();
             }
             // Compact lanes: more roles fit on screen; Alt+wheel sets any height.
-            let compact = self.prefs.lane_height < LANE_DEFAULT;
+            let free = self.scene.free();
+            let compact = if free { self.prefs.track_height < free::TRACK_DEFAULT } else { self.prefs.lane_height < LANE_DEFAULT };
             if ui
                 .add(
                     CssButton::new(Kind::Icon, "☰")
                         .selected(compact)
-                        .hint(lang.tr("lanes.compactHint")),
+                        .hint(lang.tr(if free { "free.compactHint" } else { "lanes.compactHint" })),
                 )
                 .clicked()
             {
-                self.prefs.lane_height = if compact { LANE_DEFAULT } else { LANE_COMPACT };
-                self.tl.heights.clear();
+                if free {
+                    self.prefs.track_height = if compact { free::TRACK_DEFAULT } else { free::TRACK_COMPACT };
+                } else {
+                    self.prefs.lane_height = if compact { LANE_DEFAULT } else { LANE_COMPACT };
+                    self.tl.heights.clear();
+                }
                 let _ = self.save_prefs();
             }
             if let Some((start, end)) = self.transport.range {
@@ -915,7 +935,17 @@ impl Studio {
         painter.rect(rect, 4, palette.panel, Stroke::new(1.0, palette.border), StrokeKind::Inside);
         let x_of = |seconds: f64| rect.left() + (seconds / total) as f32 * rect.width();
         let mut mesh = egui::epaint::Mesh::default();
-        for line in self.scene.lines.iter().filter(|line| self.line_visible(line)) {
+        // A Free scene shows its clips, one row per track.
+        let tracks: Vec<&str> = crate::free::live_tracks(&self.scene).map(|track| track.id.as_str()).collect();
+        let band = (rect.height() - 8.0) / tracks.len().max(1) as f32;
+        for clip in self.scene.clips.iter() {
+            let Some(row) = tracks.iter().position(|id| *id == clip.track) else { continue };
+            let left = x_of(clip.start);
+            let right = x_of(clip.end()).max(left + 1.0);
+            let top = rect.top() + 4.0 + row as f32 * band;
+            mesh.add_colored_rect(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + band.max(1.0))), palette.success.gamma_multiply(0.65));
+        }
+        for line in self.scene.lines.iter().filter(|line| !self.scene.free() && self.line_visible(line)) {
             let color = if line.needs_retake {
                 palette.warning
             } else if line.take.asset.is_some() {
@@ -1007,6 +1037,11 @@ impl Studio {
             let _ = self.save_prefs();
         }
     }
+}
+
+/// `m:ss.mmm` of a time on the timeline.
+pub(super) fn clock_text(seconds: f64) -> String {
+    range_clock(seconds)
 }
 
 fn range_clock(seconds: f64) -> String {
