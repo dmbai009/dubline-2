@@ -244,8 +244,8 @@ impl Plan {
         }
     }
 
-    fn player(&mut self, path: &Path) -> Result<video::Player> {
-        video::Player::from_demuxer(self.demuxer(path)?, video::default_factories())
+    fn player(&mut self, path: &Path, hardware: bool) -> Result<video::Player> {
+        video::Player::from_demuxer(self.demuxer(path)?, video::factories(hardware))
     }
 
     /// What the in-app demuxer reads about the video, without decoding.
@@ -304,12 +304,21 @@ pub trait VideoSource {
 
 /// Opens a video for frame-by-frame reading, with the reader [`Plan`] picks and the other one
 /// when it fails.
+/// `hardware` lets the graphics card decode, when the Acceleration setting
+/// ([`set_acceleration`]) allows it too.
 pub fn open_video(path: &Path, hardware: bool) -> Result<Box<dyn VideoSource>> {
+    let hardware = hardware && video::hardware_allowed();
     Plan::new(path).run(
         path,
         || native::Reader::open(path, hardware).map(|reader| Box::new(reader) as Box<dyn VideoSource>),
-        |plan, path| plan.player(path).map(|player| Box::new(player) as Box<dyn VideoSource>),
+        |plan, path| plan.player(path, hardware).map(|player| Box::new(player) as Box<dyn VideoSource>),
     )
+}
+
+/// Applies the Acceleration setting to the video opened from now on: off keeps decoding on
+/// the processor (the preview included).
+pub fn set_acceleration(acceleration: Acceleration) {
+    video::set_hardware(acceleration != Acceleration::Off);
 }
 
 /// Decodes the first audio track of any media file (see [`decode::decode`]).
@@ -774,6 +783,14 @@ mod native {
         result.context("Media Foundation attributes unavailable")
     }
 
+    /// Lets a source reader decode on the graphics card: Media Foundation's decoders use the
+    /// card only when given a Direct3D device. Without one (or when the card has no video
+    /// decoder) they decode on the processor. Returns whether a device was given.
+    fn decode_on_gpu(options: &IMFAttributes) -> bool {
+        let Ok(device) = super::video::d3d::Device::new() else { return false };
+        unsafe { options.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, device.manager()).is_ok() }
+    }
+
     fn source(path: &Path, processing: bool, hardware: bool) -> Result<IMFSourceReader> {
         ensure!(path.is_file(), "Media file is unavailable");
         let path = wide(path);
@@ -783,8 +800,12 @@ mod native {
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             )?;
+            let gpu = hardware && decode_on_gpu(&options);
             if processing {
-                options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+                // The simple video processing works in memory only; with the device the
+                // advanced one converts on the card.
+                let processing = if gpu { &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING } else { &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING };
+                options.SetUINT32(processing, 1)?;
             }
             Ok(MFCreateSourceReaderFromURL(
                 PCWSTR(path.as_ptr()),
@@ -965,7 +986,7 @@ mod native {
         let file = path.to_owned();
         std::thread::spawn(move || {
             let decoded = [true, false].into_iter().any(|hardware| {
-                Reader::open(&file, hardware).and_then(|mut video| video.frame(0.0, Some((64, 64)))).is_ok()
+                Reader::open_with(&file, hardware).and_then(|mut video| video.frame(0.0, Some((64, 64)))).is_ok()
             });
             let _ = done.send(decoded);
         });
@@ -997,7 +1018,13 @@ mod native {
     }
 
     impl Reader {
+        /// A reader of RGB frames; one that decodes on the processor when the graphics card
+        /// cannot open the video.
         pub fn open(path: &Path, hardware: bool) -> Result<Self> {
+            Self::open_with(path, hardware).or_else(|error| if hardware { Self::open_with(path, false) } else { Err(error) })
+        }
+
+        fn open_with(path: &Path, hardware: bool) -> Result<Self> {
             let mf = Mf::new()?;
             let source = source(path, true, hardware)?;
             let info = info(&source, path)?;
@@ -1029,12 +1056,19 @@ mod native {
         /// scaled and converted by Media Foundation's video processor, ready
         /// for the H.264 encoder.
         pub fn scaled(path: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
+            Self::scaled_with(path, hardware, width, height).or_else(|error| if hardware { Self::scaled_with(path, false, width, height) } else { Err(error) })
+        }
+
+        fn scaled_with(path: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
             let mf = Mf::new()?;
             let options = attrs()?;
             ensure!(path.is_file(), "Media file is unavailable");
             let url = wide(path);
             let source = unsafe {
                 options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hardware))?;
+                if hardware {
+                    decode_on_gpu(&options);
+                }
                 options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
                 MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &options)?
             };
@@ -1836,7 +1870,7 @@ mod native {
     impl Feed {
         fn open(source: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
             let size = (width as usize, height as usize);
-            let engine = |plan: &mut super::Plan, path: &Path| plan.player(path).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
+            let engine = |plan: &mut super::Plan, path: &Path| plan.player(path, hardware).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
             let windows = || {
                 Reader::scaled(source, hardware, width, height).map(Feed::Scaled).or_else(|_| {
                     Reader::open(source, hardware).map(|reader| Feed::Rgb(reader, super::nv12::Converter::new(size.0, size.1), vec![0; size.0 * size.1 * 3 / 2]))

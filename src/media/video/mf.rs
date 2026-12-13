@@ -1,10 +1,19 @@
-//! The video decoders of Windows (and of its Store extensions) as a backend: synchronous Media
-//! Foundation transforms fed with packets, NV12 or P010 out. They take over the codecs a build
-//! leaves out of its software decoders, and streams a software decoder gives up on.
+//! The video decoders of Windows (and of its Store extensions) as two backends: synchronous
+//! Media Foundation transforms fed with packets, NV12 or P010 out.
+//!
+//! - [`open`]: decoding on the processor. It takes over the codecs a build leaves out of its
+//!   software decoders, and streams a software decoder gives up on.
+//! - [`open_gpu`]: decoding on the graphics card (DXVA) of any vendor, through a Direct3D 11
+//!   device ([`super::d3d`]) handed to the transform with `MFT_MESSAGE_SET_D3D_MANAGER` before
+//!   its media types are set. The track is taken only when the card's decoder has a profile
+//!   for its codec, depth and size; a transform that is not Direct3D 11 aware, refuses the
+//!   device, or turns out to decode in memory after all is given up, so that the next
+//!   backend (the software decoders, then this one on the processor) takes over.
 //!
 //! The transform is made on the decoder's own thread (the [`super::guard`] thread) at the
 //! first packet, so COM objects never cross threads; opening only checks that Windows has a
-//! decoder for the codec.
+//! decoder for the codec (and the graphics card one for the stream).
+use super::d3d::Device;
 use super::{ColorInfo, PixelFormat, Plane, Samples, VideoDecoder, VideoFrame, nal};
 use crate::media::demux::{CodecId, Packet, Track};
 use crate::media::native::{Mf, media_type, pair, split};
@@ -14,12 +23,31 @@ use std::ptr;
 use std::sync::Arc;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
 const TICKS: f64 = 10_000_000.0;
 
 /// Opens the Media Foundation decoder for a track when Windows has one for its codec.
 pub fn open(track: &Track) -> Result<Box<dyn VideoDecoder>> {
+    let subtype = subtype(track)?;
+    let _mf = Mf::new()?;
+    ensure!(!activations(subtype)?.is_empty(), "Windows has no {} decoder", track.codec.tag());
+    Ok(Box::new(MfDecoder::new(track, subtype, None)))
+}
+
+/// Opens the Media Foundation decoder for a track that Windows has a decoder for and the
+/// graphics card decodes, to decode on the card.
+pub fn open_gpu(track: &Track) -> Result<Box<dyn VideoDecoder>> {
+    let subtype = subtype(track)?;
+    let _mf = Mf::new()?;
+    ensure!(!activations(subtype)?.is_empty(), "Windows has no {} decoder", track.codec.tag());
+    let device = Device::new()?;
+    device.check(track)?;
+    Ok(Box::new(MfDecoder::new(track, subtype, Some(device))))
+}
+
+/// The Media Foundation subtype of a track's codec.
+fn subtype(track: &Track) -> Result<GUID> {
     let subtype = match track.codec {
         CodecId::H264 => MFVideoFormat_H264,
         CodecId::Hevc => MFVideoFormat_HEVC,
@@ -37,9 +65,7 @@ pub fn open(track: &Track) -> Result<Box<dyn VideoDecoder>> {
     {
         ensure!(sps.bit_depth == 8 && sps.chroma_format <= 1, "Windows decodes 8-bit 4:2:0 H.264 only");
     }
-    let _mf = Mf::new()?;
-    ensure!(!activations(subtype)?.is_empty(), "Windows has no {} decoder", track.codec.tag());
-    Ok(Box::new(MfDecoder::new(track, subtype)))
+    Ok(subtype)
 }
 
 /// The synchronous decoder transforms of Windows for a compressed subtype, best first.
@@ -88,13 +114,16 @@ pub struct MfDecoder {
     out: VecDeque<VideoFrame>,
     color: ColorInfo,
     nominal: f64,
+    /// The graphics device decoding happens on, for the backend on the graphics card.
+    device: Option<Device>,
 }
 
-// The transform is made, used and dropped on the decoder's own thread (see the module notes).
+// The transform is made, used and dropped on the decoder's own thread (see the module notes);
+// the graphics device is free-threaded and protected for use from several threads.
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    fn new(track: &Track, subtype: GUID) -> Self {
+    fn new(track: &Track, subtype: GUID, device: Option<Device>) -> Self {
         let config = match track.codec {
             CodecId::H264 => nal::avcc(&track.private),
             CodecId::Hevc => nal::hvcc(&track.private),
@@ -122,6 +151,7 @@ impl MfDecoder {
             out: VecDeque::new(),
             color,
             nominal: track.frame_rate.map_or(0.04, |fps| 1.0 / fps),
+            device,
         }
     }
 
@@ -157,6 +187,14 @@ impl MfDecoder {
     unsafe fn configure(&self, activate: &IMFActivate) -> Result<(IMFTransform, GUID, (u32, u32), usize, MFT_OUTPUT_STREAM_INFO)> {
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
+            if let Some(device) = &self.device {
+                // The device goes to the decoder before its media types are set.
+                let aware = transform.GetAttributes().and_then(|attributes| attributes.GetUINT32(&MF_SA_D3D11_AWARE)).unwrap_or(0);
+                ensure!(aware != 0, "The Windows decoder does not decode on the graphics card");
+                transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, device.manager().as_raw() as usize)
+                    .map_err(|error| anyhow!("The Windows decoder refused the graphics card: {error}"))?;
+            }
             let input = media_type(MFMediaType_Video, self.subtype)?;
             if self.track.width > 0 && self.track.height > 0 {
                 input.SetUINT64(&MF_MT_FRAME_SIZE, pair(self.track.width, self.track.height))?;
@@ -244,6 +282,23 @@ impl MfDecoder {
         let width = if self.track.width > 0 { (self.track.width as usize).min(coded_width) } else { coded_width };
         let height = if self.track.height > 0 { (self.track.height as usize).min(coded_height) } else { coded_height };
         let wide = transform.output == MFVideoFormat_P010;
+        if let Some(device) = &mut self.device {
+            let surface = unsafe { sample.GetBufferByIndex(0) }.ok().and_then(|buffer| buffer.cast::<IMFDXGIBuffer>().ok());
+            let Some(surface) = surface else { bail!("The Windows decoder decoded on the processor instead of the graphics card") };
+            let (surface, width, height) = device.read(&surface, width, height)?;
+            let (format, planes) = surface.planes(width, height);
+            let frame = VideoFrame {
+                width,
+                height,
+                format,
+                planes,
+                pts,
+                duration,
+                color: self.color,
+            };
+            ensure!(frame.is_valid(), "Media Foundation decoder produced a damaged frame");
+            return Ok(frame);
+        }
         let unit = if wide { 2 } else { 1 };
         let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
         let mut address = ptr::null_mut();
@@ -333,7 +388,10 @@ fn sample(data: &[u8], ticks: i64, duration: i64, keyframe: bool) -> Result<IMFS
 
 impl VideoDecoder for MfDecoder {
     fn name(&self) -> String {
-        format!("Media Foundation {}", self.track.codec.tag())
+        match &self.device {
+            Some(device) => format!("Media Foundation {} on {}", self.track.codec.tag(), device.adapter),
+            None => format!("Media Foundation {}", self.track.codec.tag()),
+        }
     }
 
     fn decode(&mut self, packet: &Packet) -> Result<()> {
