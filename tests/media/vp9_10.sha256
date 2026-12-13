@@ -1,0 +1,58 @@
+#format: frame checksums
+#version: 2
+#hash: SHA256
+#software: Lavf63.1.101
+#tb 0: 1/24
+#media_type 0: video
+#codec_id 0: rawvideo
+#dimensions 0: 320x180
+#sar 0: 1/1
+#stream#, dts,        pts, duration,     size, hash
+0,          0,          0,        1,   172800, e328530eaa28b8c2ccb2e58a4a532286b5245442e0b201f215103d840ba87969
+0,          1,          1,        1,   172800, ad13930559076a3368700d9fc01d39fdff9fc5a6ab16867bdaa63ee2358f73d0
+0,          2,          2,        1,   172800, 4ac2f823dffd2fe3d6322b6bf09d5d3d3012bb87d57abc8a82f39c1fb93bea4c
+0,          3,          3,        1,   172800, f5306edcc0cbb0e44b733c154662bca4240c516d826db1b3d89e01d4b3552f95
+0,          4,          4,        1,   172800, cc7e5aad0688dbafbc109c0da22ad98ec00fffbbdaab83845cc1502b9d69f3d5
+0,          5,          5,        1,   172800, 32c7ac8eeea63066ce5a5f27da66a569e34ac67021a2609dc40c394e5b4b0ceb
+0,          6,          6,        1,   172800, 2535c8c01e4d2f71600821f4206963c067ac509469cbd5e682503b8b0b1629a6
+0,          7,          7,        1,   172800, 65469637dd230f3b963f706aee9cef91b4ac9053a5d40deaf10b00846c6aec6b
+0,          8,          8,        1,   172800, 0b21668e5f1ee9ff1215f28c268f1e90ff67ebbd222ab9567bf473a04f1dffea
+0,          9,          9,        1,   172800, e283ab9c8b931bb15a32b6108b1b0f7c1de907ec61ab892f7ffaf8d3baceca89
+0,         10,         10,        1,   172800, 2f806a74f68c06ef1eea846589f61c531999580ee74dd950b1b7bee63199ec1a
+0,         11,         11,        1,   172800, 221b9eac50c79ccbb8bffe2379f00b2774dbb044408964735d279dfb26152697
+0,         12,         12,        1,   172800, 518dbf8db8b6d75c26b6d06af38b2dd4c6c62aec111b5feda77b106e0a2fb74e
+0,         13,         13,        1,   172800, 3551a3f7be3e468d307200295e99c025415257b2fc6a0e49eddf5c49caaa9fd9
+0,         14,         14,        1,   172800, dc7da43af408ecc93be75f53fd142e6da0ef9649b6ad6f710c66bc69f0450d66
+0,         15,         15,        1,   172800, 22d559a05f1ed2468b1c95d0a2a46a3884d1e5647ca41b201a81927e3494f999
+0,         16,         16,        1,   172800, f18cdcc4e444be445ce896c6fcf1d10074aad7b2dff042696bb91ba3da994277
+0,         17,         17,        1,   172800, 063bbd24be62b37f206682404683034a47d3510a5dffacc43bf46392e3842abb
+0,         18,         18,        1,   172800, 3d1b163066512d61d384f77dfe33e18fbe33fa841aa8d01121da4c5cd1b9a35d
+0,         19,         19,        1,   172800, d1b39347617e845e326f83e6fe154dfc4fffa87a815d3fc552cf7a5c7dfddadd
+0,         20,         20,        1,   172800, bd2fb0f15d2846b2aad972200f37fa509d31584ba4106a0da4015c9eff0a1e2e
+0,         21,         21,        1,   172800, b357b2f3cc0bd4bb07ce0e443f04cf997350dc6d0c4d8d91a056cc8523b20bcc
+0,         22,         22,        1,   172800, 80b41f78c720c5b0ac780f1c0c4687802c1953d54be221a811194ec7531d9fac
+0,         23,         23,        1,   172800, e1cde08c6ede1d5b261a80b0ea8d780e0e13a4b255c7020392bd48bd3abbd0f2
+0,         24,         24,        1,   172800, 17049ea6312694725d7951722de754d216d1e6d8a19ab5a1ae2855d98ae1621f
+0,         25,         25,        1,   172800, af86ed1500a5d5e29ecbd4f755eb8d4ebe1b37f3588cbe3a557b38cb8aec842e
+0,         26,         26,        1,   172800, 90097fbff9075d3238f8f04db40729e48f96b893f8eeb465c1a1f75c359b092b
+0,         27,         27,        1,   172800, 6cceba806a36058ddc0284f0225d4b84fe36d65bbf7a76289ae5a9c8ddf328d9
+0,         28,         28,        1,   172800, 41112924d71965764d6427192b3fda101171bb5fce773515b9eb8916b0f73ebf
+0,         29,         29,        1,   172800, 8e20643fe39bbbacbb2ad2d615e72a856fb8e74bb5e37fb1947efc7c21fdc303
+0,         30,         30,        1,   172800, 56558004b4d0f3eefedf499cef4e0addd4bca0fe1c867061ff9d3e58820bc7a9
+0,         31,         31,        1,   172800, 96df5e87821d9fa7befedb625b1b5d3cd5801a081048789bf11b58231f9c0f74
+0,         32,         32,        1,   172800, 5006088cbb9d66a6b6be8c98c03fa1e1bc33c17fc14413c2d76bd617241bf7a7
+0,         33,         33,        1,   172800, 4f70cd93045e60e4a809fecb7afded21e700d4a04c63a9cfe7fe3f60f1123ca6
+0,         34,         34,        1,   172800, a3c0ef82ca93744f0c0a1ffef1619c7906bb9f061a8e7213c50d63272f74b95b
+0,         35,         35,        1,   172800, e613da500a9fa13a3e29cca3e329bed6e2b3b2780d5a2f714efc4c887d2334ab
+0,         36,         36,        1,   172800, 9c89ed25e85e77f9f23528836cf10decd8279b8681246d4a9e3fdb8c98a8a726
+0,         37,         37,        1,   172800, 3bef2f6c1c56d0e31af1d4cb4752787c1d0171373a504c9dd120b43fc1327c84
+0,         38,         38,        1,   172800, c47b53768497b5ab5e2f5c15988588fda790c36708edb524454be3bdeecf65b8
+0,         39,         39,        1,   172800, 6df1b50cb224aa3ad499fd35f52fa6cf8a3b9d8cfe684adf1157b643f26746cc
+0,         40,         40,        1,   172800, 48df9c1fc9b1cba11576331f73bb28c6e0bab4086ad0d96e01265f9ffd704746
+0,         41,         41,        1,   172800, d941b6d7a59f1a7fc736b09d1b9dba827f5c4609dc8f6fb9c6cbd46523813527
+0,         42,         42,        1,   172800, 5304b8a1dd0bd87ddb9fef9ad327f1696ce2cf6196186fd88559b4fc1d0c3310
+0,         43,         43,        1,   172800, f352f048f37deb5c4db7475fd439e52cbbbc2d7b3ab8f03bb0172903d6b16ba1
+0,         44,         44,        1,   172800, db46aba5777ace128244118c5b1cf8ac29afd9314776ce025a6341d7013548da
+0,         45,         45,        1,   172800, d152c301a6713c56977d81a0244b5ba7dfbe41e7dc970cfe1a0365297f08878b
+0,         46,         46,        1,   172800, 9f35975a404481518986cda9d89fa9e9106f7bd8a75f6a3b925d1d8cdf5668f2
+0,         47,         47,        1,   172800, 764754723fb89f76dee4172a82061c4440c1afc156a0b3b0e7b69d6980ea234c

@@ -1,0 +1,4 @@
+# Clips and reference data are compared byte for byte.
+* -text
+README.md text
+.gitattributes text
