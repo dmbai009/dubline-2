@@ -34,6 +34,33 @@ pub struct Entry {
     pub lines: usize,
     pub recorded: usize,
     pub takes: usize,
+    /// A Free scene ([`crate::model::SceneKind::Free`]), with this many clips.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clips: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl Entry {
+    /// The library entry of `scene` saved as `id` at `modified`.
+    pub fn of(id: &str, scene: &Scene, modified: u64) -> Self {
+        let takes = |line: &Line| usize::from(line.take.asset.is_some()) + line.take_history.iter().filter(|take| take.asset.is_some()).count();
+        Self {
+            id: id.to_owned(),
+            title: scene.title.clone(),
+            modified,
+            kind: scene.kind.clone(),
+            lines: scene.lines.len(),
+            recorded: scene.lines.iter().filter(|line| line.take.asset.is_some()).count(),
+            takes: scene.lines.iter().map(takes).sum(),
+            free: scene.free(),
+            clips: scene.clips.len(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -49,6 +76,10 @@ struct Title {
     kind: String,
     #[serde(default)]
     lines: Vec<LineSummary>,
+    #[serde(default, rename = "sceneKind")]
+    scene_kind: crate::model::SceneKind,
+    #[serde(default)]
+    clips: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +138,8 @@ impl Library {
                     lines: record.scene.lines.len(),
                     recorded,
                     takes,
+                    free: !record.scene.scene_kind.is_dub(),
+                    clips: record.scene.clips.len(),
                 });
             }
         }

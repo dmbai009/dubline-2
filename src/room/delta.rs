@@ -1,9 +1,10 @@
 //! Room updates as differences between two snapshots, so that a live session sends what
 //! changed instead of the whole room. Deltas come from comparing states, never from
 //! replaying edits: the room's edits are not deterministic on another computer (random
-//! casts, time stamps, new identifiers, takes).
+//! casts, time stamps, new identifiers, takes). The tracks and clips of Free scenes travel
+//! row by row like lines.
 use super::{Message, Snapshot};
-use crate::model::{Line, Scene};
+use crate::model::{Clip, FreeTrack, Keyed, Line, Scene};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -27,6 +28,11 @@ pub struct Delta {
     pub trash: Option<Rows>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<Chat>,
+    /// Free tracks and clips (protocol 6; never set for Dub scenes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<Rows<FreeTrack>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clips: Option<Rows<Clip>>,
     /// [`digest`] of the resulting snapshot, so that a receiver notices any drift.
     pub digest: u64,
 }
@@ -47,21 +53,26 @@ impl Fields {
     }
 }
 
-/// Changes to a list of lines, matched by line id.
+/// Changes to a list of rows (lines, tracks or clips), matched by their key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Rows {
-    /// The whole list, when ids are not unique.
-    Replace(Vec<Line>),
+#[serde(bound(serialize = "T: Serialize", deserialize = "T: serde::de::DeserializeOwned"))]
+pub enum Rows<T: Keyed = Line> {
+    /// The whole list, when keys are not unique.
+    Replace(Vec<T>),
     Patch {
-        /// New and changed lines; new ones go to the end unless `order` says otherwise.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        upsert: Vec<Line>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        remove: Vec<u64>,
-        /// The ids in their new order, sent only when the order changed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        order: Option<Vec<u64>>,
+        /// New and changed rows; new ones go to the end unless `order` says otherwise.
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        upsert: Vec<T>,
+        #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<T::Key>,
+        /// The keys in their new order, sent only when the order changed.
+        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
+        order: Option<Vec<T::Key>>,
     },
+}
+
+fn none<T>() -> Option<T> {
+    None
 }
 
 /// Chat changes: the oldest `drop` messages leave and `append` arrive.
@@ -73,7 +84,13 @@ pub struct Chat {
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        self.room.is_empty() && self.scene.is_empty() && self.lines.is_none() && self.trash.is_none() && self.chat.is_none()
+        self.room.is_empty()
+            && self.scene.is_empty()
+            && self.lines.is_none()
+            && self.trash.is_none()
+            && self.chat.is_none()
+            && self.tracks.is_none()
+            && self.clips.is_none()
     }
 }
 
@@ -90,10 +107,12 @@ pub fn diff(prev: &Snapshot, next: &Snapshot) -> Result<Delta> {
         from: prev.revision,
         to: next.revision,
         room: fields(&object(&room_head(prev))?, &object(&room_head(next))?, &["revision", "scene", "chat", "trash"]),
-        scene: fields(&object(&scene_head(&prev.scene))?, &object(&scene_head(&next.scene))?, &["lines"]),
+        scene: fields(&object(&scene_head(&prev.scene))?, &object(&scene_head(&next.scene))?, &["lines", "tracks", "clips"]),
         lines: rows(&prev.scene.lines, &next.scene.lines),
         trash: rows(&prev.trash, &next.trash),
         chat: chat(&prev.chat, &next.chat),
+        tracks: rows(&prev.scene.tracks, &next.scene.tracks),
+        clips: rows(&prev.scene.clips, &next.scene.clips),
         digest: digest(next)?,
     })
 }
@@ -113,10 +132,18 @@ pub fn apply(snapshot: &mut Snapshot, delta: &Delta) -> Result<()> {
     }
     if !delta.scene.is_empty() {
         let lines = std::mem::take(&mut snapshot.scene.lines);
+        let tracks = std::mem::take(&mut snapshot.scene.tracks);
+        let clips = std::mem::take(&mut snapshot.scene.clips);
         let mut map = object(&snapshot.scene)?;
         patch(&mut map, &delta.scene);
         snapshot.scene = serde_json::from_value(Value::Object(map))?;
-        snapshot.scene.lines = lines;
+        (snapshot.scene.lines, snapshot.scene.tracks, snapshot.scene.clips) = (lines, tracks, clips);
+    }
+    if let Some(change) = &delta.tracks {
+        apply_rows(&mut snapshot.scene.tracks, change)?;
+    }
+    if let Some(change) = &delta.clips {
+        apply_rows(&mut snapshot.scene.clips, change)?;
     }
     if let Some(change) = &delta.lines {
         apply_rows(&mut snapshot.scene.lines, change)?;
@@ -159,7 +186,7 @@ fn room_head(snapshot: &Snapshot) -> Snapshot {
     }
 }
 
-/// The scene without its lines (see [`room_head`]).
+/// The scene without its lines, tracks and clips (see [`room_head`]).
 pub(super) fn scene_head(scene: &Scene) -> Scene {
     let Scene {
         title,
@@ -178,6 +205,9 @@ pub(super) fn scene_head(scene: &Scene) -> Scene {
         take_latency,
         mix,
         noise_reduction,
+        scene_kind,
+        tracks: _,
+        clips: _,
     } = scene;
     Scene {
         title: title.clone(),
@@ -196,6 +226,9 @@ pub(super) fn scene_head(scene: &Scene) -> Scene {
         take_latency: take_latency.clone(),
         mix: mix.clone(),
         noise_reduction: noise_reduction.clone(),
+        scene_kind: *scene_kind,
+        tracks: Vec::new(),
+        clips: Vec::new(),
     }
 }
 
@@ -223,54 +256,54 @@ fn patch(map: &mut Map<String, Value>, change: &Fields) {
     }
 }
 
-fn unique(rows: &[Line]) -> bool {
+fn unique<T: Keyed>(rows: &[T]) -> bool {
     let mut seen = BTreeSet::new();
-    rows.iter().all(|row| seen.insert(row.id))
+    rows.iter().all(|row| seen.insert(row.key()))
 }
 
-fn rows(prev: &[Line], next: &[Line]) -> Option<Rows> {
+fn rows<T: Keyed>(prev: &[T], next: &[T]) -> Option<Rows<T>> {
     if prev == next {
         return None;
     }
     if !unique(prev) || !unique(next) {
         return Some(Rows::Replace(next.to_vec()));
     }
-    let before: BTreeMap<u64, &Line> = prev.iter().map(|row| (row.id, row)).collect();
-    let after: BTreeSet<u64> = next.iter().map(|row| row.id).collect();
-    let remove: Vec<u64> = prev.iter().filter(|row| !after.contains(&row.id)).map(|row| row.id).collect();
-    let upsert: Vec<Line> = next.iter().filter(|row| before.get(&row.id) != Some(row)).cloned().collect();
-    // Without an order, survivors keep their places and new lines follow them.
+    let before: BTreeMap<T::Key, &T> = prev.iter().map(|row| (row.key(), row)).collect();
+    let after: BTreeSet<T::Key> = next.iter().map(Keyed::key).collect();
+    let remove: Vec<T::Key> = prev.iter().map(Keyed::key).filter(|key| !after.contains(key)).collect();
+    let upsert: Vec<T> = next.iter().filter(|row| before.get(&row.key()) != Some(row)).cloned().collect();
+    // Without an order, survivors keep their places and new rows follow them.
     let implied = prev
         .iter()
-        .filter(|row| after.contains(&row.id))
-        .map(|row| row.id)
-        .chain(next.iter().filter(|row| !before.contains_key(&row.id)).map(|row| row.id));
-    let actual: Vec<u64> = next.iter().map(|row| row.id).collect();
-    let order = (!implied.eq(actual.iter().copied())).then_some(actual);
+        .map(Keyed::key)
+        .filter(|key| after.contains(key))
+        .chain(next.iter().map(Keyed::key).filter(|key| !before.contains_key(key)));
+    let actual: Vec<T::Key> = next.iter().map(Keyed::key).collect();
+    let order = (!implied.eq(actual.iter().cloned())).then_some(actual);
     Some(Rows::Patch { upsert, remove, order })
 }
 
-fn apply_rows(rows: &mut Vec<Line>, change: &Rows) -> Result<()> {
+fn apply_rows<T: Keyed>(rows: &mut Vec<T>, change: &Rows<T>) -> Result<()> {
     match change {
         Rows::Replace(next) => *rows = next.clone(),
         Rows::Patch { upsert, remove, order } => {
-            let remove: BTreeSet<u64> = remove.iter().copied().collect();
-            rows.retain(|row| !remove.contains(&row.id));
-            let mut index: BTreeMap<u64, usize> = rows.iter().enumerate().map(|(at, row)| (row.id, at)).collect();
+            let remove: BTreeSet<&T::Key> = remove.iter().collect();
+            rows.retain(|row| !remove.contains(&row.key()));
+            let mut index: BTreeMap<T::Key, usize> = rows.iter().enumerate().map(|(at, row)| (row.key(), at)).collect();
             for row in upsert {
-                match index.get(&row.id) {
+                match index.get(&row.key()) {
                     Some(&at) => rows[at] = row.clone(),
                     None => {
-                        index.insert(row.id, rows.len());
+                        index.insert(row.key(), rows.len());
                         rows.push(row.clone());
                     }
                 }
             }
             if let Some(order) = order {
-                ensure!(order.len() == rows.len(), "Invalid line order");
-                let mut by_id: BTreeMap<u64, Line> = std::mem::take(rows).into_iter().map(|row| (row.id, row)).collect();
-                for id in order {
-                    rows.push(by_id.remove(id).context("Invalid line order")?);
+                ensure!(order.len() == rows.len(), "Invalid row order");
+                let mut by_key: BTreeMap<T::Key, T> = std::mem::take(rows).into_iter().map(|row| (row.key(), row)).collect();
+                for key in order {
+                    rows.push(by_key.remove(key).context("Invalid row order")?);
                 }
             }
         }

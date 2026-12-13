@@ -267,6 +267,9 @@ fn view(state: &mut State, token: &str) -> View {
     let Some(author) = state.clients.get(token).map(|peer| peer.author.clone()) else {
         return View::Gone(Error::Expired);
     };
+    if let Err(error) = state.admits(token) {
+        return View::Gone(Error::find(&error).cloned().unwrap_or(Error::Expired));
+    }
     View::Live { presence: state.presence_for(&author), peers: state.peers() }
 }
 
@@ -362,7 +365,7 @@ impl Session {
 
     /// Tells the guest why the session ends, then ends it.
     fn fail(&self, reason: Error) {
-        let message = if self.protocol >= 5 { Down::Ended(reason) } else { Down::Error(reason.to_string()) };
+        let message = if self.protocol >= 5 { Down::Ended(reason.for_protocol(self.protocol)) } else { Down::Error(reason.to_string()) };
         let mut outbox = lock(&self.outbox);
         if !outbox.closing {
             outbox.urgent.push_back(encode(&message));
@@ -519,7 +522,9 @@ fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remo
             session.send_now(&Down::Reply {
                 id,
                 error: error.as_ref().map(|error| format!("{error:#}")),
-                reason: error.map(|error| Error::find(&error).cloned().unwrap_or_else(|| Error::Other(format!("{error:#}")))),
+                reason: error.map(|error| {
+                    Error::find(&error).cloned().unwrap_or_else(|| Error::Other(format!("{error:#}"))).for_protocol(session.protocol)
+                }),
             });
         }
         Up::Presence(presence) => notify |= room.report_presence(&author, presence),
@@ -1129,6 +1134,7 @@ mod tests {
             selection: vec![1],
             cursor: Some(Cursor { time: 1.5, row_type: "role".into(), row_key: "Hero".into(), y: 0.5 }),
             editing: vec![2],
+            clips: Vec::new(),
             busy: None,
         };
         link.set_presence(pointer.clone());

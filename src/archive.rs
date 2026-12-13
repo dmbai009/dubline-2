@@ -11,6 +11,11 @@ use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+/// The project format Dub scenes are written in; every reader since version 15 opens it.
+const DUB_FORMAT: u8 = 15;
+/// The project format of Free scenes (tracks and clips, video optional). Readers before it
+/// refuse such projects as an unsupported format instead of opening them without their clips.
+const FREE_FORMAT: u8 = 16;
 const ENTRY_LIMIT: usize = 10_000;
 pub const AUDIO_EXTENSIONS: &[&str] = &["m4a", "aac", "mp3", "wav", "ogg", "oga", "opus", "flac"];
 /// Videos a scene can be made from.
@@ -174,8 +179,9 @@ pub fn copy_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64
 
 pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
     scene.validate()?;
+    // Free scenes may be audio only.
     ensure!(
-        scene.media.video.is_some(),
+        scene.media.video.is_some() || scene.free(),
         "Add scene video before saving a portable project"
     );
     let assets = scene
@@ -193,7 +199,7 @@ pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
     }
     let manifest = Manifest {
         format: "dubline-project".into(),
-        format_version: 15,
+        format_version: if scene.free() { FREE_FORMAT } else { DUB_FORMAT },
         project,
         assets,
     };
@@ -287,17 +293,17 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
     };
     let mut manifest: Manifest = serde_json::from_value(raw)?;
     ensure!(
-        manifest.format == "dubline-project" && (1..=15).contains(&manifest.format_version),
+        manifest.format == "dubline-project"
+            && (1..=FREE_FORMAT).contains(&manifest.format_version)
+            && (!manifest.project.free() || manifest.format_version >= FREE_FORMAT),
         "Unsupported project format"
     );
+    let video = manifest.project.media.video.as_deref();
     ensure!(
-        manifest
-            .project
-            .media
-            .video
-            .as_deref()
+        video
             .and_then(|path| extension(Path::new(path)))
-            .is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str())),
+            .is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str()))
+            || video.is_none() && manifest.project.free(),
         "Missing or invalid scene video"
     );
     migrate(&mut manifest.project, manifest.format_version);
@@ -371,6 +377,9 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
         for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
             remap(&mut take.asset);
         }
+    }
+    for clip in &mut scene.clips {
+        clip.asset = replacements[&clip.asset].clone();
     }
     Ok(manifest.project)
 }
@@ -457,6 +466,93 @@ mod tests {
             fs::read(target.path(imported.lines[0].take.asset.as_deref().unwrap())?)?,
             b"audio fixture"
         );
+        Ok(())
+    }
+
+    /// The format version a project file declares.
+    fn format_of(file: &Path) -> Result<u64> {
+        let mut zip = ZipArchive::new(File::open(file)?)?;
+        let manifest: serde_json::Value = serde_json::from_reader(zip.by_name("project.json")?)?;
+        manifest["formatVersion"].as_u64().context("format")
+    }
+
+    /// Rewrites the manifest of a project file with `change`.
+    fn rewrite(file: &Path, change: impl Fn(&mut serde_json::Value)) -> Result<()> {
+        let mut source = ZipArchive::new(File::open(file)?)?;
+        let target = file.with_extension("edited");
+        let mut zip = ZipWriter::new(File::create(&target)?);
+        for index in 0..source.len() {
+            let mut entry = source.by_index(index)?;
+            let name = entry.name().to_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            if name == "project.json" {
+                let mut manifest: serde_json::Value = serde_json::from_slice(&data)?;
+                change(&mut manifest);
+                data = serde_json::to_vec(&manifest)?;
+            }
+            zip.start_file(name, options(true, data.len() as u64))?;
+            zip.write_all(&data)?;
+        }
+        zip.finish()?;
+        fs::rename(&target, file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn free_scenes_round_trip_as_version_16_and_dub_scenes_stay_version_15() -> Result<()> {
+        use crate::model::{Clip, FreeTrack, SceneKind};
+        let sandbox = tempfile::tempdir()?;
+        let source = Store::new(sandbox.path().join("source"))?;
+        let target = Store::new(sandbox.path().join("target"))?;
+        let recording = sandbox.path().join("voice.wav");
+        fs::write(&recording, b"voice fixture")?;
+        let asset = source.add(&recording, true)?;
+        // An audio-only Free scene: two clips share one recording (a split), on two tracks.
+        let mut scene = Scene::with_kind("Free".into(), SceneKind::Free);
+        scene.tracks = vec![FreeTrack::new("a".into(), "Narrator".into()), FreeTrack::new("b".into(), "Echo".into())];
+        scene.tracks[0].claimed_by = Some("Ann".into());
+        scene.tracks[1].volume = 0.5;
+        let clip = crate::free::recorded_clip("a", asset.clone(), 4.0, 1.0, "Ann", Some(Uuid::new_v4().to_string()), None);
+        scene.clips = vec![
+            Clip { source_out: 2.0, fade_in: 0.5, ..clip.clone() },
+            Clip { id: "second".into(), track: "b".into(), source_in: 2.0, start: 3.0, gain: 2.0, upload_id: None, ..clip },
+        ];
+        scene.validate()?;
+        let file = sandbox.path().join("free.dubline");
+        save(&file, &scene, &source)?;
+        assert_eq!(format_of(&file)?, 16);
+        let opened = open(&file, &target)?;
+        assert_ne!(opened.clips[0].asset, asset, "The recording got a name of the new store");
+        assert_eq!(opened.clips[0].asset, opened.clips[1].asset, "Both clips still share one recording");
+        assert_eq!(fs::read(target.path(&opened.clips[0].asset)?)?, b"voice fixture");
+        let mut expected = scene.clone();
+        for clip in &mut expected.clips {
+            clip.asset = opened.clips[0].asset.clone();
+        }
+        assert_eq!(opened, expected);
+        // A Free project that claims an older format is refused, as an older reader refuses
+        // version 16 itself: it could not keep the clips.
+        rewrite(&file, |manifest| manifest["formatVersion"] = 15.into())?;
+        assert!(format!("{:#}", open(&file, &target).expect_err("refused")).contains("Unsupported project format"));
+        rewrite(&file, |manifest| manifest["formatVersion"] = 17.into())?;
+        assert!(open(&file, &target).is_err());
+        // Dub scenes keep the format every earlier reader opens, and still need their video.
+        let mut dub = Scene::new("Dub".into());
+        let dub_file = sandbox.path().join("dub.dubline");
+        assert!(save(&dub_file, &dub, &source).is_err());
+        let video = sandbox.path().join("video.mp4");
+        fs::write(&video, b"video fixture")?;
+        dub.media.video = Some(source.add(&video, false)?);
+        save(&dub_file, &dub, &source)?;
+        assert_eq!(format_of(&dub_file)?, 15);
+        let manifest = {
+            let mut zip = ZipArchive::new(File::open(&dub_file)?)?;
+            let mut text = String::new();
+            zip.by_name("project.json")?.read_to_string(&mut text)?;
+            text
+        };
+        assert!(!manifest.contains("sceneKind") && !manifest.contains("tracks") && !manifest.contains("clips"));
         Ok(())
     }
 

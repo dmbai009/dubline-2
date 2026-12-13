@@ -723,6 +723,7 @@ impl Studio {
             selection,
             cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit),
             editing,
+            clips: Vec::new(),
             busy: busy.map(str::to_owned),
         }
     }
@@ -940,23 +941,7 @@ impl Studio {
     /// Keeps the in-memory session list current after saving `id`, so that the room's list
     /// is published without reading every scene file again.
     fn note_saved(&mut self, id: &str) {
-        let scene = &self.scene;
-        let entry = SceneEntry {
-            id: id.to_owned(),
-            title: scene.title.clone(),
-            modified: model::timestamp_ms(),
-            kind: scene.kind.clone(),
-            lines: scene.lines.len(),
-            recorded: scene.lines.iter().filter(|line| line.take.asset.is_some()).count(),
-            takes: scene
-                .lines
-                .iter()
-                .map(|line| {
-                    usize::from(line.take.asset.is_some())
-                        + line.take_history.iter().filter(|take| take.asset.is_some()).count()
-                })
-                .sum(),
-        };
+        let entry = SceneEntry::of(id, &self.scene, model::timestamp_ms());
         self.library_entries.retain(|existing| existing.id != id);
         self.library_entries.insert(0, entry);
     }
@@ -1956,6 +1941,7 @@ impl Studio {
             caption: row.map(|row| row.caption.clone()).unwrap_or_default(),
             character: row.map(|row| row.character.clone()).unwrap_or_default(),
             held,
+            clip: None,
         }
     }
 
@@ -3600,6 +3586,7 @@ impl Studio {
                 character: text("character"),
                 // Localized when shown.
                 held: Some("unsent.recovered".into()),
+                clip: None,
             };
             let _ = self.pending.push(entry, None);
         }
