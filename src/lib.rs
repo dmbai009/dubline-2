@@ -17,6 +17,7 @@ pub mod setup_ui;
 pub mod shell;
 pub mod studio;
 pub mod subtitles;
+pub mod tray;
 pub mod tunnel;
 pub mod voice;
 pub mod voxalike;
