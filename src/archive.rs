@@ -156,9 +156,22 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) ->
     let mut temp = NamedTempFile::new_in(parent(path))?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    // The error alone: the temporary file it carries would stay on disk until reported.
-    temp.persist(path).map_err(|failed| failed.error)?;
-    Ok(())
+    // Windows refuses to replace a file another handle has open (a library listing, media
+    // cleanup, an antivirus scan). Such readers let go quickly, so try again for a while.
+    let mut delay = std::time::Duration::from_millis(5);
+    for attempt in 0.. {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(failed) if failed.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 12 => {
+                temp = failed.file;
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(250));
+            }
+            // The error alone: the temporary file it carries would stay on disk until reported.
+            Err(failed) => return Err(failed.error.into()),
+        }
+    }
+    unreachable!()
 }
 
 pub fn copy_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64, String)> {
@@ -597,6 +610,29 @@ mod tests {
         let folder = store.path(&name)?.parent().map(Path::to_path_buf).context("folder")?;
         assert_eq!(listing(&folder)?.len(), 1, "{error:#}");
         assert_eq!(fs::read(store.path(&name)?)?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_waits_for_a_reader_of_the_old_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        fs::write(&path, b"old")?;
+        // A reader holding the file a moment no longer makes the save fail.
+        let reader = File::open(&path)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(reader);
+        });
+        atomic_write(&path, |file| Ok(file.write_all(b"new")?))?;
+        release.join().unwrap();
+        assert_eq!(fs::read(&path)?, b"new");
+        // A reader that never lets go: the old file stays whole and no temporary file is left.
+        let reader = File::open(&path)?;
+        assert!(atomic_write(&path, |file| Ok(file.write_all(b"newer")?)).is_err());
+        drop(reader);
+        assert_eq!(fs::read(&path)?, b"new");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 }
