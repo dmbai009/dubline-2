@@ -1,6 +1,6 @@
 //! MPEG transport streams (`.ts`, `.m2ts`) and program streams (`.mpg`, `.vob`) through
 //! `filmcraft-mpegts`. Opening indexes every access unit, so it reads the whole file once.
-//! Times count from the earliest timestamp of the file.
+//! Times count from the earliest presentation time of the file.
 use super::{CodecId, Container, Demuxer, Packet, Source, Track, TrackKind};
 use anyhow::{Result, anyhow};
 use filmcraft_mpegts as ts;
@@ -26,7 +26,9 @@ fn error(error: ts::Error) -> anyhow::Error {
 impl Ts {
     pub fn open(source: Source, container: Container) -> Result<Self> {
         let file = ts::open(&source).map_err(error)?;
-        let base = file.streams.iter().filter_map(|stream| stream.units.iter().find_map(|unit| unit.dts.or(unit.pts))).min().unwrap_or(0);
+        // Time 0 is the first picture or sound shown, as players and Media Foundation count;
+        // pictures decoded before it get negative decoding times.
+        let base = file.streams.iter().filter_map(|stream| stream.units.iter().filter_map(|unit| unit.pts.or(unit.dts)).min()).min().unwrap_or(0);
         let mut tracks = Vec::new();
         let mut times = Vec::new();
         for (index, stream) in file.streams.iter().enumerate() {

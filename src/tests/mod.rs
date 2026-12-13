@@ -3,6 +3,8 @@
 
 mod data;
 mod engine;
+#[cfg(windows)]
+mod export;
 mod free;
 mod media;
 mod multiplayer;
