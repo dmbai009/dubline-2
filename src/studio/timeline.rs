@@ -1074,9 +1074,33 @@ pub(super) struct Drag {
     pointer: Pos2,
     hovered_role: Option<String>,
     offset: f64,
+    /// A move pulled away sideways: the time follows the pointer even while it also goes up or
+    /// down (see [`Drag::axis_locked`]).
+    released: bool,
+    /// The move keeps its time and only changes role (`axis-locked`).
+    locked: bool,
 }
 
+/// Horizontal distance, in points, past which a move that went up or down follows the pointer
+/// in time again, and back within which the time locks once more.
+const AXIS_RELEASE: f32 = 14.0;
+const AXIS_RELOCK: f32 = 6.0;
+/// Vertical distance past which a move counts as going to another role.
+const AXIS_VERTICAL: f32 = 6.0;
+
 impl Drag {
+    /// Follows the pointer: a move that goes up or down to another role keeps its time until the
+    /// pointer is pulled clearly sideways, and locks again near where it started.
+    fn axis_locked(&mut self, dx: f32, dy: f32) -> bool {
+        if dx.abs() >= AXIS_RELEASE {
+            self.released = true;
+        } else if dx.abs() <= AXIS_RELOCK {
+            self.released = false;
+        }
+        self.locked = self.edge == Edge::Move && !self.released && dy.abs() > AXIS_VERTICAL;
+        self.locked
+    }
+
     /// The lines this drag moves.
     pub(super) fn lines(&self) -> impl Iterator<Item = u64> + '_ {
         self.original.iter().map(|line| line.id)
@@ -1403,6 +1427,11 @@ impl Studio {
                 if response.clicked() {
                     let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
                     actions.push(Action::Select(line.id, command, shift));
+                    // In Dub mode a plain click also puts the playhead at the line's start, ready
+                    // to listen or record: not while playing, and not for a room watching together.
+                    if !edit && !command && !shift && !self.transport.playing() && !self.watching() && self.can_transport() {
+                        actions.push(Action::Seek(line.start));
+                    }
                 }
                 if can_edit
                     && response.drag_started()
@@ -1467,8 +1496,15 @@ impl Studio {
                 (i.pointer.interact_pos(), i.modifiers.shift, i.pointer.primary_down(), i.key_pressed(egui::Key::Escape))
             });
             if let Some(pointer) = pointer {
-                let raw = f64::from((pointer.x - drag.pointer.x) / zoom);
-                drag.offset = if shift { raw.round() } else { (raw * 1000.0).round() / 1000.0 };
+                let (dx, dy) = (pointer.x - drag.pointer.x, pointer.y - drag.pointer.y);
+                let raw = f64::from(dx / zoom);
+                drag.offset = if drag.axis_locked(dx, dy) {
+                    0.0
+                } else if shift {
+                    raw.round()
+                } else {
+                    (raw * 1000.0).round() / 1000.0
+                };
                 drag.hovered_role = rows
                     .iter()
                     .find(|row| {
@@ -1485,8 +1521,29 @@ impl Studio {
             }
         }
         if let Some(drag) = &self.clip_drag {
+            // Guides where the dragged line was, solid while a move keeps its time.
+            if let Some(primary) = drag.original.iter().find(|line| line.id == drag.primary) {
+                let stroke = if drag.locked { Stroke::new(2.0, palette.accent) } else { Stroke::new(1.0, palette.accent.gamma_multiply(0.5)) };
+                for time in [primary.start, primary.end] {
+                    let guide = [Pos2::new(x(time), tracks_area.top()), Pos2::new(x(time), tracks_area.bottom())];
+                    if drag.locked {
+                        tracks_painter.line_segment(guide, stroke);
+                    } else {
+                        tracks_painter.extend(Shape::dashed_line(&guide, stroke, 3.0, 3.0));
+                    }
+                }
+            }
             for original in &drag.original {
-                let edited = drag.replacement(original, duration, locked);
+                let mut edited = drag.replacement(original, duration, locked);
+                // A moved line carries its takes along, as the edit will: the waveform moves too.
+                let shift = edited.start - original.start;
+                if shift != 0.0 && (edited.end - original.end - shift).abs() <= 1e-8 {
+                    for take in std::iter::once(&mut edited.take).chain(&mut edited.take_history) {
+                        if let Some(start) = &mut take.audio_start {
+                            *start += shift;
+                        }
+                    }
+                }
                 if let Some(row) = rows.iter().find(|row| row.role == edited.character) {
                     let lane = row.lanes.get(&edited.id).copied().unwrap_or(0) as f32;
                     let top = row_y(row.top) + row.pad + lane * (row.cue + row.pad);
@@ -1836,6 +1893,8 @@ impl Studio {
                     pointer: origin,
                     hovered_role: None,
                     offset: 0.0,
+                    released: false,
+                    locked: false,
                 });
             }
             Action::CreateLine(role, time) => {
@@ -3240,6 +3299,8 @@ impl Studio {
             pointer: Pos2::ZERO,
             hovered_role,
             offset,
+            released: false,
+            locked: false,
         });
     }
 }
@@ -3300,6 +3361,23 @@ mod tests {
         // Compact lanes: one lane is the lane plus its padding.
         assert_eq!(lane_geometry(1, None, LANE_COMPACT), (36.0, 28.0, 36.0));
         assert_eq!(lane_geometry(2, None, LANE_COMPACT).0, 68.0);
+    }
+
+    #[test]
+    fn a_move_up_or_down_keeps_its_time_until_pulled_sideways() {
+        let mut drag = Drag { original: Vec::new(), primary: 1, edge: Edge::Move, pointer: Pos2::ZERO, hovered_role: None, offset: 0.0, released: false, locked: false };
+        // A small wobble sideways while going to another role keeps the time.
+        assert!(drag.axis_locked(3.0, 20.0));
+        // Pulled clearly sideways, the time follows the pointer, also back near 10 points.
+        assert!(!drag.axis_locked(40.0, 20.0));
+        assert!(!drag.axis_locked(10.0, 20.0));
+        // Back near where it started, the time locks again.
+        assert!(drag.axis_locked(4.0, 20.0));
+        // A move along the same role follows the pointer from the first point.
+        assert!(!drag.axis_locked(5.0, 2.0));
+        // Resizing an edge never locks.
+        let mut edge = Drag { edge: Edge::End, ..drag };
+        assert!(!edge.axis_locked(2.0, 30.0));
     }
 
     #[test]
@@ -3378,6 +3456,8 @@ mod tests {
             pointer: Pos2::ZERO,
             hovered_role: Some("B".into()),
             offset: 5.,
+            released: false,
+            locked: false,
         };
         let left = drag.replacement(&a, 8., false);
         let right = drag.replacement(&b, 8., false);
@@ -3390,7 +3470,7 @@ mod tests {
     fn resize_handles_stay_inside_the_media_and_keep_a_minimum_length() {
         let line = Line { id: 1, start: 1.0, end: 2.0, character: "A".into(), ..Default::default() };
         let resize = |edge: Edge, offset: f64, locked: bool, line: &Line| {
-            let drag = Drag { original: vec![line.clone()], primary: 1, edge, pointer: Pos2::ZERO, hovered_role: None, offset };
+            let drag = Drag { original: vec![line.clone()], primary: 1, edge, pointer: Pos2::ZERO, hovered_role: None, offset, released: false, locked: false };
             let edited = drag.replacement(line, 8.0, locked);
             (edited.start, edited.end)
         };
@@ -3407,7 +3487,7 @@ mod tests {
         // A move never resizes, and a group stops where its first or last line meets an edge.
         let pair = vec![line.clone(), Line { id: 2, start: 4.0, end: 6.0, ..line.clone() }];
         for (offset, expected) in [(-50.0, -1.0), (50.0, 2.0), (0.25, 0.25)] {
-            let drag = Drag { original: pair.clone(), primary: 1, edge: Edge::Move, pointer: Pos2::ZERO, hovered_role: None, offset };
+            let drag = Drag { original: pair.clone(), primary: 1, edge: Edge::Move, pointer: Pos2::ZERO, hovered_role: None, offset, released: false, locked: false };
             let moved: Vec<(f64, f64)> = pair.iter().map(|line| drag.replacement(line, 8.0, false)).map(|line| (line.start, line.end)).collect();
             assert_eq!(moved, [(1.0 + expected, 2.0 + expected), (4.0 + expected, 6.0 + expected)], "offset {offset}");
         }
