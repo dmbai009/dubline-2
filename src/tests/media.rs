@@ -597,6 +597,47 @@ fn non_finite_export_ranges_are_refused_everywhere() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn exports_refuse_a_drive_without_room_for_their_estimate() -> Result<()> {
+    use crate::workspace::{NoSpace, SPACE_MARGIN, check_space};
+    // The decision: unknown free space never blocks; the margin is kept.
+    assert_eq!(check_space(1 << 30, None), Ok(()));
+    assert_eq!(check_space(1 << 30, Some((1 << 30) + SPACE_MARGIN)), Ok(()));
+    assert_eq!(check_space(1 << 30, Some(1 << 30)), Err(NoSpace { needed: (1 << 30) + SPACE_MARGIN, free: 1 << 30 }));
+    assert_eq!(check_space(u64::MAX, Some(u64::MAX - 1)), Err(NoSpace { needed: u64::MAX, free: u64::MAX - 1 }));
+    // A WAV estimate is the exact size of the file.
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let path = dir.path().join("mix.wav");
+    let mut mixer = Mixer::samples(tone(1.0, 300.0, 0.5))?;
+    mixer.output_wav(&mut std::fs::File::create(&path)?, 0.1, 0.85, |_| Ok(()))?;
+    assert_eq!(crate::audio::wav_bytes(0.75), std::fs::metadata(&path)?.len());
+    // Two hours of mix need about 1.4 GB: a drive with 1 GB free is refused.
+    let two_hours = crate::audio::wav_bytes(7200.0);
+    assert!(check_space(two_hours, Some(1 << 30)).is_err() && check_space(two_hours, Some(2 << 30)).is_ok());
+    // A stem archive never outgrows its estimate, even where the sound does not compress.
+    let scene = recorded_scene(dir.path(), &store, &[("Hero", 0.5, Some(0.3)), ("Villain", 1.0, Some(0.3))])?;
+    let stems = dir.path().join("Stems.zip");
+    crate::studio::export_stems(&stems, &scene, &store, &crate::audio::MixCache::default(), 3.0, &std::sync::atomic::AtomicBool::new(false), |_| Ok(()))?;
+    let written = std::fs::metadata(&stems)?.len();
+    let estimate = crate::studio::stems_bytes(2, 3.0);
+    assert!(written <= estimate && estimate >= 2 * crate::audio::wav_bytes(3.0), "{written} written, {estimate} estimated");
+    // A video is estimated from its bitrate with room for overshoot, or from the copied source.
+    let mut video = media::VideoOptions { from: 10.0, to: 70.0, width: 1280, height: 720, fps: 24, bitrate: 8_000_000, acceleration: media::Acceleration::Off, copy_video: false };
+    let encoded = media::video_bytes(&video, 5 << 30);
+    assert!(encoded >= 60 * 1_000_000 + 60 * 40_000 && encoded < 80 * 1_000_000, "{encoded}");
+    video.copy_video = true;
+    assert!(media::video_bytes(&video, 5 << 30) > 5 << 30);
+    // A working copy is encoded in the temporary folder, then stored next to the original.
+    let storage = dir.path().join("workspace");
+    let small = crate::studio::import_space(&storage, 100 << 20, false);
+    assert_eq!(small, [(storage.clone(), 100 << 20)]);
+    let large = crate::studio::import_space(&storage, 2 << 30, true);
+    assert_eq!(large.len(), 2);
+    assert!(large[0].0 == storage && large[0].1 > (2 << 30) + (300 << 20) && large[1].0 == std::env::temp_dir());
+    Ok(())
+}
+
 /// A scene whose recorded lines each play a steady tone for half a second.
 fn recorded_scene(dir: &Path, store: &Store, lines: &[(&str, f64, Option<f32>)]) -> Result<Scene> {
     let mut scene = Scene::new("Stems".into());

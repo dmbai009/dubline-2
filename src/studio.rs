@@ -33,6 +33,8 @@ mod fonts;
 mod header;
 mod i18n;
 mod import;
+#[cfg(test)]
+pub(crate) use import::import_space;
 mod inspector;
 mod launcher;
 mod layout;
@@ -801,9 +803,14 @@ impl Studio {
     }
     fn failure(&mut self, error: anyhow::Error) {
         self.error = true;
-        self.status = match RoomError::find(&error) {
-            Some(RoomError::Locked { by }) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
-            Some(RoomError::NothingToUndo) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+        let space = error.chain().find_map(|cause| cause.downcast_ref::<workspace::NoSpace>().copied());
+        self.status = match (RoomError::find(&error), space) {
+            (Some(RoomError::Locked { by }), _) => self.prefs.locale.tf("editor.locked", &[("name", by)]),
+            (Some(RoomError::NothingToUndo), _) => self.prefs.locale.tr("editor.undoNothing").to_owned(),
+            (_, Some(space)) => self.prefs.locale.tf(
+                "space.notEnough",
+                &[("needed", &workspace::size_text(space.needed)), ("free", &workspace::size_text(space.free))],
+            ),
             _ => format!("{error:#}"),
         };
         if self.task.is_none() && self.operation.is_none() {
@@ -1522,14 +1529,12 @@ impl Studio {
                         .context("Import scene video first")?;
                         let source = store.path(asset)?;
                         let info = media::probe(&source)?;
-                        media::export(
-                            &path,
-                            &source,
-                            &mut mixer,
-                            video.options(info, from, to, selected, acceleration),
-                            progress,
-                        )?;
+                        let options = video.options(info, from, to, selected, acceleration);
+                        workspace::ensure_space(archive::parent(&path), media::video_bytes(&options, fs::metadata(&source)?.len()))?;
+                        media::export(&path, &source, &mut mixer, options, progress)?;
                     } else {
+                        audio::check_range(from, to)?;
+                        workspace::ensure_space(archive::parent(&path), audio::wav_bytes(to - from))?;
                         archive::atomic_write(&path, |file| {
                             mixer.output_wav(file, from, to, progress)
                         })?;
@@ -2574,6 +2579,11 @@ fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
     Ok(())
 }
 
+/// What a stem archive of `roles` stems lasting `duration` may take at most.
+pub(crate) fn stems_bytes(roles: usize, duration: f64) -> u64 {
+    roles as u64 * (audio::wav_bytes(duration) + 1024) + (1 << 20)
+}
+
 pub(crate) fn export_stems(
     path: &Path,
     scene: &Scene,
@@ -2595,6 +2605,9 @@ pub(crate) fn export_stems(
         })
         .collect();
     ensure!(!roles.is_empty(), "No recorded roles to export");
+    // Stems are stored uncompressed when that is smaller; each is built in a temporary file.
+    workspace::ensure_space(archive::parent(path), stems_bytes(roles.len(), duration))?;
+    workspace::ensure_space(&std::env::temp_dir(), audio::wav_bytes(duration))?;
     archive::atomic_write(path, |file| {
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
@@ -4947,6 +4960,21 @@ mod workflow_tests {
             assert_eq!(created.character, "B");
             assert!((created.start - expected.0).abs() < 1e-9 && (created.end - expected.1).abs() < 1e-9, "{position}: {created:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_drive_is_reported_in_the_studio_language() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.prefs.locale = Locale::English;
+        let short = workspace::check_space(3 << 30, Some(1 << 30)).expect_err("short");
+        app.failure(anyhow::Error::new(short).context("Exporting the mix"));
+        assert!(app.error);
+        assert_eq!(app.status, "Not enough free space on the drive: about 3.1 GB needed, 1.0 GB available. Free up space or choose another folder.");
+        app.prefs.locale = Locale::Ukrainian;
+        app.failure(workspace::check_space(10 << 20, Some(20 << 20)).expect_err("short").into());
+        assert!(app.status.starts_with("На диску недостатньо вільного місця: потрібно близько 74 MB, доступно 20 MB."), "{}", app.status);
         Ok(())
     }
 }

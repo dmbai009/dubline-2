@@ -920,6 +920,11 @@ impl Mixer {
     }
 }
 
+/// The size of a mix WAV of `seconds`: 16-bit stereo and its header.
+pub fn wav_bytes(seconds: f64) -> u64 {
+    44 + (seconds.max(0.0) * f64::from(RATE)).ceil() as u64 * 4
+}
+
 /// Refuses an export range that is not a finite, non-negative span: a NaN or infinite
 /// bound would otherwise turn into 0 or the largest frame number.
 pub fn check_range(from: f64, to: f64) -> Result<()> {

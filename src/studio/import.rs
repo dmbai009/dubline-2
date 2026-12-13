@@ -79,7 +79,11 @@ pub(super) fn import_video(
     }
     // Large videos and codecs other PCs may lack get a compatible working
     // copy; exports keep the original.
-    let working = fs::metadata(path)?.len() > WORKING_COPY_ABOVE || report.needs_working_copy();
+    let size = fs::metadata(path)?.len();
+    let working = size > WORKING_COPY_ABOVE || report.needs_working_copy();
+    for (dir, needed) in import_space(store.root(), size, working) {
+        crate::workspace::ensure_space(&dir, needed)?;
+    }
     if working {
         let audio = playable.first().map(AudioStream::pick);
         scene.media.video = Some(working_video(store, path, info, audio, acceleration, progress)?);
@@ -138,6 +142,18 @@ fn extract_audio_tracks(
         });
     }
     Ok(tracks)
+}
+
+/// Where importing a video of `size` bytes writes and how much: the project storage
+/// keeps the video (and its working copy), which is first encoded in the temporary folder.
+pub(crate) fn import_space(storage: &Path, size: u64, working: bool) -> Vec<(std::path::PathBuf, u64)> {
+    // The encoder may overshoot the budget once before its second attempt.
+    let copy = WORKING_COPY_ABOVE + WORKING_COPY_ABOVE / 2;
+    let mut needs = vec![(storage.to_path_buf(), size + if working { copy } else { 0 })];
+    if working {
+        needs.push((std::env::temp_dir(), copy));
+    }
+    needs
 }
 
 /// A 720p H.264/AAC working copy within the 300 MB video budget
