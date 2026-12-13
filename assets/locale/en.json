@@ -322,6 +322,7 @@
  "p2p.consent.decline": "Keep disabled",
  "p2p.consent.accept": "Enable P2P",
  "p2p.consent.storageError": "P2P remains off because your choice could not be saved. Check browser storage and try again.",
+ "p2p.consent.saveError": "P2P remains off because your choice could not be saved. Check that the Dubline settings folder can be written to and try again.",
  "p2p.setting.help": "When you have the scene video, you pass it directly to other participants in chunks, so the host does not have to send it to everyone.",
  "layout.reset": "Panel layout",
  "layout.reset.help": "Resize panels by dragging the dividers; double-click a divider to reset it.",

@@ -1172,6 +1172,9 @@ mod tests {
         let host = Host::start(0, "Alice".into(), scene, host_store)?;
         let invite = host.invite("127.0.0.1");
         let (first, second) = (Guest::join(&invite, &host.code, "Bob")?, Guest::join(&invite, &host.code, "Cid")?);
+        for guest in [&first, &second] {
+            guest.set_peer_sharing(true);
+        }
         let (store_b, store_c) = (Store::new(directory.path().join("b"))?, Store::new(directory.path().join("c"))?);
         let (_link, events) = listen(&first);
         let snapshot = snapshot_at(&events, 0)?;

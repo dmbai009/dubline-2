@@ -42,6 +42,7 @@ mod overlays;
 mod panels;
 mod prompt;
 mod session;
+mod sharing;
 mod viewer;
 mod waves;
 mod theme;
@@ -75,6 +76,11 @@ struct Preferences {
     cache_gb: f32,
     /// Upload speed limit in MB/s, 0 for none (`cache.uploadLimit`).
     upload_limit: u32,
+    /// Whether the participant agreed to share room media with other participants
+    /// (`dubline_p2p_consent_v1`).
+    p2p_consent: sharing::Consent,
+    /// Sharing room media with other participants, once agreed (`dubline_p2p`).
+    p2p: bool,
     active_scene: Option<String>,
     locale: Locale,
     layout: StudioLayout,
@@ -124,6 +130,8 @@ impl Default for Preferences {
             pending_workspace: None,
             cache_gb: 2.0,
             upload_limit: 0,
+            p2p_consent: sharing::Consent::Undecided,
+            p2p: false,
             active_scene: None,
             locale: Locale::Russian,
             layout: StudioLayout::new(),
@@ -406,6 +414,8 @@ pub struct Studio {
     banned: usize,
     offline: u32,
     removed: bool,
+    /// The question whether to share room media with other participants, while open.
+    consent: Option<sharing::ConsentPrompt>,
     sent_recording: Option<u64>,
     release: Option<crate::desktop::Release>,
     close_confirmed: bool,
@@ -616,6 +626,7 @@ impl Studio {
             banned: 0,
             offline: 0,
             removed: false,
+            consent: None,
             sent_recording: None,
             release: None,
             close_confirmed: false,
@@ -2200,9 +2211,8 @@ impl Studio {
                     Ok((guest, snapshot)) => {
                         self.task = None;
                         self.launching = false;
-                        let mut session = GuestSession::new(guest);
-                        session.peer_server = crate::room::PeerServer::start(self.store.clone()).ok();
-                        self.session = Session::Joined(Box::new(session));
+                        self.session = Session::Joined(Box::new(GuestSession::new(guest)));
+                        self.joined_sharing();
                         self.guest_generation += 1;
                         let hidden = snapshot.scene.blind_players.contains(&self.prefs.name);
                         if !snapshot.version.is_empty() && snapshot.version != env!("CARGO_PKG_VERSION") {
@@ -2793,6 +2803,7 @@ impl Studio {
             self.workspace(ui);
             self.dialogs(&ctx);
             self.prompt_dialog(&ctx);
+            self.consent_dialog(&ctx);
         }
         self.codec_help(&ctx);
         self.overlays(&ctx);
@@ -4051,6 +4062,7 @@ impl Studio {
             // Room media stays cached up to the limit.
             self.collect_garbage();
         }
+        self.left_sharing();
         self.ping = None;
         self.download = None;
         self.peers.clear();

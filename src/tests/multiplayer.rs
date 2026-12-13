@@ -663,8 +663,10 @@ fn a_silent_peer_costs_one_timeout_per_download_batch() -> Result<()> {
         });
     }
     let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+    ghost.set_peer_sharing(true);
     ghost.poll_peer(0, None, None, None, Some(crate::room::PeerInfo { port, key: "ab".repeat(32), have: names.clone() }))?;
     let bob = Guest::join(&invite, &host.code, "Bob")?;
+    bob.set_peer_sharing(true);
     let local = Store::new(directory.path().join("bob"))?;
     let snapshot = bob.poll(0)?.context("snapshot")?;
     let started = Instant::now();

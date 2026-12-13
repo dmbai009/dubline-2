@@ -219,6 +219,9 @@ enum Request {
     Locate {
         token: String,
         asset: String,
+        /// Whether the guest fetches from other participants; guests before this field did.
+        #[serde(default = "fetches_from_peers")]
+        peers: bool,
     },
     Leave {
         token: String,
@@ -248,6 +251,11 @@ enum Request {
         epoch: u64,
         revision: u64,
     },
+}
+
+/// Guests that do not say whether they fetch from other participants always did.
+fn fetches_from_peers() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -549,7 +557,7 @@ impl Wire {
         self.reader.response()
     }
 
-    fn send_file(&mut self, file: File, size: u64) -> Result<()> {
+    fn send_file(&mut self, file: impl Read, size: u64) -> Result<()> {
         self.writer.send_file(file, size)
     }
 
@@ -580,7 +588,7 @@ impl WireWriter {
         self.send_bytes(&serde_json::to_vec(data)?)
     }
 
-    fn send_file(&mut self, mut file: File, size: u64) -> Result<()> {
+    fn send_file(&mut self, mut file: impl Read, size: u64) -> Result<()> {
         let mut block = vec![0; CHUNK];
         let mut remaining = size;
         let started = Instant::now();
@@ -732,6 +740,14 @@ pub struct PeerInfo {
     pub port: u16,
     pub key: String,
     pub have: Vec<String>,
+}
+
+impl PeerInfo {
+    /// Takes back an earlier offer: no server, nothing to share. Hosts of every
+    /// protocol keep it in place of the offer and name nobody for it.
+    pub fn withdrawn() -> Self {
+        Self { port: 0, key: "0".repeat(64), have: Vec::new() }
+    }
 }
 
 /// Where another participant serves a file (`p2p_find`).
@@ -1190,7 +1206,7 @@ fn answer(
         }
         // Sessions are served before requests reach here.
         Request::Open { .. } => bail!("Unexpected live session request"),
-        Request::Locate { token, asset } => {
+        Request::Locate { token, asset, peers: fetches } => {
             let (peers, known) = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
@@ -1199,7 +1215,8 @@ fn answer(
                         && state.scene.asset_refs().contains(asset.as_str()),
                     "Asset is unavailable to guests"
                 );
-                let peers = state.peer_hints(&author, &asset, remote);
+                // Guests that opted out of peer sharing download from the host only.
+                let peers = if fetches { state.peer_hints(&author, &asset, remote) } else { Vec::new() };
                 (peers, state.asset_info.get(&asset).cloned())
             };
             let info = match known {
@@ -1322,6 +1339,11 @@ pub struct Guest {
     tunnel: Option<String>,
     /// Files received from other participants instead of the host.
     peer_downloads: Arc<AtomicUsize>,
+    /// Whether this guest shares media with other participants and fetches from them
+    /// (`p2p`): off until the participant agrees.
+    peer_sharing: Arc<AtomicBool>,
+    /// Sharing stopped and the host may still offer this guest: the next poll says so.
+    withdraw: Arc<AtomicBool>,
     key: Vec<u8>,
     token: String,
     /// The room protocol the host accepted.
@@ -1369,6 +1391,8 @@ impl Guest {
             relay_room,
             tunnel,
             peer_downloads: Arc::new(AtomicUsize::new(0)),
+            peer_sharing: Arc::new(AtomicBool::new(false)),
+            withdraw: Arc::new(AtomicBool::new(false)),
             key,
             token: String::new(),
             protocol,
@@ -1413,6 +1437,23 @@ impl Guest {
         self.protocol >= 5
     }
 
+    /// Turns sharing media with other participants on or off. Turning it off withdraws
+    /// this guest's offer over the live session and with the next poll.
+    pub fn set_peer_sharing(&self, on: bool) {
+        let was = self.peer_sharing.swap(on, Ordering::AcqRel);
+        if on {
+            self.withdraw.store(false, Ordering::Release);
+        } else if was {
+            self.withdraw.store(true, Ordering::Release);
+            session::announce(&self.live, PeerInfo::withdrawn());
+        }
+    }
+
+    /// Whether this guest shares media with other participants and fetches from them.
+    pub fn peer_sharing(&self) -> bool {
+        self.peer_sharing.load(Ordering::Acquire)
+    }
+
     /// How many files came from other participants.
     pub fn peer_downloads(&self) -> usize {
         self.peer_downloads.load(Ordering::Relaxed)
@@ -1420,9 +1461,11 @@ impl Guest {
 
     fn locate(&self, asset: &str) -> Result<(Asset, Vec<PeerHint>)> {
         let mut wire = self.connect()?;
-        wire.send(&Request::Locate { token: self.token.clone(), asset: asset.into() })?;
+        let fetches = self.peer_sharing();
+        wire.send(&Request::Locate { token: self.token.clone(), asset: asset.into(), peers: fetches })?;
         match wire.response()? {
-            Response::Located { asset: info, peers } if info.path == asset => Ok((info, peers)),
+            // A host before guests could opt out still names peers: they are not asked.
+            Response::Located { asset: info, peers } if info.path == asset => Ok((info, if fetches { peers } else { Vec::new() })),
             _ => bail!("Unexpected media response"),
         }
     }
@@ -1464,6 +1507,11 @@ impl Guest {
         presence: Option<Presence>,
         peer: Option<PeerInfo>,
     ) -> Result<PollAnswer> {
+        // Only a guest that shares media offers it; one that stopped takes its offer back.
+        let withdraw = self.withdraw.load(Ordering::Acquire);
+        let peer = peer
+            .filter(|peer| self.peer_sharing() || peer.port == 0)
+            .or_else(|| withdraw.then(PeerInfo::withdrawn));
         let mut wire = self.connect()?;
         wire.send(&Request::Poll {
             token: self.token.clone(),
@@ -1478,6 +1526,9 @@ impl Guest {
             Response::Snapshot(snapshot) => (snapshot, timestamp_ms(), Vec::new(), BTreeMap::new()),
             _ => bail!("Unexpected room snapshot"),
         };
+        if withdraw {
+            self.withdraw.store(false, Ordering::Release);
+        }
         Ok(PollAnswer { snapshot: self.check_snapshot(snapshot)?, time, presence, peers })
     }
 
@@ -1540,9 +1591,12 @@ impl Guest {
         Ok(())
     }
 
-    /// Offers this guest's peer server and media to the room over the live session.
+    /// Offers this guest's peer server and media to the room over the live session, when
+    /// this guest shares media.
     pub fn announce(&self, peer: PeerInfo) {
-        session::announce(&self.live, peer);
+        if self.peer_sharing() || peer.port == 0 {
+            session::announce(&self.live, peer);
+        }
     }
 
     pub fn leave(&self) -> Result<()> {
@@ -1735,16 +1789,18 @@ impl PeerServer {
                 match server.accept() {
                     Ok((socket, remote)) => {
                         let Some(ticket) = gate.admit(&socket, remote.ip()) else { continue };
-                        let (store, key, allowed) = (store.clone(), keys.private.clone(), shared.clone());
+                        let (store, key, allowed, closed) = (store.clone(), keys.private.clone(), shared.clone(), stop.clone());
                         std::thread::spawn(move || {
                             let serve = || -> Result<()> {
                                 let mut wire = Wire::connect(socket, &key, true)?;
                                 let PeerRequest::Fetch { asset } = wire.receive(64 * 1024)?;
                                 ticket.started();
-                                ensure!(lock(&allowed).contains(&asset), "Asset is unavailable");
+                                ensure!(!closed.load(Ordering::Acquire) && lock(&allowed).contains(&asset), "Asset is unavailable");
                                 let info = store.describe(&asset)?;
                                 wire.send(&Response::Asset(info.clone()))?;
-                                wire.send_file(File::open(store.path(&info.path)?)?, info.size)
+                                // Sharing turned off ends the transfers under way.
+                                let file = Stoppable { inner: File::open(store.path(&info.path)?)?, stop: closed.clone() };
+                                wire.send_file(file, info.size)
                             };
                             let _ = serve();
                             drop(ticket);
@@ -1773,6 +1829,21 @@ impl PeerServer {
     /// A handle that updates what this server shares from another thread.
     pub fn offer(&self) -> PeerOffer {
         PeerOffer { port: self.port, key: self.public_key.clone(), allowed: self.allowed.clone() }
+    }
+}
+
+/// A file that stops reading once `stop` is set.
+struct Stoppable {
+    inner: File,
+    stop: Arc<AtomicBool>,
+}
+
+impl Read for Stoppable {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("Sharing stopped"));
+        }
+        self.inner.read(buffer)
     }
 }
 
@@ -2286,6 +2357,9 @@ mod tests {
         let host = Host::start(0, "Alice".into(), scene, host_store)?;
         let invite = host.invite("127.0.0.1");
         let (first, second) = (Guest::join(&invite, &host.code, "Bob")?, Guest::join(&invite, &host.code, "Cid")?);
+        for guest in [&first, &second] {
+            guest.set_peer_sharing(true);
+        }
         let (store_b, store_c) = (Store::new(workspace.path().join("b"))?, Store::new(workspace.path().join("c"))?);
         let snapshot = first.poll(0)?.context("snapshot")?;
         first.sync(&store_b, &snapshot.scene)?;
@@ -2546,7 +2620,7 @@ mod tests {
         for asset in ["media/../../secret.wav", "..\\..\\Windows\\win.ini", "media/unlisted.wav", "C:/Windows/win.ini"] {
             let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into() })?;
             assert!(text.contains("unavailable"), "{asset}: {text}");
-            assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into() })?.contains("unavailable"));
+            assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into(), peers: true })?.contains("unavailable"));
         }
         // Take uploads that are not room recordings, too large, or not what they claim.
         let take = wav(&local)?;
@@ -2666,13 +2740,16 @@ mod tests {
             });
         }
         let liar = Guest::join(&invite, &host.code, "Liar")?;
+        liar.set_peer_sharing(true);
         liar.poll_peer(0, None, None, None, Some(PeerInfo { port, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
         // Another one offers the file from a port where nothing answers.
         let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+        ghost.set_peer_sharing(true);
         ghost.poll_peer(0, None, None, None, Some(PeerInfo { port: closed, key: hex::encode(&keys.public), have: vec![name.clone()] }))?;
         for (index, guest) in ["Bob", "Cid"].into_iter().enumerate() {
             let guest = Guest::join(&invite, &host.code, guest)?;
+            guest.set_peer_sharing(true);
             let store = Store::new(workspace.path().join(format!("guest{index}")))?;
             let snapshot = guest.poll(0)?.context("snapshot")?;
             assert_eq!(guest.locate(&name)?.1.len(), 2, "Both are offered");
@@ -2738,6 +2815,61 @@ mod tests {
         assert_eq!(gate.admitted(), 1, "Only the busy connection keeps its place");
         drop(tickets);
         assert_eq!(gate.admitted(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn guests_that_do_not_share_are_neither_offered_nor_told_where_others_are() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let host_store = Store::new(workspace.path().join("host"))?;
+        let source = workspace.path().join("background.wav");
+        std::fs::write(&source, vec![7u8; 100_000])?;
+        let mut scene = Scene::new("Studio".into());
+        scene.media.backing = Some(host_store.add(&source, false)?);
+        let name = scene.media.backing.clone().context("backing")?;
+        let host = Host::start(0, "Alice".into(), scene, host_store)?;
+        let invite = host.invite("127.0.0.1");
+        let join = |name: &str, shares: bool| -> Result<(Guest, Store, Snapshot)> {
+            let guest = Guest::join(&invite, &host.code, name)?;
+            guest.set_peer_sharing(shares);
+            let store = Store::new(workspace.path().join(name))?;
+            let snapshot = guest.poll(0)?.context("snapshot")?;
+            guest.sync(&store, &snapshot.scene)?;
+            Ok((guest, store, snapshot))
+        };
+        // Sharing is off until a guest agrees: Bob agreed and offers the file.
+        assert!(!Guest::join(&invite, &host.code, "Nobody")?.peer_sharing(), "Guests start without sharing");
+        let (bob, bob_store, snapshot) = join("Bob", true)?;
+        let server = PeerServer::start(bob_store.clone())?;
+        server.set_shared(snapshot.scene.asset_refs().into_iter().map(str::to_owned).collect());
+        bob.poll_peer(snapshot.revision, None, None, None, Some(server.info()))?;
+        // Cid declined: the host names nobody to him and he downloads from the host.
+        let (cid, _, _) = join("Cid", false)?;
+        assert!(cid.locate(&name)?.1.is_empty());
+        assert_eq!(cid.peer_downloads(), 0);
+        // His own offer, had he made one, is never sent.
+        cid.poll_peer(0, None, None, None, Some(PeerInfo { port: 9, key: "ab".repeat(32), have: vec![name.clone()] }))?;
+        // Dan agreed: he is told about Bob only and gets the file from him.
+        let (dan, _, _) = join("Dan", true)?;
+        assert_eq!(dan.locate(&name)?.1.iter().map(|hint| hint.name.as_str()).collect::<Vec<_>>(), ["Bob"]);
+        assert_eq!(dan.peer_downloads(), 1);
+        // A guest of an earlier release does not say whether it fetches: it is told, as before.
+        let older = Guest::join(&invite, &host.code, "Eve")?;
+        let mut wire = raw(&host)?;
+        wire.send(&serde_json::json!({ "Locate": { "token": older.token, "asset": name } }))?;
+        let Response::Located { peers, .. } = wire.response()? else { bail!("Unexpected answer") };
+        assert_eq!(peers.len(), 1);
+        // Bob turns sharing off: his offer is taken back and his server ends its transfers.
+        bob.set_peer_sharing(false);
+        bob.poll(snapshot.revision)?;
+        assert!(dan.locate(&name)?.1.is_empty() && cid.locate(&name)?.1.is_empty());
+        bob.set_peer_sharing(true);
+        let hint = PeerHint { name: "Bob".into(), address: format!("127.0.0.1:{}", server.port), key: server.public_key.clone() };
+        let info = bob_store.describe(&name)?;
+        let mut target = tempfile::tempfile()?;
+        fetch_from_peer(&hint, &info, &mut target)?;
+        drop(server);
+        assert!(fetch_from_peer(&hint, &info, &mut tempfile::tempfile()?).is_err(), "A stopped server shares nothing");
         Ok(())
     }
 }

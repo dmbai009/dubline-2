@@ -456,6 +456,8 @@ impl Studio {
                 if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("dialog.multiplayerRoom"))).clicked() {
                     self.window = Window::Room;
                 }
+                ui.add_space(6.0);
+                self.sharing_setting(ui);
             });
             section(&mut columns[1], lang.tr("settings.dublineProjects"), |ui| {
                 muted(ui, lang.tr("settings.openDublineFilesWith"));
