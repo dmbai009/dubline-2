@@ -15,7 +15,23 @@ static INCOMING: OnceLock<Receiver<Option<PathBuf>>> = OnceLock::new();
 
 /// Whether Dubline 2 is running for this user.
 pub fn running() -> bool {
-    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, PORT).into(), Duration::from_millis(300)).is_ok()
+    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, instance_port()).into(), Duration::from_millis(300)).is_ok()
+}
+
+/// The port of the running instance. A copy started with its own data folder
+/// (`DUBLINE_DATA_DIR`) is an instance of its own: launches with the same folder reach
+/// it, and it never takes launches meant for the everyday copy.
+fn instance_port() -> u16 {
+    port_for(std::env::var_os("DUBLINE_DATA_DIR").as_deref())
+}
+
+fn port_for(data: Option<&std::ffi::OsStr>) -> u16 {
+    let Some(data) = data.filter(|data| !data.is_empty()) else { return PORT };
+    // FNV-1a of the folder as Windows compares it, spread over 41000–48999 (clear of the
+    // room ports right above `PORT`).
+    let text = data.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    41_000 + (hash % 8_000) as u16
 }
 
 /// The project a launch opens (`projectPathsFromArgs`): the first argument naming an
@@ -46,7 +62,7 @@ fn project_file(path: &std::path::Path) -> bool {
 /// Hands `open` to an already running Dubline 2. Returns `true` when another
 /// instance accepted it, so this process should exit.
 pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
-    forward(PORT, open)
+    forward(instance_port(), open)
 }
 
 fn forward(port: u16, open: Option<&std::path::Path>) -> bool {
@@ -56,6 +72,9 @@ fn forward(port: u16, open: Option<&std::path::Path>) -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let path = open.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+    // This launch came from the person, so the running window may come forward, also out
+    // of the notification area.
+    allow_foreground();
     if writeln!(stream, "{MAGIC}\n{path}").is_err() {
         return false;
     }
@@ -63,9 +82,18 @@ fn forward(port: u16, open: Option<&std::path::Path>) -> bool {
     BufReader::new(stream).read_line(&mut answer).is_ok() && answer.trim() == "OK"
 }
 
+/// Lets the running Dubline bring its window forward when this process hands it a launch.
+fn allow_foreground() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
 /// Listens for later launches. `wake` repaints the window when a request arrives.
 pub fn listen(wake: impl Fn() + Send + 'static) {
-    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)) else {
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, instance_port())) else {
         return;
     };
     let (tx, rx) = unbounded();
@@ -566,6 +594,19 @@ pub fn reveal(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_separate_data_folder_is_a_separate_instance() {
+        use std::ffi::OsStr;
+        assert_eq!(port_for(None), PORT);
+        assert_eq!(port_for(Some(OsStr::new(""))), PORT);
+        let test = port_for(Some(OsStr::new(r"D:\Temp\Dubline Test")));
+        assert_ne!(test, PORT);
+        assert!((41_000..49_000).contains(&test));
+        // The same folder written another way is the same instance.
+        assert_eq!(port_for(Some(OsStr::new("d:/temp/dubline test/"))), test);
+        assert_ne!(port_for(Some(OsStr::new(r"D:\Temp\Other"))), test);
+    }
 
     #[test]
     fn versions_compare_like_releases() {
