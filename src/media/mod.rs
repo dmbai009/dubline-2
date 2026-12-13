@@ -2,6 +2,7 @@ use crate::audio::{Mixer, Stereo};
 use anyhow::{Result, bail};
 use crossbeam_channel::{Receiver, bounded};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub mod codecs;
@@ -56,6 +57,8 @@ impl Preview {
             let mut last_serial = 0;
             let mut last_source = u64::MAX;
             let mut video = None;
+            // The request being answered: a newer one interrupts a long decode.
+            let wanted = Arc::new(AtomicU64::new(0));
             loop {
                 let (path, time, source) = {
                     let work = changed
@@ -70,9 +73,19 @@ impl Preview {
                     (work.path.clone(), work.seconds, work.source)
                 };
                 if source != last_source {
-                    video = path.as_ref().map(|path| open_video(path, true));
+                    video = path.as_ref().map(|path| {
+                        open_video(path, true).map(|mut reader| {
+                            let (latest, wanted) = (worker.clone(), wanted.clone());
+                            reader.set_interrupt(Box::new(move || {
+                                let work = latest.0.lock().unwrap();
+                                work.serial != wanted.load(Ordering::Relaxed) || work.closed
+                            }));
+                            reader
+                        })
+                    });
                     last_source = source;
                 }
+                wanted.store(last_serial, Ordering::Relaxed);
                 let result = match &mut video {
                     Some(Ok(reader)) => reader.frame(time, Some((1280, 720))),
                     // Keeps a missing codec recognizable for the Store link.
@@ -82,6 +95,9 @@ impl Preview {
                     }),
                     None => continue,
                 };
+                if result.as_ref().is_err_and(|error| error.is::<video::player::Interrupted>()) {
+                    continue;
+                }
                 if lock.lock().unwrap().source == source {
                     let _ = discard_old.try_recv();
                     let _ = tx.send((source, result));
@@ -133,8 +149,57 @@ impl Drop for Preview {
     }
 }
 
+/// Which reader a video is opened with first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// Media Foundation, with the graphics driver's decoder: the 8-bit H.264 every Windows
+    /// PC plays, transport streams (indexing them reads the whole file) and what the
+    /// in-app demuxers do not know (WMV, FLV…).
+    Windows,
+    /// The in-app demuxers and decoders: everything else.
+    Engine,
+}
+
+/// The reader to try first, and whether the app has a decoder of its own for the video.
+fn plan(path: &Path) -> (First, bool) {
+    let container = std::fs::File::open(path).ok().and_then(|mut file| {
+        use std::io::Read;
+        let mut head = [0u8; 4096];
+        let length = file.read(&mut head).ok()?;
+        demux::sniff(&head[..length])
+    });
+    if matches!(container, None | Some(demux::Container::MpegTs | demux::Container::MpegPs)) {
+        return (First::Windows, false);
+    }
+    let Ok(demuxer) = demux::open(path) else { return (First::Windows, false) };
+    let Some(track) = demuxer.tracks().iter().find(|track| track.kind == demux::TrackKind::Video) else { return (First::Windows, false) };
+    let own = video::has_software_decoder(track);
+    let portable = track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
+    (if portable { First::Windows } else { First::Engine }, own)
+}
+
+/// Whether an `avcC` record describes 8-bit 4:2:0 H.264 of a profile Windows decodes.
+fn portable_h264(avcc: &[u8]) -> bool {
+    matches!(avcc.get(1), Some(66 | 77 | 100))
+}
+
+/// With both readers failed: the in-app reader's reason when the app has a decoder for the
+/// codec (the file is at fault), else Windows' (which names the Store package to install).
+fn which_error(own: bool, engine: anyhow::Error, windows: anyhow::Error) -> anyhow::Error {
+    if own || Unsupported::find(&windows).is_none() { engine } else { windows }
+}
+
+/// What the in-app demuxer reads about a video, without decoding.
+fn engine_probe(path: &Path) -> Result<VideoInfo> {
+    let mut demuxer = demux::open(path)?;
+    Ok(video::player::describe(&mut *demuxer)?.1)
+}
+
 pub fn probe(path: &Path) -> Result<VideoInfo> {
-    native::probe(path)
+    match plan(path) {
+        (First::Windows, _) => native::probe(path).or_else(|error| engine_probe(path).map_err(|_| error)),
+        (First::Engine, own) => engine_probe(path).or_else(|error| native::probe(path).map_err(|windows| which_error(own, error, windows))),
+    }
 }
 
 /// A reader of video frames: Media Foundation's source reader, or the in-app engine
@@ -163,9 +228,15 @@ pub trait VideoSource {
     fn set_interrupt(&mut self, _interrupt: Box<dyn Fn() -> bool + Send>) {}
 }
 
-/// Opens a video for frame-by-frame reading.
+/// Opens a video for frame-by-frame reading, with the reader [`plan`] picks and the other one
+/// when it fails.
 pub fn open_video(path: &Path, hardware: bool) -> Result<Box<dyn VideoSource>> {
-    Ok(Box::new(native::Reader::open(path, hardware)?))
+    let windows = || native::Reader::open(path, hardware).map(|reader| Box::new(reader) as Box<dyn VideoSource>);
+    let engine = || video::Player::open(path).map(|player| Box::new(player) as Box<dyn VideoSource>);
+    match plan(path) {
+        (First::Windows, _) => windows().or_else(|error| engine().map_err(|_| error)),
+        (First::Engine, own) => engine().or_else(|error| windows().map_err(|windows| which_error(own, error, windows))),
+    }
 }
 
 /// Decodes the first audio track of any media file (see [`decode::decode`]).
@@ -228,7 +299,7 @@ impl Report {
 /// anything is copied. A video that cannot be decoded fails with
 /// [`Unsupported`], which names the codec and the Store package to install.
 pub fn check(path: &Path) -> Result<Report> {
-    let (info, video, portable) = native::check_video(path)?;
+    let (info, video, portable) = check_video(path)?;
     let audio = if info.has_audio {
         audio_streams(path)
             .unwrap_or_default()
@@ -248,6 +319,32 @@ pub fn check(path: &Path) -> Result<Report> {
         Vec::new()
     };
     Ok(Report { info, video, portable, audio })
+}
+
+/// The video's description, codec and portability, from the reader that decodes it.
+fn check_video(path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
+    match plan(path) {
+        (First::Windows, _) => native::check_video(path).or_else(|error| engine_check(path).map_err(|_| error)),
+        (First::Engine, own) => engine_check(path).or_else(|error| native::check_video(path).map_err(|windows| which_error(own, error, windows))),
+    }
+}
+
+/// Checks that the in-app engine decodes the first frame of a video. A decoder that hangs
+/// is given up after a deadline.
+fn engine_check(path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
+    let (done, result) = bounded(1);
+    let file = path.to_owned();
+    std::thread::spawn(move || {
+        let checked = (|| {
+            let mut player = video::Player::open(&file)?;
+            let frame = player.frame_at(0.0)?;
+            anyhow::ensure!(frame.is_valid(), "The video decoder produced a damaged frame");
+            Ok((player.info(), codecs::video_tag(&player.track().codec.tag())))
+        })();
+        let _ = done.send(checked);
+    });
+    let (info, codec) = result.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| Err(anyhow::anyhow!("The video decoder stopped responding")))?;
+    Ok((info, codec, false))
 }
 
 /// The ISO 639-2 languages of the sound tracks of an MP4/MOV file, in file order.
@@ -1610,14 +1707,11 @@ mod native {
             "Invalid MP4 settings"
         );
         let hardware = acceleration != Acceleration::Off;
-        // Media Foundation scales and converts to NV12 itself; frames it
-        // cannot process are converted here instead.
-        let mut reader = match Reader::scaled(source, hardware, width, height) {
-            Ok(reader) => reader,
-            Err(_) => Reader::open(source, hardware)?,
-        };
+        // The sink writer needs COM and Media Foundation on this thread, whatever reads the frames.
+        let _mf = Mf::new()?;
+        let mut feed = Feed::open(source, hardware, width, height)?;
         ensure!(
-            to <= reader.info.duration + 0.05,
+            to <= feed.duration() + 0.05,
             "Export extends past the source"
         );
         let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
@@ -1643,20 +1737,13 @@ mod native {
             (video, audio)
         };
         let count = ((to - from) * f64::from(fps)).ceil() as u64;
-        let mut pixels = vec![0; (width * height * 3 / 2) as usize];
-        let mut converter = super::nv12::Converter::new(width as usize, height as usize);
         let first_audio = (from * f64::from(RATE)).round() as u64;
         let mut audio = AudioMux::new(mixer, audio_stream, first_audio);
         let last_audio = ((to - from) * f64::from(RATE)).round() as u64;
         for i in 0..count {
             let at = i as f64 / f64::from(fps);
             let next = ((i + 1) as f64 / f64::from(fps)).min(to - from);
-            let sample = if reader.nv12.is_some() {
-                sink_sample(reader.nv12(from + at)?, ticks(at), ticks(next) - ticks(at))?
-            } else {
-                converter.convert(&reader.frame(from + at, None)?, &mut pixels);
-                sink_sample(&pixels, ticks(at), ticks(next) - ticks(at))?
-            };
+            let sample = sink_sample(feed.nv12(from + at)?, ticks(at), ticks(next) - ticks(at))?;
             unsafe {
                 writer.WriteSample(video_stream, &sample)?;
             }
@@ -1666,6 +1753,53 @@ mod native {
         }
         audio.advance(&writer, last_audio)?;
         finish_mp4(path, &temp, writer)
+    }
+
+    /// Where the encoder's NV12 frames come from: Media Foundation's video processor, its RGB
+    /// frames converted here, or the in-app engine's frames converted here.
+    enum Feed {
+        Scaled(Reader),
+        Rgb(Reader, super::nv12::Converter, Vec<u8>),
+        Engine(super::video::Player, (usize, usize), Vec<u8>),
+    }
+
+    impl Feed {
+        fn open(source: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
+            let size = (width as usize, height as usize);
+            let engine = || super::video::Player::open(source).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
+            let windows = || {
+                Reader::scaled(source, hardware, width, height).map(Feed::Scaled).or_else(|_| {
+                    Reader::open(source, hardware).map(|reader| Feed::Rgb(reader, super::nv12::Converter::new(size.0, size.1), vec![0; size.0 * size.1 * 3 / 2]))
+                })
+            };
+            match super::plan(source) {
+                (super::First::Windows, _) => windows().or_else(|error| engine().map_err(|_| error)),
+                (super::First::Engine, own) => engine().or_else(|error| windows().map_err(|windows| super::which_error(own, error, windows))),
+            }
+        }
+
+        fn duration(&self) -> f64 {
+            match self {
+                Feed::Scaled(reader) | Feed::Rgb(reader, ..) => reader.info.duration,
+                Feed::Engine(player, ..) => player.info().duration,
+            }
+        }
+
+        /// The NV12 frame shown at `time`.
+        fn nv12(&mut self, time: f64) -> Result<&[u8]> {
+            match self {
+                Feed::Scaled(reader) => reader.nv12(time),
+                Feed::Rgb(reader, converter, pixels) => {
+                    converter.convert(&reader.frame(time, None)?, pixels);
+                    Ok(pixels)
+                }
+                Feed::Engine(player, (width, height), pixels) => {
+                    let frame = player.frame_at(time)?;
+                    super::video::convert::to_nv12(&frame, *width, *height, pixels);
+                    Ok(pixels)
+                }
+            }
+        }
     }
 
     fn finish_mp4(path: &Path, temp: &Path, writer: IMFSinkWriter) -> Result<()> {

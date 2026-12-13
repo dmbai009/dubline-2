@@ -157,6 +157,15 @@ pub fn video(subtype: u128) -> Codec {
     lookup(VIDEO, subtype)
 }
 
+/// Names a video codec by the tag kept in projects (`hevc`, `av1`…), as the in-app demuxers
+/// report it.
+pub fn video_tag(tag: &str) -> Codec {
+    if let Some((_, name, tag, extensions)) = VIDEO.iter().find(|(_, _, known, _)| *known == tag) {
+        return Codec { name: (*name).into(), tag: (*tag).into(), extensions };
+    }
+    Codec { name: tag.to_uppercase(), tag: tag.into(), extensions: &[] }
+}
+
 /// Names the codec of a Media Foundation audio subtype.
 pub fn audio(subtype: u128) -> Codec {
     lookup(AUDIO, subtype)
@@ -276,6 +285,9 @@ mod tests {
         assert_eq!(audio_tag("dts").name, "DTS");
         assert_eq!(audio_tag("eac3").extensions, &[DOLBY]);
         assert_eq!(audio_tag("truehd").name, "TRUEHD");
+        assert_eq!(video_tag("hevc").extensions, &[HEVC_OEM, HEVC]);
+        assert_eq!(video_tag("mpeg4").name, "MPEG-4 Part 2");
+        assert_eq!(video_tag("div3").name, "DIV3");
         assert_eq!(audio(0x8d2fd10b_5841_4a6b_8905_588fec1aded9).extensions, &[WEB_MEDIA]);
         // A listed and an unlisted FourCC.
         assert_eq!(video(0x33637661_0000_0010_8000_00aa00389b71).tag, "h264");
