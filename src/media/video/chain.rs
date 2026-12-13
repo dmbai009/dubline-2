@@ -3,22 +3,32 @@
 //! next one takes over ([`Chain::fail_over`]; the [`super::Player`] then decodes again from
 //! the last keyframe).
 //!
-//! Hardware backends plug in through [`default_factories`]: add a [`Factory`] for
-//! [`Backend::Nvdec`] or [`Backend::D3d11va`] before the others.
+//! The graphics card decodes first when hardware decoding is allowed ([`factories`],
+//! [`set_hardware`]): NVIDIA's decoder, then Windows' decoders on any card, then the in-app
+//! software decoders, then Windows' decoders on the processor.
 use super::guard::{DEADLINE, Guarded};
 use super::{VideoDecoder, VideoFrame};
 use crate::media::demux::{Packet, Track};
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Where decoding happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Backend {
-    /// NVIDIA's video decoder (not built yet).
+    /// NVIDIA's video decoder on GeForce, Quadro and RTX cards, with its own bitstream parser
+    /// (see `nvdec.rs`).
     Nvdec,
-    /// Direct3D 11 video decoding on any GPU (not built yet).
+    /// Direct3D 11 video decoding on any card with the app's own bitstream parsers. Not built:
+    /// Windows' decoders on the graphics card ([`Backend::MediaFoundationGpu`]) cover AMD and
+    /// Intel cards today. Doing it in-app would need a parser per codec filling the DXVA
+    /// picture parameters, slice controls and reference lists (an H.264 prototype on BSD-3
+    /// parsers decoded bit for bit at about 900 fps for 1080p).
     D3d11va,
+    /// The decoders of Windows (and of its Store extensions) on the graphics card, through a
+    /// Direct3D 11 device: AMD, Intel and NVIDIA cards alike.
+    MediaFoundationGpu,
     /// The decoders Windows has (and its Store extensions add), as Media Foundation transforms.
     MediaFoundation,
     /// The decoders built into the app (see the `sw-*` features).
@@ -50,6 +60,18 @@ impl Factory {
     pub fn media_foundation() -> Self {
         Self::new(Backend::MediaFoundation, super::mf::open)
     }
+
+    /// The Media Foundation decoder transforms of Windows on the graphics card.
+    #[cfg(windows)]
+    pub fn media_foundation_gpu() -> Self {
+        Self::new(Backend::MediaFoundationGpu, super::mf::open_gpu)
+    }
+
+    /// NVIDIA's video decoder.
+    #[cfg(windows)]
+    pub fn nvdec() -> Self {
+        Self::new(Backend::Nvdec, super::nvdec::open)
+    }
 }
 
 impl std::fmt::Debug for Factory {
@@ -58,11 +80,42 @@ impl std::fmt::Debug for Factory {
     }
 }
 
-/// The backends tried for every track, best first. Hardware decoders, once they exist, go
-/// before these two. Software comes before Media Foundation: its pictures are exact and its
-/// behaviour is the same on every PC; Windows takes the codecs a build leaves out.
+/// Whether the graphics card may decode (the Acceleration setting: off means the processor).
+static HARDWARE: AtomicBool = AtomicBool::new(true);
+
+/// Allows or forbids decoding on the graphics card for the decoders opened from now on.
+pub fn set_hardware(allowed: bool) {
+    HARDWARE.store(allowed, Ordering::Relaxed);
+}
+
+/// Whether decoders opened now may use the graphics card.
+pub fn hardware_allowed() -> bool {
+    HARDWARE.load(Ordering::Relaxed)
+}
+
+/// The backends tried for every track, best first, with the graphics card when
+/// [`set_hardware`] allows it.
 pub fn default_factories() -> Vec<Factory> {
-    let mut factories = vec![Factory::software()];
+    factories(true)
+}
+
+/// The backends tried for every track, best first. With `hardware` (and [`set_hardware`]
+/// allowing it): NVIDIA's decoder when the PC has an NVIDIA card, then Windows' decoders on
+/// the graphics card. Each refuses a track it cannot decode exactly, so the software decoders
+/// come next: their pictures are exact and their behaviour is the same on every PC. Windows'
+/// decoders on the processor take the codecs a build leaves out.
+pub fn factories(hardware: bool) -> Vec<Factory> {
+    let mut factories = Vec::new();
+    #[cfg(windows)]
+    if hardware && hardware_allowed() {
+        if super::nvdec::available() {
+            factories.push(Factory::nvdec());
+        }
+        factories.push(Factory::media_foundation_gpu());
+    }
+    #[cfg(not(windows))]
+    let _ = hardware;
+    factories.push(Factory::software());
     #[cfg(windows)]
     factories.push(Factory::media_foundation());
     factories

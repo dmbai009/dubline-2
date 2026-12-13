@@ -16,14 +16,18 @@ use std::sync::Arc;
 pub mod chain;
 pub mod color;
 pub mod convert;
+#[cfg(windows)]
+pub(crate) mod d3d;
 mod guard;
 #[cfg(windows)]
 mod mf;
 pub(crate) mod nal;
+#[cfg(windows)]
+pub(crate) mod nvdec;
 pub mod player;
 mod software;
 
-pub use chain::{Backend, Chain, Factory, default_factories};
+pub use chain::{Backend, Chain, Factory, default_factories, factories, hardware_allowed, set_hardware};
 pub use color::{ChromaLocation, ColorInfo, Matrix, Primaries, Transfer};
 pub use player::Player;
 
@@ -202,4 +206,51 @@ pub fn software_decoder(track: &Track) -> Result<Box<dyn VideoDecoder>> {
 /// Whether this build decodes the codec of `track` in software.
 pub fn has_software_decoder(track: &Track) -> bool {
     software::supports(&track.codec)
+}
+
+/// A 4:2:0 picture read back from a graphics card: 8-bit NV12 or 10-bit P010 (the high bits
+/// of 16-bit words), rows packed, chroma interleaved.
+#[cfg(windows)]
+pub(crate) enum Surface {
+    Nv12(Vec<u8>, Vec<u8>),
+    P010(Vec<u16>, Vec<u16>),
+}
+
+#[cfg(windows)]
+impl Surface {
+    /// The frame's format and planes.
+    pub(crate) fn planes(self, width: usize, height: usize) -> (PixelFormat, Vec<Plane>) {
+        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+        match self {
+            Surface::Nv12(luma, chroma) => {
+                (PixelFormat::Nv12, vec![Plane::packed(Samples::U8(Arc::new(luma)), width, height), Plane::packed(Samples::U8(Arc::new(chroma)), chroma_width * 2, chroma_height)])
+            }
+            Surface::P010(luma, chroma) => {
+                let plane = |samples: Vec<u16>, width, height| Plane::packed(Samples::U16(Arc::new(samples)), width, height);
+                (PixelFormat::P010, vec![plane(luma, width, height), plane(chroma, chroma_width * 2, chroma_height)])
+            }
+        }
+    }
+}
+
+/// What decodes video on the graphics card here: the NVIDIA card's name with the codecs and
+/// depths its decoder takes (and their largest sizes), and the Direct3D 11 adapter Windows'
+/// decoders use. For diagnostics.
+pub fn hardware_decoders() -> Vec<String> {
+    let mut found = Vec::new();
+    #[cfg(windows)]
+    {
+        match nvdec::capabilities() {
+            Ok((card, codecs)) => {
+                let list: Vec<String> = codecs.iter().map(|(codec, bits, width, height)| format!("{codec} {bits}-bit up to {width}×{height}")).collect();
+                found.push(format!("NVDEC on {card}: {}", list.join(", ")));
+            }
+            Err(error) => found.push(format!("NVDEC: {error:#}")),
+        }
+        match d3d::Device::new() {
+            Ok(device) => found.push(format!("Direct3D 11 video on {}", device.adapter)),
+            Err(error) => found.push(format!("Direct3D 11 video: {error:#}")),
+        }
+    }
+    found
 }

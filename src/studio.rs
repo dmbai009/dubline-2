@@ -586,6 +586,7 @@ impl Studio {
             )
         };
         let context = ctx.clone();
+        media::set_acceleration(prefs.acceleration);
         let preview = Preview::new(move || context.request_repaint());
         let (events, queue) = unbounded();
         layout::apply_style(&ctx, prefs.theme);
@@ -934,6 +935,7 @@ impl Studio {
     }
 
     fn save_prefs(&self) -> Result<()> {
+        media::set_acceleration(self.prefs.acceleration);
         let bytes = serde_json::to_vec(&self.prefs)?;
         if *self.prefs_written.borrow() == bytes {
             return Ok(());

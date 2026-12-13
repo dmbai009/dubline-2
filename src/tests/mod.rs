@@ -6,6 +6,7 @@ mod data;
 mod display;
 mod engine;
 mod free;
+mod hardware;
 mod media;
 mod multiplayer;
 mod workflow;

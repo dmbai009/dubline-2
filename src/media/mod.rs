@@ -245,8 +245,8 @@ impl Plan {
         }
     }
 
-    fn player(&mut self, path: &Path) -> Result<video::Player> {
-        video::Player::from_demuxer(self.demuxer(path)?, video::default_factories())
+    fn player(&mut self, path: &Path, hardware: bool) -> Result<video::Player> {
+        video::Player::from_demuxer(self.demuxer(path)?, video::factories(hardware))
     }
 
     /// What the in-app demuxer reads about the video, without decoding.
@@ -305,12 +305,21 @@ pub trait VideoSource {
 
 /// Opens a video for frame-by-frame reading, with the reader [`Plan`] picks and the other one
 /// when it fails.
+/// `hardware` lets the graphics card decode, when the Acceleration setting
+/// ([`set_acceleration`]) allows it too.
 pub fn open_video(path: &Path, hardware: bool) -> Result<Box<dyn VideoSource>> {
+    let hardware = hardware && video::hardware_allowed();
     Plan::new(path).run(
         path,
         || native::Reader::open(path, hardware).map(|reader| Box::new(reader) as Box<dyn VideoSource>),
-        |plan, path| plan.player(path).map(|player| Box::new(player) as Box<dyn VideoSource>),
+        |plan, path| plan.player(path, hardware).map(|player| Box::new(player) as Box<dyn VideoSource>),
     )
+}
+
+/// Applies the Acceleration setting to the video opened from now on: off keeps decoding on
+/// the processor (the preview included).
+pub fn set_acceleration(acceleration: Acceleration) {
+    video::set_hardware(acceleration != Acceleration::Off);
 }
 
 /// Decodes the first audio track of any media file (see [`decode::decode`]).
@@ -777,6 +786,14 @@ mod native {
         result.context("Media Foundation attributes unavailable")
     }
 
+    /// Lets a source reader decode on the graphics card: Media Foundation's decoders use the
+    /// card only when given a Direct3D device. Without one (or when the card has no video
+    /// decoder) they decode on the processor. Returns whether a device was given.
+    fn decode_on_gpu(options: &IMFAttributes) -> bool {
+        let Ok(device) = super::video::d3d::Device::new() else { return false };
+        unsafe { options.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, device.manager()).is_ok() }
+    }
+
     fn source(path: &Path, processing: bool, hardware: bool) -> Result<IMFSourceReader> {
         ensure!(path.is_file(), "Media file is unavailable");
         let path = wide(path);
@@ -786,8 +803,12 @@ mod native {
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             )?;
+            let gpu = hardware && decode_on_gpu(&options);
             if processing {
-                options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+                // The simple video processing works in memory only; with the device the
+                // advanced one converts on the card.
+                let processing = if gpu { &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING } else { &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING };
+                options.SetUINT32(processing, 1)?;
             }
             Ok(MFCreateSourceReaderFromURL(
                 PCWSTR(path.as_ptr()),
@@ -968,7 +989,7 @@ mod native {
         let file = path.to_owned();
         std::thread::spawn(move || {
             let decoded = [true, false].into_iter().any(|hardware| {
-                Reader::open(&file, hardware).and_then(|mut video| video.frame(0.0, Some((64, 64)))).is_ok()
+                Reader::open_with(&file, hardware).and_then(|mut video| video.frame(0.0, Some((64, 64)))).is_ok()
             });
             let _ = done.send(decoded);
         });
@@ -996,11 +1017,21 @@ mod native {
         /// NV12 frames of this size, for encoding (see [`Reader::scaled`]).
         nv12: Option<(usize, usize)>,
         last_nv12: Option<(f64, Vec<u8>)>,
+        /// The decoder's own NV12 comes out instead of RGB, once the preview asked for
+        /// planes ([`Reader::video_frame`]), with its colour description.
+        planar: Option<video::ColorInfo>,
+        last_planes: Option<video::VideoFrame>,
         _mf: Mf,
     }
 
     impl Reader {
+        /// A reader of RGB frames; one that decodes on the processor when the graphics card
+        /// cannot open the video.
         pub fn open(path: &Path, hardware: bool) -> Result<Self> {
+            Self::open_with(path, hardware).or_else(|error| if hardware { Self::open_with(path, false) } else { Err(error) })
+        }
+
+        fn open_with(path: &Path, hardware: bool) -> Result<Self> {
             let mf = Mf::new()?;
             let source = source(path, true, hardware)?;
             let info = info(&source, path)?;
@@ -1024,20 +1055,97 @@ mod native {
                 stride,
                 nv12: None,
                 last_nv12: None,
+                planar: None,
+                last_planes: None,
                 _mf: mf,
             })
+        }
+
+        /// Switches the output from RGB to the decoder's NV12 at the video's size.
+        fn make_planar(&mut self) -> Result<video::ColorInfo> {
+            if let Some(color) = self.planar {
+                return Ok(color);
+            }
+            let (stride, color) = unsafe {
+                let format = media_type(MFMediaType_Video, MFVideoFormat_NV12)?;
+                self.source.SetCurrentMediaType(VIDEO, None, &format)?;
+                let actual = self.source.GetCurrentMediaType(VIDEO)?;
+                ensure!(actual.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12, "The video decoder gives no NV12");
+                let stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(self.info.width as i32, |stride| stride as i32);
+                (stride, media_color(&actual))
+            };
+            self.stride = stride;
+            self.last = None;
+            self.planar = Some(color);
+            Ok(color)
+        }
+
+        /// The decoded NV12 frame shown at `time`, as the decoder made it (the preview draws
+        /// and converts it on the graphics card).
+        pub fn video_frame(&mut self, time: f64) -> Result<video::VideoFrame> {
+            let color = self.make_planar()?;
+            let (target, tolerance) = self.clamp(time);
+            if let Some(frame) = &self.last_planes
+                && (target - frame.pts).abs() < tolerance
+            {
+                return Ok(frame.clone());
+            }
+            let (sought, found) = self.locate(target, tolerance, self.last_planes.as_ref().map(|frame| frame.pts))?;
+            if sought {
+                self.last_planes = None;
+            }
+            if let Some((position, sample)) = found {
+                let (width, height) = (self.info.width as usize, self.info.height as usize);
+                let (chroma_width, chroma_height) = (width.div_ceil(2) * 2, height.div_ceil(2));
+                let (luma, chroma) = with_video_planes(&sample, width, height, self.stride, |bytes, top, pitch, chroma| {
+                    let mut luma = Vec::with_capacity(width * height);
+                    for row in 0..height {
+                        luma.extend_from_slice(&bytes[top + row * pitch..][..width]);
+                    }
+                    let mut plane = Vec::with_capacity(chroma_width * chroma_height);
+                    for row in 0..chroma_height {
+                        // An odd height may leave the last chroma row out of the buffer.
+                        let at = chroma + row * pitch;
+                        let at = if at + chroma_width <= bytes.len() { at } else { chroma + row.saturating_sub(1) * pitch };
+                        ensure!(at + chroma_width <= bytes.len(), "Truncated video frame");
+                        plane.extend_from_slice(&bytes[at..at + chroma_width]);
+                    }
+                    Ok((luma, plane))
+                })?;
+                let fps = f64::from(self.info.fps.max(1.0));
+                let frame = video::VideoFrame {
+                    width,
+                    height,
+                    format: video::PixelFormat::Nv12,
+                    planes: vec![video::Plane::packed(video::Samples::U8(Arc::new(luma)), width, height), video::Plane::packed(video::Samples::U8(Arc::new(chroma)), chroma_width, chroma_height)],
+                    pts: position,
+                    duration: 1.0 / fps,
+                    color,
+                };
+                ensure!(frame.is_valid(), "Truncated video frame");
+                self.last_planes = Some(frame.clone());
+                return Ok(frame);
+            }
+            self.last_planes.clone().context("Video reached its end")
         }
 
         /// A reader whose frames come out as BT.709 NV12 at `width`×`height`,
         /// scaled and converted by Media Foundation's video processor, ready
         /// for the H.264 encoder.
         pub fn scaled(path: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
+            Self::scaled_with(path, hardware, width, height).or_else(|error| if hardware { Self::scaled_with(path, false, width, height) } else { Err(error) })
+        }
+
+        fn scaled_with(path: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
             let mf = Mf::new()?;
             let options = attrs()?;
             ensure!(path.is_file(), "Media file is unavailable");
             let url = wide(path);
             let source = unsafe {
                 options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hardware))?;
+                if hardware {
+                    decode_on_gpu(&options);
+                }
                 options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
                 MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &options)?
             };
@@ -1068,6 +1176,8 @@ mod native {
                 stride: width as i32,
                 nv12: Some((width as usize, height as usize)),
                 last_nv12: None,
+                planar: None,
+                last_planes: None,
                 _mf: mf,
             })
         }
@@ -1132,6 +1242,11 @@ mod native {
         }
 
         pub fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
+            if self.planar.is_some() {
+                let frame = self.video_frame(time)?;
+                let (width, height) = video::player::fit((frame.width, frame.height), limit);
+                return Ok(Frame { width, height, rgba: video::convert::to_rgba(&frame, width, height).into() });
+            }
             let (target, tolerance) = self.clamp(time);
             if let Some((when, frame)) = &self.last
                 && (target - when).abs() < tolerance
@@ -1209,6 +1324,45 @@ mod native {
         fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
             Reader::frame(self, time, limit)
         }
+        fn video_frame(&mut self, time: f64) -> Result<video::VideoFrame> {
+            if self.nv12.is_some() {
+                bail!("A scaled reader gives encoder frames only");
+            }
+            Reader::video_frame(self, time)
+        }
+    }
+
+    /// The colour description of a Media Foundation video type, as H.273 code points.
+    fn media_color(format: &IMFMediaType) -> video::ColorInfo {
+        let get = |key: &GUID| unsafe { format.GetUINT32(key) }.ok();
+        let matrix = match get(&MF_MT_YUV_MATRIX) {
+            Some(1) => 1,
+            Some(2) => 6,
+            Some(3) => 7,
+            Some(4 | 5) => 9,
+            _ => 2,
+        };
+        let primaries = match get(&MF_MT_VIDEO_PRIMARIES) {
+            Some(2) => 1,
+            Some(3) => 4,
+            Some(4 | 7) => 5,
+            Some(5 | 8) => 6,
+            Some(6) => 7,
+            Some(9) => 9,
+            _ => 2,
+        };
+        let transfer = match get(&MF_MT_TRANSFER_FUNCTION) {
+            Some(5) => 1,
+            Some(15) => 16,
+            Some(16) => 18,
+            _ => 2,
+        };
+        let full_range = match get(&MF_MT_VIDEO_NOMINAL_RANGE) {
+            Some(1) => Some(true),
+            Some(2) => Some(false),
+            _ => None,
+        };
+        video::ColorInfo::from_codes(primaries, transfer, matrix, full_range)
     }
 
     /// Locks an NV12 sample and hands over its bytes, the first luma line,
@@ -1842,7 +1996,7 @@ mod native {
     impl Feed {
         fn open(source: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
             let size = (width as usize, height as usize);
-            let engine = |plan: &mut super::Plan, path: &Path| plan.player(path).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
+            let engine = |plan: &mut super::Plan, path: &Path| plan.player(path, hardware).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
             let windows = || {
                 Reader::scaled(source, hardware, width, height).map(Feed::Scaled).or_else(|_| {
                     Reader::open(source, hardware).map(|reader| Feed::Rgb(reader, super::nv12::Converter::new(size.0, size.1), vec![0; size.0 * size.1 * 3 / 2]))

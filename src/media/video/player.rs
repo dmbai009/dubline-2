@@ -131,10 +131,13 @@ impl Player {
             return true;
         }
         let Some(current) = &self.current else {
-            // Freshly sought: decoding goes on from the keyframe.
-            return target + 1e-6 < self.started_at;
+            // Freshly sought: decoding goes on from the keyframe, unless `next_frame` read
+            // to the end since.
+            return self.ended || target + 1e-6 < self.started_at;
         };
-        if target + 1e-6 < current.pts {
+        // Behind, or nothing left to decode forward from (`next_frame` may have read past the
+        // frame handed out last).
+        if target + 1e-6 < current.pts || self.ended {
             return true;
         }
         match &self.keyframes {

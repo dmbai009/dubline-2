@@ -13,10 +13,30 @@ fn clip(name: &str) -> PathBuf {
 }
 
 /// SHA-256 of a frame laid out as FFmpeg's planar formats: Y, Cb, Cr rows, 16-bit samples
-/// little-endian.
-fn hash(frame: &VideoFrame) -> String {
+/// little-endian. NV12 and P010 (from graphics card decoders) are split into planes, P010
+/// shifted down to its 10 bits, so that a picture hashes the same in every layout.
+pub(super) fn hash(frame: &VideoFrame) -> String {
     let mut sha = Sha256::new();
     let wide = frame.format.bit_depth() > 8;
+    let put = |sha: &mut Sha256, value: u16| if wide { sha.update(value.to_le_bytes()) } else { sha.update([value as u8]) };
+    if let PixelFormat::Nv12 | PixelFormat::P010 = frame.format {
+        let shift = if frame.format == PixelFormat::P010 { 6 } else { 0 };
+        let luma = &frame.planes[0];
+        for row in 0..frame.height {
+            for column in 0..frame.width {
+                put(&mut sha, luma.samples.get(luma.offset + row * luma.stride + column) >> shift);
+            }
+        }
+        let chroma = &frame.planes[1];
+        for component in 0..2 {
+            for row in 0..frame.height.div_ceil(2) {
+                for column in 0..frame.width.div_ceil(2) {
+                    put(&mut sha, chroma.samples.get(chroma.offset + row * chroma.stride + column * 2 + component) >> shift);
+                }
+            }
+        }
+        return hex::encode(sha.finalize());
+    }
     for plane in &frame.planes {
         for row in 0..plane.height {
             let start = plane.offset + row * plane.stride;
@@ -24,11 +44,7 @@ fn hash(frame: &VideoFrame) -> String {
                 Samples::U8(data) => sha.update(&data[start..start + plane.width]),
                 Samples::U16(data) => {
                     for &value in &data[start..start + plane.width] {
-                        if wide {
-                            sha.update(value.to_le_bytes());
-                        } else {
-                            sha.update([value as u8]);
-                        }
+                        put(&mut sha, value);
                     }
                 }
             }
