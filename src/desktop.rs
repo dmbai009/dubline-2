@@ -213,7 +213,12 @@ fn parse_release(release: &serde_json::Value, current: &str) -> Result<Option<Re
             sha256: asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).map(str::to_owned),
         })
     });
-    Ok(Some(Release { version: tag.trim_start_matches('v').to_owned(), setup: setup.filter(|asset| asset.url.starts_with("https://")) }))
+    // Only a file published with this project's own releases on GitHub is downloaded.
+    let ours = |url: &str| {
+        download_target(url, &DOWNLOAD_HOSTS)
+            .is_ok_and(|(host, path)| host == "github.com" && path.starts_with(RELEASE_DOWNLOADS))
+    };
+    Ok(Some(Release { version: tag.trim_start_matches('v').to_owned(), setup: setup.filter(|asset| ours(&asset.url)) }))
 }
 
 /// A newer Dubline 2 release.
@@ -278,19 +283,55 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 }
 
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
-    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {})
+    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {}, &["api.github.com"])
 }
 
-/// Downloads an `https://` URL (redirects included) up to `limit` bytes,
-/// reporting received and expected bytes.
-pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+/// Where releases of Dubline 2 publish their files.
+const RELEASE_DOWNLOADS: &str = "/dmbai009/dubline-2/releases/download/";
+
+/// Hosts downloads may come from: GitHub release downloads and the storage GitHub
+/// redirects them to (`release-assets` today, `objects` before it).
+const DOWNLOAD_HOSTS: [&str; 3] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+
+/// The host and resource of an `https://` URL on one of `hosts`.
+fn download_target(url: &str, hosts: &[&'static str]) -> Result<(&'static str, String)> {
     let rest = url.strip_prefix("https://").context("Only HTTPS downloads are supported")?;
-    let (host, path) = rest.split_once('/').map_or((rest, "/".to_owned()), |(host, path)| (host, format!("/{path}")));
-    https(host, &path, "application/octet-stream", limit, progress)
+    ensure!(
+        !rest.bytes().any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b'\\'),
+        "Invalid download address"
+    );
+    let rest = rest.split('#').next().unwrap_or_default();
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, resource) = rest.split_at(split);
+    // A user name or a port could make the address mean another server.
+    let host = hosts
+        .iter()
+        .copied()
+        .find(|host| host.eq_ignore_ascii_case(authority))
+        .with_context(|| format!("Downloads from {authority} are not allowed"))?;
+    let resource = if resource.starts_with('/') { resource.to_owned() } else { format!("/{resource}") };
+    Ok((host, resource))
 }
 
+/// Where a redirect from `host` leads, when it stays on `hosts`.
+fn redirect_target(host: &'static str, location: &str, hosts: &[&'static str]) -> Result<(&'static str, String)> {
+    let location = location.trim_end_matches('\0').trim();
+    if location.starts_with('/') && !location.starts_with("//") {
+        return download_target(&format!("https://{host}{location}"), hosts);
+    }
+    download_target(location, hosts)
+}
+
+/// Downloads an `https://` URL from GitHub (redirects included, as long as they stay on
+/// GitHub's download hosts) up to `limit` bytes, reporting received and expected bytes.
+pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+    let (host, path) = download_target(url, &DOWNLOAD_HOSTS)?;
+    https(host, &path, "application/octet-stream", limit, progress, &DOWNLOAD_HOSTS)
+}
+
+/// A GET request over HTTPS that follows redirects only to `hosts`.
 #[cfg(windows)]
-fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64), hosts: &[&'static str]) -> Result<Vec<u8>> {
     use std::{ffi::c_void, ptr};
     use windows::{
         Win32::Networking::WinHttp::*,
@@ -308,42 +349,57 @@ fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u
         ensure!(!handle.is_null(), windows::core::Error::from_thread());
         Ok(Http(handle))
     };
-    let host: Vec<u16> = host.encode_utf16().chain([0]).collect();
-    let resource: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let null = PCWSTR::null();
     unsafe {
         let session = open(WinHttpOpen(w!("Dubline/2"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null, null, 0))?;
         WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 15_000)?;
-        let connection = open(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), 443, 0))?;
-        let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(resource.as_ptr()), null, null, ptr::null(), WINHTTP_FLAG_SECURE))?;
-        let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
-        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)?;
-        WinHttpReceiveResponse(request.0, ptr::null_mut())?;
-        let mut status = 0u32;
-        let mut length = 4;
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut status).cast()), &mut length, ptr::null_mut())?;
-        ensure!(status == 200, "HTTP {status}");
-        let mut expected = 0u32;
-        let mut size = 4;
-        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut expected).cast()), &mut size, ptr::null_mut());
-        let mut body = Vec::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let mut count = 0;
-            WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count)?;
-            if count == 0 {
-                break;
+        let (mut host, mut path) = download_target(&format!("https://{host}{path}"), hosts)?;
+        for redirect in 0..=5 {
+            let wide_host: Vec<u16> = host.encode_utf16().chain([0]).collect();
+            let resource: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let connection = open(WinHttpConnect(session.0, PCWSTR(wide_host.as_ptr()), 443, 0))?;
+            let request = open(WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(resource.as_ptr()), null, null, ptr::null(), WINHTTP_FLAG_SECURE))?;
+            // Redirects are checked here before anything is fetched from where they lead.
+            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))?;
+            let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
+            WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)?;
+            WinHttpReceiveResponse(request.0, ptr::null_mut())?;
+            let mut status = 0u32;
+            let mut length = 4;
+            WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut status).cast()), &mut length, ptr::null_mut())?;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                ensure!(redirect < 5, "Too many redirects");
+                let mut location = vec![0u16; 8192];
+                let mut length = (location.len() * 2) as u32;
+                WinHttpQueryHeaders(request.0, WINHTTP_QUERY_LOCATION, null, Some(location.as_mut_ptr().cast()), &mut length, ptr::null_mut())?;
+                let location = String::from_utf16(&location[..(length as usize / 2).min(location.len())])?;
+                (host, path) = redirect_target(host, &location, hosts)?;
+                continue;
             }
-            body.extend_from_slice(&buffer[..count as usize]);
-            ensure!(body.len() < limit, "Response is too large");
-            progress(body.len() as u64, u64::from(expected));
+            ensure!(status == 200, "HTTP {status}");
+            let mut expected = 0u32;
+            let mut size = 4;
+            let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null, Some(ptr::from_mut(&mut expected).cast()), &mut size, ptr::null_mut());
+            let mut body = Vec::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let mut count = 0;
+                WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut count)?;
+                if count == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..count as usize]);
+                ensure!(body.len() < limit, "Response is too large");
+                progress(body.len() as u64, u64::from(expected));
+            }
+            return Ok(body);
         }
-        Ok(body)
+        anyhow::bail!("Too many redirects")
     }
 }
 
 #[cfg(not(windows))]
-fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
+fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64), _: &[&'static str]) -> Result<Vec<u8>> {
     anyhow::bail!("Downloads require Windows")
 }
 
@@ -499,8 +555,8 @@ mod tests {
         let json = serde_json::json!({
             "tag_name": "v2.1.0",
             "assets": [
-                { "name": "Dubline-2-2.1.0-Windows-x64.zip", "browser_download_url": "https://github.com/x/a.zip", "size": 10 },
-                { "name": "Dubline-2-2.1.0-Setup.exe", "browser_download_url": "https://github.com/x/s.exe", "size": 42, "digest": "sha256:abc" }
+                { "name": "Dubline-2-2.1.0-Windows-x64.zip", "browser_download_url": "https://github.com/dmbai009/dubline-2/releases/download/v2.1.0/a.zip", "size": 10 },
+                { "name": "Dubline-2-2.1.0-Setup.exe", "browser_download_url": "https://github.com/dmbai009/dubline-2/releases/download/v2.1.0/s.exe", "size": 42, "digest": "sha256:abc" }
             ]
         });
         let release = parse_release(&json, "2.0.0-dev.2")?.context("newer")?;
@@ -571,9 +627,53 @@ mod tests {
         for name in ["Dubline-2-../../evil-Setup.exe", "Dubline-2-..\\..\\evil-Setup.exe", "Dubline-2-C:\\evil-Setup.exe", "Dubline-2-a/b-Setup.exe", "Dubline-2-x:stream-Setup.exe"] {
             assert_eq!(setup(name, url, serde_json::Value::Null)?, None, "{name}");
         }
-        for url in ["http://github.com/x/Dubline-2-2.1.0-Setup.exe", "file:///C:/Dubline-2-2.1.0-Setup.exe", "//github.com/x.exe", ""] {
+        for url in [
+            "http://github.com/x/Dubline-2-2.1.0-Setup.exe",
+            "file:///C:/Dubline-2-2.1.0-Setup.exe",
+            "//github.com/x.exe",
+            "",
+            // Only this project's own releases on GitHub.
+            "https://example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com.example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com@example.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com:8443/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://github.com/someone/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+            "https://release-assets.githubusercontent.com/dmbai009/dubline-2/releases/download/v2.1.0/Dubline-2-2.1.0-Setup.exe",
+        ] {
             assert_eq!(setup("Dubline-2-2.1.0-Setup.exe", url, serde_json::Value::Null)?, None, "{url}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_follow_redirects_only_to_github_storage() -> Result<()> {
+        let hosts = &DOWNLOAD_HOSTS;
+        let (host, path) = download_target("https://GitHub.com/dmbai009/dubline-2/releases/download/v2.1.0/x.exe", hosts)?;
+        assert_eq!((host, path.as_str()), ("github.com", "/dmbai009/dubline-2/releases/download/v2.1.0/x.exe"));
+        // What GitHub answers today, and what it answered before.
+        let signed = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sv=2018-11-09&sig=a%2Fb";
+        assert_eq!(redirect_target(host, signed, hosts)?, ("release-assets.githubusercontent.com", "/github-production-release-asset/1/2?sp=r&sv=2018-11-09&sig=a%2Fb".to_owned()));
+        assert_eq!(redirect_target(host, "https://objects.githubusercontent.com/a?b=c\0", hosts)?.0, "objects.githubusercontent.com");
+        assert_eq!(redirect_target(host, "/dmbai009/dubline-2/x", hosts)?, ("github.com", "/dmbai009/dubline-2/x".to_owned()));
+        assert_eq!(download_target("https://github.com", hosts)?, ("github.com", "/".to_owned()));
+        for location in [
+            "https://example.com/x.exe",
+            "http://release-assets.githubusercontent.com/x",
+            "//example.com/x.exe",
+            "https://githubusercontent.com/x",
+            "https://evil.release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com.evil.com/x",
+            "https://user@github.com/x",
+            "https://github.com:443/x",
+            "https://github.com/x y",
+            "https://github.com\\@example.com/x",
+            "relative/path",
+            "",
+        ] {
+            assert!(redirect_target(host, location, hosts).is_err(), "{location}");
+        }
+        // The release list comes from the API host alone.
+        assert!(redirect_target("api.github.com", "https://github.com/x", &["api.github.com"]).is_err());
         Ok(())
     }
 
