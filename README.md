@@ -111,7 +111,7 @@ cargo test --locked
 cargo run --locked --release
 ```
 
-To build the Setup and the portable ZIP (with the pinned `cloudflared` and every third-party license) into `dist\`:
+To build the Setup, its `.sha256` checksum file and the portable ZIP (with the pinned `cloudflared` and every third-party license) into `dist\` — publish all three with a release, since installed copies read the checksum file when GitHub's API is rate-limited:
 
 ```powershell
 cargo run --locked --release --bin dubline-package

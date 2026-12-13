@@ -225,6 +225,13 @@ pub fn set_association(_: bool) -> Result<()> {
 /// The newest published release of Dubline 2, when it is newer than this build.
 pub fn newer_release() -> Result<Option<Release>> {
     let current = env!("CARGO_PKG_VERSION");
+    // GitHub's API answers 60 requests an hour for each address, shared by everyone behind
+    // it (a dormitory, a mobile network, a VPN). When it refuses, the public feed of releases
+    // and the checksum file published beside each setup stand in for it.
+    api_release(current).or_else(|api| feed_release(current).map_err(|_| api))
+}
+
+fn api_release(current: &str) -> Result<Option<Release>> {
     // Dev builds follow dev prereleases; `releases/latest` lists stable ones only.
     if current.contains('-') {
         let body = https_get("api.github.com", "/repos/dmbai009/dubline-2/releases?per_page=20")?;
@@ -232,6 +239,43 @@ pub fn newer_release() -> Result<Option<Release>> {
     }
     let body = https_get("api.github.com", "/repos/dmbai009/dubline-2/releases/latest")?;
     parse_release(&serde_json::from_slice(&body)?, current)
+}
+
+/// The newest release from the project's Atom feed of releases, with its setup when the
+/// checksum file published beside it can be read (nothing is downloaded unchecked).
+fn feed_release(current: &str) -> Result<Option<Release>> {
+    let body = https("github.com", "/dmbai009/dubline-2/releases.atom", "application/atom+xml", 4 << 20, &|_, _| {}, &["github.com"])?;
+    let Some(tag) = newest_feed_tag(&String::from_utf8_lossy(&body), current) else { return Ok(None) };
+    let version = tag.trim_start_matches('v').to_owned();
+    let name = format!("Dubline-2-{version}-Setup.exe");
+    let url = format!("https://github.com{RELEASE_DOWNLOADS}{tag}/{name}");
+    let sha256 = download(&format!("{url}.sha256"), 4096, &|_, _| {}).ok().and_then(|bytes| checksum_of(&bytes));
+    let setup = sha256.map(|sha256| ReleaseAsset { name, url, size: 0, sha256: Some(sha256) });
+    Ok(Some(Release { version, setup }))
+}
+
+/// The newest tag in a GitHub releases feed that is newer than `current`; stable builds
+/// skip prereleases. Each entry names its tag at the end of its `<id>`.
+fn newest_feed_tag(feed: &str, current: &str) -> Option<String> {
+    let mut best: Option<&str> = None;
+    for entry in feed.split("<entry>").skip(1) {
+        let Some(id) = entry.split("<id>").nth(1).and_then(|rest| rest.split("</id>").next()) else { continue };
+        let Some(tag) = id.rsplit('/').next() else { continue };
+        let plain = !tag.is_empty() && tag.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        if !plain || (tag.contains('-') && !current.contains('-')) || !newer(tag, current) {
+            continue;
+        }
+        if best.is_none_or(|best| newer(tag, best)) {
+            best = Some(tag);
+        }
+    }
+    best.map(str::to_owned)
+}
+
+/// The SHA-256 digest a checksum file gives first (`<hex>  <name>`, as `sha256sum` writes).
+fn checksum_of(bytes: &[u8]) -> Option<String> {
+    let digest = std::str::from_utf8(bytes).ok()?.split_whitespace().next()?;
+    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
 }
 
 /// The newest published release in a release list that is newer than `current`.
@@ -698,6 +742,26 @@ mod tests {
         assert!(newest_release(&list, "2.0.0")?.is_none());
         assert!(newest_release(&serde_json::json!({ "message": "API rate limit exceeded" }), "2.0.0-dev.2")?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn the_releases_feed_stands_in_for_the_api() {
+        let entry = |tag: &str| {
+            format!(
+                "<entry><id>tag:github.com,2008:Repository/1493992023/{tag}</id><link rel=\"alternate\" href=\"https://github.com/dmbai009/dubline-2/releases/tag/{tag}\"/>\
+                 <content type=\"html\">&lt;a href=&quot;https://github.com/dmbai009/dubline-2/releases/tag/v9.9.9&quot;&gt;</content></entry>"
+            )
+        };
+        let feed = format!("<feed><id>tag:github.com,2008:https://github.com/dmbai009/dubline-2/releases</id>{}{}{}{}</feed>", entry("v2.0.0-dev.6"), entry("v2.0.0-dev.5"), entry("v1.9.0"), entry("v2.0.1-dev.1/x"));
+        // Dev builds take the newest release; a link in the notes is not a release.
+        assert_eq!(newest_feed_tag(&feed, "2.0.0-dev.5").as_deref(), Some("v2.0.0-dev.6"));
+        assert_eq!(newest_feed_tag(&feed, "2.0.0-dev.6"), None);
+        // Stable builds skip prereleases.
+        assert_eq!(newest_feed_tag(&feed, "1.8.0").as_deref(), Some("v1.9.0"));
+        assert_eq!(newest_feed_tag("<html>rate limited</html>", "2.0.0-dev.5"), None);
+        let digest = "EB7A4F1753E86472E1D2840E4B518045D5227820F23C3BEB290976D6F5CC1EB3";
+        assert_eq!(checksum_of(format!("{digest}  Dubline-2-2.0.0-dev.6-Setup.exe\n").as_bytes()), Some(digest.to_ascii_lowercase()));
+        assert_eq!(checksum_of(b"<html>Not Found</html>"), None);
     }
 
     #[test]

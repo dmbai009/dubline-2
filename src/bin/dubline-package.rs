@@ -1,6 +1,8 @@
 //! Builds the Windows release: `dist/Dubline-2-<version>-Setup.exe` and a
 //! portable `dist/Dubline-2-<version>-Windows-x64.zip`, both with the pinned
-//! `cloudflared.exe` and the licenses of every bundled component.
+//! `cloudflared.exe` and the licenses of every bundled component, and the setup's
+//! checksum file (`…-Setup.exe.sha256`), which updates read when GitHub's API is out
+//! of reach. Publish all three with the release.
 //!
 //! `cargo run --release --bin dubline-package [-- --cloudflared <path>]`
 //! Without `--cloudflared`, the pinned release is downloaded from GitHub and
@@ -173,9 +175,13 @@ fn main() -> Result<()> {
     if dubline::install::payload(&setup)? != (stub.len() as u64, payload.len() as u64) {
         bail!("The setup payload could not be read back");
     }
+    let name = setup.file_name().context("setup name")?.to_string_lossy().into_owned();
+    let checksum = dist.join(format!("{name}.sha256"));
+    fs::write(&checksum, format!("{}  {name}\n", sha256(&installer)))?;
     for (path, bytes) in [(&setup, &installer), (&portable, &payload)] {
         println!("{}  {:.1} MB  sha256 {}", path.display(), bytes.len() as f64 / 1_048_576.0, sha256(bytes));
     }
+    println!("{}", checksum.display());
     println!("{} third-party components", licenses.len());
     Ok(())
 }
