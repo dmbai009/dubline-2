@@ -1,49 +1,124 @@
+<div align="center">
+
+<img src="assets/icon-256.png" alt="Dubline" width="160">
+
 # Dubline 2
 
-Dubline 2 is a native Windows dubbing studio for recording scenes alone or with other Dubline clients. Its desktop UI uses egui and eframe with wgpu. Rust controls Windows Media Foundation for video playback and MP4 export and uses CPAL for audio devices. The application ships no Electron, WebView, browser client, JavaScript server, or FFmpeg executable.
+**Dub scenes with friends — or on your own — in a fast native Windows studio.**
 
-## Build and run
+![Windows](https://img.shields.io/badge/Windows%2010%20%7C%2011-Setup%20%7C%20Portable%20ZIP-0078D6)
+![Languages](https://img.shields.io/badge/UI-EN%20%7C%20RU%20%7C%20UK-8B5CF6)
+[![License](https://img.shields.io/badge/license-DubLine%20Source%201.0-2563EB)](LICENSE)
 
-Use a Windows x64 Rust toolchain with the MSVC C++ Build Tools and Windows SDK. Windows N editions may need Microsoft's Media Feature Pack.
+[**Download for Windows**](https://github.com/dmbai009/dubline-2/releases)
+
+</div>
+
+Dubline is a studio for voicing videos: anime episodes, game cutscenes, film clips or your own animations. Load a video with subtitles, give each character to a voice actor, and record line by line while the video plays. Invite friends into a room and everyone records their own characters at the same time from their own computer. When you're done, export the dubbed video or the audio.
+
+Dubline 2 is the native successor of [Dubline](https://github.com/dmbai009/dubline): the same studio and the same projects, rebuilt as a fast Windows application that starts instantly, plays video on the GPU and keeps working when the network doesn't.
+
+<p align="center"><img src="docs/images/studio.png" alt="The Dubline 2 studio: video, line inspector and the timeline with characters and recorded lines"></p>
+
+## What you can do
+
+- **Dub alone or together.** Record every role yourself, or host a room where each friend claims characters and records in parallel. Takes appear for everyone as soon as they are sent.
+- **Start from what you have.** Import a video with SRT, ASS or VTT subtitles (also the ones built into MKV files), videos with several audio languages, Voxalike packs, or open a `.dubline` project.
+- **Record without fuss.** Select a line, press **R**, and a countdown and the prompter tell you when to speak. Re-record, keep a history of takes, mark lines for a retake and trim takes right on the waveform.
+- **Make voices sound right.** Effect chains (EQ, radio, telephone, robot, echo, cave, megaphone, pitch and more) with shared presets, automatic voice leveling and RNNoise noise reduction with a before/after preview.
+- **Edit the scene.** Add, delete, move and re-time lines, reassign characters and tracks, undo and redo everything; changes from everyone in the room stay in sync.
+- **Free Mode.** For podcasts, animatics or anything without subtitles: record anywhere on the timeline and edit the clips like in an audio editor. [More below.](#free-mode)
+- **Mix and export.** Balance the original, background and voices, then export the dubbed video, a selected fragment, a WAV mix, a WAV file per character, subtitles or a Voxalike pack.
+- **Keep your work safe.** Scenes save as you go, recordings survive crashes and lost connections, and `.dubline` projects carry the whole scene to another computer.
+
+## Free Mode
+
+<p align="center"><img src="docs/images/free.png" alt="A Free Mode scene: tracks with recorded clips, fades and the clip inspector"></p>
+
+Choose **Free** when you create a scene and you get tracks instead of lines. Press **R** anywhere on the timeline to record on your track, then:
+
+- split clips (**S**), trim their edges, move them between tracks, copy and paste them,
+- delete them or delete and close the gap (**Shift+Delete**),
+- set each clip's volume and fade it in and out.
+
+Editing never changes your recordings, and everything can be undone. A video and captions are optional — the timeline grows as you record. In a room every track belongs to one person at a time, so nobody records over someone else.
+
+## Getting started
+
+<img src="docs/images/start.png" alt="The start screen with 'Enter as host' and 'Enter as guest'" width="520" align="right">
+
+1. [Download](https://github.com/dmbai009/dubline-2/releases) the **Setup** (or the **Portable ZIP**, which runs from any folder) and start Dubline 2.
+2. Choose **Enter as host** to work on your own projects or open a room, or **Enter as guest** to join a friend.
+3. As a host, start a **new scene**: pick *Dubbing* or *Free*, then a video and subtitles if you have them.
+4. Claim a character, select a line and press **R**. **Space** plays, **N** jumps to the next line.
+5. Export from **Files → Export** or save the whole scene with **Files → Save project**.
+
+The first time you join a room, Dubline offers a two-minute **sound check**: pick your microphone, set the level, make a test recording, compare noise reduction and measure your recording delay. You can run it again from **Settings**.
+
+<br clear="right">
+
+## Dubbing together
+
+The host opens a room and sends two things to friends: the **invitation link** and the **PIN** (there's a button that copies both). Guests choose **Enter as guest**, paste them and join. Everyone needs Dubline 2.
+
+How guests reach the host:
+
+| Method | When to use it |
+| --- | --- |
+| **Cloudflare** (recommended) | Works over the internet with nothing to set up — Dubline creates a secure public link. |
+| **Local network** | Everyone is in the same home or office network. |
+| **VPN** | You already share a Radmin VPN or Hamachi network. |
+| **Relay** | You run the small `dubline-relay` server on a reachable machine. |
+| **Porthole / your own tunnel** | For a Steam Porthole lobby or a TCP tunnel you already use. |
+
+Everything in a room is end-to-end encrypted. The host decides who can edit the scene, can make moderators, remove participants and pause or replay the video for everyone (**watch together**).
+
+While others are recording you can hide Dubline to the **notification area**: it stays in the room using almost no resources and tells you when someone mentions you in the chat, asks you for a retake or starts a screening.
+
+## Handy keys
+
+| Key | Action |
+| --- | --- |
+| **Space** | Play / pause |
+| **R** | Record the selected line (again to stop) |
+| **N** / **Shift+N** | Next / previous line |
+| **Enter** / **O** | Play the take / the original line |
+| **J** · **K** · **L** | Back 3 s · stop · forward 3 s |
+| **Ctrl+Z** / **Ctrl+Y** | Undo / redo |
+| **F** | Video full screen |
+| **F1** | All shortcuts |
+
+## Requirements
+
+- Windows 10 or 11, 64-bit. Windows *N* editions need Microsoft's Media Feature Pack.
+- A microphone; headphones are recommended so the video doesn't leak into your takes.
+- Some video formats (for example HEVC or AV1) need a free or inexpensive extension from the Microsoft Store — Dubline tells you which one and links to it when you import such a file.
+
+## Your data
+
+Projects, recordings and media live in a folder you choose when installing (you can move it later in **Settings**). Settings stay in `%LOCALAPPDATA%\Dubline 2`. Uninstalling removes only the program and keeps your projects. Installed copies notice new releases and can update themselves.
+
+## For developers
+
+Dubline 2 is written in Rust: the interface uses egui with wgpu, video goes through Windows Media Foundation, audio through CPAL, rooms use the Noise protocol. It ships no Electron, browser engine or FFmpeg.
+
+You need a Windows x64 Rust toolchain with the MSVC C++ Build Tools and the Windows SDK.
 
 ```powershell
 cargo test --locked
-cargo build --locked --release
-.\target\release\dubline.exe
+cargo run --locked --release
 ```
 
-To build the Windows release, run the packaging command. It builds the app and the setup, adds the pinned `cloudflared` 2026.9.3 (downloaded from Cloudflare's GitHub release, or taken from `--cloudflared <path>`, and checked against its SHA-256), collects the licenses of every bundled crate, and writes `dist\Dubline-2-<version>-Setup.exe` and a portable `dist\Dubline-2-<version>-Windows-x64.zip`.
+To build the Setup and the portable ZIP (with the pinned `cloudflared` and every third-party license) into `dist\`:
 
 ```powershell
 cargo run --locked --release --bin dubline-package
 ```
 
-The setup installs for the current user without administrator rights (default `%LOCALAPPDATA%\Programs\Dubline 2`). It shows the license, lets you choose the install folder, the project storage folder (projects that already exist move there on the next start), desktop and Start menu shortcuts and the `.dubline` association (added under Open with, and made the default only when no other program has it), registers in Apps & features, and can start Dubline 2 when it finishes. `--silent` installs without a window (`--projects <folder>` sets the project storage folder). The uninstaller removes only the files it installed and keeps projects, recordings and settings. Installed copies offer **Install update** when a newer GitHub release has a setup: Dubline 2 downloads it, checks the published SHA-256, closes and is replaced and restarted.
+The setup installs per user without administrator rights; `--silent` installs without a window, `--projects <folder>` sets the project folder. A relay server for rooms across networks runs with `dubline-relay.exe 0.0.0.0:27851`.
 
-Dubline 2 starts with a launcher: continue the last scene, start a new Single Player project, open a project as a single player or as a room host, change the storage folder (data moves to a `Dubline` subfolder after checks for an empty destination and free space, with MB progress and removal of the old copy; during a room the move waits for the next launch), keep room media in a size-limited cache (oldest first, clearable) with an upload speed limit, create a room with a chosen connection method (an automatic Cloudflare quick tunnel through an installed or bundled `cloudflared`, recommended and selected by default; local network, internet relay, Radmin VPN or Hamachi detected automatically, Porthole through Steam, custom tunnel; each helper shows whether it is running, installed or missing and opens or links to it) or join a room as a guest. Open a scene from **Files**, drag a supported file onto the window, or pass a file path on the command line to skip the launcher. **Files > Save project** writes a portable `.dubline` archive. The active local scene and personal settings are stored in `%LOCALAPPDATA%\Dubline 2`.
+How Dubline 2 compares feature by feature with the original Dubline is tracked in [docs/port-status.md](docs/port-status.md).
 
-The native studio follows the original stylesheet and themes, with Midnight as the default. Interface text comes from the original English, Russian and Ukrainian catalogs. The participants, video, inspector and chat panels share the upper workspace with the timeline beneath them. Drag a panel divider to resize it and double-click it to restore the default size. Single Player hides the participants panel, host controls and chat, as in the original. The scene title opens the scene library, which shows each scene's kind, recording progress and last change and can open, rename or delete scenes. Media and recordings that no scene references are removed automatically. Settings include the interface language and a workspace copy to another drive or folder, with the original workspace retained.
+## License
 
-**Room** hosts or joins a native session. Send the participant the host invitation and the room code. For LAN or VPN sessions, use the host's LAN or VPN address. Outside those networks the host port must be reachable, for example through TCP port forwarding. Every participant runs Dubline 2. The invitation contains the host public key and the app encrypts room requests, scene snapshots and media using the Noise protocol.
-
-For participants on different networks, a server operator can run `dubline-relay.exe 0.0.0.0:27851` on a reachable machine. Enter that machine's host and port in **Room > Internet relay**, then copy the new invitation and send it with the room code. Host and guest both make outbound connections. The relay forwards the encrypted room traffic and can serve multiple rooms. A relay address is configurable in the client and is not provisioned by this repository.
-
-**Space** toggles playback, **R** records or stops, **J/K/L** seek back, pause and seek forward, and **F** toggles fullscreen. The transport sets the preview speed from 1× to 4× with the pitch preserved, mutes listening and expands the video. In Edit mode, the arrow keys nudge selected lines, **Shift** increases the step to one second, and **Ctrl+Z** undoes an edit. Drag across empty timeline space to select a playback/export range.
-
-## Port status
-
-The port was compared with the original [Dubline main at 798b875](https://github.com/dmbai009/dubline/commit/798b875) and its [project format specification](https://github.com/dmbai009/dubline/blob/main/docs/project-format.md).
-
-| Area | Current Rust build | Remaining work |
-| --- | --- | --- |
-| Desktop and editor | Launcher, GPU workspace with the original header, participant cards, chat, video transport, prompter, record cue, toasts and background operation cards; original locale catalogs, six themes, color emoji and CJK fallback; original timeline with filters (scope, roles, line exceptions, status), search, Check scene (errors before warnings, missing presets, unsafe chains, take and source files on request), Next line, inline audio group with waveforms and coverage, role labels with claim, effects, rename, reorder, delete and height handles, clip waveforms and owner badges, range selection, minimap and zoom; line inspector with ownership chip, claim and release actions, role reassignment, record, take, pin, reference and delete, mic gain, take history, line preset, clip mix, trim, shift and retake notes, plus the Edit mode form and multi-line selection; scene library, line drag/trim/reassignment, take and microphone-delay dragging in Dub mode and a trash with search, bulk restore and purge ; keyboard recording loop (N / Shift+N, Enter, O, F8, Ctrl+Y), right-click menus on clips, lanes and roles, take trimming on the waveform, compact lanes, clip tooltips, undo/redo toasts, a scene review that lists what is missing, drop previews, a shortcut sheet (F1), a pop-out video window, interface zoom, screen reader support and focus rings, taskbar progress and attention flashes; every interface string in the locale catalogs, checked by a test | Multi-monitor and accessibility QA on real hardware |
-| Rooms | Solo, direct, relayed and Cloudflare-tunnelled native connections (the encrypted room protocol over a WebSocket bridge), claims, shared Edit mode for all participants (line creation and deletion, track add, reorder, rename with merge, delete with transfer or trash, character reassignment and project mix), role voices for role owners and moderators, a shared preset library with author permissions, Blind Mode for the room with per-player "hide my takes", reveal for everyone and an export choice for hidden takes, the host's session list for every guest (switching stays with the host), collaborator selection chips on clips, edit leases that lock a line for others while someone changes its text, timing or role, an ordered offline queue of guest edits that replays each operation exactly once with a sync indicator, a save barrier that lists participants who are recording, sending, uploading, dragging or drafting before the host saves (wait, retry or save anyway) and live collaborator pointers in Edit mode (a faster presence channel that never resends the scene), a shared room trash, per-author undo of caption, timing and structural edits, owner take management, moderator retake notes and releases, retake notices for take owners with an open-retakes counter, live recording status of every participant, removal with a device ban and unban, nickname changes inside a room, wrong-code throttling, quiet automatic reconnection, ping and media download progress of every guest, a host-clock offset for watch together, chat with localized system messages, Random Cast, role reset, pause for everyone, watch together with countdown and drift correction, scene swaps, moderator rights, concurrent caption edits with per-author undo, encrypted asset transfer and take upload, guest-to-guest media sharing (the host points a downloading guest to participants who already hold a file; it arrives over the encrypted protocol, hash-checked, with the host as fallback) ; a live encrypted session per guest that receives room changes as checked deltas, resumes after drops and keeps tunnels and relays alive with heartbeats (polling remains for older peers), relays without a fixed guest limit, typed refusals, and one rule engine with undo and redo shared by single-player and rooms | Peer sharing between guests that cannot reach each other directly (behind separate NATs) |
-| Recording | Device selection, microphone gain with a live input meter, ADR cues, non-destructive takes, pin/restore history, retake comments and a durable upload queue that retries unsent takes after outages and restarts, accepts a retried upload exactly once, refuses takes that a newer recording replaced and holds finished takes while the room is in Edit mode ; takes stream to disk and are recovered after a crash, every unsent take waits in its own queue entry and follows its scene to a restarted host, the host saves a guest's take before acknowledging it, and removed recordings wait in a recycle folder | Hardware latency and device-loss QA |
-| Sound | Separate project and monitor mix, offsets and ducking, RNNoise-compatible DSP, the original effect graphs rendered offline exactly as Web Audio builds them (spec biquads, wave shapers, Chromium's compressor curve and envelope, ring modulation, feedback delays with the render-quantum return, normalized convolution reverbs, the WSOLA pitch shifter, level correction, dry/wet mixing and the peak limit; checked against renders of the original in Chrome at 0.98–1.00 correlation), post-effect voice leveling with the original gated K-weighted loudness, true-peak ceiling and voicing check; the effects workspace for roles, lines, several lines and shared presets with numbered effect cards, drag-and-drop ordering and palette drops, the 8 / 4 / 12 s chain limits, a processing flow with the role badge, role inheritance with per-effect exceptions, bulk actions (replace, reset, inheritance only, detach), live preset links with private variants, update-source, detach and a scene library (create, icons, rename, delete with detach, edit a shared preset for every linked line), role presets, an unsaved-changes guard and a preview of any accessible take with or without effects and loop ; noise reduction with the same RNNoise model and per-channel processing as the original (identical output at full strength), and a cache of decoded and processed audio that prepares takes in parallel | — |
-| Projects | Streaming ZIP and SHA-256 checking, readers for project versions 1–15, writer for version 15 and workspace copy  | Validate broad legacy fixture coverage |
-| Files | SRT, ASS, VTT (with the original speaker-prefix rules, also by drag and drop), embedded ASS/SSA/SRT subtitles of MKV videos, multilingual videos split into audio tracks in file order with a host-only original/background track picker, a 720p working copy for videos above 300 MB while exports use the original, Voxalike, WAV mix and character stems, native H.264/AAC MP4 range export and whole-scene H.264 stream copy when supported ; codec checks at import with Microsoft Store links for missing Windows decoders, Opus and other audio without FFmpeg (one bad track no longer stops an import), working copies for codecs other PCs may lack, MOV and M4V input, compressed and laced MKV subtitles with a track choice, and exports that let Windows scale and convert frames | Formats Windows cannot decode at all (for example AC-3 on Windows 11 24H2) still need an installed decoder; custom codec export |
-| Delivery | A Rust setup and uninstaller (license, install and project folders, shortcuts, association, Apps & features, silent and update modes, files in use replaced safely) and a portable ZIP, both built by `dubline-package` with the pinned `cloudflared` and third-party licenses; self-update from GitHub releases with checksum verification; the Dubline 2 application icon, a single running instance that receives files from later launches, an optional per-user .dubline association, a release check with an update banner, a close guard for unsent takes and running exports, and Clear all data ; development releases published on GitHub | Self-update needs a public repository; code signing and Steam packaging |
-
-Video support depends on installed Windows decoders, with H.264 MP4 as the primary format. The GPU adapter and backend selected by wgpu are reported in the status bar and Settings. UI acceleration is separate from hardware decoding and encoding.
-
-The license is [DubLine Source License 1.0](LICENSE).
+[DubLine Source License 1.0](LICENSE) © dmbai009. Third-party components keep their own licenses, which ship with every build.
