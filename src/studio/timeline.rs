@@ -4,6 +4,8 @@ use super::widgets::{CssButton, Fill, Kind, paint_fill, progress, rgb, rgba, sel
 use super::*;
 use egui::{Align, Align2, CornerRadius, CursorIcon, Layout, Shape, StrokeKind, UiBuilder};
 
+pub(super) mod free;
+
 const RULER: f32 = 26.;
 const AUDIO_HEADER: f32 = 34.;
 const AUDIO_SOURCES: f32 = 34.;
@@ -314,6 +316,10 @@ impl Studio {
     }
 
     fn timeline_seconds(&self) -> f64 {
+        // A Free timeline is as long as its video or its clips, and grows while recording.
+        if self.scene.free() {
+            return self.duration();
+        }
         let last = self.scene.lines.iter().map(|line| line.end).fold(0.0, f64::max);
         last.max(self.info.map_or(0.0, |info| info.duration)).max(30.0)
     }
@@ -335,8 +341,13 @@ impl Studio {
             palette.raised,
         );
         ui.painter().hline(toolbar.x_range(), toolbar.bottom() - 0.5, Stroke::new(1.0, palette.border));
-        self.timeline_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
-        if edit {
+        let free = self.scene.free();
+        if free {
+            self.free_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
+        } else {
+            self.timeline_toolbar(&mut row_ui(ui, toolbar.shrink2(Vec2::new(12.0, 6.0)), "tl-toolbar"));
+        }
+        if edit && !free {
             let banner = band(y, 24.0);
             y += 24.0;
             paint_fill(
@@ -354,7 +365,7 @@ impl Studio {
                 palette.warning_text,
             );
         }
-        if self.show_search {
+        if self.show_search && !free {
             let search = band(y, 42.0);
             y += 42.0;
             self.timeline_search(&mut row_ui(ui, search.shrink2(Vec2::new(10.0, 5.0)), "tl-search"));
@@ -362,7 +373,11 @@ impl Studio {
         let footer = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - FOOTER), rect.max);
         let container = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(rect.right(), footer.top()));
         if container.height() > 20.0 {
-            self.timeline_body(ui, container);
+            if free {
+                self.free_body(ui, container);
+            } else {
+                self.timeline_body(ui, container);
+            }
         }
         ui.painter().rect_filled(
             footer,
@@ -850,17 +865,22 @@ impl Studio {
                 let _ = self.save_prefs();
             }
             // Compact lanes: more roles fit on screen; Alt+wheel sets any height.
-            let compact = self.prefs.lane_height < LANE_DEFAULT;
+            let free = self.scene.free();
+            let compact = if free { self.prefs.track_height < free::TRACK_DEFAULT } else { self.prefs.lane_height < LANE_DEFAULT };
             if ui
                 .add(
                     CssButton::new(Kind::Icon, "☰")
                         .selected(compact)
-                        .hint(lang.tr("lanes.compactHint")),
+                        .hint(lang.tr(if free { "free.compactHint" } else { "lanes.compactHint" })),
                 )
                 .clicked()
             {
-                self.prefs.lane_height = if compact { LANE_DEFAULT } else { LANE_COMPACT };
-                self.tl.heights.clear();
+                if free {
+                    self.prefs.track_height = if compact { free::TRACK_DEFAULT } else { free::TRACK_COMPACT };
+                } else {
+                    self.prefs.lane_height = if compact { LANE_DEFAULT } else { LANE_COMPACT };
+                    self.tl.heights.clear();
+                }
                 let _ = self.save_prefs();
             }
             if let Some((start, end)) = self.transport.range {
@@ -915,7 +935,17 @@ impl Studio {
         painter.rect(rect, 4, palette.panel, Stroke::new(1.0, palette.border), StrokeKind::Inside);
         let x_of = |seconds: f64| rect.left() + (seconds / total) as f32 * rect.width();
         let mut mesh = egui::epaint::Mesh::default();
-        for line in self.scene.lines.iter().filter(|line| self.line_visible(line)) {
+        // A Free scene shows its clips, one row per track.
+        let tracks: Vec<&str> = crate::free::live_tracks(&self.scene).map(|track| track.id.as_str()).collect();
+        let band = (rect.height() - 8.0) / tracks.len().max(1) as f32;
+        for clip in self.scene.clips.iter() {
+            let Some(row) = tracks.iter().position(|id| *id == clip.track) else { continue };
+            let left = x_of(clip.start);
+            let right = x_of(clip.end()).max(left + 1.0);
+            let top = rect.top() + 4.0 + row as f32 * band;
+            mesh.add_colored_rect(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + band.max(1.0))), palette.success.gamma_multiply(0.65));
+        }
+        for line in self.scene.lines.iter().filter(|line| !self.scene.free() && self.line_visible(line)) {
             let color = if line.needs_retake {
                 palette.warning
             } else if line.take.asset.is_some() {
@@ -1007,6 +1037,11 @@ impl Studio {
             let _ = self.save_prefs();
         }
     }
+}
+
+/// `m:ss.mmm` of a time on the timeline.
+pub(super) fn clock_text(seconds: f64) -> String {
+    range_clock(seconds)
 }
 
 fn range_clock(seconds: f64) -> String {
@@ -1667,80 +1702,8 @@ impl Studio {
         self.audio_group(ui, view, row_y(0.0), body_top, label_w, &audio_rows, &mut actions);
 
         // Ruler.
-        let ruler = Rect::from_min_size(view.min, Vec2::new(view.width(), RULER));
-        painter.rect_filled(ruler, 0, palette.raised);
-        painter.hline(ruler.x_range(), ruler.bottom() - 0.5, Stroke::new(1.0, palette.border));
-        let ticks = Rect::from_min_max(Pos2::new(view.left() + label_w, ruler.top()), ruler.max);
-        let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0]
-            .into_iter()
-            .find(|step| step * f64::from(zoom) >= 70.0)
-            .unwrap_or(120.0)
-            .max((seconds / 1500.0).ceil());
-        let tick_painter = painter.with_clip_rect(ticks);
-        let first = (f64::from((ticks.left() - origin) / zoom) / step).floor().max(0.0) as u64;
-        let last = (f64::from((ticks.right() - origin) / zoom) / step).ceil() as u64;
-        for mark in first..=last {
-            let at = mark as f64 * step;
-            if at > seconds + TAIL {
-                break;
-            }
-            let px = x(at);
-            tick_painter.vline(px, ticks.y_range(), Stroke::new(1.0, palette.border_strong));
-            let total = at as u64;
-            tick_painter.text(
-                Pos2::new(px + 4.0, ticks.center().y),
-                Align2::LEFT_CENTER,
-                format!("{}:{:02}", total / 60, total % 60),
-                FontId::proportional(10.0),
-                palette.secondary,
-            );
-        }
-        if let Some((from, to)) = self.transport.range
-            && !edit
-        {
-            let band = Rect::from_min_max(Pos2::new(x(from), ticks.top()), Pos2::new(x(to), ticks.bottom()));
-            tick_painter.rect(band, 0, palette.accent_soft, Stroke::new(2.0, palette.accent), StrokeKind::Inside);
-        }
-        let corner = Rect::from_min_size(ruler.min, Vec2::new(label_w, RULER));
-        painter.rect_filled(corner, 0, palette.raised);
-        painter.vline(corner.right() - 0.5, corner.y_range(), Stroke::new(1.0, palette.border_strong));
-        painter.with_clip_rect(corner).text(
-            corner.left_center() + Vec2::new(12.0, 0.0),
-            Align2::LEFT_CENTER,
-            lang.tr(if roles.len() > 1 { "rolesTrack" } else { "linesTrack" }).to_uppercase(),
-            bold(10.0),
-            palette.muted,
-        );
-        let ruler_input = ui.interact(ticks, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
-        if let Some(pointer) = ruler_input.interact_pointer_pos()
-            && self.can_transport()
-        {
-            if !edit {
-                if ruler_input.drag_started() {
-                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
-                    self.tl.selecting = Some(time_at(origin.x));
-                } else if ruler_input.dragged()
-                    && let Some(anchor) = self.tl.selecting
-                {
-                    let end = time_at(pointer.x);
-                    if (end - anchor).abs() > 0.01 {
-                        actions.push(Action::Range(Some((anchor.min(end), anchor.max(end)))));
-                    }
-                } else if ruler_input.clicked() {
-                    actions.push(Action::Range(None));
-                    actions.push(Action::Seek(time_at(pointer.x)));
-                } else if ruler_input.double_clicked() {
-                    actions.push(Action::Range(Some((0.0, duration))));
-                }
-            } else if ruler_input.clicked() || ruler_input.dragged() {
-                actions.push(Action::Seek(time_at(pointer.x)));
-            }
-        }
-        if ruler_input.drag_stopped()
-            && let Some(anchor) = self.tl.selecting.take()
-        {
-            actions.push(Action::Seek(self.transport.range.map_or(anchor, |(start, _)| start)));
-        }
+        let title = lang.tr(if roles.len() > 1 { "rolesTrack" } else { "linesTrack" });
+        self.ruler(ui, &painter, view, label_w, origin, seconds, duration, edit, title, &mut actions);
 
         // Playhead.
         let head = x(self.transport.position);
@@ -1753,24 +1716,7 @@ impl Studio {
         }
 
         // Role column handle.
-        let handle = Rect::from_min_max(Pos2::new(view.left() + label_w - 6.0, view.top()), Pos2::new(view.left() + label_w, view.bottom()));
-        let resize = ui
-            .interact(handle, ui.scope_id().with("role-column"), Sense::click_and_drag())
-            .on_hover_and_drag_cursor(CursorIcon::ResizeColumn);
-        if resize.hovered() || resize.dragged() {
-            painter.rect_filled(handle, 0, palette.accent_soft);
-            painter.vline(handle.right() - 1.0, handle.y_range(), Stroke::new(2.0, palette.accent));
-        }
-        if resize.double_clicked() {
-            self.prefs.layout.reset_role_column();
-            let _ = self.save_prefs();
-        } else if resize.dragged() {
-            let dx = ui.input(|i| i.pointer.delta().x);
-            self.prefs.layout.resize_role_column(container.width(), dx);
-        }
-        if resize.drag_stopped() {
-            let _ = self.save_prefs();
-        }
+        self.column_handle(ui, &painter, view, container, label_w);
 
         // Scrollbars.
         self.tl.scroll.x = scrollbar(ui, "tl-hscroll", Rect::from_min_max(Pos2::new(container.left(), container.bottom() - SCROLLBAR), Pos2::new(container.right() - SCROLLBAR, container.bottom())), self.tl.scroll.x, content_w, view.width(), false);
@@ -2966,6 +2912,118 @@ impl Studio {
             }
         }
         painter.text(caption_pos, Align2::LEFT_TOP, caption, FontId::proportional(11.0), palette.secondary);
+    }
+}
+
+
+impl Studio {
+    /// The ruler over the tracks, with the corner title; clicks seek and drags select a
+    /// range (outside Edit mode).
+    #[allow(clippy::too_many_arguments)]
+    fn ruler(&mut self, ui: &mut Ui, painter: &egui::Painter, view: Rect, label_w: f32, origin: f32, seconds: f64, duration: f64, edit: bool, title: &str, actions: &mut Vec<Action>) {
+        let palette = self.prefs.theme.palette();
+        let zoom = self.prefs.zoom;
+        let x = |time: f64| origin + time as f32 * zoom;
+        let time_at = |px: f32| f64::from((px - origin) / zoom).clamp(0.0, duration.max(0.0));
+        let ruler = Rect::from_min_size(view.min, Vec2::new(view.width(), RULER));
+        painter.rect_filled(ruler, 0, palette.raised);
+        painter.hline(ruler.x_range(), ruler.bottom() - 0.5, Stroke::new(1.0, palette.border));
+        let ticks = Rect::from_min_max(Pos2::new(view.left() + label_w, ruler.top()), ruler.max);
+        let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0]
+            .into_iter()
+            .find(|step| step * f64::from(zoom) >= 70.0)
+            .unwrap_or(120.0)
+            .max((seconds / 1500.0).ceil());
+        let tick_painter = painter.with_clip_rect(ticks);
+        let first = (f64::from((ticks.left() - origin) / zoom) / step).floor().max(0.0) as u64;
+        let last = (f64::from((ticks.right() - origin) / zoom) / step).ceil() as u64;
+        for mark in first..=last {
+            let at = mark as f64 * step;
+            if at > seconds + TAIL {
+                break;
+            }
+            let px = x(at);
+            tick_painter.vline(px, ticks.y_range(), Stroke::new(1.0, palette.border_strong));
+            let total = at as u64;
+            tick_painter.text(
+                Pos2::new(px + 4.0, ticks.center().y),
+                Align2::LEFT_CENTER,
+                format!("{}:{:02}", total / 60, total % 60),
+                FontId::proportional(10.0),
+                palette.secondary,
+            );
+        }
+        if let Some((from, to)) = self.transport.range
+            && !edit
+        {
+            let band = Rect::from_min_max(Pos2::new(x(from), ticks.top()), Pos2::new(x(to), ticks.bottom()));
+            tick_painter.rect(band, 0, palette.accent_soft, Stroke::new(2.0, palette.accent), StrokeKind::Inside);
+        }
+        let corner = Rect::from_min_size(ruler.min, Vec2::new(label_w, RULER));
+        painter.rect_filled(corner, 0, palette.raised);
+        painter.vline(corner.right() - 0.5, corner.y_range(), Stroke::new(1.0, palette.border_strong));
+        painter.with_clip_rect(corner).text(
+            corner.left_center() + Vec2::new(12.0, 0.0),
+            Align2::LEFT_CENTER,
+            title.to_uppercase(),
+            bold(10.0),
+            palette.muted,
+        );
+        let ruler_input = ui.interact(ticks, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
+        if let Some(pointer) = ruler_input.interact_pointer_pos()
+            && self.can_transport()
+        {
+            if !edit {
+                if ruler_input.drag_started() {
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                    self.tl.selecting = Some(time_at(origin.x));
+                } else if ruler_input.dragged()
+                    && let Some(anchor) = self.tl.selecting
+                {
+                    let end = time_at(pointer.x);
+                    if (end - anchor).abs() > 0.01 {
+                        actions.push(Action::Range(Some((anchor.min(end), anchor.max(end)))));
+                    }
+                } else if ruler_input.clicked() {
+                    actions.push(Action::Range(None));
+                    actions.push(Action::Seek(time_at(pointer.x)));
+                } else if ruler_input.double_clicked() {
+                    actions.push(Action::Range(Some((0.0, duration))));
+                }
+            } else if ruler_input.clicked() || ruler_input.dragged() {
+                actions.push(Action::Seek(time_at(pointer.x)));
+            }
+        }
+        if ruler_input.drag_stopped()
+            && let Some(anchor) = self.tl.selecting.take()
+        {
+            actions.push(Action::Seek(self.transport.range.map_or(anchor, |(start, _)| start)));
+        }
+
+    }
+
+    /// The handle that resizes the role (track label) column.
+    fn column_handle(&mut self, ui: &mut Ui, painter: &egui::Painter, view: Rect, container: Rect, label_w: f32) {
+        let palette = self.prefs.theme.palette();
+        let handle = Rect::from_min_max(Pos2::new(view.left() + label_w - 6.0, view.top()), Pos2::new(view.left() + label_w, view.bottom()));
+        let resize = ui
+            .interact(handle, ui.scope_id().with("role-column"), Sense::click_and_drag())
+            .on_hover_and_drag_cursor(CursorIcon::ResizeColumn);
+        if resize.hovered() || resize.dragged() {
+            painter.rect_filled(handle, 0, palette.accent_soft);
+            painter.vline(handle.right() - 1.0, handle.y_range(), Stroke::new(2.0, palette.accent));
+        }
+        if resize.double_clicked() {
+            self.prefs.layout.reset_role_column();
+            let _ = self.save_prefs();
+        } else if resize.dragged() {
+            let dx = ui.input(|i| i.pointer.delta().x);
+            self.prefs.layout.resize_role_column(container.width(), dx);
+        }
+        if resize.drag_stopped() {
+            let _ = self.save_prefs();
+        }
+
     }
 }
 

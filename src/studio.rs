@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 mod dialogs;
 mod effects;
+#[cfg(test)]
+mod free_tests;
 mod fonts;
 mod header;
 mod i18n;
@@ -110,6 +112,10 @@ struct Preferences {
     room_identity_used: u64,
     /// Height of one subtitle lane on the timeline (compact lanes are shorter).
     lane_height: f32,
+    /// Height of one Free track on the timeline.
+    track_height: f32,
+    /// Clip edges snap to other clips, the playhead and the ruler on the Free timeline.
+    free_snap: bool,
     /// Whether the timeline's Audio group is expanded.
     audio_open: bool,
     /// Interface zoom (Ctrl+= / Ctrl+- / Ctrl+0 and Settings → Interface).
@@ -161,6 +167,8 @@ impl Default for Preferences {
             room_identity: None,
             room_identity_used: 0,
             lane_height: timeline::LANE_DEFAULT,
+            track_height: timeline::free::TRACK_DEFAULT,
+            free_snap: true,
             audio_open: false,
             ui_zoom: 1.0,
             folded: BTreeSet::new(),
@@ -425,6 +433,8 @@ pub struct Studio {
     launching: bool,
     launch_after_open: bool,
     tl: timeline::TimelineView,
+    /// Selection and gestures of the Free timeline.
+    free_view: timeline::free::FreeView,
     waves: waves::Waves,
     prompt: Option<prompt::Prompt>,
     operation: Option<u64>,
@@ -643,6 +653,7 @@ impl Studio {
             launch: launcher::LauncherState::default(),
             launching: open.is_none(),
             launch_after_open: false,
+            free_view: timeline::free::FreeView::default(),
             tl: timeline::TimelineView::default(),
             waves: waves::Waves::default(),
             prompt: None,
@@ -738,16 +749,17 @@ impl Studio {
             Some("pending")
         } else if self.upload_in_flight.is_some() || self.room_has_unsent() {
             Some("upload")
-        } else if self.clip_drag.is_some() || self.tl.take_drag.is_some() {
+        } else if self.clip_drag.is_some() || self.tl.take_drag.is_some() || self.free_view.gesture.is_some() {
             Some("gesture")
-        } else if !editing.is_empty() {
+        } else if !editing.is_empty() || !self.free_leases.is_empty() {
             Some("draft")
         } else {
             None
         };
         crate::room::Presence {
             selection,
-            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit),
+            // A Free timeline shows everyone's pointers in any mode.
+            cursor: self.pointer.clone().filter(|_| self.scene.editor_mode == EditorMode::Edit || self.scene.free()),
             editing,
             clips: self.free_leases.clone(),
             busy: busy.map(str::to_owned),
@@ -996,16 +1008,20 @@ impl Studio {
     /// Its kind never changes afterwards.
     pub(crate) fn new_scene(&mut self, kind: SceneKind) -> Result<()> {
         let mut scene = Scene::with_kind(self.prefs.locale.tr("studio.untitledScene").into(), kind);
-        if kind == SceneKind::Free {
-            // A Free scene starts with one track, held by whoever made it.
-            let mut track = model::FreeTrack::new(free::new_id(), free::next_track_name(&scene, self.prefs.locale.tr("free.track")));
-            track.claimed_by = Some(self.prefs.name.clone()).filter(|name| model::nickname(name));
-            scene.tracks.push(track);
-        }
+        self.starter_track(&mut scene);
         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())?;
         self.selected.clear();
         self.draft = None;
         Ok(())
+    }
+
+    /// A Free scene starts with one track, held by whoever made it.
+    pub(crate) fn starter_track(&self, scene: &mut Scene) {
+        if scene.free() && scene.tracks.is_empty() {
+            let mut track = model::FreeTrack::new(free::new_id(), free::next_track_name(scene, self.prefs.locale.tr("free.track")));
+            track.claimed_by = Some(self.prefs.name.clone()).filter(|name| model::nickname(name));
+            scene.tracks.push(track);
+        }
     }
 
     fn switch_document(&mut self, id: String, scene: Scene, trash: Vec<Line>) -> Result<()> {
@@ -1013,7 +1029,7 @@ impl Studio {
             !self.guest() && self.recording.is_none() && !self.workspace_moving,
             "Close the current operation before switching scenes"
         );
-        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() {
+        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() || self.scene.free() {
             self.persist()?;
         }
         self.library.save(&id, &scene, &trash)?;
@@ -1801,6 +1817,17 @@ impl Studio {
         }
         self.notice_serial = Some(signals.notices.last().map_or(0, |notice| notice.serial).max(seen.unwrap_or(0)));
         self.live = signals.recording.clone();
+        // Where others record in a Free scene; a mark seen before keeps its first sighting.
+        let seen = std::mem::take(&mut self.free_view.recordings);
+        self.free_view.recordings = signals
+            .free_recording
+            .iter()
+            .filter(|(name, _)| **name != self.prefs.name)
+            .map(|(name, mark)| {
+                let at = seen.get(name).filter(|(old, _)| old == mark).map_or_else(Instant::now, |(_, at)| *at);
+                (name.clone(), (mark.clone(), at))
+            })
+            .collect();
         self.peers = signals.peers.clone();
         self.banned = signals.banned;
         let previous = self.watch.as_ref().map(|watch| watch.serial);
@@ -1875,7 +1902,13 @@ impl Studio {
             return;
         }
         if self.scene.free() {
-            self.start_free_recording(None);
+            // On the track in focus when this participant may record there.
+            let me = self.prefs.name.clone();
+            let focused = self.free_view.track.clone().filter(|id| {
+                free::track(&self.scene, id).is_some_and(|track| track.deleted.is_none() && track.claimed_by.as_deref().is_none_or(|holder| holder == me))
+                    && self.track_recorder(id).is_none()
+            });
+            self.start_free_recording(focused);
             return;
         }
         if self.scene.editor_mode == EditorMode::Edit {
@@ -2078,7 +2111,14 @@ impl Studio {
             return;
         }
         match self.apply_edit(Edit::Free(FreeOp::InstallClip(Box::new(clip.clone())))) {
-            Ok(()) => self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" }),
+            Ok(()) => {
+                // The new clip is in hand at once.
+                if let Some(placed) = self.scene.clips.iter().find(|placed| placed.upload_id.is_some() && placed.upload_id == clip.upload_id) {
+                    self.free_view.clips = BTreeSet::from([placed.id.clone()]);
+                    self.free_view.track = Some(placed.track.clone());
+                }
+                self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" })
+            }
             Err(error) => {
                 let reason = format!("{error:#}");
                 let entry = self.pending_clip_entry(clip, take, Some(reason.clone()));
@@ -2281,7 +2321,8 @@ impl Studio {
         if !session.polling {
             session.polling = true;
             let guest = session.guest.clone();
-            let fast = self.scene.editor_mode == EditorMode::Edit;
+            // Free scenes are edited together in any mode, like Edit mode.
+            let fast = self.scene.editor_mode == EditorMode::Edit || self.scene.free();
             let delay = guest_interval(fast, &self.remote_presence).saturating_sub(session.last_poll.elapsed());
             let (generation, revision, store) = (self.guest_generation, session.revision, self.store.clone());
             let (ping, activity) = (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8));
@@ -2340,7 +2381,8 @@ impl Studio {
                 Event::NewScene(result) => {
                     self.task = None;
                     self.dialogs.saved_packs = None;
-                    match result.and_then(|scene| {
+                    match result.and_then(|mut scene| {
+                        self.starter_track(&mut scene);
                         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
                     }) {
                         Ok(()) => {
@@ -3078,6 +3120,7 @@ impl Studio {
         let ctx = ui.ctx().clone();
         if self.launching {
             self.launcher(ui);
+            self.new_scene_dialog(&ctx);
             self.codec_help(&ctx);
             self.overlays(&ctx);
             self.drop_overlay(&ctx);
@@ -3102,6 +3145,7 @@ impl Studio {
         } else {
             self.workspace(ui);
             self.dialogs(&ctx);
+            self.new_scene_dialog(&ctx);
             self.prompt_dialog(&ctx);
             self.consent_dialog(&ctx);
         }
@@ -3213,6 +3257,11 @@ impl Studio {
         if plain(egui::Key::F) {
             self.toggle_fullscreen();
         }
+        // A Free scene edits clips on tracks instead of lines.
+        if self.scene.free() {
+            self.free_keys(ctx);
+            return;
+        }
         // The recording loop: N / Shift+N walk the lines, Enter plays the take, O the original.
         if plain(egui::Key::N) {
             self.step_line(!ctx.input(|i| i.modifiers.shift));
@@ -3278,6 +3327,40 @@ impl Studio {
             if direction != 0 {
                 self.shift_tracks(direction);
             }
+        }
+        if self.recording.is_none() {
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+                self.undo_edit(ctx.input(|i| i.modifiers.shift));
+            } else if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Y)) {
+                self.undo_edit(true);
+            }
+        }
+    }
+
+    /// The keys of a Free scene besides the shared transport keys: clip editing, the
+    /// arrows (nudging a selection, seeking otherwise), Escape and undo.
+    fn free_keys(&mut self, ctx: &Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.fullscreen {
+                self.toggle_fullscreen();
+            } else {
+                self.transport.range = None;
+            }
+        }
+        let nudged = self.free_hotkeys(ctx);
+        let delta = ctx.input(|i| {
+            if i.modifiers.alt || i.modifiers.command {
+                0.0
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                -3.0
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                3.0
+            } else {
+                0.0
+            }
+        });
+        if !nudged && delta != 0.0 {
+            self.seek(self.transport.position + delta);
         }
         if self.recording.is_none() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
@@ -3420,6 +3503,11 @@ impl Studio {
         use widgets::{CssButton, Kind};
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
+        // A Free scene keeps deleted tracks, with their clips, here.
+        if self.scene.free() {
+            self.track_trash(ui);
+            return;
+        }
         let active: BTreeSet<_> = self.scene.lines.iter().map(|line| line.id).collect();
         let deleted: Vec<Line> = self.trash.iter().rev().filter(|line| !active.contains(&line.id)).cloned().collect();
         ui.label(RichText::new(lang.tr("trash.help")).size(12.0).color(palette.secondary));
@@ -3539,6 +3627,78 @@ impl Studio {
         ui.data_mut(|data| data.insert_temp(selected_id, selected));
     }
 
+    /// The trashed tracks of a Free scene: restored or removed for good by the host and
+    /// moderators.
+    fn track_trash(&mut self, ui: &mut Ui) {
+        use widgets::{CssButton, Kind};
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        ui.label(RichText::new(lang.tr("free.trashHelp")).size(12.0).color(palette.secondary));
+        let tracks: Vec<model::FreeTrack> = free::trashed_tracks(&self.scene).cloned().collect();
+        let can = self.can_moderate() && self.recording.is_none();
+        if !self.can_moderate() {
+            ui.label(RichText::new(lang.tr("help.moderator")).size(11.0).color(palette.muted));
+        }
+        if tracks.is_empty() {
+            ui.vertical_centered(|ui| ui.label(RichText::new(lang.tr("trash.empty")).size(12.0).color(palette.muted)));
+            return;
+        }
+        let mut action: Option<(bool, String)> = None;
+        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            for track in &tracks {
+                let clips: Vec<&Clip> = free::clips_on(&self.scene, &track.id).collect();
+                let owners: BTreeSet<&str> = clips.iter().map(|clip| clip.recorded_by.as_str()).collect();
+                egui::Frame::new()
+                    .fill(palette.raised)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&track.name).font(layout::bold(12.0)).color(palette.text));
+                            let length: f64 = clips.iter().map(|clip| clip.length()).sum();
+                            let mut meta = lang.tf("free.trackClips", &[("n", &clips.len())]);
+                            if !clips.is_empty() {
+                                meta += &format!(" · {:.1} s", length);
+                            }
+                            if !self.local() && !owners.is_empty() {
+                                meta += &format!(" · {}", owners.into_iter().collect::<Vec<_>>().join(", "));
+                            }
+                            if let Some(when) = track.deleted {
+                                meta += &format!(" · {}", local_date(when));
+                            }
+                            let width = (ui.available_width() - 210.0).max(20.0);
+                            widgets::label_in(ui, [width, 18.0], egui::Label::new(RichText::new(meta).size(11.0).color(palette.muted)).truncate());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_enabled_ui(can, |ui| {
+                                    if ui.add(CssButton::new(Kind::Delete, lang.tr("free.purge"))).clicked() {
+                                        action = Some((true, track.id.clone()));
+                                    }
+                                    if ui.add(CssButton::new(Kind::Play, lang.tr("free.restore"))).clicked() {
+                                        action = Some((false, track.id.clone()));
+                                    }
+                                });
+                            });
+                        });
+                    });
+            }
+        });
+        match action {
+            Some((false, track)) => {
+                self.free_edit(FreeOp::RestoreTrack { track });
+            }
+            Some((true, track)) => {
+                let name = free::track(&self.scene, &track).map(|row| row.name.clone()).unwrap_or_default();
+                let clips = free::clips_on(&self.scene, &track).count();
+                let mut prompt = prompt::Prompt::confirm(lang.tf("free.purgeConfirm", &[("name", &name), ("n", &clips)]), prompt::PromptAction::PurgeFreeTrack(track));
+                prompt.danger = true;
+                self.ask(prompt);
+            }
+            None => {}
+        }
+    }
+
     fn scene_library(&mut self, ui: &mut Ui) {
         use widgets::{CssButton, Kind};
         let lang = self.prefs.locale;
@@ -3550,7 +3710,7 @@ impl Studio {
         }
         let busy = self.task.is_some() || self.recording.is_some();
         if can && ui.add_enabled(!busy, CssButton::new(Kind::Outline, lang.tr("sessions.new"))).clicked() {
-            self.window = Window::Files;
+            self.ask_new_scene(dialogs::NewSceneFrom::Library);
         }
         let mut open = None;
         let mut rename = None;
@@ -3585,15 +3745,27 @@ impl Studio {
                                 ui.set_max_width((ui.available_width() - 250.0).max(120.0));
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Label::new(RichText::new(&entry.title).font(layout::bold(13.0)).color(palette.text)).truncate());
+                                    // The kind of a scene never changes: Free scenes say so.
+                                    let (kind, fill, color) = if entry.free {
+                                        (format!("🎙 {}", lang.tr("kind.free")), palette.success_soft, palette.success)
+                                    } else {
+                                        (format!("🎬 {}", lang.tr("kind.dub")), palette.control, palette.secondary)
+                                    };
+                                    widgets::tag(ui, &kind, fill, color);
                                     if active {
                                         widgets::tag(ui, lang.tr("sessions.active"), palette.accent_soft, palette.accent_text);
                                     }
                                 });
                                 let kind = lang.tr(if entry.kind == "pack" { "sessions.kind.pack" } else { "sessions.kind.custom" });
+                                let progress = if entry.free {
+                                    lang.tf("free.clipCount", &[("n", &entry.clips)])
+                                } else {
+                                    lang.tf("sessions.progress", &[("recorded", &entry.recorded), ("total", &entry.lines)])
+                                };
                                 ui.label(
                                     RichText::new(format!(
                                         "{kind} · {} · {}",
-                                        lang.tf("sessions.progress", &[("recorded", &entry.recorded), ("total", &entry.lines)]),
+                                        progress,
                                         lang.tf("sessions.updated", &[("date", &local_date(entry.modified))])
                                     ))
                                     .size(11.0)

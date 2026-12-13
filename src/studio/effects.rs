@@ -12,6 +12,8 @@ use egui::{Align, CornerRadius, Frame, Layout, Shape, StrokeKind, epaint::CubicB
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum FxScope {
     Role(String),
+    /// The voice of a Free track (by id).
+    Track(String),
     Takes(Vec<u64>),
     Preset(String),
 }
@@ -71,6 +73,8 @@ pub(super) struct FxDraft {
     pitch_mixed: bool,
     samples: Vec<u64>,
     sample: Option<u64>,
+    /// The clips a track's voice is heard on (`samples` index them).
+    clips: Vec<String>,
     wet: bool,
     looped: bool,
     baseline: String,
@@ -167,7 +171,10 @@ impl FxDraft {
             self.settings = Voice::of_take(&take);
             self.pitch = take.pitch;
         } else {
-            let (pitch, effects) = voice::role_voice(scene, &self.character);
+            let (pitch, effects) = match &self.scope {
+                FxScope::Track(id) => crate::free::track(scene, id).map(|track| crate::free::track_voice(scene, track)).unwrap_or_default(),
+                _ => voice::role_voice(scene, &self.character),
+            };
             self.settings.effects = effects;
             self.pitch = pitch;
             self.settings.preset = None;
@@ -191,8 +198,13 @@ impl FxDraft {
                     voice::link(&mut test.take, id, true);
                 }
             }
-            FxScope::Role(role) => {
+            FxScope::Role(_) | FxScope::Track(_) => {
                 let entry = self.entry();
+                // A track's voice shows as a role of its name in the signal flow.
+                let role = match &self.scope {
+                    FxScope::Role(role) => role,
+                    _ => &self.character,
+                };
                 scene.role_effects.insert(
                     role.clone(),
                     Chain {
@@ -558,6 +570,15 @@ impl Studio {
                 }
                 FxScope::Role(role)
             }
+            FxScope::Track(id) => {
+                let allowed = crate::free::track(&self.scene, &id)
+                    .is_some_and(|track| track.deleted.is_none() && crate::free::can_edit_track(track, &self.prefs.name, moderator));
+                if !allowed {
+                    self.overlays.toast(lang.tr("fx.owner"));
+                    return;
+                }
+                FxScope::Track(id)
+            }
             FxScope::Takes(ids) => {
                 let ids: Vec<u64> = ids
                     .into_iter()
@@ -572,7 +593,17 @@ impl Studio {
         };
         let scene = &self.scene;
         let audible = |line: &&Line| line.take.asset.is_some() && self.can_hear(line, &line.take);
+        let mut clips = Vec::new();
         let (character, settings, pitch, preset_has_pitch, icon, samples) = match &scope {
+            FxScope::Track(id) => {
+                let Some(track) = crate::free::track(scene, id) else { return };
+                let entry = voice::editable(scene, &Voice::of_role(&track.voice));
+                let me = &self.prefs.name;
+                clips = crate::free::clips_on(scene, id).filter(|clip| crate::free::can_hear(scene, clip, me, self.local())).map(|clip| clip.id.clone()).collect();
+                let samples = (0..clips.len() as u64).collect();
+                let icon = voice::preset(scene, &entry).and_then(|preset| preset.icon.clone());
+                (track.name.clone(), entry.clone(), entry.pitch, false, icon, samples)
+            }
             FxScope::Preset(id) => {
                 let preset = &scene.voice_presets[id];
                 let used = voice::usage(scene, id).lines;
@@ -638,6 +669,7 @@ impl Studio {
             pitch_mixed,
             samples,
             sample,
+            clips,
             wet: true,
             looped: false,
             baseline: String::new(),
@@ -801,6 +833,29 @@ impl Studio {
         let lang = self.prefs.locale;
         let Some(draft) = self.effect_draft.as_ref() else { return false };
         match &draft.scope {
+            FxScope::Track(id) => {
+                let entry = draft.entry();
+                let chain = Chain {
+                    pitch: draft.pitch,
+                    effects: entry.effects.clone(),
+                    voice_preset_id: entry.preset.clone(),
+                    use_preset_pitch: entry.use_preset_pitch,
+                    preset_modified: entry.modified,
+                };
+                let mut scene = self.scene.clone();
+                let Some(track) = scene.tracks.iter_mut().find(|track| track.id == *id) else {
+                    self.fx_status("fx.invalid");
+                    return false;
+                };
+                track.voice = chain.clone();
+                let track = track.clone();
+                let (pitch, effects) = crate::free::track_voice(&scene, &track);
+                if !voice::safe(pitch, &effects) {
+                    self.fx_status("fx.limit");
+                    return false;
+                }
+                self.free_edit(crate::free::FreeOp::TrackVoice { track: id.clone(), voice: chain })
+            }
             FxScope::Role(role) => {
                 let entry = draft.entry();
                 let effects = voice::own_effects(&self.scene, &entry);
@@ -942,15 +997,39 @@ impl Studio {
     /// Schedules a preview render 100 ms after the sound last changed.
     fn fx_preview_tick(&mut self, ctx: &Context) {
         let Some(draft) = self.effect_draft.as_ref() else { return };
-        let Some(sample) = draft.sample.and_then(|id| self.scene.lines.iter().find(|line| line.id == id)).cloned() else {
-            return;
-        };
-        let (test, scene) = draft.preview_scene(&self.scene, &sample);
-        let resolved = voice::resolve(&scene, &test, &test.take);
-        let key = format!("{}|{:?}|{:?}|{:?}", test.id, test.take.asset, resolved, draft.wet);
-        let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
-        let (output, volume) = (self.prefs.output.clone(), if self.muted { 0.0 } else { self.prefs.monitor_volume });
+        let cache = self.mix_cache.clone();
         let store = self.store.clone();
+        type Render = Box<dyn FnOnce() -> Result<Mixer> + Send>;
+        let (key, safe, render): (String, bool, Render) = if let FxScope::Track(id) = &draft.scope {
+            // A track's voice plays on one of its clips, with the draft as the track's voice.
+            let Some(clip) = draft.sample.and_then(|index| draft.clips.get(index as usize)).and_then(|clip| crate::free::clip(&self.scene, clip)).cloned() else {
+                return;
+            };
+            let mut scene = self.scene.clone();
+            let entry = draft.entry();
+            let chain = if draft.wet {
+                Chain { pitch: draft.pitch, effects: entry.effects, voice_preset_id: entry.preset, use_preset_pitch: entry.use_preset_pitch, preset_modified: entry.modified }
+            } else {
+                Chain::default()
+            };
+            let Some(track) = scene.tracks.iter_mut().find(|track| track.id == *id) else { return };
+            track.voice = chain;
+            let track = track.clone();
+            let resolved = crate::free::track_voice(&scene, &track);
+            let key = format!("{}|{}|{:?}|{:?}", clip.id, clip.asset, resolved, draft.wet);
+            let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
+            (key, safe, Box::new(move || Mixer::clip_cached(&scene, &store, &clip, &cache)))
+        } else {
+            let Some(sample) = draft.sample.and_then(|id| self.scene.lines.iter().find(|line| line.id == id)).cloned() else {
+                return;
+            };
+            let (test, scene) = draft.preview_scene(&self.scene, &sample);
+            let resolved = voice::resolve(&scene, &test, &test.take);
+            let key = format!("{}|{:?}|{:?}|{:?}", test.id, test.take.asset, resolved, draft.wet);
+            let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
+            (key, safe, Box::new(move || Mixer::take_cached(&scene, &store, &test, &test.take, &cache)))
+        };
+        let (output, volume) = (self.prefs.output.clone(), if self.muted { 0.0 } else { self.prefs.monitor_volume });
         let Some(draft) = self.effect_draft.as_mut() else { return };
         let preview = &mut draft.preview;
         if let Some(playing) = &preview.output
@@ -990,8 +1069,7 @@ impl Studio {
         preview.pending = true;
         draft.status = "fx.processing";
         let serial = preview.serial;
-        let cache = self.mix_cache.clone();
-        self.job_or(move || Event::FxPreview(serial, Mixer::take_cached(&scene, &store, &test, &test.take, &cache)), move |error| Event::FxPreview(serial, Err(error)));
+        self.job_or(move || Event::FxPreview(serial, render()), move |error| Event::FxPreview(serial, Err(error)));
     }
 
     fn fx_toggle_play(&mut self) {
@@ -1059,6 +1137,7 @@ impl Studio {
                     ui.horizontal(|ui| {
                         let title = match &draft.scope {
                             FxScope::Role(role) => format!("{}: {role}", lang.tr("fx.role")),
+                            FxScope::Track(_) => format!("{}: {}", lang.tr("free.trackVoice"), draft.character),
                             FxScope::Takes(ids) => format!("{} · {}", lang.tr("fx.take"), ids.len()),
                             FxScope::Preset(id) => format!(
                                 "{}: {}",
@@ -1078,6 +1157,7 @@ impl Studio {
                     });
                     let scope_text = match &draft.scope {
                         FxScope::Role(role) => lang.tf("fx.roleScope", &[("n", &scene.lines.iter().filter(|line| line.character == *role).count())]),
+                        FxScope::Track(id) => lang.tf("free.trackScope", &[("n", &crate::free::clips_on(scene, id).count())]),
                         FxScope::Takes(ids) => lang.tf("fx.takeScope", &[("n", &ids.len())]),
                         FxScope::Preset(id) => lang.tf("live.impact", &[("n", &voice::usage(scene, id).lines.len())]),
                     };
@@ -1090,7 +1170,7 @@ impl Studio {
                 separator(ui);
                 let footer_height = 132.0;
                 let body_height = (ui.available_height() - footer_height).max(160.0);
-                let sidebar = !matches!(draft.scope, FxScope::Role(_));
+                let sidebar = !matches!(draft.scope, FxScope::Role(_) | FxScope::Track(_));
                 let sidebar_width = if sidebar { (width - 830.0).clamp(228.0, 328.0) } else { 0.0 };
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1457,13 +1537,13 @@ impl Studio {
         let role_entry = voice::role(&preview_scene, &test.character);
         let (role_pitch, inherited) = voice::role_voice(&preview_scene, &test.character);
         let collapse = !inherited.is_empty()
-            && !matches!(draft.scope, FxScope::Role(_))
+            && !matches!(draft.scope, FxScope::Role(_) | FxScope::Track(_))
             && !matches!(&draft.scope, FxScope::Preset(id) if role_entry.voice_preset_id.as_deref() == Some(id.as_str()));
         let mut steps: Vec<(String, Option<bool>)> = vec![(lang.tr("fx.layout.input").into(), None)];
         if test.take.recorded_by.as_ref().and_then(|name| preview_scene.noise_reduction.actors.get(name)).is_some_and(|noise| noise.enabled && noise.strength > 0.0) {
             steps.push(("RNNoise".into(), None));
         }
-        let (pitch, effects) = if matches!(draft.scope, FxScope::Role(_)) {
+        let (pitch, effects) = if matches!(draft.scope, FxScope::Role(_) | FxScope::Track(_)) {
             (role_pitch, inherited.clone())
         } else {
             voice::resolve(&preview_scene, &test, &test.take)
@@ -1867,9 +1947,16 @@ impl Studio {
         ui.label(RichText::new(lang.tr("fx.sample")).size(12.0).color(palette.text));
         ui.horizontal(|ui| {
             let mut options = vec![lang.tr("fx.noSample").to_owned()];
-            options.extend(draft.samples.iter().filter_map(|id| scene.lines.iter().find(|line| line.id == *id)).map(|line| {
-                format!("#{} · {}", numbers.get(&line.id).copied().unwrap_or(0), line.caption.replace('\n', " "))
-            }));
+            if matches!(draft.scope, FxScope::Track(_)) {
+                // A track's voice is heard on its clips.
+                options.extend(draft.clips.iter().filter_map(|id| crate::free::clip(scene, id)).map(|clip| {
+                    format!("{} – {} · {}", timeline::clock_text(clip.start), timeline::clock_text(clip.end()), clip.recorded_by)
+                }));
+            } else {
+                options.extend(draft.samples.iter().filter_map(|id| scene.lines.iter().find(|line| line.id == *id)).map(|line| {
+                    format!("#{} · {}", numbers.get(&line.id).copied().unwrap_or(0), line.caption.replace('\n', " "))
+                }));
+            }
             let current = draft.sample.and_then(|id| draft.samples.iter().position(|sample| *sample == id)).map_or(0, |index| index + 1);
             let right = 330.0;
             if let Some(index) = select(ui, "fx-sample", lang.tr("fx.sample"), current, &options, Some((ui.available_width() - right).max(160.0))) {
@@ -1902,6 +1989,7 @@ impl Studio {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match &draft.scope {
                     FxScope::Role(_) => lang.tr("chain.applyRole"),
+                    FxScope::Track(_) => lang.tr("free.applyTrack"),
                     FxScope::Preset(_) => lang.tr("live.save"),
                     FxScope::Takes(ids) if ids.len() > 1 => lang.tr("chain.applyLines"),
                     FxScope::Takes(_) => lang.tr("chain.applyTake"),
@@ -1937,6 +2025,7 @@ fn clone_for_flow(draft: &FxDraft) -> FxDraft {
         pitch_mixed: draft.pitch_mixed,
         samples: Vec::new(),
         sample: draft.sample,
+        clips: Vec::new(),
         wet: draft.wet,
         looped: false,
         baseline: String::new(),

@@ -460,7 +460,10 @@ impl Studio {
                         egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
                             for item in &shown {
                                 ui.separator();
-                                let caption: String = item.caption.chars().take(60).collect();
+                                let mut caption: String = item.caption.chars().take(60).collect();
+                                if let Some(clip) = &item.clip {
+                                    caption = format!("{} · {:.1} s", super::timeline::clock_text(clip.start), clip.length());
+                                }
                                 let name = if item.character.is_empty() { format!("#{}", item.line) } else { item.character.clone() };
                                 ui.label(RichText::new(format!("{name} · {}", local_date(item.recorded_at))).font(semibold(11.0)).color(palette.text));
                                 if !caption.is_empty() {
@@ -483,13 +486,29 @@ impl Studio {
                                     if !actionable {
                                         response.on_disabled_hover_text(lang.tr("unsent.otherScene"));
                                     }
-                                    // A Free recording can go anywhere: to the playhead on the held track.
+                                    // A Free recording can go anywhere: at the playhead on a track of
+                                    // the person's choice, in the nearest gap that fits it.
                                     if let Some(clip) = &item.clip
                                         && self.scene.free()
-                                        && ui.add_enabled(self.upload_in_flight.is_none() && self.recording.is_none(), button(lang.tr("unsent.placeHere"))).clicked()
                                     {
-                                        let track = crate::free::held_track(&self.scene, &self.prefs.name).map_or_else(|| clip.track.clone(), |track| track.id.clone());
-                                        place = Some((item.upload_id.clone(), track, self.transport.position));
+                                        let tracks: Vec<crate::model::FreeTrack> = crate::free::live_tracks(&self.scene)
+                                            .filter(|track| track.claimed_by.as_deref().is_none_or(|holder| holder == self.prefs.name))
+                                            .cloned()
+                                            .collect();
+                                        let enabled = self.upload_in_flight.is_none() && self.recording.is_none() && !tracks.is_empty();
+                                        ui.add_enabled_ui(enabled, |ui| {
+                                            ui.menu_button(RichText::new(format!("{} ▾", lang.tr("unsent.placeHere"))).size(11.0), |ui| {
+                                                for track in &tracks {
+                                                    if ui.button(&track.name).clicked() {
+                                                        let spans: Vec<(f64, f64)> = crate::free::clips_on(&self.scene, &track.id).map(|other| (other.start, other.end())).collect();
+                                                        let at = self.transport.position;
+                                                        let start = at + super::timeline::free::free_shift(&[(at, clip.length(), spans)], 0.0);
+                                                        place = Some((item.upload_id.clone(), track.id.clone(), start));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        });
                                     }
                                     if ui.add(button(lang.tr("unsent.export"))).clicked() {
                                         export = Some(item.upload_id.clone());

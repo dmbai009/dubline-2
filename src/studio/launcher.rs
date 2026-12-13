@@ -191,7 +191,8 @@ impl Studio {
                 }
                 let single = CssButton::new(if has_scene { Kind::Outline } else { Kind::Accent }, text(lang, SINGLE)).padding(18.0, 10.0).size(14.0);
                 if ui.add(single).clicked() {
-                    self.launch_single(true);
+                    // Dub or Free: the kind is chosen once, here.
+                    self.ask_new_scene(super::dialogs::NewSceneFrom::Launcher);
                 }
                 if ui.add(CssButton::new(Kind::Outline, text(lang, OPEN)).padding(15.0, 10.0).size(14.0)).clicked() {
                     self.launch_project();

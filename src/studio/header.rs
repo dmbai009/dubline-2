@@ -105,8 +105,8 @@ impl Studio {
         let title = truncate_chars(&self.scene.title, 22);
         if right
             .add(
-                CssButton::new(Kind::Header, format!("🎬  {title}  ▾"))
-                    .hint(lang.tr("sessions.title")),
+                CssButton::new(Kind::Header, format!("{}  {title}  ▾", if self.scene.free() { "🎙" } else { "🎬" }))
+                    .hint(format!("{}\n{}", lang.tr("sessions.title"), lang.tr(if self.scene.free() { "kind.free" } else { "kind.dub" }))),
             )
             .clicked()
         {
@@ -334,12 +334,14 @@ impl Studio {
                     };
                     buttons.push((Kind::Host, lang.tr(key).to_owned(), icon, cmd));
                 }
-                if !editing {
+                // A Free scene has tracks to take, not roles to cast.
+                if !editing && !self.scene.free() {
                     buttons.push((Kind::HostCast, lang.tr("randomCast").to_owned(), "🎲", HostCommand::RandomCast));
                 }
                 buttons.push((Kind::HostPause, lang.tr("host.pause").to_owned(), "⏸", HostCommand::PauseEveryone));
                 if !editing {
-                    buttons.push((Kind::HostReset, lang.tr("host.reset").to_owned(), "♻", HostCommand::ResetRoles));
+                    let key = if self.scene.free() { "free.releaseAll" } else { "host.reset" };
+                    buttons.push((Kind::HostReset, lang.tr(key).to_owned(), "♻", HostCommand::ResetRoles));
                 }
                 if self.scene.blind_mode || !self.scene.blind_players.is_empty() {
                     buttons.push((Kind::HostReveal, lang.tr("blind.reveal").to_owned(), "👁", HostCommand::Reveal));

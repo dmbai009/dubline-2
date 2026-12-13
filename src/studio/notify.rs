@@ -727,6 +727,9 @@ impl Studio {
         if self.recording.is_some() {
             self.stop_recording();
         }
+        // A clip gesture ends with the window; a gain set with the wheel is kept.
+        self.free_view.gesture = None;
+        self.commit_wheel_gain(true);
         if !(self.watching() && self.prefs.tray.watch_audio) {
             self.stop();
         }
