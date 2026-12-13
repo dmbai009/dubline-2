@@ -1386,7 +1386,8 @@ impl Studio {
         }
         // The gain line, when it is not unity or the clip is in hand.
         let active = selected || grip.is_some();
-        if (active && editable || (gain - 1.0).abs() > 1e-3 || grip == Some(Grip::Gain)) && rect.width() >= 30.0 && rect.height() >= 30.0 {
+        // Only a selected clip's gain line can be dragged, so only it shows at unity.
+        if (selected && editable || (gain - 1.0).abs() > 1e-3 || grip == Some(Grip::Gain)) && rect.width() >= 30.0 && rect.height() >= 30.0 {
             let y = rect.top() + gain_height(gain) * rect.height();
             let color = if grip == Some(Grip::Gain) { palette.warning } else { palette.warning.gamma_multiply(0.75) };
             painter.with_clip_rect(painter.clip_rect().intersect(rect)).hline(rect.x_range(), y, Stroke::new(if grip == Some(Grip::Gain) { 2.0 } else { 1.0 }, color));
