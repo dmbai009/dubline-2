@@ -466,18 +466,28 @@ fn send_frame(socket: &mut dyn Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// How long a room connection waits for the other side before it gives up.
+const ROOM_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a guest waits for another participant to start sending a file.
+const PEER_ANSWER: Duration = Duration::from_secs(2);
+
 /// The largest room message, a snapshot with its manifest.
 const MESSAGE_LIMIT: u64 = MANIFEST_LIMIT + 1024 * 1024;
 
 impl Wire {
     fn connect(socket: TcpStream, key: &[u8], host: bool) -> Result<Self> {
+        Self::connect_within(socket, key, host, ROOM_TIMEOUT)
+    }
+
+    /// Connects, waiting at most `patience` for each read until the caller changes it.
+    fn connect_within(socket: TcpStream, key: &[u8], host: bool, patience: Duration) -> Result<Self> {
         // On Windows an accepted socket inherits the listener's non-blocking mode.
         socket.set_nonblocking(false)?;
         socket
-            .set_read_timeout(Some(Duration::from_secs(8)))
+            .set_read_timeout(Some(patience))
             .context("Setting the room read timeout")?;
         socket
-            .set_write_timeout(Some(Duration::from_secs(8)))
+            .set_write_timeout(Some(ROOM_TIMEOUT))
             .context("Setting the room write timeout")?;
         socket
             .set_nodelay(true)
@@ -1559,6 +1569,9 @@ impl Guest {
             .filter(|name| store.path(name).is_ok_and(|path| !path.is_file()))
             .collect();
         let count = missing.len().max(1) as f32;
+        // A participant that fails once is not asked again in this batch: an unreachable
+        // one would otherwise cost a timeout for every file.
+        let mut failed: BTreeSet<(String, String)> = BTreeSet::new();
         for (index, name) in missing.into_iter().enumerate() {
             if store.path(name)?.is_file() {
                 continue;
@@ -1569,8 +1582,13 @@ impl Guest {
             let located = self.locate(name).ok();
             if let Some((info, peers)) = &located
                 && peers.iter().any(|peer| {
+                    let id = (peer.address.clone(), peer.key.clone());
+                    if failed.contains(&id) {
+                        return false;
+                    }
                     let fetched = fetch_from_peer(peer, info, file.as_file_mut()).is_ok();
                     if !fetched {
+                        failed.insert(id);
                         let _ = file.as_file_mut().set_len(0);
                         let _ = std::io::Seek::seek(file.as_file_mut(), std::io::SeekFrom::Start(0));
                     }
@@ -1681,12 +1699,14 @@ fn fetch_from_peer(peer: &PeerHint, info: &Asset, target: &mut File) -> Result<(
     let key = hex::decode(&peer.key)?;
     ensure!(key.len() == 32, "Invalid peer key");
     let socket = TcpStream::connect_timeout(&address, Duration::from_millis(1500))?;
-    let mut wire = Wire::connect(socket, &key, false)?;
+    // A participant that accepts but does not answer is given up quickly.
+    let mut wire = Wire::connect_within(socket, &key, false, PEER_ANSWER)?;
     wire.send(&PeerRequest::Fetch { asset: info.path.clone() })?;
     match wire.response()? {
         Response::Asset(offered) => ensure!(offered.path == info.path && offered.size == info.size && offered.sha256 == info.sha256, "The peer has a different file"),
         _ => bail!("Unexpected peer response"),
     }
+    wire.control.set_read_timeout(ROOM_TIMEOUT);
     wire.receive_file(target, info)?;
     target.flush()?;
     Ok(())

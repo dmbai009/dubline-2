@@ -636,3 +636,45 @@ fn a_room_opens_on_another_port_when_its_usual_one_is_taken() -> Result<()> {
     assert!(guest.poll(0)?.is_some());
     Ok(())
 }
+
+#[test]
+fn a_silent_peer_costs_one_timeout_per_download_batch() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host_store = Store::new(directory.path().join("host"))?;
+    let mut scene = scene();
+    let mut names = Vec::new();
+    for line in &mut scene.lines {
+        let name = recording(&host_store)?;
+        line.take = Take { asset: Some(name.clone()), id: Some(format!("take-{}", line.id)), ..Take::default() };
+        names.push(name);
+    }
+    let host = Host::start(0, "Alice".into(), scene, host_store)?;
+    let invite = host.invite("127.0.0.1");
+    // A participant offers every file from a server that accepts connections and then says nothing.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    let accepted: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+    {
+        let accepted = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in silent.incoming().flatten() {
+                accepted.lock().unwrap().push(socket);
+            }
+        });
+    }
+    let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+    ghost.poll_peer(0, None, None, None, Some(crate::room::PeerInfo { port, key: "ab".repeat(32), have: names.clone() }))?;
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    let local = Store::new(directory.path().join("bob"))?;
+    let snapshot = bob.poll(0)?.context("snapshot")?;
+    let started = Instant::now();
+    bob.sync(&local, &snapshot.scene)?;
+    let elapsed = started.elapsed();
+    assert_eq!(accepted.lock().unwrap().len(), 1, "The silent participant was asked once for three files");
+    assert!(elapsed < Duration::from_secs(8), "The batch took {elapsed:?}");
+    assert_eq!(bob.peer_downloads(), 0);
+    for name in &names {
+        assert!(local.path(name)?.is_file(), "{name} came from the host");
+    }
+    Ok(())
+}
