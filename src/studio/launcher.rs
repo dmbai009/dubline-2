@@ -1,7 +1,7 @@
 //! Start screen after the original desktop launcher (`electron-launcher.html`):
 //! single player, opening a project, hosting a room or joining one.
 use super::layout::bold;
-use super::widgets::{CssButton, Fill, Kind, rgb, select};
+use super::widgets::{CssButton, Kind, rgb, select};
 use super::*;
 use egui::{Align, CornerRadius, Layout, UiBuilder};
 
@@ -19,7 +19,6 @@ pub(super) enum HostMode {
 
 #[derive(Default)]
 pub(super) struct LauncherState {
-    pub join: bool,
     pub mode: HostMode,
     pub project_mode: usize,
     pub error: String,
@@ -42,17 +41,9 @@ const CONTINUE: Key = "launcher.continueScene";
 const OPEN: Key = "launcher.openDublineProject";
 const OPEN_SINGLE: Key = "launcher.openInSinglePlayer";
 const OPEN_MULTI: Key = "launcher.openAsMultiplayerHost";
-const CREATE: Key = "launcher.createRoom";
-const JOIN: Key = "launcher.joinAsGuest";
 const HOST_LEAD: Key = "launcher.chooseHowFriendsWill";
 const START: Key = "launcher.startRoom";
 const NICK: Key = "launcher.yourNickname";
-const GUEST_TITLE: Key = "launcher.connectToFriend";
-const GUEST_LEAD: Key = "launcher.pasteInvitationAndRoom";
-const ADDRESS: Key = "dialog.roomInvitation";
-const CODE: Key = "room.roomCode";
-const GUEST_SECURITY: Key = "launcher.invitationContainsHostsPublic";
-const JOIN_BUTTON: Key = "launcher.openRoom";
 const AUTHOR: Key = "launcher.author";
 const BUILT_IN: Key = "launcher.builtIn";
 const ADVANCED: Key = "desktop.advanced";
@@ -147,11 +138,16 @@ impl Studio {
             self.launch.vpn = detect_vpn();
             self.detect_tools();
         }
-        let width = (rect.width() - 48.0).min(1000.0);
-        let column = Rect::from_min_size(Pos2::new(rect.center().x - width / 2.0, rect.top()), Vec2::new(width, rect.height()));
+        // The scroll bar runs in a gutter beside the column, so it never covers the content
+        // and the column stays in the middle of the window.
+        const GUTTER: f32 = 18.0;
+        let width = (rect.width() - 48.0 - 2.0 * GUTTER).min(1000.0);
+        let outer = width + 2.0 * GUTTER;
+        let column = Rect::from_min_size(Pos2::new(rect.center().x - outer / 2.0, rect.top()), Vec2::new(outer, rect.height()));
         let mut content = ui.new_child(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut content, |ui| {
-            ui.set_max_width(width);
+        let scroll = egui::ScrollArea::vertical().auto_shrink([false; 2]);
+        scroll.show(&mut content, |ui| egui::Frame::NONE.inner_margin(egui::Margin::symmetric(GUTTER as i8, 0)).show(ui, |ui| {
+            ui.set_width(width);
             ui.add_space(14.0);
             ui.spacing_mut().item_spacing.y = 14.0;
             self.launcher_back(ui);
@@ -221,37 +217,11 @@ impl Studio {
                     self.choose_workspace();
                 }
             });
-            // Create / join switcher.
-            let switch_rect = ui.available_rect_before_wrap();
-            egui::Frame::new()
-                .fill(rgb(0x101016).gamma_multiply(if palette.light { 0.0 } else { 1.0 }))
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(12)
-                .inner_margin(5)
-                .show(ui, |ui| {
-                    ui.set_width(switch_rect.width() - 12.0);
-                    ui.columns(2, |columns| {
-                        for (index, (copy, join)) in [(CREATE, false), (JOIN, true)].into_iter().enumerate() {
-                            let active = self.launch.join == join;
-                            let mut button = CssButton::new(Kind::Outline, text(lang, copy)).padding(15.0, 10.0).size(14.0).radius(9.0).full_width();
-                            if active {
-                                button = button.fill(Fill::Solid(palette.accent)).stroke(palette.accent).color(Color32::WHITE);
-                            }
-                            if columns[index].add(button).clicked() {
-                                self.launch.join = join;
-                            }
-                        }
-                    });
-                });
             ui.horizontal(|ui| {
                 ui.label(RichText::new(text(lang, NICK)).size(13.0).color(palette.secondary));
                 ui.add_sized([200.0, 32.0], egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16).margin(Vec2::new(10.0, 7.0)));
             });
-            if self.launch.join {
-                self.launcher_join(ui);
-            } else {
-                self.launcher_host(ui);
-            }
+            self.launcher_host(ui);
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -265,7 +235,7 @@ impl Studio {
                 );
             });
             ui.add_space(20.0);
-        });
+        }));
     }
 
     pub(super) fn launcher_host(&mut self, ui: &mut Ui) {
@@ -376,40 +346,6 @@ impl Studio {
                     self.launch_host();
                 }
             });
-        });
-    }
-
-    fn launcher_join(&mut self, ui: &mut Ui) {
-        let lang = self.prefs.locale;
-        let palette = self.prefs.theme.palette();
-        card(ui, &palette, |ui| {
-            ui.set_max_width(700.0);
-            ui.label(RichText::new(text(lang, GUEST_TITLE)).font(bold(18.0)).color(palette.text));
-            ui.label(RichText::new(text(lang, GUEST_LEAD)).size(14.0).color(palette.secondary));
-            ui.label(RichText::new(text(lang, ADDRESS)).font(bold(14.0)).color(palette.text));
-            ui.add_sized(
-                [ui.available_width(), 40.0],
-                egui::TextEdit::singleline(&mut self.invite_input)
-                    .hint_text("192.168.1.20:27850#…")
-                    .margin(Vec2::new(12.0, 11.0)),
-            );
-            ui.label(RichText::new(text(lang, CODE)).font(bold(14.0)).color(palette.text));
-            ui.add_sized(
-                [ui.available_width(), 40.0],
-                egui::TextEdit::singleline(&mut self.invite_code).password(true).margin(Vec2::new(12.0, 11.0)),
-            );
-            egui::Frame::new()
-                .fill(if palette.light { palette.warning_soft } else { rgb(0x211b12) })
-                .corner_radius(9)
-                .inner_margin(egui::Margin::symmetric(13, 11))
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text(lang, GUEST_SECURITY)).size(13.0).color(if palette.light { palette.warning_text } else { rgb(0xf6d989) })).wrap());
-                });
-            let ready = !self.invite_input.trim().is_empty() && !self.invite_code.trim().is_empty() && model::nickname(&self.prefs.name);
-            if ui.add_enabled(ready && self.task.is_none(), primary(text(lang, JOIN_BUTTON).to_owned())).clicked() {
-                self.launch.error.clear();
-                self.join_room();
-            }
         });
     }
 

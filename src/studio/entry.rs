@@ -51,8 +51,9 @@ pub(super) struct StartPrefs {
 
 pub(super) struct EntryState {
     pub page: Page,
-    /// The card the keyboard is on.
-    pub focus: Role,
+    /// The card the keyboard is on; none until an arrow key picks one, so no card stands out
+    /// by itself.
+    pub focus: Option<Role>,
     /// "Always start this way", while the choice is shown.
     pub remember: bool,
     pub show_code: bool,
@@ -68,7 +69,7 @@ impl EntryState {
     pub(super) fn new(prefs: &StartPrefs) -> Self {
         Self {
             page: prefs.always.map_or(Page::Choose, Page::from),
-            focus: prefs.always.or(prefs.last).unwrap_or_default(),
+            focus: None,
             remember: prefs.always.is_some(),
             show_code: false,
             details: false,
@@ -142,7 +143,7 @@ impl Studio {
     /// Goes on as the host or as a guest, remembering the choice.
     pub(super) fn enter_as(&mut self, role: Role) {
         self.entry.page = role.into();
-        self.entry.focus = role;
+        self.entry.focus = None;
         self.entry.details = false;
         self.launch.error.clear();
         self.prefs.start.last = Some(role);
@@ -158,9 +159,7 @@ impl Studio {
 
     /// Back to the host or guest choice.
     pub(super) fn back_to_choice(&mut self) {
-        if let Page::Host | Page::Guest = self.entry.page {
-            self.entry.focus = if self.entry.page == Page::Guest { Role::Guest } else { Role::Host };
-        }
+        self.entry.focus = None;
         self.entry.page = Page::Choose;
         self.entry.remember = self.prefs.start.always.is_some();
         self.launch.error.clear();
@@ -182,13 +181,19 @@ impl Studio {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, palette.bg);
         widgets::body_glow(ui, rect, palette.glow);
-        let width = (rect.width() - 48.0).min(max);
-        let column = Rect::from_min_size(Pos2::new(rect.center().x - width / 2.0, rect.top()), Vec2::new(width, rect.height()));
+        // The scroll bar runs in a gutter beside the column, so it never covers the content
+        // and the column stays in the middle of the window.
+        const GUTTER: f32 = 18.0;
+        let width = (rect.width() - 48.0 - 2.0 * GUTTER).min(max);
+        let outer = width + 2.0 * GUTTER;
+        let column = Rect::from_min_size(Pos2::new(rect.center().x - outer / 2.0, rect.top()), Vec2::new(outer, rect.height()));
         let mut content = ui.new_child(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
         egui::ScrollArea::vertical().id_salt("entry-scroll").auto_shrink([false; 2]).show(&mut content, |ui| {
-            ui.set_max_width(width);
-            ui.spacing_mut().item_spacing.y = 14.0;
-            body(self, ui);
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(GUTTER as i8, 0)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 14.0;
+                body(self, ui);
+            });
         });
     }
 
@@ -232,20 +237,13 @@ impl Studio {
         ui.add_space(20.0);
     }
 
-    /// "← Host or guest" above the launcher and the guest screen.
+    /// "← Host or guest" above the launcher and the guest screen: the one way to the other role.
     pub(super) fn launcher_back(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         ui.horizontal(|ui| {
             if ui.add(CssButton::new(Kind::Plain, lang.tr("entry.back")).size(13.0).color(palette.secondary)).clicked() {
                 self.back_to_choice();
-            }
-            if self.entry.page == Page::Host {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(CssButton::new(Kind::Plain, lang.tr("entry.switchToGuest")).size(13.0).color(palette.accent_text)).clicked() {
-                        self.enter_as(Role::Guest);
-                    }
-                });
             }
         });
     }
@@ -262,22 +260,27 @@ impl Studio {
                 )
             });
             if left {
-                self.entry.focus = Role::Host;
+                self.entry.focus = Some(Role::Host);
             } else if right {
-                self.entry.focus = Role::Guest;
+                self.entry.focus = Some(Role::Guest);
             }
             let focused = ui.ctx().memory(|memory| memory.focused());
             let card_focused = focused.is_some_and(|id| id == egui::Id::unique(("entry-card", Role::Host)) || id == egui::Id::unique(("entry-card", Role::Guest)));
-            if enter && (focused.is_none() || card_focused) {
-                let role = self.entry.focus;
+            if enter
+                && (focused.is_none() || card_focused)
+                && let Some(role) = self.entry.focus
+            {
                 self.choose_role(role);
                 return;
             }
         }
-        // The choice sits a little above the middle of a tall window.
-        let top = ((ui.max_rect().height() - 560.0) / 3.0).max(28.0);
+        // The choice sits in the middle of the window, by the height it took last frame.
+        let height_id = egui::Id::unique("entry-choose-height");
+        let measured = ui.ctx().data(|data| data.get_temp::<f32>(height_id)).unwrap_or(560.0);
+        let top = ((ui.max_rect().height() - measured) / 2.0).max(28.0);
         self.entry_column(ui, 820.0, |app, ui| {
             ui.add_space(top);
+            let start = ui.cursor().top();
             app.entry_brand(ui, lang.tr("app.subtitle"));
             ui.add_space(26.0);
             let palette = app.prefs.theme.palette();
@@ -313,6 +316,8 @@ impl Studio {
             }
             ui.add_space(18.0);
             app.entry_footer(ui);
+            let height = ui.cursor().top() - start;
+            ui.ctx().data_mut(|data| data.insert_temp(height_id, height));
         });
     }
 
@@ -330,9 +335,10 @@ impl Studio {
         let description = format!("{} — {}", lang.tr(title), lang.tr(body));
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &description));
         if response.has_focus() {
-            self.entry.focus = role;
+            self.entry.focus = Some(role);
         }
-        let active = self.entry.focus == role;
+        // The card under the pointer or the keyboard stands out; none does by itself.
+        let active = self.entry.focus == Some(role) || response.hovered();
         let fill = if active { if palette.light { palette.accent_soft } else { rgb(0x211934) } } else { palette.raised };
         let stroke = if active { palette.accent_text } else if response.hovered() { palette.border_strong } else { palette.border };
         ui.painter().rect(rect, CornerRadius::same(14), fill, Stroke::new(if active { 2.0 } else { 1.0 }, stroke), egui::StrokeKind::Inside);
@@ -342,12 +348,6 @@ impl Studio {
         let badge = Rect::from_min_size(inner.min, Vec2::splat(46.0));
         painter.rect_filled(badge, CornerRadius::same(12), if active { palette.accent.gamma_multiply(0.25) } else { palette.control });
         painter.text(badge.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), palette.text);
-        if self.prefs.start.last == Some(role) {
-            let tag = painter.layout_no_wrap(lang.tr("entry.lastTime").to_owned(), bold(11.0), palette.accent_text);
-            let tag_rect = Rect::from_min_size(Pos2::new(inner.right() - tag.size().x - 16.0, inner.top() + 12.0), tag.size() + Vec2::new(16.0, 8.0));
-            painter.rect_filled(tag_rect, CornerRadius::same(99), palette.accent.gamma_multiply(0.18));
-            painter.galley(tag_rect.min + Vec2::new(8.0, 4.0), tag, palette.accent_text);
-        }
         let mut y = badge.bottom() + 14.0;
         let title = painter.layout(lang.tr(title).to_owned(), bold(20.0), palette.text, inner.width());
         let title_height = title.size().y;
@@ -639,8 +639,12 @@ mod tests {
         assert_eq!(app.entry.page, Page::Choose);
         frame(&mut app, &ctx, Vec::new());
         // The arrows move between the two cards; Enter goes on.
+        // No card stands out until the keyboard picks one; Enter alone does nothing.
+        assert_eq!(app.entry.focus, None);
+        key(&mut app, &ctx, egui::Key::Enter);
+        assert_eq!(app.entry.page, Page::Choose);
         key(&mut app, &ctx, egui::Key::ArrowRight);
-        assert_eq!(app.entry.focus, Role::Guest);
+        assert_eq!(app.entry.focus, Some(Role::Guest));
         key(&mut app, &ctx, egui::Key::ArrowLeft);
         key(&mut app, &ctx, egui::Key::Enter);
         assert_eq!(app.entry.page, Page::Host);
@@ -648,15 +652,15 @@ mod tests {
         frame(&mut app, &ctx, Vec::new());
         // Back, then the guest card.
         app.back_to_choice();
-        assert_eq!((app.entry.page, app.entry.focus), (Page::Choose, Role::Host));
+        assert_eq!((app.entry.page, app.entry.focus), (Page::Choose, None));
         key(&mut app, &ctx, egui::Key::ArrowDown);
         key(&mut app, &ctx, egui::Key::Enter);
         assert_eq!(app.entry.page, Page::Guest);
         frame(&mut app, &ctx, Vec::new());
         assert_eq!(saved(dir.path())?, serde_json::json!({ "last": "guest", "always": null, "last_invite": "" }));
-        // The next start asks again, offering the guest card first.
+        // The next start asks again without picking a card for the person.
         let (app, _) = studio(dir.path(), None)?;
-        assert_eq!((app.entry.page, app.entry.focus), (Page::Choose, Role::Guest));
+        assert_eq!((app.entry.page, app.entry.focus), (Page::Choose, None));
         Ok(())
     }
 
