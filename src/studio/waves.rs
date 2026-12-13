@@ -103,7 +103,14 @@ pub(super) fn compute(path: &Path) -> Result<Wave> {
         Ok(())
     };
     // Videos and audio files share one decoder: Symphonia, then Media Foundation.
-    media::decode_audio(path, &mut consume)?;
+    if let Err(error) = media::decode_audio(path, &mut consume) {
+        // A video without sound has an empty waveform, not a failed one (the decoders only
+        // see no codec they know).
+        if media::audio_streams(path).is_ok_and(|streams| streams.is_empty()) {
+            return Ok(Wave { peaks: Vec::new(), rms: Vec::new(), duration: 0.0 });
+        }
+        return Err(error);
+    }
     if count > 0 {
         peaks.push(current);
         rms.push((energy / count as f64).sqrt() as f32);
@@ -245,6 +252,32 @@ mod tests {
         assert!(wave.peaks.is_empty() && wave.duration == 0.0);
         let broken = dir.path().join("broken.wav");
         std::fs::write(&broken, b"RIFF....WAVEjunk")?;
+        assert!(compute(&broken).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sound_tests {
+    use super::*;
+
+    #[test]
+    fn a_video_without_sound_has_an_empty_waveform_and_a_broken_file_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let silent = dir.path().join("silent.mp4");
+        crate::media::write_test_clip(&silent, 320, 180, 24, 24, &[])?;
+        // The decoders alone report an unknown codec for it.
+        assert!(media::decode_audio(&silent, |_| Ok(())).is_err());
+        let wave = compute(&silent)?;
+        assert!(wave.peaks.is_empty() && wave.rms.is_empty() && wave.duration == 0.0);
+        let sound: Vec<audio::Stereo> = (0..audio::RATE).map(|i| [(i as f32 * 0.05).sin() * 0.5; 2]).collect();
+        let voiced = dir.path().join("voiced.mp4");
+        crate::media::write_test_clip(&voiced, 320, 180, 24, 24, &[&sound])?;
+        let wave = compute(&voiced)?;
+        assert!(wave.duration > 0.9 && wave.peaks.len() >= 90, "{} s", wave.duration);
+        // A damaged file still fails, so its lane shows the problem.
+        let broken = dir.path().join("broken.mp4");
+        fs::write(&broken, b"not a video at all")?;
         assert!(compute(&broken).is_err());
         Ok(())
     }
