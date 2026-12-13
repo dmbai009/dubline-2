@@ -1856,5 +1856,16 @@
  "notify.dnd.morning": "Until tomorrow morning (8:00)",
  "notify.dnd.manual": "Until I turn it off",
  "notify.dndUntil": "Do not disturb until {time}",
- "notify.dndOn": "Do not disturb is on"
+ "notify.dndOn": "Do not disturb is on",
+ "free.clipCount": "Clips: {n}",
+ "kind.dub": "Dubbing",
+ "kind.dubHelp": "Line by line over a video with subtitles: roles, lines, takes and review.",
+ "kind.empty": "Empty scene",
+ "kind.fixed": "The kind is chosen once and cannot be changed later.",
+ "kind.free": "Free",
+ "kind.freeHelp": "Record anywhere on a timeline of tracks, no lines needed. Video and subtitles are optional.",
+ "kind.freeImport": "Video and subtitles are optional: subtitles become captions to read along.",
+ "kind.fromVideo": "From a video…",
+ "kind.title": "New scene",
+ "kind.videoOptional": "Video (optional)"
 }

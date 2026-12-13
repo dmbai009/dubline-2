@@ -105,8 +105,8 @@ impl Studio {
         let title = truncate_chars(&self.scene.title, 22);
         if right
             .add(
-                CssButton::new(Kind::Header, format!("🎬  {title}  ▾"))
-                    .hint(lang.tr("sessions.title")),
+                CssButton::new(Kind::Header, format!("{}  {title}  ▾", if self.scene.free() { "🎙" } else { "🎬" }))
+                    .hint(format!("{}\n{}", lang.tr("sessions.title"), lang.tr(if self.scene.free() { "kind.free" } else { "kind.dub" }))),
             )
             .clicked()
         {

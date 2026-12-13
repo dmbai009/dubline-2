@@ -3,8 +3,11 @@ use egui::{Align, Button, CornerRadius, Frame, Layout, Shadow};
 
 mod files;
 mod notifications;
+mod scene_kind;
 mod settings;
 mod workshop;
+pub(super) use scene_kind::NewSceneFrom;
+use scene_kind::kind_cards;
 
 
 /// A key of the interface string catalogs.
@@ -135,12 +138,12 @@ impl VideoExport {
 }
 
 #[derive(Default)]
-struct SceneForm {
+pub(super) struct SceneForm {
     video: Option<PathBuf>,
     /// The text subtitle tracks inside the chosen Matroska video.
     embedded_tracks: Option<(PathBuf, Vec<crate::mkv::SubtitleTrack>)>,
     embedded: super::import::Embedded,
-    subtitles: Option<PathBuf>,
+    pub(super) subtitles: Option<PathBuf>,
     backing: Option<PathBuf>,
     original: Option<PathBuf>,
     title: String,
@@ -164,13 +167,16 @@ pub(super) struct DialogState {
     tunnel_endpoint: String,
     workshop: String,
     pub saved_packs: Option<Vec<(PathBuf, u64)>>,
-    form: SceneForm,
+    pub(super) form: SceneForm,
     export: VideoExport,
     export_range: bool,
     preview_line: Option<u64>,
     actor_audio: Option<(model::NoiseSetting, f64)>,
     /// The last file check of Check scene: lines whose take file is missing and missing sources.
     pub review_files: Option<(BTreeSet<u64>, Vec<&'static str>)>,
+    /// The question what kind of scene to make, while open: where it was asked and the kind
+    /// chosen so far.
+    pub new_scene: Option<(NewSceneFrom, crate::model::SceneKind)>,
 }
 
 impl DialogState {

@@ -251,13 +251,18 @@ impl Studio {
             ui,
             lang.tr("customImport"),
             |ui| {
-                muted(ui, lang.tr("files.chooseVideoAndOptionally"));
+                // Dub or Free, chosen once for the new scene.
+                ui.add_enabled_ui(can_import, |ui| {
+                    super::kind_cards(ui, lang, &mut self.dialogs.form.kind);
+                });
+                let free = self.dialogs.form.kind == crate::model::SceneKind::Free;
+                muted(ui, lang.tr(if free { "kind.freeImport" } else { "files.chooseVideoAndOptionally" }));
                 ui.add_enabled_ui(can_import, |ui| {
                     let form = &mut self.dialogs.form;
                     path_field(
                         ui,
                         lang,
-                        "files.videoRequired",
+                        if free { "kind.videoOptional" } else { "files.videoRequired" },
                         &mut form.video,
                         archive::VIDEO_EXTENSIONS,
                     );
@@ -295,15 +300,21 @@ impl Studio {
                             .desired_width(f32::INFINITY)
                             .char_limit(140),
                     );
+                    // A Free scene needs no video: without one it starts empty or with the
+                    // subtitles as captions to read along.
                     if ui
                         .add_enabled(
-                            form.video.is_some(),
+                            form.video.is_some() || free,
                             primary(lang.tr("files.createScene"))
                             .min_size(Vec2::new(ui.available_width(), 33.0)),
                         )
                         .clicked()
                     {
-                        self.create_scene();
+                        if form.video.is_some() {
+                            self.create_scene();
+                        } else {
+                            self.create_free_scene();
+                        }
                     }
                     if self.scene.media.video.is_some()
                         && ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.importSubtitles"))).clicked()
@@ -367,6 +378,37 @@ impl Studio {
                 });
             },
         );
+    }
+
+    /// A Free scene without a video: empty, or with the chosen subtitles as captions.
+    pub(in crate::studio) fn create_free_scene(&mut self) {
+        let form = mem::take(&mut self.dialogs.form);
+        let lang = self.prefs.locale;
+        let title = Some(form.title.trim().to_owned()).filter(|title| !title.is_empty()).unwrap_or_else(|| {
+            form.subtitles.as_ref().and_then(|path| path.file_stem()).map_or_else(|| lang.tr("studio.untitledScene").to_owned(), |stem| stem.to_string_lossy().into_owned())
+        });
+        let result = (|| {
+            let mut scene = crate::model::Scene::with_kind(title, crate::model::SceneKind::Free);
+            if let Some(path) = &form.subtitles {
+                scene.lines = super::super::read_subtitles(path)?;
+                for line in &scene.lines {
+                    if !scene.roles.contains(&line.character) {
+                        scene.roles.push(line.character.clone());
+                    }
+                }
+            }
+            self.starter_track(&mut scene);
+            scene.validate()?;
+            self.switch_document(uuid::Uuid::new_v4().to_string(), scene, Vec::new())
+        })();
+        self.dialogs.form.kind = crate::model::SceneKind::Free;
+        match result {
+            Ok(()) => {
+                self.window = Window::None;
+                self.status("status.sceneLoaded");
+            }
+            Err(error) => self.failure(error),
+        }
     }
 
     fn create_scene(&mut self) {

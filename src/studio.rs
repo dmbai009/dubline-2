@@ -996,16 +996,20 @@ impl Studio {
     /// Its kind never changes afterwards.
     pub(crate) fn new_scene(&mut self, kind: SceneKind) -> Result<()> {
         let mut scene = Scene::with_kind(self.prefs.locale.tr("studio.untitledScene").into(), kind);
-        if kind == SceneKind::Free {
-            // A Free scene starts with one track, held by whoever made it.
-            let mut track = model::FreeTrack::new(free::new_id(), free::next_track_name(&scene, self.prefs.locale.tr("free.track")));
-            track.claimed_by = Some(self.prefs.name.clone()).filter(|name| model::nickname(name));
-            scene.tracks.push(track);
-        }
+        self.starter_track(&mut scene);
         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())?;
         self.selected.clear();
         self.draft = None;
         Ok(())
+    }
+
+    /// A Free scene starts with one track, held by whoever made it.
+    pub(crate) fn starter_track(&self, scene: &mut Scene) {
+        if scene.free() && scene.tracks.is_empty() {
+            let mut track = model::FreeTrack::new(free::new_id(), free::next_track_name(scene, self.prefs.locale.tr("free.track")));
+            track.claimed_by = Some(self.prefs.name.clone()).filter(|name| model::nickname(name));
+            scene.tracks.push(track);
+        }
     }
 
     fn switch_document(&mut self, id: String, scene: Scene, trash: Vec<Line>) -> Result<()> {
@@ -1013,7 +1017,7 @@ impl Studio {
             !self.guest() && self.recording.is_none() && !self.workspace_moving,
             "Close the current operation before switching scenes"
         );
-        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() {
+        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() || self.scene.free() {
             self.persist()?;
         }
         self.library.save(&id, &scene, &trash)?;
@@ -2340,7 +2344,8 @@ impl Studio {
                 Event::NewScene(result) => {
                     self.task = None;
                     self.dialogs.saved_packs = None;
-                    match result.and_then(|scene| {
+                    match result.and_then(|mut scene| {
+                        self.starter_track(&mut scene);
                         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
                     }) {
                         Ok(()) => {
@@ -3078,6 +3083,7 @@ impl Studio {
         let ctx = ui.ctx().clone();
         if self.launching {
             self.launcher(ui);
+            self.new_scene_dialog(&ctx);
             self.codec_help(&ctx);
             self.overlays(&ctx);
             self.drop_overlay(&ctx);
@@ -3102,6 +3108,7 @@ impl Studio {
         } else {
             self.workspace(ui);
             self.dialogs(&ctx);
+            self.new_scene_dialog(&ctx);
             self.prompt_dialog(&ctx);
             self.consent_dialog(&ctx);
         }
@@ -3550,7 +3557,7 @@ impl Studio {
         }
         let busy = self.task.is_some() || self.recording.is_some();
         if can && ui.add_enabled(!busy, CssButton::new(Kind::Outline, lang.tr("sessions.new"))).clicked() {
-            self.window = Window::Files;
+            self.ask_new_scene(dialogs::NewSceneFrom::Library);
         }
         let mut open = None;
         let mut rename = None;
@@ -3585,15 +3592,27 @@ impl Studio {
                                 ui.set_max_width((ui.available_width() - 250.0).max(120.0));
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Label::new(RichText::new(&entry.title).font(layout::bold(13.0)).color(palette.text)).truncate());
+                                    // The kind of a scene never changes: Free scenes say so.
+                                    let (kind, fill, color) = if entry.free {
+                                        (format!("🎙 {}", lang.tr("kind.free")), palette.success_soft, palette.success)
+                                    } else {
+                                        (format!("🎬 {}", lang.tr("kind.dub")), palette.control, palette.secondary)
+                                    };
+                                    widgets::tag(ui, &kind, fill, color);
                                     if active {
                                         widgets::tag(ui, lang.tr("sessions.active"), palette.accent_soft, palette.accent_text);
                                     }
                                 });
                                 let kind = lang.tr(if entry.kind == "pack" { "sessions.kind.pack" } else { "sessions.kind.custom" });
+                                let progress = if entry.free {
+                                    lang.tf("free.clipCount", &[("n", &entry.clips)])
+                                } else {
+                                    lang.tf("sessions.progress", &[("recorded", &entry.recorded), ("total", &entry.lines)])
+                                };
                                 ui.label(
                                     RichText::new(format!(
                                         "{kind} · {} · {}",
-                                        lang.tf("sessions.progress", &[("recorded", &entry.recorded), ("total", &entry.lines)]),
+                                        progress,
                                         lang.tf("sessions.updated", &[("date", &local_date(entry.modified))])
                                     ))
                                     .size(11.0)
