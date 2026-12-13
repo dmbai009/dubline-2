@@ -547,6 +547,10 @@ impl Studio {
         let mut prefs: Preferences = read(&settings_path)
             .or_else(|| read(&settings_path.with_extension("json.bak")))
             .unwrap_or_default();
+        // Earlier storage moves saved the long form of the path (`\\?\D:\…`), which Media
+        // Foundation takes for a network address.
+        prefs.workspace = prefs.workspace.map(|path| archive::simplified(&path));
+        prefs.pending_workspace = prefs.pending_workspace.map(|path| archive::simplified(&path));
         // A chosen folder that is gone (disconnected drive, offline share) must not stop the
         // app: work from the default folder and say so.
         let mut storage_problem = None;

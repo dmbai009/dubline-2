@@ -1010,3 +1010,76 @@ fn the_chosen_tracks_feed_the_original_and_background_channels() -> Result<()> {
     assert_eq!(level(&scene)?, 0.0);
     Ok(())
 }
+
+
+/// Opening media from a folder whose path came back from `fs::canonicalize` (`\\?\D:\…`, as
+/// after a storage move) and files that declare no duration (fragmented MP4 from web services).
+#[cfg(windows)]
+mod paths_and_durations {
+    use crate::media::{self, write_test_clip};
+    use anyhow::Result;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn long_windows_paths_become_everyday_ones() {
+        use crate::archive::simplified;
+        assert_eq!(simplified(Path::new(r"\\?\D:\Projects\Dubline")), PathBuf::from(r"D:\Projects\Dubline"));
+        assert_eq!(simplified(Path::new(r"\\?\UNC\nas\share\Dubline")), PathBuf::from(r"\\nas\share\Dubline"));
+        assert_eq!(simplified(Path::new(r"D:\Projects")), PathBuf::from(r"D:\Projects"));
+        assert_eq!(simplified(Path::new(r"\\nas\share")), PathBuf::from(r"\\nas\share"));
+        // A store made from a long path keeps the everyday one.
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::archive::Store::new(std::fs::canonicalize(dir.path()).unwrap()).unwrap();
+        assert!(!store.root().to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn media_opens_through_a_long_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        write_test_clip(&path, 160, 90, 24, 24, &[])?;
+        let long = std::fs::canonicalize(&path)?;
+        assert!(long.to_string_lossy().starts_with(r"\\?\"));
+        assert!((media::probe(&long)?.duration - 1.0).abs() < 0.1);
+        media::check(&long)?;
+        Ok(())
+    }
+
+    /// Zeroes the duration fields of every `mvhd`, `tkhd` and `mdhd` box, as a fragmented MP4
+    /// declares them.
+    fn forget_durations(bytes: &mut [u8]) {
+        for name in [&b"mvhd"[..], b"tkhd", b"mdhd"] {
+            let mut at = 0;
+            while let Some(found) = bytes[at..].windows(4).position(|window| window == name) {
+                let start = at + found + 4;
+                let version = bytes[start];
+                // version 0: flags(3) created(4) modified(4) [id(4) reserved(4) for tkhd | timescale(4)] duration(4)
+                let offset = match (name, version) {
+                    (b"tkhd", 0) => start + 4 + 8 + 8,
+                    (b"tkhd", _) => start + 4 + 16 + 8,
+                    (_, 0) => start + 4 + 8 + 4,
+                    _ => start + 4 + 16 + 4,
+                };
+                let width = if version == 0 { 4 } else { 8 };
+                bytes[offset..offset + width].fill(0);
+                at = start;
+            }
+        }
+    }
+
+    #[test]
+    fn a_video_without_a_declared_duration_is_measured() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        let sound = vec![[0.1f32, 0.1f32]; 48_000 * 2];
+        write_test_clip(&path, 160, 90, 24, 48, &[&sound])?;
+        let mut bytes = std::fs::read(&path)?;
+        forget_durations(&mut bytes);
+        let undeclared = dir.path().join("fragmented.mp4");
+        std::fs::write(&undeclared, bytes)?;
+        let info = media::probe(&undeclared)?;
+        assert!((info.duration - 2.0).abs() < 0.1, "{}", info.duration);
+        media::check(&undeclared)?;
+        Ok(())
+    }
+}

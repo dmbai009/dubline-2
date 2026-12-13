@@ -772,7 +772,9 @@ fn a_move_copies_every_project_file_and_reports_every_byte() -> Result<()> {
         calls.borrow_mut().push((done, total));
         Ok(())
     })?;
-    assert_eq!(moved, fs::canonicalize(dir.path().join("Другой диск"))?.join("Dubline"));
+    // The everyday form of the path, never `\\?\…` (Media Foundation reads that as a network path).
+    assert_eq!(moved, crate::archive::simplified(&fs::canonicalize(dir.path().join("Другой диск"))?.join("Dubline")));
+    assert!(!moved.to_string_lossy().starts_with(r"\\?\"));
     holds(&moved, &files);
     holds(store.root(), &files);
     let total: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();

@@ -62,6 +62,7 @@ pub struct Store {
 
 impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
+        let root = simplified(&root);
         for dir in ["media", "recordings"] {
             fs::create_dir_all(root.join(dir))?;
         }
@@ -150,6 +151,22 @@ pub fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+/// The everyday form of a Windows path: `\\?\D:\x` becomes `D:\x` and `\\?\UNC\host\x`
+/// becomes `\\host\x`. `fs::canonicalize` returns the long form, which Media Foundation reads
+/// as a network address ("The network path was not found").
+pub fn simplified(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {

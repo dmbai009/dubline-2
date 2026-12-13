@@ -563,7 +563,8 @@ mod native {
     }
 
     fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
+        // Media Foundation takes `\\?\D:\…` for a network address.
+        crate::archive::simplified(path).as_os_str().encode_wide().chain([0]).collect()
     }
     fn pair(a: u32, b: u32) -> u64 {
         u64::from(a) << 32 | u64::from(b)
@@ -635,7 +636,7 @@ mod native {
 
     fn info(reader: &IMFSourceReader, path: &Path) -> Result<VideoInfo> {
         let matroska = crate::archive::is_matroska(path);
-        let mut info = info_declared(reader)?;
+        let mut info = info_declared(reader, path)?;
         if matroska
             && let Some(measured) = measured_rate(path)
             && (measured - info.fps).abs() > measured * 0.05
@@ -645,16 +646,54 @@ mod native {
         Ok(info)
     }
 
-    fn info_declared(reader: &IMFSourceReader) -> Result<VideoInfo> {
+    /// How long the video track lasts, from the timestamps of its compressed frames (no
+    /// decoding). Fragmented MP4 files, as web services write them, often declare no duration.
+    fn scanned_duration(path: &Path, fps: f64) -> Option<f64> {
+        let video = scanned_stream(path, VIDEO, fps)?;
+        // The sound may run a little past the last picture.
+        Some(scanned_stream(path, AUDIO, 0.0).map_or(video, |audio| audio.max(video)))
+    }
+
+    fn scanned_stream(path: &Path, stream: u32, fps: f64) -> Option<f64> {
+        let reader = source(path, false, false).ok()?;
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
+            reader.SetStreamSelection(stream, true).ok()?;
+        }
+        let mut last: Option<i64> = None;
+        let mut frames = 0u64;
+        while let Ok(Some((sample, stamp))) = read(&reader, stream) {
+            let length = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+            last = Some(last.map_or(stamp + length, |end| end.max(stamp + length)));
+            frames += 1;
+            // A day of video at 240 fps; anything longer isn't a scene.
+            if frames > 24 * 3600 * 240 {
+                return None;
+            }
+        }
+        let end = last? as f64 / TICKS;
+        // Without sample durations, add one frame for the last picture.
+        Some(if end > 0.0 { end } else { 0.0 } + if fps > 0.0 && frames > 0 && end <= 0.0 { frames as f64 / fps } else { 0.0 })
+    }
+
+    fn info_declared(reader: &IMFSourceReader, path: &Path) -> Result<VideoInfo> {
         unsafe {
             let native = reader
                 .GetNativeMediaType(VIDEO, 0)
                 .context("File has no supported video track")?;
             let (width, height) = split(native.GetUINT64(&MF_MT_FRAME_SIZE)?);
             let (fps, den) = split(native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pair(30, 1)));
-            let variant = reader
-                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
-            let duration = PropVariantToUInt64(&variant)? as f64 / TICKS;
+            let declared = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|variant| PropVariantToUInt64(&variant).ok())
+                .map(|ticks| ticks as f64 / TICKS)
+                .filter(|seconds| *seconds > 0.0);
+            let rate = fps as f64 / den.max(1) as f64;
+            let duration = match declared {
+                Some(seconds) => seconds,
+                None => scanned_duration(path, rate).context("The video does not say how long it is")?,
+            };
             ensure!(
                 duration > 0.0
                     && duration <= crate::model::MAX_DURATION

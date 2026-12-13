@@ -527,7 +527,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
         }
         return Err(error);
     }
-    Ok(destination)
+    Ok(crate::archive::simplified(&destination))
 }
 
 /// Whether `dir` already holds Dubline project data (a scene library), so that it can be
@@ -703,7 +703,7 @@ mod tests {
         )?;
         let target = temp.path().join("destination");
         let moved = copy_workspace(&source, &target, &|_, _| Ok(()))?;
-        assert_eq!(moved, fs::canonicalize(&target)?.join("Dubline"));
+        assert_eq!(moved, crate::archive::simplified(&fs::canonicalize(&target)?.join("Dubline")));
         assert_eq!(library.list()?.len(), 2);
         let migrated = Library::open(&Store::new(moved.clone())?)?;
         assert_eq!(migrated.list()?.len(), 2);
