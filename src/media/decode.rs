@@ -1,5 +1,6 @@
-//! One way to decode audio for the whole app: Symphonia (pure Rust) first and
-//! Media Foundation second, both choosing the same container track.
+//! One way to decode audio for the whole app: the in-app engine (the demuxers of
+//! [`super::demux`] and the decoders of [`super::audio`]) first, then Symphonia reading the
+//! file itself and Media Foundation, all choosing the same container track.
 //!
 //! Backends sit behind [`AudioSource`], so another decoder can be added later
 //! without touching the callers.
@@ -67,10 +68,11 @@ pub trait AudioSource: Sync {
 }
 
 /// The backends in the order they are tried.
-fn backends() -> [&'static dyn AudioSource; 3] {
-    // Low-rate AAC may be HE-AAC, whose SBR layer only Media Foundation
-    // decodes; Symphonia gets it only when Windows cannot.
-    [&Symphonia { lenient: false }, &super::native::MediaFoundation, &Symphonia { lenient: true }]
+fn backends() -> [&'static dyn AudioSource; 4] {
+    // Symphonia reading the file itself covers audio files the demuxers do not read (MP3,
+    // WAVE, Ogg, FLAC, ADTS). Low-rate AAC may be HE-AAC, whose SBR layer it would drop:
+    // there Windows goes first.
+    [&super::audio::Engine, &Symphonia { lenient: false }, &super::native::MediaFoundation, &Symphonia { lenient: true }]
 }
 
 /// Decodes one audio track of any supported file to stereo at [`RATE`].
@@ -97,10 +99,13 @@ pub fn supports(path: &Path, pick: Pick) -> std::result::Result<(), Unsupported>
     Err(problem(codec))
 }
 
-/// The audio tracks of a file in file order. Symphonia knows the container's
-/// track identifiers; Media Foundation adds track names and covers the
-/// containers Symphonia cannot read.
+/// The audio tracks of a file in file order: the in-app demuxers' list for the containers
+/// they read. Otherwise Symphonia knows the container's track identifiers; Media Foundation
+/// adds track names and covers the containers Symphonia cannot read.
 pub fn streams(path: &Path) -> Result<Vec<AudioStream>> {
+    if let Ok(streams) = super::audio::Engine.streams(path) {
+        return Ok(streams);
+    }
     let windows = super::native::MediaFoundation.streams(path);
     let own = Symphonia { lenient: true }.streams(path).unwrap_or_default();
     Ok(match windows {
@@ -130,6 +135,7 @@ fn merge(own: Vec<AudioStream>, windows: Vec<AudioStream>) -> Vec<AudioStream> {
             label: windows.label,
             // Windows names a few codecs Symphonia only knows as numbers.
             codec: if own.codec == "audio" { windows.codec } else { own.codec },
+            channels: if own.channels == 0 { windows.channels } else { own.channels },
             ..own
         })
         .collect()
@@ -149,34 +155,6 @@ fn unsupported(path: &Path, codec: Option<Codec>) -> anyhow::Error {
         return anyhow::anyhow!("Media file is unavailable");
     }
     problem(codec).into()
-}
-
-/// Mixes interleaved frames of any channel count down to stereo. Layouts
-/// with a centre follow the WAVE order (FL FR FC LFE BL BR SL SR); the centre
-/// and surrounds are folded in at -3 dB and the LFE is dropped.
-pub(crate) fn downmix(frame: &[f32]) -> Stereo {
-    let clean = |value: f32| if value.is_finite() { value } else { 0.0 };
-    match frame {
-        [] => [0.0; 2],
-        [mono] => [clean(*mono); 2],
-        [left, right] => [clean(*left), clean(*right)],
-        [left, right, centre, rest @ ..] => {
-            const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            let (mut l, mut r) = (clean(*left) + HALF * clean(*centre), clean(*right) + HALF * clean(*centre));
-            let (mut wl, mut wr) = (1.0 + HALF, 1.0 + HALF);
-            // rest[0] is the LFE.
-            for (index, value) in rest.iter().enumerate().skip(1) {
-                if index % 2 == 1 {
-                    l += HALF * clean(*value);
-                    wl += HALF;
-                } else {
-                    r += HALF * clean(*value);
-                    wr += HALF;
-                }
-            }
-            [l / wl, r / wr]
-        }
-    }
 }
 
 /// Converts any source rate to [`RATE`] by holding samples (the app's
@@ -202,7 +180,7 @@ impl Resample {
     }
 }
 
-fn registry() -> &'static CodecRegistry {
+pub(crate) fn registry() -> &'static CodecRegistry {
     static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let mut registry = CodecRegistry::new();
@@ -221,6 +199,13 @@ pub struct Symphonia {
 
 impl Symphonia {
     fn open(path: &Path) -> Option<Box<dyn FormatReader>> {
+        // Symphonia reads neither AVI nor MPEG streams: what it finds in them is a sync word
+        // by chance.
+        let mut head = [0u8; 4096];
+        let length = std::io::Read::read(&mut std::fs::File::open(path).ok()?, &mut head).ok()?;
+        if matches!(super::demux::sniff(&head[..length]), Some(super::demux::Container::Avi | super::demux::Container::MpegTs | super::demux::Container::MpegPs)) {
+            return None;
+        }
         let mut hint = Hint::new();
         if let Some(ext) = crate::archive::extension(path) {
             hint.with_extension(&ext);
@@ -271,6 +256,7 @@ impl AudioSource for Symphonia {
                 language: track.language.clone().filter(|language| language != "und").unwrap_or_default(),
                 label: String::new(),
                 codec: codecs::symphonia(params.codec).tag,
+                channels: params.channels.as_ref().map_or(0, |channels| channels.count() as u16),
             })
             .collect())
     }
@@ -296,6 +282,7 @@ impl AudioSource for Symphonia {
         };
         let mut resample = Resample::new();
         let mut samples: Vec<f32> = Vec::new();
+        let mut mix = None;
         let mut failures = 0u32;
         loop {
             let packet = match format.next_packet() {
@@ -330,8 +317,17 @@ impl AudioSource for Symphonia {
                 anyhow::bail!("Invalid audio track");
             }
             decoded.copy_to_vec_interleaved(&mut samples);
-            for frame in samples.chunks_exact(channels) {
-                resample.push(spec.rate(), downmix(frame), consume)?;
+            let layout = match spec.channels() {
+                symphonia::core::audio::Channels::Positioned(positions) => super::audio::layout::from_mask(positions.bits(), channels),
+                _ => super::audio::layout::wave(channels),
+            };
+            if mix.as_ref().is_none_or(|mix: &super::audio::Mix| mix.layout() != layout) {
+                mix = Some(super::audio::Mix::new(&layout));
+            }
+            if let Some(mix) = &mix {
+                for frame in samples.chunks_exact(channels) {
+                    resample.push(spec.rate(), mix.apply(frame), consume)?;
+                }
             }
         }
         if resample.written == 0 && failures > 0 {
@@ -369,6 +365,7 @@ mod tests {
             language: language.into(),
             label: label.into(),
             codec: codec.into(),
+            channels: 2,
         };
         let own = vec![track(2, 0, "en", "", "aac"), track(3, 1, "", "", "audio")];
         let windows = vec![track(7, 0, "", "Main", "aac"), track(8, 1, "ru", "Dub", "ac3")];
@@ -384,23 +381,6 @@ mod tests {
         fn with_stream(self, stream: u32) -> Self {
             Self { stream, ..self }
         }
-    }
-
-    #[test]
-    fn downmixes_surround_with_the_centre() {
-        assert_eq!(downmix(&[0.5]), [0.5, 0.5]);
-        assert_eq!(downmix(&[0.25, -0.25]), [0.25, -0.25]);
-        assert_eq!(downmix(&[f32::NAN, 1.0]), [0.0, 1.0]);
-        // Dialogue only in the centre of a 5.1 mix stays audible on both sides.
-        let [left, right] = downmix(&[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
-        assert!(left > 0.2 && (left - right).abs() < 1e-6, "{left} {right}");
-        // The LFE alone is dropped; a left surround goes left only.
-        assert_eq!(downmix(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), [0.0, 0.0]);
-        let [left, right] = downmix(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        assert!(left > 0.0 && right == 0.0);
-        // Full-scale input never exceeds full scale.
-        let [left, right] = downmix(&[1.0; 8]);
-        assert!(left <= 1.0 + 1e-6 && right <= 1.0 + 1e-6);
     }
 
     #[test]

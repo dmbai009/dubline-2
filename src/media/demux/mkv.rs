@@ -1,7 +1,7 @@
 //! Matroska and WebM through `filmcraft-matroska`. The file is opened without scanning its
 //! clusters; seeking uses the Cues, and a file without Cues or a declared duration is scanned
 //! once (block headers only).
-use super::{CodecId, Container, Demuxer, Packet, Source, Track, TrackKind};
+use super::{CodecId, Container, Demuxer, Packet, PcmFormat, Source, Track, TrackKind};
 use crate::media::video::ColorInfo;
 use anyhow::{Result, anyhow};
 use filmcraft_matroska as mkv;
@@ -15,6 +15,8 @@ pub(super) struct Mkv {
     /// Tracks whose frames are zlib-compressed (`ContentCompAlgo` 0).
     inflate: Vec<bool>,
     duration: Option<f64>,
+    /// `DiscardPadding` of the packet read last, in seconds.
+    padding: f64,
 }
 
 fn error(error: mkv::Error) -> anyhow::Error {
@@ -42,7 +44,7 @@ impl Mkv {
         for track in &tracks {
             super::check_size(track)?;
         }
-        Ok(Self { selected: vec![true; tracks.len()], demuxer, container, tracks, inflate, duration })
+        Ok(Self { selected: vec![true; tracks.len()], demuxer, container, tracks, inflate, duration, padding: 0.0 })
     }
 }
 
@@ -127,6 +129,12 @@ fn describe(index: usize, track: &mkv::Track, scale: u64, duration: Option<f64>)
         forced: track.forced,
         duration,
         decode_order_times: false,
+        end: None,
+        pcm: match track.codec {
+            // 8-bit integer samples are unsigned in Matroska as in WAVE.
+            mkv::Codec::Pcm { float, big_endian, bits } => Some(PcmFormat { bits, float, big_endian, signed: float || bits > 8 }),
+            _ => None,
+        },
     }
 }
 
@@ -155,6 +163,7 @@ impl Demuxer for Mkv {
             } else {
                 packet.data
             };
+            self.padding = packet.discard_padding_ns.map_or(0.0, |ns| ns.max(0) as f64 / 1e9);
             return Ok(Some(Packet {
                 track: packet.track,
                 pts: packet.pts_ns as f64 / 1e9,
@@ -178,6 +187,10 @@ impl Demuxer for Mkv {
 
     fn duration(&self) -> Option<f64> {
         self.duration
+    }
+
+    fn discard_padding(&self) -> f64 {
+        self.padding
     }
 
     fn keyframes(&self, track: usize) -> Option<Vec<f64>> {

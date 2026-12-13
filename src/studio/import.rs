@@ -274,7 +274,7 @@ mod tests {
     use super::*;
 
     fn stream(index: usize, codec: &str) -> AudioStream {
-        AudioStream { stream: index as u32 + 1, id: index as u32 + 2, index, language: String::new(), label: String::new(), codec: codec.into() }
+        AudioStream { stream: index as u32 + 1, id: index as u32 + 2, index, language: String::new(), label: String::new(), codec: codec.into(), channels: 2 }
     }
 
     #[test]

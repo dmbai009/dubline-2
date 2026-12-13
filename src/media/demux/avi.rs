@@ -1,6 +1,6 @@
 //! AVI and OpenDML AVI through `filmcraft-avi`. Chunk `i` of a video stream is frame `i`:
 //! its time is `(start + i) × scale / rate`, empty chunks (dropped frames) included.
-use super::{CodecId, Container, Demuxer, Packet, Source, Track, TrackKind};
+use super::{CodecId, Container, Demuxer, Packet, PcmFormat, Source, Track, TrackKind};
 use anyhow::{Result, anyhow};
 use filmcraft_avi as avi;
 
@@ -54,12 +54,14 @@ impl Avi {
                         track.sample_rate = audio.sample_rate;
                         track.channels = audio.channels;
                         track.private = audio.extra.clone();
+                        track.pcm = wave_pcm(audio);
                     }
-                    // Fixed-size samples (PCM) count bytes; others count one block per chunk.
+                    // Fixed-size samples (PCM) count bytes; others count one block per chunk. Empty
+                    // chunks (writers leave them where the video waits) hold no time.
                     let mut position = 0u64;
                     for chunk in &stream.chunks {
                         chunk_times.push(start + position as f64 / rate);
-                        position += if stream.sample_size > 0 { u64::from(chunk.size / stream.sample_size) } else { 1 };
+                        position += if stream.sample_size > 0 { u64::from(chunk.size / stream.sample_size) } else { u64::from(chunk.size > 0) };
                     }
                 }
                 avi::StreamKind::Other(_) => track.codec = CodecId::Unknown,
@@ -76,6 +78,24 @@ impl Avi {
         }
         let duration = tracks.iter().filter(|track| track.kind == TrackKind::Video).find_map(|track| track.duration).or_else(|| tracks.iter().filter_map(|track| track.duration).reduce(f64::max));
         Ok(Self { selected: vec![true; tracks.len()], cursor: vec![0; tracks.len()], source, file, tracks, times, duration })
+    }
+}
+
+/// The sample layout of a WAVE format that holds PCM (`WAVE_FORMAT_EXTENSIBLE` names its
+/// own format in the first two bytes of its sub-format GUID).
+fn wave_pcm(format: &avi::WaveFormat) -> Option<PcmFormat> {
+    let tag = match format.format_tag {
+        0xFFFE => u16::from_le_bytes([*format.extra.get(6)?, *format.extra.get(7)?]),
+        tag => tag,
+    };
+    let bits = match format.bits_per_sample {
+        0 => (format.block_align / format.channels.max(1)) * 8,
+        bits => bits.div_ceil(8) * 8,
+    };
+    match tag {
+        1 => Some(PcmFormat { bits, float: false, big_endian: false, signed: bits > 8 }),
+        3 => Some(PcmFormat { bits, float: true, big_endian: false, signed: true }),
+        _ => None,
     }
 }
 

@@ -1,6 +1,6 @@
 //! MP4, MOV and fragmented MP4 through `filmcraft-isobmff`: sample tables built from `moov`
 //! and every `moof`, edit lists applied to presentation times.
-use super::{CodecId, Container, Demuxer, Packet, Source, Track, TrackKind};
+use super::{CodecId, Container, Demuxer, Packet, PcmFormat, Source, Track, TrackKind};
 use crate::media::video::ColorInfo;
 use anyhow::{Result, anyhow};
 use filmcraft_isobmff as iso;
@@ -23,7 +23,7 @@ fn error(error: iso::Error) -> anyhow::Error {
 impl Mp4 {
     pub fn open(source: Source, container: Container) -> Result<Self> {
         let file = iso::open(source.clone()).map_err(error)?;
-        let tracks: Vec<Track> = file.tracks.iter().enumerate().map(|(index, track)| describe(index, track)).collect();
+        let tracks: Vec<Track> = file.tracks.iter().enumerate().map(|(index, track)| describe(index, track, file.timescale)).collect();
         for track in &tracks {
             super::check_size(track)?;
         }
@@ -41,7 +41,7 @@ impl Mp4 {
     }
 }
 
-fn describe(index: usize, track: &iso::Track) -> Track {
+fn describe(index: usize, track: &iso::Track, movie_timescale: u32) -> Track {
     let kind = match track.kind {
         iso::TrackKind::Video => TrackKind::Video,
         iso::TrackKind::Audio => TrackKind::Audio,
@@ -51,6 +51,7 @@ fn describe(index: usize, track: &iso::Track) -> Track {
     let entry = track.entries.first();
     let format = entry.map(|entry| entry.format.0).unwrap_or_default();
     let mut private = Vec::new();
+    let mut pcm = None;
     let codec = match track.codec() {
         Some(iso::CodecConfig::Avc(config)) => {
             private = config.to_bytes();
@@ -72,12 +73,18 @@ fn describe(index: usize, track: &iso::Track) -> Track {
             CodecId::Aac
         }
         Some(iso::CodecConfig::Mp3) => CodecId::Mp3,
-        Some(iso::CodecConfig::Pcm(_)) => CodecId::Pcm,
+        Some(iso::CodecConfig::Pcm(config)) => {
+            pcm = Some(PcmFormat { bits: config.bits, float: config.float, big_endian: config.big_endian, signed: config.signed });
+            CodecId::Pcm
+        }
         Some(iso::CodecConfig::Alac { cookie }) => {
             private = cookie.clone();
             CodecId::Alac
         }
-        Some(iso::CodecConfig::Opus(_)) => CodecId::Opus,
+        Some(iso::CodecConfig::Opus(config)) => {
+            private = opus_head(config);
+            CodecId::Opus
+        }
         Some(iso::CodecConfig::Flac(config)) => {
             private = config.metadata_blocks.clone();
             CodecId::Flac
@@ -153,7 +160,39 @@ fn describe(index: usize, track: &iso::Track) -> Track {
         forced: false,
         duration,
         decode_order_times: false,
+        end: presentation_end(track, movie_timescale),
+        pcm,
     }
+}
+
+/// Where the first edit that shows media ends, on the file's timeline.
+fn presentation_end(track: &iso::Track, movie_timescale: u32) -> Option<f64> {
+    let scale = f64::from(movie_timescale.max(1));
+    let mut start = 0u64;
+    for edit in &track.edits {
+        if edit.media_time == -1 {
+            start = start.saturating_add(edit.segment_duration);
+            continue;
+        }
+        // A zero duration (fragmented files) means the whole media.
+        return (edit.segment_duration > 0 && edit.media_rate == 0x0001_0000).then(|| start.saturating_add(edit.segment_duration) as f64 / scale);
+    }
+    None
+}
+
+/// The `OpusHead` packet (RFC 7845) an `Opus` sample entry's `dOps` box stands for.
+fn opus_head(config: &iso::OpusConfig) -> Vec<u8> {
+    let mut head = b"OpusHead".to_vec();
+    head.push(1);
+    head.push(config.output_channels);
+    head.extend_from_slice(&config.pre_skip.to_le_bytes());
+    head.extend_from_slice(&config.input_sample_rate.to_le_bytes());
+    head.extend_from_slice(&config.output_gain.to_le_bytes());
+    head.push(config.channel_mapping_family);
+    if config.channel_mapping_family != 0 {
+        head.extend_from_slice(&config.channel_mapping);
+    }
+    head
 }
 
 fn code(value: u16) -> u8 {
