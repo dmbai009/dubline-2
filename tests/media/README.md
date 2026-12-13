@@ -63,3 +63,93 @@ for clip in mpeg2.mkv mpeg4.avi mjpeg.avi mpeg2_ts.ts; do
   f -i $clip -map 0:v:0 -vf scale=32:18:flags=area -f rawvideo ${clip%.*}.thumbs
 done
 ```
+
+## Audio
+
+Clips for the audio engine tests (`src/tests/audio.rs`), every one made of sine tones that
+start 0.2 s in, so where a decoder puts its first sample shows:
+
+- stereo: 440 Hz on the left, 660 Hz on the right, 1.5 s;
+- 5.1: a tone of its own in every channel, front left 410 Hz, front right 610, centre 830,
+  LFE 70, surround left 1030, surround right 1270, so every channel's place in the stereo
+  mix can be checked;
+- lossless codecs play quieter, shorter tones to keep the files small.
+
+| File | Container | Sound | Notes |
+| --- | --- | --- | --- |
+| `aac.mp4` | MP4 | AAC-LC stereo | edit list leaves out the encoder's priming; H.264 video with B-frames |
+| `aac_delayed.mov` | QuickTime | AAC-LC stereo | starts 0.1 s after the video (empty edit); language `eng` |
+| `aac_fragmented.mp4` | fragmented MP4 | AAC-LC stereo | no edit list: the first frame lasts until the video starts |
+| `aac.ts` | MPEG transport stream | AAC-LC (ADTS) stereo | several frames in a packet |
+| `aac_51.mkv` | Matroska | AAC-LC 5.1 | codec delay |
+| `he_aac.m4a` | MP4 | HE-AAC v1 stereo | |
+| `he_aac_v2.m4a` | MP4 | HE-AAC v2 (parametric stereo) | |
+| `mp3.avi` | AVI | MP3 stereo | H.264 video |
+| `mp2.ts` | MPEG transport stream | MP2 stereo | MPEG-2 video |
+| `mp2_mono.mkv` | Matroska | MP2 mono | |
+| `opus.webm` | WebM | Opus stereo | pre-skip as codec delay, discard padding; VP8 video |
+| `opus.mp4` | MP4 | Opus stereo | pre-skip as edit list |
+| `opus_51.mkv` | Matroska | Opus 5.1 | |
+| `vorbis.webm` | WebM | Vorbis stereo | |
+| `flac.mkv` | Matroska | FLAC stereo | |
+| `flac_51.mp4` | MP4 | FLAC 5.1, 16 kHz | |
+| `alac.mov` | QuickTime | ALAC stereo | |
+| `pcm_s24.mov` | QuickTime | PCM 24-bit big-endian, 8 kHz | |
+| `pcm.avi` | AVI | PCM 16-bit mono, 11.025 kHz | H.264 video |
+| `ac3.avi` | AVI | AC-3 stereo | H.264 video |
+| `ac3.ts` | MPEG transport stream | AC-3 stereo | H.264 video |
+| `ac3_51.mkv` | Matroska | AC-3 5.1 | language `ukr`, name `Dub` |
+| `eac3_51.mp4` | MP4 | E-AC-3 5.1 | |
+| `dts_51.mkv` | Matroska | DTS core 5.1 | 0.6 s |
+| `truehd_51.mkv` | Matroska | Dolby TrueHD 5.1 | 0.6 s |
+
+`<clip>.pcm`: 2048 frames of FFmpeg's decoding, from 10 ms before the tones start, as 16-bit
+little-endian stereo at the clip's own rate. FFmpeg decoded every channel; the frames were
+placed on the file's timeline at the times FFmpeg gave them (a jump of more than 0.1 s
+filled with silence, except in AVI) and folded down to stereo with the coefficients
+Dubline uses (FFmpeg's, scaled so a full-scale signal cannot clip; mono on both sides). The
+sample counts the tests expect are FFmpeg's too, except where an edit list ends before the
+media (`aac_delayed.mov`, `opus.mp4`): FFmpeg plays the rest, Dubline leaves it out.
+
+The commands:
+
+```sh
+f() { ffmpeg -hide_banner -loglevel error -y "$@"; }
+G='between(t,0.2,1.3)'; G1='between(t,0.2,0.8)'; G2='between(t,0.2,0.45)'
+ST="aevalsrc='0.3*sin(2*PI*440*t)*$G|0.3*sin(2*PI*660*t)*$G':s=48000:d=1.5:c=stereo"
+tones() { # amplitude gate duration
+  echo "aevalsrc='$1*sin(2*PI*410*t)*$2|$1*sin(2*PI*610*t)*$2|$1*sin(2*PI*830*t)*$2|$1*sin(2*PI*70*t)*$2|$1*sin(2*PI*1030*t)*$2|$1*sin(2*PI*1270*t)*$2':s=48000:d=$3:c=5.1"
+}
+S51=$(tones 0.25 "$G" 1.5); LL51=$(tones 0.05 "$G1" 1); TH51=$(tones 0.05 "$G2" 0.6); DT51=$(tones 0.25 "$G2" 0.6)
+LL="aevalsrc='0.05*sin(2*PI*440*t)*$G1|0.05*sin(2*PI*660*t)*$G1':s=48000:d=1:c=stereo"
+V="-f lavfi -i color=c=gray:s=64x64:r=12:d=1.5"
+X264="-c:v libx264 -preset ultrafast -x264-params bframes=2:keyint=12 -pix_fmt yuv420p"
+f $V -f lavfi -i "$ST" $X264 -c:a aac -b:a 64k aac.mp4
+f $V -itsoffset 0.1 -f lavfi -i "$ST" $X264 -c:a aac -b:a 64k -metadata:s:a:0 language=eng aac_delayed.mov
+f -f lavfi -i "$S51" -c:a aac -b:a 128k aac_51.mkv
+f $V -f lavfi -i "$ST" $X264 -c:a aac -b:a 64k -movflags frag_keyframe+empty_moov+default_base_moof aac_fragmented.mp4
+f $V -f lavfi -i "$ST" $X264 -c:a aac -b:a 64k aac.ts
+f $V -f lavfi -i "$ST" $X264 -c:a libmp3lame -b:a 64k mp3.avi
+f $V -f lavfi -i "$ST" -c:v mpeg2video -c:a mp2 -b:a 128k mp2.ts
+f -f lavfi -i "$ST" -ac 1 -c:a mp2 -b:a 96k mp2_mono.mkv
+f $V -f lavfi -i "$ST" -c:v libvpx -b:v 50k -c:a libopus -b:a 48k opus.webm
+f -f lavfi -i "$ST" -c:a libopus -b:a 48k opus.mp4
+f -f lavfi -i "$S51" -c:a libopus -b:a 96k opus_51.mkv
+f -f lavfi -i "$ST" -c:a libvorbis -q:a 0 vorbis.webm
+f -f lavfi -i "$LL" -sample_fmt s16 -c:a flac flac.mkv
+f -f lavfi -i "$LL51" -ar 16000 -sample_fmt s16 -c:a flac flac_51.mp4
+f -f lavfi -i "$LL" -sample_fmt s16p -c:a alac alac.mov
+f -f lavfi -i "$LL" -ar 8000 -c:a pcm_s24be pcm_s24.mov
+f $V -f lavfi -i "$LL" $X264 -ar 11025 -ac 1 -c:a pcm_s16le pcm.avi
+f -f lavfi -i "$S51" -c:a ac3 -b:a 192k -metadata:s:a:0 language=ukr -metadata:s:a:0 title=Dub ac3_51.mkv
+f $V -f lavfi -i "$ST" $X264 -c:a ac3 -b:a 96k ac3.ts
+f $V -f lavfi -i "$ST" $X264 -c:a ac3 -b:a 96k ac3.avi
+f -f lavfi -i "$S51" -c:a eac3 -b:a 192k eac3_51.mp4
+f -f lavfi -i "$DT51" -af "aformat=channel_layouts=5.1(side)" -c:a dca -b:a 768k -strict -2 dts_51.mkv
+f -f lavfi -i "$TH51" -sample_fmt s16p -c:a truehd -strict -2 truehd_51.mkv
+```
+
+FFmpeg has no HE-AAC encoder; `he_aac.m4a` and `he_aac_v2.m4a` are the stereo tones (`$ST`)
+encoded by `syom` 0.10.3: `syom::encode_with(&[left, right], 48_000, &options)` with
+`EncodeOptions::m4a().with_bitrate_bps(48_000).with_he(true)` and
+`EncodeOptions::m4a().with_bitrate_bps(32_000).with_he_v2(true)`.
