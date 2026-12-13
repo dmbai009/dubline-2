@@ -19,7 +19,7 @@ pub mod convert;
 mod guard;
 #[cfg(windows)]
 mod mf;
-mod nal;
+pub(crate) mod nal;
 pub mod player;
 mod software;
 

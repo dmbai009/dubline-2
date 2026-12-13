@@ -344,7 +344,7 @@ impl VideoDecoder for MfDecoder {
             data.extend_from_slice(&self.parameter_sets);
         }
         // Windows' H.264 and HEVC decoders read Annex B.
-        if self.length_size > 0 && !nal::looks_annex_b(&packet.data) {
+        if !nal::looks_annex_b(&packet.data, self.length_size) {
             nal::to_annex_b(nal::units(&packet.data, self.length_size), &mut data);
         } else if data.is_empty() {
             return self.feed(&packet.data, packet.pts, duration, packet.keyframe);

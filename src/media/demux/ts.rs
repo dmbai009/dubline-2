@@ -63,6 +63,12 @@ impl Ts {
                 (last_pts, last_dts) = (pts, dts);
             }
             let end = unit_times.iter().map(|(pts, _)| *pts).fold(f64::NEG_INFINITY, f64::max);
+            // The stream headers carry no picture size: the first sequence header does.
+            let (width, height) = if kind == TrackKind::Video {
+                (0..stream.units.len().min(8)).find_map(|unit| file.read_unit(&source, index, unit).ok().and_then(|data| picture_size(&codec, &data))).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
             let id = match stream.id {
                 ts::StreamId::Pid(pid) => u32::from(pid),
                 ts::StreamId::Ps { stream_id, sub_id } => u32::from(stream_id) << 8 | u32::from(sub_id.unwrap_or(0)),
@@ -73,6 +79,8 @@ impl Ts {
                 kind,
                 codec,
                 codec_name: stream.codec.name(),
+                width,
+                height,
                 frame_rate,
                 sample_rate: stream.lpcm.map_or(0, |lpcm| lpcm.sample_rate),
                 channels: stream.lpcm.map_or(0, |lpcm| lpcm.channels as u16),
@@ -86,6 +94,22 @@ impl Ts {
         let duration = tracks.iter().filter_map(|track| track.duration).reduce(f64::max);
         Ok(Self { selected: vec![true; tracks.len()], cursor: vec![0; tracks.len()], source, file, container, tracks, times, duration })
     }
+}
+
+/// The picture size from an MPEG-2 sequence header or an H.264/HEVC SPS.
+fn picture_size(codec: &CodecId, data: &[u8]) -> Option<(u32, u32)> {
+    use crate::media::video::nal;
+    match codec {
+        CodecId::Mpeg2 => {
+            let at = data.windows(4).position(|window| window == [0, 0, 1, 0xB3])? + 4;
+            let bytes = data.get(at..at + 3)?;
+            Some((u32::from(bytes[0]) << 4 | u32::from(bytes[1] >> 4), u32::from(bytes[1] & 0x0F) << 8 | u32::from(bytes[2])))
+        }
+        CodecId::H264 => nal::annex_b(data).into_iter().find_map(nal::h264_sps).map(|sps| (sps.width, sps.height)),
+        CodecId::Hevc => nal::annex_b(data).into_iter().find_map(nal::hevc_sps).map(|sps| (sps.width, sps.height)),
+        _ => None,
+    }
+    .filter(|(width, height)| *width > 0 && *height > 0)
 }
 
 impl Demuxer for Ts {

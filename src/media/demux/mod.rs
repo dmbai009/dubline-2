@@ -8,6 +8,7 @@
 use crate::media::video::ColorInfo;
 use anyhow::{Context, Result, bail};
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -212,8 +213,18 @@ pub trait Demuxer: Send {
     fn keyframes(&self, track: usize) -> Option<Vec<f64>>;
 }
 
-/// Opens a media file with the demuxer its first bytes call for.
+/// Opens a media file with the demuxer its first bytes call for. A demuxer that panics on a
+/// damaged file reports an error instead, and reads nothing more.
 pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
+    let demuxer = catch_unwind(AssertUnwindSafe(|| open_unshielded(path))).unwrap_or_else(|_| Err(damaged()))?;
+    Ok(Box::new(Shielded { inner: demuxer, broken: false }))
+}
+
+fn damaged() -> anyhow::Error {
+    anyhow::anyhow!("The media file is damaged")
+}
+
+fn open_unshielded(path: &Path) -> Result<Box<dyn Demuxer>> {
     let file = File::open(crate::archive::simplified(path)).context("Media file is unavailable")?;
     let source = Source::new(file)?;
     let mut head = [0u8; 4096];
@@ -226,6 +237,49 @@ pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
         Container::MpegTs | Container::MpegPs => Box::new(ts::Ts::open(source, container)?),
     };
     Ok(demuxer)
+}
+
+/// Turns panics of a demuxer into errors.
+struct Shielded {
+    inner: Box<dyn Demuxer>,
+    broken: bool,
+}
+
+impl Shielded {
+    fn guard<T>(&mut self, call: impl FnOnce(&mut dyn Demuxer) -> Result<T>) -> Result<T> {
+        if self.broken {
+            return Err(damaged());
+        }
+        let inner = &mut *self.inner;
+        catch_unwind(AssertUnwindSafe(|| call(inner))).unwrap_or_else(|_| {
+            self.broken = true;
+            Err(damaged())
+        })
+    }
+}
+
+impl Demuxer for Shielded {
+    fn container(&self) -> Container {
+        self.inner.container()
+    }
+    fn tracks(&self) -> &[Track] {
+        self.inner.tracks()
+    }
+    fn select(&mut self, tracks: &[usize]) {
+        self.inner.select(tracks);
+    }
+    fn read(&mut self) -> Result<Option<Packet>> {
+        self.guard(|inner| inner.read())
+    }
+    fn seek(&mut self, track: usize, time: f64) -> Result<f64> {
+        self.guard(|inner| inner.seek(track, time))
+    }
+    fn duration(&self) -> Option<f64> {
+        self.inner.duration()
+    }
+    fn keyframes(&self, track: usize) -> Option<Vec<f64>> {
+        catch_unwind(AssertUnwindSafe(|| self.inner.keyframes(track))).ok().flatten()
+    }
 }
 
 fn read_head(source: &Source, head: &mut [u8]) -> Result<usize> {

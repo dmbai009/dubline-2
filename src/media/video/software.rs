@@ -127,22 +127,41 @@ impl Health {
     }
 }
 
-/// Leaves out packets shown before the keyframe decoding started from.
+/// What to do with a packet after a seek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    Feed,
+    /// A leading picture shown before the keyframe: left out.
+    Skip,
+    /// The same with decoding-order times: its time slot goes to the frame shown before.
+    SkipSlot,
+}
+
+/// Leaves out the pictures shown before the keyframe decoding started from (open-GOP leading
+/// pictures, which need references from before it). With presentation times they are the
+/// packets shown earlier than the keyframe; with decoding-order times (AVI) they are the
+/// B-pictures right after it.
 #[derive(Default)]
 struct Start {
     keyframe: Option<f64>,
+    leading: bool,
 }
 
 impl Start {
-    /// Whether to feed `packet`.
-    fn admit(&mut self, packet: &Packet) -> bool {
-        match self.keyframe {
-            None => {
-                self.keyframe = Some(packet.pts);
-                true
+    fn admit(&mut self, packet: &Packet, decode_order: bool, is_b: impl FnOnce() -> bool) -> Admit {
+        let Some(start) = self.keyframe else {
+            self.keyframe = Some(packet.pts);
+            self.leading = true;
+            return Admit::Feed;
+        };
+        if decode_order {
+            if self.leading && is_b() {
+                return Admit::SkipSlot;
             }
-            Some(start) => packet.pts + 1e-6 >= start,
+            self.leading = false;
+            return Admit::Feed;
         }
+        if packet.pts + 1e-6 >= start { Admit::Feed } else { Admit::Skip }
     }
 
     fn reset(&mut self) {
@@ -324,7 +343,7 @@ mod h264 {
         }
 
         fn decode(&mut self, packet: &Packet) -> Result<()> {
-            if !self.start.admit(packet) {
+            if self.start.admit(packet, false, || false) != Admit::Feed {
                 return Ok(());
             }
             if !self.configured && !self.parameter_sets.is_empty() {
@@ -333,7 +352,7 @@ mod h264 {
                 let units = parse_annex_b(&sets);
                 caught(|| self.feed(&units))??;
             }
-            let units = if self.length_size > 0 && !nal::looks_annex_b(&packet.data) { parse_avcc(&packet.data, self.length_size) } else { parse_annex_b(&packet.data) };
+            let units = if !nal::looks_annex_b(&packet.data, self.length_size) { parse_avcc(&packet.data, self.length_size) } else { parse_annex_b(&packet.data) };
             if units.iter().any(|unit| matches!(unit.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr | NalUnitType::SliceDataA)) {
                 self.times.push(packet.pts, duration_or(packet.duration, self.nominal));
             }
@@ -480,7 +499,7 @@ mod hevc {
         }
 
         fn decode(&mut self, packet: &Packet) -> Result<()> {
-            if !self.start.admit(packet) {
+            if self.start.admit(packet, false, || false) != Admit::Feed {
                 return Ok(());
             }
             if !self.configured && !self.parameter_sets.is_empty() {
@@ -489,7 +508,7 @@ mod hevc {
                 let units = parse_annex_b(&sets);
                 caught(|| self.feed(&units))??;
             }
-            let units = if self.length_size > 0 && !nal::looks_annex_b(&packet.data) { parse_hvcc(&packet.data, self.length_size as u8) } else { parse_annex_b(&packet.data) };
+            let units = if !nal::looks_annex_b(&packet.data, self.length_size) { parse_hvcc(&packet.data, self.length_size as u8) } else { parse_annex_b(&packet.data) };
             if units.iter().any(|unit| unit.nuh_layer_id == 0 && unit.nal_unit_type.is_vcl()) {
                 self.times.push(packet.pts, duration_or(packet.duration, self.nominal));
             }
@@ -841,21 +860,33 @@ mod mpeg2 {
         }
     }
 
+    /// The `picture_coding_type` of the first picture of a packet: 1 I, 2 P, 3 B.
+    fn picture_type(data: &[u8]) -> Option<u8> {
+        let at = data.windows(4).position(|window| window == [0, 0, 1, 0])?;
+        Some((data.get(at + 5)? >> 3) & 7)
+    }
+
     impl VideoDecoder for Mpeg2 {
         fn name(&self) -> String {
             "software MPEG-2".into()
         }
 
         fn decode(&mut self, packet: &Packet) -> Result<()> {
-            if !self.start.admit(packet) {
-                return Ok(());
+            let duration = duration_or(packet.duration, self.nominal);
+            match self.start.admit(packet, self.decode_order, || picture_type(&packet.data) == Some(3)) {
+                Admit::Feed => {}
+                Admit::Skip => return Ok(()),
+                Admit::SkipSlot => {
+                    self.pending.push(packet.pts, duration);
+                    self.pending.pop();
+                    return Ok(());
+                }
             }
             if !self.configured && !self.config.is_empty() {
                 self.configured = true;
                 let config = self.config.clone();
                 let _ = caught(|| self.decoder.decode(&config, 0))?;
             }
-            let duration = duration_or(packet.duration, self.nominal);
             let key = if self.decode_order {
                 self.pending.push(packet.pts, duration);
                 0
@@ -905,6 +936,7 @@ mod mpeg4 {
         config: Vec<u8>,
         configured: bool,
         pending: Pending,
+        decode_order: bool,
         start: Start,
         out: VecDeque<VideoFrame>,
         size: (usize, usize),
@@ -928,6 +960,7 @@ mod mpeg4 {
                 config: track.private.clone(),
                 configured: false,
                 pending: Pending::default(),
+                decode_order: track.decode_order_times,
                 start: Start::default(),
                 out: VecDeque::new(),
                 size: (track.width as usize, track.height as usize),
@@ -961,10 +994,11 @@ mod mpeg4 {
         }
     }
 
-    /// Whether a packet holds a coded VOP (the 7-byte "not coded" VOPs of packed bitstreams and
-    /// configuration-only packets make no frame of their own).
-    fn has_vop(data: &[u8]) -> bool {
-        data.windows(4).any(|window| window == [0, 0, 1, 0xB6])
+    /// The `vop_coding_type` of the first VOP of a packet (0 I, 1 P, 2 B, 3 S); `None` for
+    /// packets without one (configuration only), which make no frame.
+    fn vop_type(data: &[u8]) -> Option<u8> {
+        let at = data.windows(4).position(|window| window == [0, 0, 1, 0xB6])?;
+        Some(data.get(at + 4)? >> 6)
     }
 
     impl VideoDecoder for Mpeg4 {
@@ -973,16 +1007,23 @@ mod mpeg4 {
         }
 
         fn decode(&mut self, packet: &Packet) -> Result<()> {
-            if !self.start.admit(packet) {
-                return Ok(());
+            let duration = duration_or(packet.duration, self.nominal);
+            match self.start.admit(packet, self.decode_order, || vop_type(&packet.data) == Some(2)) {
+                Admit::Feed => {}
+                Admit::Skip => return Ok(()),
+                Admit::SkipSlot => {
+                    self.pending.push(packet.pts, duration);
+                    self.pending.pop();
+                    return Ok(());
+                }
             }
             if !self.configured && !self.config.is_empty() {
                 self.configured = true;
                 let config = self.config.clone();
                 let _ = caught(|| self.decoder.decode(&config))?;
             }
-            if has_vop(&packet.data) {
-                self.pending.push(packet.pts, duration_or(packet.duration, self.nominal));
+            if vop_type(&packet.data).is_some() {
+                self.pending.push(packet.pts, duration);
             }
             match caught(|| self.decoder.decode_with_pts(&packet.data, None))? {
                 Ok(frames) => {

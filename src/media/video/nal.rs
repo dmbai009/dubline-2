@@ -111,9 +111,19 @@ pub fn annex_b(data: &[u8]) -> Vec<&[u8]> {
     found
 }
 
-/// Whether a packet looks like an Annex B stream rather than length-prefixed units.
-pub fn looks_annex_b(data: &[u8]) -> bool {
-    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+/// Whether a packet holds Annex B rather than `length_size`-byte length-prefixed units (some
+/// muxers store start codes in MP4 and Matroska). Lengths that tile the packet exactly win:
+/// a length such as `00 00 01 EA` also starts like a start code.
+pub fn looks_annex_b(data: &[u8], length_size: usize) -> bool {
+    if length_size == 0 {
+        return true;
+    }
+    let mut at = 0;
+    while at + length_size <= data.len() {
+        let length = data[at..at + length_size].iter().fold(0usize, |value, byte| value << 8 | usize::from(*byte));
+        at += length_size + length;
+    }
+    at != data.len() && (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]))
 }
 
 /// Writes NAL units as an Annex B stream.
@@ -503,7 +513,11 @@ mod tests {
         assert_eq!(annex_b(&annex), [&[0x67, 1, 2][..], &[0x68, 3], &[0x65, 4]]);
         let prefixed = [0, 0, 0, 2, 0x67, 1, 0, 0, 0, 1, 0x68, 0, 0, 0, 9];
         assert_eq!(units(&prefixed, 4), [&[0x67, 1][..], &[0x68]]);
-        assert!(looks_annex_b(&annex) && !looks_annex_b(&prefixed));
+        assert!(looks_annex_b(&annex, 4) && !looks_annex_b(&prefixed[..10], 4));
+        // A length of 0x1EA reads like a start code but tiles the packet.
+        let mut tiled = vec![0, 0, 1, 0xEA];
+        tiled.extend(std::iter::repeat_n(7, 0x1EA));
+        assert!(!looks_annex_b(&tiled, 4));
         assert_eq!(unescape(&[0, 0, 3, 1, 0, 0, 3]), [0, 0, 1, 0, 0]);
     }
 
