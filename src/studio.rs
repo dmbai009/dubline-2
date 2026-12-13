@@ -40,6 +40,7 @@ mod launcher;
 mod layout;
 mod live;
 mod native;
+mod notify;
 mod overlays;
 mod panels;
 mod prompt;
@@ -116,6 +117,10 @@ struct Preferences {
     folded: BTreeSet<String>,
     /// Position and size of the popped-out video window: x, y, width, height in points.
     video_window: Option<[f32; 4]>,
+    /// Hiding in the notification area.
+    tray: notify::TrayPrefs,
+    /// Which notifications show.
+    notifications: notify::NotifyPrefs,
 }
 
 impl Default for Preferences {
@@ -159,6 +164,8 @@ impl Default for Preferences {
             ui_zoom: 1.0,
             folded: BTreeSet::new(),
             video_window: None,
+            tray: notify::TrayPrefs::default(),
+            notifications: notify::NotifyPrefs::default(),
         }
     }
 }
@@ -263,6 +270,8 @@ struct RenderTask {
     description: TaskLabel,
     progress: f32,
     cancel: Arc<AtomicBool>,
+    /// The file the task writes, shown in Explorer from its notification.
+    output: Option<PathBuf>,
 }
 
 /// What a running task says it does.
@@ -439,6 +448,8 @@ pub struct Studio {
     watch_left: bool,
     watch_started: Option<u64>,
     native: native::Native,
+    /// The notification area and notifications.
+    background: notify::Background,
     events: Sender<Event>,
     queue: Receiver<Event>,
 }
@@ -649,6 +660,7 @@ impl Studio {
             watch_left: false,
             watch_started: None,
             native: native::Native::default(),
+            background: notify::Background::default(),
             events,
             queue,
         };
@@ -1109,6 +1121,7 @@ impl Studio {
             Session::Joined(session) => session.revision = snapshot.revision,
             Session::Local { .. } => {}
         }
+        self.notice_room(&snapshot);
         self.notice_arrivals(&snapshot);
         self.participants = snapshot.participants;
         self.room_sessions = (snapshot.sessions.clone(), snapshot.active_session.clone());
@@ -1387,8 +1400,16 @@ impl Studio {
             description: TaskLabel::Key(description.into()),
             progress: 0.0,
             cancel: cancel.clone(),
+            output: None,
         });
         cancel
+    }
+
+    /// Remembers the file the task begun now writes.
+    fn task_output(&mut self, path: &Path) {
+        if let Some(task) = &mut self.task {
+            task.output = Some(path.to_owned());
+        }
     }
 
     fn save_project(&mut self) {
@@ -1425,6 +1446,7 @@ impl Studio {
         };
         let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
         self.begin("task.savingProject");
+        self.task_output(&path);
         self.job(move || {
             Event::Operation(
                 archive::save(&path, &scene, &store).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
@@ -1459,6 +1481,7 @@ impl Studio {
         };
         let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
         self.begin("task.exportingPack");
+        self.task_output(&path);
         self.job(move || {
             Event::Operation(
                 voxalike::export(&path, &store, &scene)
@@ -1517,6 +1540,7 @@ impl Studio {
         let acceleration = self.prefs.acceleration;
         let lang = self.prefs.locale;
         let cancel = self.begin(task);
+        self.task_output(&path);
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |progress: f32| {
@@ -2259,6 +2283,7 @@ impl Studio {
                             if self.offline > 0 {
                                 self.offline = 0;
                                 self.overlays.toast(self.prefs.locale.tr("conn.restored"));
+                                self.notice_restored();
                             }
                             // Host clock offset, assuming a symmetric round trip.
                             let local = crate::model::timestamp_ms() as i64;
@@ -2276,8 +2301,7 @@ impl Studio {
                         Err(error) => {
                             let reason = RoomError::find(&error);
                             if reason == Some(&RoomError::Removed) {
-                                self.removed = true;
-                                self.leave_room();
+                                self.removed_from_room();
                             } else if reason == Some(&RoomError::Expired) && !self.invite_input.is_empty() {
                                 // The host forgot this guest after a long outage: join again.
                                 self.offline += 1;
@@ -2286,6 +2310,7 @@ impl Studio {
                                 self.offline += 1;
                                 if self.offline == 3 {
                                     self.overlays.toast(self.prefs.locale.tr("conn.lost"));
+                                    self.notice_lost();
                                 }
                             }
                         }
@@ -2377,8 +2402,7 @@ impl Studio {
                                 session.polling = false;
                             }
                             if RoomError::find(&error) == Some(&RoomError::Removed) {
-                                self.removed = true;
-                                self.leave_room();
+                                self.removed_from_room();
                             }
                         }
                     }
@@ -2470,11 +2494,16 @@ impl Studio {
                                 self.overlays.toast(lang.tf("unsent.kept", &[("reason", &message)]));
                                 let _ = self.pending.update(&id, |item| item.held = Some(message.clone()));
                                 self.upload_failures = 0;
+                                self.notice_upload(Some(&message));
                             } else {
                                 if self.upload_failures == 0 && !own {
                                     self.overlays.toast(lang.tr("toast.takeQueued"));
                                 }
                                 self.upload_failures += 1;
+                                // Still not sent after a few tries: worth a word.
+                                if self.upload_failures == 4 {
+                                    self.notice_upload(None);
+                                }
                             }
                         }
                     }
@@ -2657,23 +2686,34 @@ impl eframe::App for Studio {
 
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.native_logic(ctx, frame);
+        self.background_logic(ctx, frame);
         self.process_events();
-        let dropped: Vec<PathBuf> = ctx.input(|input| {
-            input.raw.dropped_files.iter().map(|file| file.path().to_owned()).collect()
-        });
+        self.notice_task();
+        // While hidden no pass reads input, so what the last one saw is still there.
+        let dropped: Vec<PathBuf> = if self.background.hidden {
+            Vec::new()
+        } else {
+            ctx.input(|input| input.raw.dropped_files.iter().map(|file| file.path().to_owned()).collect())
+        };
         if !dropped.is_empty() {
             self.open_dropped(dropped);
         }
-        self.follow_watch(ctx);
+        if !self.background.hidden || self.prefs.tray.watch_audio {
+            self.follow_watch(ctx);
+        }
         if let Some(request) = crate::desktop::incoming() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.restore_window();
             if let Some(path) = request {
                 self.open_path(path);
             }
         }
-        // Closing with a take, export or save in progress asks first.
-        if ctx.input(|input| input.viewport().close_requested()) && !self.close_confirmed {
+        let close = ctx.input(|input| input.viewport().close_requested()) && !self.close_confirmed;
+        if close && !std::mem::take(&mut self.background.quitting) && self.close_hides() {
+            // The room and the work in progress carry on in the notification area.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray();
+        } else if close {
+            // Closing with a take, export or save in progress asks first.
             // Unsent takes and edits, and a scene the disk refused, count as unsaved work.
             let saved = self.persist().is_ok();
             let busy = self.recording.is_some()
@@ -2701,6 +2741,8 @@ impl eframe::App for Studio {
                 );
                 prompt.danger = true;
                 self.ask(prompt);
+                // The question needs the window, also when Quit came from the icon.
+                self.restore_window();
             } else {
                 // Settings waiting for their debounce go to disk too.
                 self.save_pending(true);
@@ -2717,11 +2759,14 @@ impl eframe::App for Studio {
         if self.session.host().is_some() || self.guest() {
             self.poll();
             // Room events wake the window (the host's waker, guest poll answers); this
-            // only keeps clocks and the published session list going.
-            ctx.request_repaint_after(Duration::from_secs(1));
+            // only keeps clocks and the published session list going, and retries uploads,
+            // which hidden can wait a little longer.
+            ctx.request_repaint_after(Duration::from_secs(if self.background.hidden { 5 } else { 1 }));
         }
         self.save_pending(false);
-        if let Some(result) = self.preview.frame() {
+        // Hidden, the decoder is let go and no frame goes to the GPU.
+        let frame = if self.background.hidden { None } else { self.preview.frame() };
+        if let Some(result) = frame {
             match result {
                 // The reader answers requests within one video frame with the same frame:
                 // it is uploaded once.
@@ -2760,7 +2805,9 @@ impl eframe::App for Studio {
             if playback.update_position {
                 self.transport.position =
                     (playback.start + playback.output.elapsed().as_secs_f64()).min(playback.until);
-                self.preview.request(self.transport.position);
+                if !self.background.hidden {
+                    self.preview.request(self.transport.position);
+                }
             }
             if let Some(error) = playback.output.error() {
                 self.failure(anyhow::anyhow!("{error}"));
@@ -2768,8 +2815,10 @@ impl eframe::App for Studio {
             } else if playback.output.done() {
                 self.stop();
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // The device plays on its own; hidden, only its end and the screening are watched.
+            ctx.request_repaint_after(Duration::from_millis(if self.background.hidden { 250 } else { 16 }));
         }
+        self.sync_tray();
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -2813,7 +2862,11 @@ impl Studio {
         self.codec_help(&ctx);
         self.overlays(&ctx);
         self.drop_overlay(&ctx);
-        self.video_window(&ctx);
+        // Leaving the video window out of the pass that hides the studio closes it, so that
+        // no window of Dubline is drawn while hidden; it comes back with the studio.
+        if !self.background.hidden {
+            self.video_window(&ctx);
+        }
         widgets::stock_focus_ring(&ctx);
     }
 }
@@ -3993,6 +4046,7 @@ impl Studio {
             if studio.offline > 0 {
                 studio.offline = 0;
                 studio.overlays.toast(studio.prefs.locale.tr("conn.restored"));
+                studio.notice_restored();
             }
         };
         match event {
@@ -4015,6 +4069,7 @@ impl Studio {
                 self.offline += 1;
                 if self.offline == 3 {
                     self.overlays.toast(self.prefs.locale.tr("conn.lost"));
+                    self.notice_lost();
                 }
             }
             LinkEvent::Ended(reason) => {
@@ -4022,8 +4077,7 @@ impl Studio {
                     session.link = None;
                 }
                 if reason == RoomError::Removed {
-                    self.removed = true;
-                    self.leave_room();
+                    self.removed_from_room();
                 } else if !self.invite_input.is_empty() {
                     // The host forgot this guest after a long outage: join again.
                     self.offline += 1;
@@ -5041,6 +5095,265 @@ mod workflow_tests {
         assert_eq!((place(&app, 1), place(&app, 5)), (Some(("B".into(), 2.0)), Some(("C".into(), 1.0))));
         press(&mut app, &ctx, &[(egui::Key::Z, egui::Modifiers::COMMAND)]);
         assert_eq!((place(&app, 1), place(&app, 5)), (Some(("A".into(), 2.0)), Some(("B".into(), 1.0))));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::notify::Target;
+    use super::*;
+    use crate::room::Host;
+    use crate::tray::{Note, Recorder, TrayEvent};
+    use eframe::App as _;
+
+    /// A studio past the launcher whose notification area icon only records.
+    fn studio(dir: &Path, name: &str) -> Result<(Studio, Recorder)> {
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("settings.json"), serde_json::json!({ "check_updates": false, "name": name }).to_string())?;
+        let mut app = Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())?;
+        app.launching = false;
+        let recorder = Recorder::default();
+        app.background.port = Some(Box::new(recorder.clone()));
+        Ok((app, recorder))
+    }
+
+    /// One pass of a window eframe does not draw: the logic alone, with `input`.
+    fn pass(app: &mut Studio, frame: &mut eframe::Frame, input: egui::RawInput) -> Vec<egui::ViewportCommand> {
+        let ctx = app.ctx.clone();
+        let output = ctx.run_logic(&input, |ctx| app.logic(ctx, frame));
+        output.viewport_commands.into_values().flatten().collect()
+    }
+
+    fn tick(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
+        pass(app, frame, egui::RawInput::default())
+    }
+
+    /// A pass in which the window's close button was pressed.
+    fn close(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        if let Some(root) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            root.events.push(egui::ViewportEvent::Close);
+        }
+        pass(app, frame, input)
+    }
+
+    fn notes(recorder: &Recorder) -> Vec<Note> {
+        recorder.log.lock().unwrap().notes.clone()
+    }
+
+    fn click(recorder: &Recorder, event: TrayEvent) {
+        recorder.log.lock().unwrap().pending.push(event);
+    }
+
+    fn scene() -> Scene {
+        let mut scene = Scene::new("Studio".into());
+        scene.roles.push("Narrator".into());
+        for id in [1, 2] {
+            scene.lines.push(Line { id, character: "Narrator".into(), start: id as f64, end: id as f64 + 0.5, ..Line::default() });
+        }
+        scene
+    }
+
+    #[test]
+    fn hiding_stops_what_only_serves_the_screen_and_restoring_brings_it_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, recorder) = studio(dir.path(), "Ann")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.adopt(scene(), Vec::new());
+        // A playback start being prepared counts as playing.
+        app.transport.pending = true;
+        app.hide_to_tray();
+        let commands = tick(&mut app, &mut frame);
+        assert!(commands.contains(&egui::ViewportCommand::Visible(false)), "{commands:?}");
+        assert!(app.background.hidden && app.background.video_suspended);
+        assert!(app.texture.is_none() && !app.transport.playing(), "No video, no playback");
+        assert_eq!(app.seen(&app.ctx.clone()), super::notify::Seen::Hidden);
+        // The first time explains where Dubline went, once.
+        assert_eq!(notes(&recorder).len(), 1);
+        assert!(app.prefs.tray.explained);
+        app.restore_window();
+        app.hide_to_tray();
+        assert_eq!(notes(&recorder).len(), 1);
+        // A screening does not play while hidden, unless the person wants to keep listening.
+        app.watch = Some(crate::room::Watch { serial: 1, playing: true, position: 0.0, rate: 1.0, at: 0, by: "Bob".into() });
+        tick(&mut app, &mut frame);
+        assert!(!app.transport.playing(), "The screening waits for the window");
+        app.prefs.tray.watch_audio = true;
+        tick(&mut app, &mut frame);
+        assert!(app.transport.playing(), "The screening plays on");
+        app.stop();
+        app.watch = None;
+        // A click on the icon brings everything back.
+        click(&recorder, TrayEvent::Activate);
+        let commands = tick(&mut app, &mut frame);
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)) && commands.contains(&egui::ViewportCommand::Focus), "{commands:?}");
+        assert!(!app.background.hidden && !app.background.video_suspended);
+        Ok(())
+    }
+
+    #[test]
+    fn the_close_button_hides_in_a_room_or_always_and_quit_still_closes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, recorder) = studio(dir.path(), "Ann")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        // Alone, the default closes.
+        let commands = close(&mut app, &mut frame);
+        assert!(!commands.contains(&egui::ViewportCommand::CancelClose) && !app.background.hidden);
+        app.prefs.tray.close = super::notify::CloseAction::Always;
+        let commands = close(&mut app, &mut frame);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose) && app.background.hidden, "{commands:?}");
+        // Quit from the icon closes, also from the notification area.
+        click(&recorder, TrayEvent::Menu(30));
+        let commands = tick(&mut app, &mut frame);
+        assert!(commands.contains(&egui::ViewportCommand::Close), "{commands:?}");
+        let commands = close(&mut app, &mut frame);
+        assert!(!commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
+        // Without a notification area the button always closes.
+        app.background.port = None;
+        app.prefs.tray.close = super::notify::CloseAction::Always;
+        assert!(!app.close_hides());
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_with_unsent_work_asks_in_the_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, recorder) = studio(dir.path(), "Ann")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.hide_to_tray();
+        app.begin("task.exportingVideo");
+        click(&recorder, TrayEvent::Menu(30));
+        tick(&mut app, &mut frame);
+        let commands = close(&mut app, &mut frame);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)), "The question shows: {commands:?}");
+        assert!(app.prompt.is_some() && !app.background.hidden);
+        Ok(())
+    }
+
+    #[test]
+    fn notifications_lead_to_what_they_are_about() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, recorder) = studio(dir.path(), "Ann")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.adopt(scene(), Vec::new());
+        for (target, check) in [
+            (Target::Line(2), (|app: &Studio| app.selected.contains(&2) && app.draft.as_ref().is_some_and(|line| line.id == 2)) as fn(&Studio) -> bool),
+            (Target::Unsent, |app: &Studio| app.unsent_open),
+            (Target::Chat(7), |app: &Studio| app.background.chat_focus.is_some_and(|(stamp, _)| stamp == 7)),
+            (Target::Room, |_: &Studio| true),
+        ] {
+            app.hide_to_tray();
+            app.background.target = Some(target.clone());
+            click(&recorder, TrayEvent::NoteClicked);
+            tick(&mut app, &mut frame);
+            assert!(!app.background.hidden, "{target:?} shows the window");
+            assert!(check(&app), "{target:?}");
+        }
+        // A line that is gone leaves the selection alone.
+        app.selected.clear();
+        app.open_target(Target::Line(99));
+        assert!(app.selected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn task_endings_notify_with_their_file_and_the_icon_counts_unseen_news() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, recorder) = studio(dir.path(), "Ann")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.prefs.tray.explained = true;
+        app.hide_to_tray();
+        let output = dir.path().join("Video.mp4");
+        fs::write(&output, b"video")?;
+        app.begin("task.exportingVideo");
+        app.task_output(&output);
+        tick(&mut app, &mut frame);
+        app.events.send(Event::Operation(Ok("Saved".into())))?;
+        tick(&mut app, &mut frame);
+        let shown = notes(&recorder);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        let task = app.prefs.locale.tr("task.exportingVideo").trim_end_matches('…');
+        assert!(shown[0].title.contains(task), "{}", shown[0].title);
+        assert_eq!(app.background.target, Some(Target::Reveal(output)));
+        let state = recorder.log.lock().unwrap().state.clone().context("icon shown")?;
+        assert!(state.attention && state.tooltip.contains("1"), "{state:?}");
+        // Looking at the studio clears the badge.
+        app.restore_window();
+        tick(&mut app, &mut frame);
+        let state = recorder.log.lock().unwrap().state.clone().context("icon shown")?;
+        assert!(!state.attention, "{state:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_guest_hears_a_mention_once_and_keeps_working_with_the_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let invite = host.invite("127.0.0.1");
+        let guest = Guest::join(&invite, &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        let (mut app, recorder) = studio(&dir.path().join("guest"), "Bob")?;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        app.invite_input = invite;
+        app.prefs.tray.explained = true;
+        app.hide_to_tray();
+        let wait = |app: &mut Studio, frame: &mut eframe::Frame, done: &dyn Fn(&Studio) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(10));
+                tick(app, frame);
+            }
+        };
+        wait(&mut app, &mut frame, &|app| app.participants.contains(&"Bob".to_owned()));
+        // Work started before and while hidden goes on: a chat line and a take.
+        app.edit_room(Edit::Chat("On my way".into()));
+        let asset = {
+            let (name, mut temp) = app.store.allocate("wav", true)?;
+            let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+            for index in 0..4_800 {
+                writer.write_sample(((index % 100) as i16 - 50) * 100)?;
+            }
+            writer.finalize()?;
+            app.store.commit(&name, temp)?;
+            name
+        };
+        let take = Take { asset: Some(asset), upload_id: Some(Uuid::new_v4().to_string()), ..Take::default() };
+        let entry = app.pending_entry(1, None, take, None);
+        app.pending.push(entry, None)?;
+        app.last_upload = Instant::now() - Duration::from_secs(10);
+        host.apply(Edit::Chat("@bob, your line is next".into()))?;
+        host.apply(Edit::Chat("Anyone else ready?".into()))?;
+        wait(&mut app, &mut frame, &|app| {
+            app.messages.iter().any(|message| message.text == "Anyone else ready?")
+                && app.session.queued_edits() == 0
+                && app.pending.next(app.room_sessions.1.as_deref(), &app.invite_input).is_none()
+                && app.upload_in_flight.is_none()
+        });
+        for _ in 0..20 {
+            tick(&mut app, &mut frame);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.background.hidden, "Still hidden");
+        let shown = notes(&recorder);
+        assert_eq!(shown.len(), 1, "Only the mention notifies: {shown:?}");
+        assert!(shown[0].title.contains("Alice") && shown[0].body.contains("your line"), "{shown:?}");
+        let snapshot = host.snapshot();
+        assert!(snapshot.chat.iter().any(|message| message.author == "Bob" && message.text == "On my way"));
+        assert!(snapshot.scene.lines[0].take.asset.is_some(), "The take reached the host");
+        // The tooltip says where Dubline is; the badge marks the mention.
+        let state = recorder.log.lock().unwrap().state.clone().context("icon shown")?;
+        assert!(state.attention && state.tooltip.contains("Alice"), "{state:?}");
+        // Its click opens the chat at the message.
+        let stamp = app.messages.iter().find(|message| message.text.starts_with("@bob")).map(|message| message.stamp);
+        click(&recorder, TrayEvent::NoteClicked);
+        tick(&mut app, &mut frame);
+        assert!(!app.background.hidden && app.prefs.layout.chat);
+        assert_eq!(app.background.chat_focus.map(|(stamp, _)| stamp), stamp);
         Ok(())
     }
 }

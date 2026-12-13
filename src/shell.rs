@@ -81,6 +81,16 @@ mod imp {
     pub fn flash() {}
 }
 
+/// Hands the memory pages the process is not using now back to Windows, as Windows did for
+/// minimized windows: what Dubline touches again comes back as it is used.
+pub fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// Remembers the main window, from its native handle.
 pub fn attach(window: &impl raw_window_handle::HasWindowHandle) {
     if let Ok(handle) = window.window_handle()

@@ -14,6 +14,8 @@ pub(super) struct Toast {
 #[derive(Clone, Copy)]
 pub(super) enum ToastAction {
     OpenLine(u64),
+    /// Opens the chat at the message with this time stamp.
+    OpenChat(u64),
     Undo,
     Redo,
 }
@@ -67,6 +69,15 @@ impl Overlays {
             text,
             until: Instant::now() + Duration::from_secs(7),
             action: Some((label, ToastAction::OpenLine(line))),
+        });
+    }
+
+    /// A mention, with a button that opens the chat at it.
+    pub(super) fn toast_chat(&mut self, text: String, label: String, stamp: u64) {
+        self.toast = Some(Toast {
+            text,
+            until: Instant::now() + Duration::from_secs(7),
+            action: Some((label, ToastAction::OpenChat(stamp))),
         });
     }
 
@@ -372,7 +383,7 @@ impl Studio {
                                     ui.add(egui::Label::new(RichText::new(text).font(semibold(13.0)).color(palette.text)).wrap());
                                     if let Some((label, kind)) = &action {
                                         let button = match kind {
-                                            ToastAction::OpenLine(_) => CssButton::new(Kind::Record, label.clone()),
+                                            ToastAction::OpenLine(_) | ToastAction::OpenChat(_) => CssButton::new(Kind::Record, label.clone()),
                                             _ => CssButton::new(Kind::Outline, label.clone()),
                                         };
                                         if ui.add(button.padding(10.0, 3.0)).clicked() {
@@ -387,6 +398,10 @@ impl Studio {
                     Some(ToastAction::OpenLine(line)) => {
                         self.overlays.toast = None;
                         self.reveal_line(line);
+                    }
+                    Some(ToastAction::OpenChat(stamp)) => {
+                        self.overlays.toast = None;
+                        self.open_target(super::notify::Target::Chat(stamp));
                     }
                     Some(ToastAction::Undo) => self.undo_edit(false),
                     Some(ToastAction::Redo) => self.undo_edit(true),
