@@ -99,6 +99,7 @@ impl Studio {
             self.prefs.check_recordings,
             self.prefs.show_cursors,
         );
+        self.audio_setup_card(ui);
         section(
             ui,
             lang.tr("audio.device.title"),
@@ -312,6 +313,7 @@ impl Studio {
                     }
                 });
             });
+            section(left, lang.tr("entry.settings.title"), |ui| self.start_screen_setting(ui));
             section(left, lang.tr("theme"), |ui| {
                 egui::ComboBox::from_id_salt("interface-theme").selected_text(self.prefs.theme.label(lang)).show_ui(ui, |ui| {
                     for theme in Theme::ALL {

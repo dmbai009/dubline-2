@@ -727,6 +727,8 @@ impl Studio {
         if self.recording.is_some() {
             self.stop_recording();
         }
+        // The audio setup lets its microphone and output go until the window returns.
+        self.setup.release();
         if !(self.watching() && self.prefs.tray.watch_audio) {
             self.stop();
         }
