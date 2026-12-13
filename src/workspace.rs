@@ -472,7 +472,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
             std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
             file.as_file().sync_all()?;
             let target = to.join(path.file_name().context("Unnamed file")?);
-            file.persist_noclobber(&target)?;
+            file.persist_noclobber(&target).map_err(|failed| failed.error)?;
             written.push(target);
             done += size;
             progress(done, total)?;
@@ -545,9 +545,9 @@ pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
                 if scene {
-                    file.persist(&target)?;
+                    file.persist(&target).map_err(|failed| failed.error)?;
                 } else {
-                    file.persist_noclobber(&target)?;
+                    file.persist_noclobber(&target).map_err(|failed| failed.error)?;
                 }
                 Ok(())
             })()

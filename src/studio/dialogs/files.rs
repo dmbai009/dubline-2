@@ -238,7 +238,7 @@ impl Studio {
                 let scene = voxalike::import(file.path(), &store)?;
                 validate_scene_video(&scene, &store)?;
                 file.as_file().sync_all()?;
-                file.persist(dir.join(pack.filename()))?;
+                file.persist(dir.join(pack.filename())).map_err(|failed| failed.error)?;
                 Ok(scene)
             })())
         });

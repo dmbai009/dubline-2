@@ -544,10 +544,10 @@ fn cancelled_or_refused_wav_exports_keep_the_previous_file() -> Result<()> {
     permissions.set_readonly(false);
     std::fs::set_permissions(&path, permissions)?;
     assert!(result.is_err(), "A read-only file was replaced");
-    // The failed rename keeps its temporary file inside the error until it is reported.
-    drop(result);
+    // The temporary file is gone while the error is still being reported.
     assert_eq!(std::fs::read(&path)?, b"previous mix");
     assert_eq!(names(dir.path())?, ["mix.wav"], "Temporary files remain");
+    drop(result);
     // A folder that does not exist is refused without creating it.
     let missing = dir.path().join("gone").join("mix.wav");
     assert!(crate::archive::atomic_write(&missing, |file| mixer.output_wav(file, 0.0, 0.5, |_| Ok(()))).is_err());
