@@ -451,6 +451,11 @@ impl Studio {
         let lang = self.prefs.locale;
         let source = self.scene.media.video.is_some();
         let exportable = idle && source && self.duration() > 0.0;
+        let free = self.scene.free();
+        // A Free scene without a video exports its sound only.
+        if free && !source {
+            muted(ui, lang.tr("free.exportHelp"));
+        } else {
         section(
             ui,
             lang.tr("exportVideo.title"),
@@ -598,6 +603,7 @@ impl Studio {
                 }
             },
         );
+        }
         section(
             ui,
             lang.tr("files.audioWav"),
@@ -611,7 +617,7 @@ impl Studio {
                                 .iter()
                                 .any(|line| line.take.asset.is_some())
                                 || !self.scene.clips.is_empty()),
-                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.characterStemsZip")),
+                            super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(if free { "free.stemsZip" } else { "files.characterStemsZip" })),
                         )
                         .clicked()
                     {
@@ -625,8 +631,23 @@ impl Studio {
                         self.export_media(None, false, self.dialogs.export_range);
                     }
                 });
+                if free {
+                    // The range applies to the mix, as for videos.
+                    let range = self.transport.range;
+                    self.dialogs.export_range &= range.is_some();
+                    if let Some((from, to)) = range {
+                        ui.horizontal(|ui| {
+                            switch(ui, &mut self.dialogs.export_range, lang.tr("files.selectedRange"));
+                            muted(ui, format!("{} – {}", clock(from), clock(to)));
+                        });
+                    }
+                    muted(ui, lang.tr("free.stemsHelp"));
+                }
             },
         );
+        if free && self.scene.lines.is_empty() {
+            return;
+        }
         section(
             ui,
             lang.tr("subtitles.export"),
@@ -647,6 +668,9 @@ impl Studio {
                 });
             },
         );
+        if free {
+            return;
+        }
         section(ui, "Voxalike ZIP", |ui| {
             if ui
                 .add_enabled(exportable, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportVoxalikePack")))

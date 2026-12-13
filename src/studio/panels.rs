@@ -356,6 +356,10 @@ impl Studio {
     /// Recorded and claimed line counts per participant, as `sceneProgress()` reports them.
     fn player_stats(&self) -> BTreeMap<String, PlayerStats> {
         let mut stats: BTreeMap<String, PlayerStats> = BTreeMap::new();
+        // A Free scene counts clips by who recorded them.
+        for clip in &self.scene.clips {
+            stats.entry(clip.recorded_by.clone()).or_default().recorded += 1;
+        }
         for line in &self.scene.lines {
             let owner = self.scene.owner(line).map(str::to_owned);
             if let Some(owner) = &owner {
@@ -384,7 +388,16 @@ impl Studio {
         let me = online && name == self.prefs.name;
         let moderator = online && self.moderators.contains(name);
         let live_line = if me { self.recording.as_ref().map(|recording| recording.line) } else { online.then(|| self.live.get(name).copied()).flatten() };
-        let recording = live_line.is_some();
+        // In a Free scene: the track this participant records on, and the one they hold.
+        let free_scene = self.scene.free();
+        let live_track = if me {
+            self.recording.as_ref().and_then(|recording| recording.free.clone())
+        } else {
+            online.then(|| self.free_view.recordings.get(name).map(|(mark, _)| mark.track.clone())).flatten()
+        };
+        let live_line = live_line.filter(|_| !free_scene);
+        let held = crate::free::held_track(&self.scene, name).map(|track| track.name.clone());
+        let recording = live_line.is_some() || live_track.is_some();
         let opacity = if online { 1.0 } else { 0.55 };
         let pct = if stats.claimed > 0 {
             stats.recorded as f32 / stats.claimed as f32
@@ -517,12 +530,27 @@ impl Studio {
                     tag(ui, &lang.tf("lobby.downloading", &[("pct", &pct)]), rgba(0x22d3ee, 0.14), rgb(0x67e8f9));
                     progress(ui, ui.available_width(), f32::from(pct) / 100.0, Some(Fill::Solid(palette.accent)));
                 }
+                let small = |text: String| {
+                    RichText::new(text)
+                        .size(10.0)
+                        .color(palette.secondary.gamma_multiply(opacity))
+                };
+                if free_scene {
+                    // Clips recorded and the track held, instead of line progress.
+                    ui.horizontal(|ui| {
+                        ui.label(small(lang.tf("free.clipCount", &[("n", &stats.recorded)])));
+                        if let Some(track) = &held {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(egui::Label::new(small(format!("🎙 {track}"))).truncate());
+                            });
+                        }
+                    });
+                    if let Some(track) = live_track.as_ref().and_then(|id| crate::free::track(&self.scene, id)) {
+                        tag(ui, &lang.tf("free.lobbyRecording", &[("track", &track.name)]), rgba(0xef4444, 0.2), rgb(0xfca5a5));
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
-                    let small = |text: String| {
-                        RichText::new(text)
-                            .size(10.0)
-                            .color(palette.secondary.gamma_multiply(opacity))
-                    };
                     ui.label(small(lang.tf("lobby.recorded", &[("n", &stats.recorded)])));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(small(lang.tf("lobby.claimed", &[("n", &stats.claimed)])));
