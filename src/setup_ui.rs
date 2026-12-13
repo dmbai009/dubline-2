@@ -51,10 +51,22 @@ const DESKTOP: (&str, &str, &str) = ("Desktop shortcut", "Ярлык на раб
 const START_MENU: (&str, &str, &str) = ("Start menu shortcut", "Ярлык в меню «Пуск»", "Ярлик у меню «Пуск»");
 const ASSOCIATE: (&str, &str, &str) = ("Open .dubline projects with Dubline 2", "Открывать проекты .dubline в Dubline 2", "Відкривати проєкти .dubline у Dubline 2");
 const PER_USER: (&str, &str, &str) = (
-    "Dubline 2 is installed for you only and does not need administrator rights. Your projects and settings stay in %LOCALAPPDATA%\\Dubline 2.",
-    "Dubline 2 устанавливается только для вас и не требует прав администратора. Проекты и настройки хранятся в %LOCALAPPDATA%\\Dubline 2.",
-    "Dubline 2 встановлюється лише для вас і не потребує прав адміністратора. Проєкти й налаштування зберігаються в %LOCALAPPDATA%\\Dubline 2.",
+    "Dubline 2 is installed for you only and does not need administrator rights. Settings stay in %LOCALAPPDATA%\\Dubline 2.",
+    "Dubline 2 устанавливается только для вас и не требует прав администратора. Настройки хранятся в %LOCALAPPDATA%\\Dubline 2.",
+    "Dubline 2 встановлюється лише для вас і не потребує прав адміністратора. Налаштування зберігаються в %LOCALAPPDATA%\\Dubline 2.",
 );
+const PROJECTS: (&str, &str, &str) = ("Project storage folder", "Папка хранения проектов", "Тека зберігання проєктів");
+const PROJECTS_HELP: (&str, &str, &str) = (
+    "Sources, working videos, recordings and the scene library. A Dubline folder is created inside the folder you choose; you can change it later in Settings.",
+    "Исходники, рабочие видео, записи и библиотека сцен. В выбранной папке создаётся подпапка Dubline; позже её можно сменить в настройках.",
+    "Вихідні файли, робочі відео, записи й бібліотека сцен. У вибраній теці створюється підтека Dubline; згодом її можна змінити в налаштуваннях.",
+);
+const PROJECTS_MOVE: (&str, &str, &str) = (
+    "Your existing projects move there the next time Dubline 2 starts.",
+    "Существующие проекты переедут туда при следующем запуске Dubline 2.",
+    "Наявні проєкти переїдуть туди під час наступного запуску Dubline 2.",
+);
+const PROJECTS_UNUSABLE: (&str, &str, &str) = ("This folder cannot be used:", "Эту папку нельзя использовать:", "Цю теку не можна використати:");
 const INSTALL: (&str, &str, &str) = ("Install", "Установить", "Встановити");
 const INSTALLING: (&str, &str, &str) = ("Installing…", "Установка…", "Встановлення…");
 const RUNNING: (&str, &str, &str) = (
@@ -112,6 +124,10 @@ pub struct Setup {
     desktop: bool,
     start_menu: bool,
     associate: bool,
+    /// The project folder Dubline 2 uses now, and the parent folder chosen here, if any.
+    projects_current: PathBuf,
+    projects: Option<PathBuf>,
+    projects_error: Option<String>,
     run: bool,
     /// The person confirmed installing into a folder with other files.
     occupied_confirmed: bool,
@@ -133,6 +149,9 @@ impl Setup {
             desktop: true,
             start_menu: true,
             associate: true,
+            projects_current: crate::studio::data_dir().map(|data| crate::install::projects_dir(&data)).unwrap_or_default(),
+            projects: None,
+            projects_error: None,
             run: true,
             occupied_confirmed: false,
             left: install::Removal::default(),
@@ -167,6 +186,17 @@ impl Setup {
     }
 
     fn start(&mut self, ctx: &egui::Context) {
+        // Say at once when the chosen project folder cannot hold projects.
+        if !self.uninstall
+            && let Some(parent) = &self.projects
+        {
+            self.projects_error = crate::workspace::check_writable(&crate::workspace::destination_for(parent))
+                .err()
+                .map(|error| format!("{error:#}"));
+            if self.projects_error.is_some() {
+                return;
+            }
+        }
         if crate::desktop::running() {
             self.running = true;
             return;
@@ -182,6 +212,7 @@ impl Setup {
             start_menu: self.start_menu,
             associate: self.associate,
             allow_occupied: self.occupied_confirmed,
+            projects: self.projects.clone(),
         };
         std::thread::spawn(move || {
             let report = |value: f32| {
@@ -285,6 +316,33 @@ impl eframe::App for Setup {
                             self.dir = folder.join("Dubline 2").display().to_string();
                         }
                     });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(lang.t(PROJECTS)).strong());
+                    ui.label(RichText::new(lang.t(PROJECTS_HELP)).size(12.0).color(Color32::GRAY));
+                    ui.horizontal(|ui| {
+                        let shown = match &self.projects {
+                            Some(parent) => crate::workspace::destination_for(parent),
+                            None => self.projects_current.clone(),
+                        };
+                        let mut text = shown.display().to_string();
+                        ui.add_enabled(false, egui::TextEdit::singleline(&mut text).desired_width(ui.available_width() - 100.0));
+                        if ui.add(secondary(lang.t(BROWSE))).clicked()
+                            && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                        {
+                            let changed = crate::workspace::destination_for(&folder) != self.projects_current;
+                            self.projects = changed.then_some(folder);
+                            self.projects_error = None;
+                        }
+                    });
+                    if let Some(parent) = &self.projects
+                        && crate::workspace::is_workspace(&self.projects_current)
+                        && !crate::workspace::is_workspace(&crate::workspace::destination_for(parent))
+                    {
+                        ui.label(RichText::new(lang.t(PROJECTS_MOVE)).size(12.0).color(Color32::GRAY));
+                    }
+                    if let Some(error) = &self.projects_error {
+                        ui.colored_label(Color32::from_rgb(251, 113, 133), format!("{} {error}", lang.t(PROJECTS_UNUSABLE)));
+                    }
                     ui.add_space(10.0);
                     ui.checkbox(&mut self.desktop, lang.t(DESKTOP));
                     ui.checkbox(&mut self.start_menu, lang.t(START_MENU));

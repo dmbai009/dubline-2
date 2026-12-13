@@ -19,6 +19,8 @@ struct Args {
     no_desktop: bool,
     no_start_menu: bool,
     associate: Option<bool>,
+    /// `--projects <folder>`: where projects live (a Dubline folder is made inside).
+    projects: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -35,6 +37,7 @@ fn args() -> Args {
         no_desktop: has("--no-desktop"),
         no_start_menu: has("--no-start-menu"),
         associate: if has("--associate") { Some(true) } else if has("--no-associate") { Some(false) } else { None },
+        projects: value("--projects").map(PathBuf::from),
     }
 }
 
@@ -54,6 +57,7 @@ fn update_options(dir: PathBuf) -> Options {
         start_menu: shortcut_exists(false),
         associate: association_owned(&dir.join(install::APP_EXE)),
         allow_occupied: false,
+        projects: None,
         dir,
     }
 }
@@ -148,8 +152,11 @@ fn main() {
                 start_menu: !args.no_start_menu,
                 associate: args.associate.unwrap_or(true),
                 allow_occupied: false,
+                projects: None,
             }
         };
+        // Also for updates: only when the command asks for it.
+        options.projects = args.projects.clone();
         if let Some(associate) = args.associate {
             options.associate = associate;
         }

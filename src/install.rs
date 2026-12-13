@@ -26,6 +26,8 @@ pub struct Options {
     pub associate: bool,
     /// Installs into a folder that holds other files (the person confirmed it).
     pub allow_occupied: bool,
+    /// Where projects should live (a `Dubline` folder is made inside), when setup changes it.
+    pub projects: Option<PathBuf>,
 }
 
 /// What an install folder holds now.
@@ -157,8 +159,54 @@ pub fn install(setup: &Path, options: &Options, progress: &dyn Fn(f32)) -> Resul
     if options.associate {
         crate::desktop::register_association(&options.dir.join(APP_EXE))?;
     }
+    if let Some(parent) = &options.projects {
+        set_projects(&crate::studio::data_dir()?, parent)?;
+    }
     progress(1.0);
     Ok(())
+}
+
+/// Where Dubline 2 keeps projects now, by the settings in `data`: the chosen folder, or the
+/// default `workspace` folder next to the settings.
+pub fn projects_dir(data: &Path) -> PathBuf {
+    let settings = fs::read(data.join("settings.json")).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let chosen = |key: &str| settings.as_ref().and_then(|value| value[key].as_str()).filter(|path| !path.is_empty()).map(PathBuf::from);
+    chosen("workspace").unwrap_or_else(|| data.join("workspace"))
+}
+
+/// Points Dubline 2 at the project folder chosen in setup: `<parent>/Dubline`, like the
+/// storage setting in the app. A folder that already holds projects is used as it is;
+/// projects that exist elsewhere move there the next time Dubline 2 starts. Other settings
+/// are kept. Returns the folder projects will live in.
+pub fn set_projects(data: &Path, parent: &Path) -> Result<PathBuf> {
+    let destination = crate::workspace::destination_for(parent);
+    let current = projects_dir(data);
+    if same(&destination, &current) {
+        return Ok(destination);
+    }
+    crate::workspace::check_writable(&destination)?;
+    fs::create_dir_all(data)?;
+    let path = data.join("settings.json");
+    let existing = fs::read(&path).ok();
+    let mut settings = existing
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    if crate::workspace::is_workspace(&destination) || !crate::workspace::is_workspace(&current) {
+        settings.insert("workspace".into(), serde_json::json!(destination));
+        settings.remove("pending_workspace");
+    } else {
+        settings.insert("pending_workspace".into(), serde_json::json!(parent));
+    }
+    if let Some(bytes) = &existing
+        && serde_json::from_slice::<serde_json::Value>(bytes).is_ok()
+    {
+        fs::write(data.join("settings.json.bak"), bytes)?;
+    }
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(settings))?;
+    crate::archive::atomic_write(&path, |file| Ok(std::io::Write::write_all(file, &bytes)?))?;
+    Ok(destination)
 }
 
 /// The files of an installation: the payload of `setup`, the uninstaller and the manifest
@@ -506,7 +554,7 @@ mod tests {
         let target = dir.path().join("installed");
         fs::create_dir_all(&target)?;
         fs::write(target.join(APP_EXE), b"app v1")?;
-        let options = Options { dir: target.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false };
+        let options = Options { dir: target.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false, projects: None };
         let (start, length) = payload(&setup)?;
         let mut archive = zip::ZipArchive::new(Section { file: File::open(&setup)?, start, length, position: 0 })?;
         for index in 0..archive.len() {
@@ -660,7 +708,7 @@ mod tests {
         fs::write(storage.join("media").join("clip.mp4"), b"video")?;
         assert_eq!(target(&desktop), Target::Occupied);
         let program = setup(dir.path(), b"MZ", &[(APP_EXE, b"app"), ("cloudflared.exe", b"tunnel"), ("Third-party licenses/zip/LICENSE", b"MIT")])?;
-        let options = Options { dir: desktop.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false };
+        let options = Options { dir: desktop.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false, projects: None };
         let refused = install(&program, &options, &|_| {}).expect_err("An occupied folder needs a confirmation");
         assert!(format!("{refused:#}").contains("already holds other files"));
         assert!(!desktop.join(APP_EXE).exists(), "Nothing was installed");
@@ -747,6 +795,54 @@ mod tests {
         remove_files(&target, &[]);
         assert_eq!(fs::read(dir.path().join("outside.txt"))?, b"theirs");
         assert!(dir.path().is_dir() && !target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn setup_points_the_app_at_the_chosen_project_folder() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let read = |data: &Path| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fs::read(data.join("settings.json"))?)?) };
+        // A first install: no settings yet; the folder is used straight away.
+        let data = root.path().join("fresh");
+        let chosen = root.path().join("Projects");
+        let target = set_projects(&data, &chosen)?;
+        assert_eq!(target, chosen.join("Dubline"));
+        assert!(target.is_dir());
+        assert_eq!(read(&data)?["workspace"], serde_json::json!(target));
+        assert_eq!(projects_dir(&data), target);
+        // Choosing the same place again writes nothing.
+        let before = fs::metadata(data.join("settings.json"))?.modified()?;
+        set_projects(&data, &chosen)?;
+        assert_eq!(fs::metadata(data.join("settings.json"))?.modified()?, before);
+
+        // Projects exist in the default folder: they move at the next start; other settings stay.
+        let data = root.path().join("used");
+        fs::create_dir_all(data.join("workspace").join("scenes"))?;
+        fs::write(data.join("workspace").join("scenes").join(format!("{}.json", uuid::Uuid::new_v4())), b"{}")?;
+        fs::write(data.join("settings.json"), br#"{"name":"Mira","theme":"Light"}"#)?;
+        let elsewhere = root.path().join("Elsewhere");
+        set_projects(&data, &elsewhere)?;
+        let settings = read(&data)?;
+        assert_eq!(settings["pending_workspace"], serde_json::json!(elsewhere));
+        assert!(settings.get("workspace").is_none(), "Projects stay where they are until the app moves them");
+        assert_eq!(settings["name"], "Mira");
+        assert_eq!(fs::read(data.join("settings.json.bak"))?, br#"{"name":"Mira","theme":"Light"}"#);
+
+        // A folder that already holds projects is used as it is, without a move.
+        let existing = root.path().join("Shared");
+        fs::create_dir_all(existing.join("Dubline").join("scenes"))?;
+        fs::write(existing.join("Dubline").join("scenes").join(format!("{}.json", uuid::Uuid::new_v4())), b"{}")?;
+        set_projects(&data, &existing)?;
+        let settings = read(&data)?;
+        assert_eq!(settings["workspace"], serde_json::json!(existing.join("Dubline")));
+        assert!(settings.get("pending_workspace").is_none());
+
+        // A folder that cannot hold files is refused and the settings stay as they were.
+        let blocker = root.path().join("file.txt");
+        fs::write(&blocker, b"not a folder")?;
+        let saved = fs::read(data.join("settings.json"))?;
+        assert!(set_projects(&data, &blocker).is_err());
+        assert_eq!(fs::read(data.join("settings.json"))?, saved);
         Ok(())
     }
 }
