@@ -730,6 +730,8 @@ impl Studio {
         // A clip gesture ends with the window; a gain set with the wheel is kept.
         self.free_view.gesture = None;
         self.commit_wheel_gain(true);
+        // The audio setup lets its microphone and output go until the window returns.
+        self.setup.release();
         if !(self.watching() && self.prefs.tray.watch_audio) {
             self.stop();
         }

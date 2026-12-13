@@ -152,8 +152,9 @@ impl Studio {
         let mut content = ui.new_child(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(&mut content, |ui| {
             ui.set_max_width(width);
-            ui.add_space(28.0);
+            ui.add_space(14.0);
             ui.spacing_mut().item_spacing.y = 14.0;
+            self.launcher_back(ui);
             // Brand and language.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;

@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 mod dialogs;
 mod effects;
+mod entry;
 #[cfg(test)]
 mod free_tests;
 mod fonts;
@@ -48,6 +49,7 @@ mod overlays;
 mod panels;
 mod prompt;
 mod session;
+mod setup;
 mod sharing;
 mod viewer;
 mod waves;
@@ -128,6 +130,10 @@ struct Preferences {
     tray: notify::TrayPrefs,
     /// Which notifications show.
     notifications: notify::NotifyPrefs,
+    /// Host or guest at the start.
+    start: entry::StartPrefs,
+    /// The audio setup: whether it was done, and the voice settings it chose.
+    audio_setup: setup::SetupPrefs,
 }
 
 impl Default for Preferences {
@@ -175,6 +181,8 @@ impl Default for Preferences {
             video_window: None,
             tray: notify::TrayPrefs::default(),
             notifications: notify::NotifyPrefs::default(),
+            start: entry::StartPrefs::default(),
+            audio_setup: setup::SetupPrefs::default(),
         }
     }
 }
@@ -431,6 +439,10 @@ pub struct Studio {
     overlays: overlays::Overlays,
     launch: launcher::LauncherState,
     launching: bool,
+    /// The start screen: host or guest, and which page.
+    entry: entry::EntryState,
+    /// The audio setup and its offer.
+    setup: setup::SetupState,
     launch_after_open: bool,
     tl: timeline::TimelineView,
     /// Selection and gestures of the Free timeline.
@@ -581,6 +593,8 @@ impl Studio {
                     egui::TextureOptions::LINEAR,
                 )
             });
+        let entry = entry::EntryState::new(&prefs.start);
+        setup::clean_leftovers(&data);
         let mut app = Self {
             ctx,
             gpu,
@@ -652,6 +666,8 @@ impl Studio {
             overlays: overlays::Overlays::default(),
             launch: launcher::LauncherState::default(),
             launching: open.is_none(),
+            entry,
+            setup: setup::SetupState::default(),
             launch_after_open: false,
             free_view: timeline::free::FreeView::default(),
             tl: timeline::TimelineView::default(),
@@ -2475,6 +2491,7 @@ impl Studio {
                         if hidden != self.prefs.hide_my_takes {
                             self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
                         }
+                        self.entered_room(true);
                         self.status("status.connectedToRoom");
                     }
                     Err(error) => {
@@ -3119,8 +3136,9 @@ impl Studio {
     fn interface(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.launching {
-            self.launcher(ui);
+            self.entry_screen(ui);
             self.new_scene_dialog(&ctx);
+            self.audio_setup_frame(&ctx);
             self.codec_help(&ctx);
             self.overlays(&ctx);
             self.drop_overlay(&ctx);
@@ -3132,6 +3150,7 @@ impl Studio {
             && !ctx.egui_wants_keyboard_input()
             && self.window == Window::None
             && self.prompt.is_none()
+            && self.setup.wizard.is_none()
         {
             self.guarded_hotkeys(&ctx);
         }
@@ -3148,6 +3167,7 @@ impl Studio {
             self.new_scene_dialog(&ctx);
             self.prompt_dialog(&ctx);
             self.consent_dialog(&ctx);
+            self.audio_setup_frame(&ctx);
         }
         self.codec_help(&ctx);
         self.overlays(&ctx);
@@ -4243,6 +4263,11 @@ impl Studio {
                 ui.label(lang.tr("room.creatingPublicLink"));
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
+            Some((Status::Verifying, _)) => {
+                ui.spinner();
+                ui.label(lang.tr("desktop.status.verifying"));
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
             Some((Status::Ready(url), invitation)) => {
                 ready = Some((url, invitation));
             }
@@ -4439,6 +4464,7 @@ impl Studio {
                 self.take_snapshot(snapshot);
                 self.refresh_library();
                 let _ = self.save_prefs();
+                self.entered_room(false);
                 self.status("status.roomOpen");
                 true
             }
@@ -4596,6 +4622,7 @@ impl Studio {
             self.monitor = None;
         }
         self.status("status.roomClosed");
+        self.return_after_room(guest);
     }
 
     fn refresh_devices(&mut self) {

@@ -375,6 +375,79 @@ impl Capture {
     }
 }
 
+/// The microphone heard without recording a take: mono blocks at the device rate, kept in
+/// memory for meters and measurements (the audio setup). Nothing is written anywhere.
+pub struct Listen {
+    _stream: cpal::Stream,
+    rx: Receiver<Vec<f32>>,
+    rate: u32,
+    first: Arc<std::sync::OnceLock<Instant>>,
+    error: Arc<AtomicBool>,
+}
+
+impl Listen {
+    pub fn start(microphone: &str) -> Result<Self> {
+        let device = device(true, microphone)?;
+        let supported = device.default_input_config()?;
+        let config = supported.config();
+        let channels = usize::from(config.channels);
+        // About a minute of blocks; a reader that falls behind loses the newest ones.
+        let (tx, rx) = bounded::<Vec<f32>>(1024);
+        let error = Arc::new(AtomicBool::new(false));
+        let first = Arc::new(std::sync::OnceLock::new());
+        macro_rules! input {
+            ($ty:ty, $convert:expr) => {{
+                let stream_error = error.clone();
+                let first = first.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[$ty], info| {
+                        // The same clock as a take's first frame ([`Capture::first_frame`]).
+                        let stamp = info.timestamp();
+                        let now = Instant::now();
+                        let _ = first.set(now.checked_sub(stamp.callback.duration_since(&stamp.capture).unwrap_or_default()).unwrap_or(now));
+                        let mono = data
+                            .chunks_exact(channels)
+                            .map(|frame| frame.iter().map(|&sample| ($convert)(sample)).sum::<f32>() / channels as f32)
+                            .collect::<Vec<f32>>();
+                        let _ = tx.try_send(mono);
+                    },
+                    move |_| stream_error.store(true, Ordering::Relaxed),
+                    None,
+                )?
+            }};
+        }
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => input!(f32, |s: f32| s),
+            cpal::SampleFormat::I16 => input!(i16, |s: i16| s as f32 / 32768.0),
+            cpal::SampleFormat::U16 => input!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+            cpal::SampleFormat::I32 => input!(i32, |s: i32| s as f32 / 2147483648.0),
+            format => bail!("Unsupported microphone format {format:?}"),
+        };
+        stream.play()?;
+        Ok(Self { _stream: stream, rx, rate: config.sample_rate.0, first, error })
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The samples heard since the previous call.
+    pub fn drain(&self) -> Vec<f32> {
+        self.rx.try_iter().flatten().collect()
+    }
+
+    /// When the first sample was captured, on the clock takes use.
+    pub fn first_frame(&self) -> Option<Instant> {
+        self.first.get().copied()
+    }
+
+    /// The device stopped (unplugged, taken by another application).
+    pub fn failed(&self) -> bool {
+        self.error.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     count: u64,
