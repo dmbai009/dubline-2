@@ -352,7 +352,12 @@ impl State {
             Edit::Recording(line) => {
                 match line {
                     Some(id) => {
-                        ensure!(self.scene.lines.iter().any(|line| line.id == id), Error::LineUnavailable);
+                        let line = self.scene.lines.iter().find(|line| line.id == id).ok_or(Error::LineUnavailable)?;
+                        // Only whoever may record the line says so (`recording_status`).
+                        if !host {
+                            ensure!(self.scene.editor_mode == EditorMode::Dub, "Switch to Dub mode to record");
+                            ensure!(permissions::owns(&self.scene, line, author), Error::NotOwner);
+                        }
                         self.recording.insert(author.into(), (id, Instant::now()));
                     }
                     None => {
@@ -1135,12 +1140,13 @@ mod tests {
     #[test]
     fn departed_and_silent_guests_leave_no_marks_behind() -> Result<()> {
         let mut state = State::new("Ann".into(), scene(), Vec::new());
-        state.scene.editor_mode = EditorMode::Edit;
-        for (token, name) in [("t-bob", "Bob"), ("t-cid", "Cid"), ("t-dan", "Dan")] {
+        for (token, name, line) in [("t-bob", "Bob", 1), ("t-cid", "Cid", 2), ("t-dan", "Dan", 3)] {
             guest(&mut state, token, name);
-            state.edit(name, Edit::Recording(Some(1)), false)?;
+            state.edit(name, Edit::ClaimLine { id: line, release: false }, false)?;
+            state.edit(name, Edit::Recording(Some(line)), false)?;
             offer(&mut state, name, 4000, "192.0.2.7");
         }
+        state.scene.editor_mode = EditorMode::Edit;
         state.moderators.insert("Cid".into());
         state.report_presence("Bob", Presence { editing: vec![2], ..Presence::default() });
         state.report_presence("Cid", Presence { editing: vec![3], ..Presence::default() });
@@ -1292,7 +1298,9 @@ mod tests {
             ("chat 1001 characters", Edit::Chat("я".repeat(1001)), "NNNN NNNN"),
             ("set one's microphone", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 120.0 }, "YYYY YYYY"),
             ("set an absurd delay", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 5_000.0 }, "NNNN NNNN"),
-            ("mark a line as recording", Edit::Recording(Some(1)), "YYYY YYYY"),
+            ("mark a line as recording", Edit::Recording(Some(1)), "YNYN YNNN"),
+            ("mark a free line as recording", Edit::Recording(Some(2)), "YNNN YNNN"),
+            ("stop recording", Edit::Recording(None), "YYYY YYYY"),
             ("mark a missing line", Edit::Recording(Some(99)), "NNNN NNNN"),
             ("patch a caption", Edit::PatchLines(vec![patch]), "NNNN YYYY"),
             ("recaption an owned line", update(&first, &|line| line.caption = "Mine".into()), "YYYN YYYN"),

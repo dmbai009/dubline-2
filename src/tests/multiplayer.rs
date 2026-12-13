@@ -678,3 +678,34 @@ fn a_silent_peer_costs_one_timeout_per_download_batch() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn only_the_owner_of_a_line_can_say_they_are_recording_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    let mallory = Guest::join(&invite, &host.code, "Mallory")?;
+    bob.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    // Another guest cannot mark Bob's line, nor a line nobody claimed, by request or over a
+    // live session.
+    for line in [1, 2] {
+        let refused = mallory.edit(Edit::Recording(Some(line))).err().context("Refused")?;
+        assert_eq!(Error::find(&refused), Some(&Error::NotOwner), "line {line}");
+    }
+    let follower = follow(&mallory);
+    eventually("the session opens", || follower.caught_up(&host))?;
+    assert_eq!(Error::find(&mallory.edit(Edit::Recording(Some(1))).err().context("Refused")?), Some(&Error::NotOwner));
+    assert!(host.snapshot().signals.recording.is_empty(), "Nobody shows as recording");
+    // The owner can, and so can the host, who records any line.
+    bob.edit(Edit::Recording(Some(3)))?;
+    host.apply(Edit::Recording(Some(2)))?;
+    let marks = host.snapshot().signals.recording;
+    assert_eq!((marks.get("Bob"), marks.get("Alice"), marks.get("Mallory")), (Some(&3), Some(&2), None));
+    // Nobody records in Edit mode; stopping is always possible.
+    host.apply(Edit::SetEditMode(true))?;
+    assert!(bob.edit(Edit::Recording(Some(1))).is_err());
+    bob.edit(Edit::Recording(None))?;
+    assert!(!host.snapshot().signals.recording.contains_key("Bob"));
+    Ok(())
+}
