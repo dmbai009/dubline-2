@@ -646,11 +646,11 @@ mod native {
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
-    struct Mf {
+    pub(crate) struct Mf {
         owns_com_init: bool,
     }
     impl Mf {
-        fn new() -> Result<Self> {
+        pub(crate) fn new() -> Result<Self> {
             // Each reader and writer stays on the thread that initialized COM.
             unsafe {
                 let result = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -683,10 +683,10 @@ mod native {
         // Media Foundation takes `\\?\D:\…` for a network address.
         crate::archive::simplified(path).as_os_str().encode_wide().chain([0]).collect()
     }
-    fn pair(a: u32, b: u32) -> u64 {
+    pub(crate) fn pair(a: u32, b: u32) -> u64 {
         u64::from(a) << 32 | u64::from(b)
     }
-    fn split(pair: u64) -> (u32, u32) {
+    pub(crate) fn split(pair: u64) -> (u32, u32) {
         ((pair >> 32) as u32, pair as u32)
     }
     fn ticks(seconds: f64) -> i64 {
@@ -723,7 +723,7 @@ mod native {
         }
     }
 
-    fn media_type(major: GUID, subtype: GUID) -> Result<IMFMediaType> {
+    pub(crate) fn media_type(major: GUID, subtype: GUID) -> Result<IMFMediaType> {
         unsafe {
             let format = MFCreateMediaType()?;
             format.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
@@ -860,7 +860,7 @@ mod native {
     }
 
     /// How many Media Foundation decoders accept a compressed subtype.
-    fn decoders(category: GUID, major: GUID, subtype: GUID) -> u32 {
+    pub(crate) fn decoders(category: GUID, major: GUID, subtype: GUID) -> u32 {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: major, guidSubtype: subtype };
         let mut found: *mut Option<IMFActivate> = ptr::null_mut();
         let mut count = 0u32;
