@@ -382,8 +382,8 @@ pub fn can_edit_track(track: &FreeTrack, actor: &str, moderator: bool) -> bool {
 }
 
 /// Whether `actor` may put clips on `track`: it is on the timeline and they hold it, or
-/// they are the host or a moderator. (Nobody places clips on a track someone else is
-/// recording on; the room checks that.)
+/// they are the host or a moderator. (Nobody moves, pastes, lengthens or ripples clips
+/// on a track someone else is recording on; the room checks that.)
 pub fn can_place_on(track: &FreeTrack, actor: &str, moderator: bool) -> bool {
     track.deleted.is_none() && (moderator || track.claimed_by.as_deref() == Some(actor))
 }
@@ -549,6 +549,10 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
         }
         FreeOp::TrimClip { clip, start, end } => {
             let index = editable(scene, actor, &clip)?;
+            // A longer clip could reach into a recording under way.
+            if let Some(by) = actor.recorder(&scene.clips[index].track) {
+                bail!(Error::Locked { by: by.to_owned() });
+            }
             ensure!(start.is_finite() && end.is_finite() && start >= 0.0, "Invalid clip edges");
             let row = &mut scene.clips[index];
             let source_in = row.source_in + (start - row.start);
@@ -566,10 +570,8 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
             for item in &moves {
                 ensure!(seen.insert(item.clip.as_str()), "A clip can appear only once in the edit");
                 ensure!(item.start.is_finite() && item.start >= 0.0, "Invalid clip position");
-                let index = editable(scene, actor, &item.clip)?;
-                if scene.clips[index].track != item.track {
-                    placeable(scene, actor, &item.track)?;
-                }
+                editable(scene, actor, &item.clip)?;
+                placeable(scene, actor, &item.track)?;
             }
             for item in moves {
                 let index = clip_index(scene, &item.clip)?;
@@ -609,6 +611,10 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
             for id in &ids {
                 let index = editable(scene, actor, id)?;
                 let row = &scene.clips[index];
+                // Pulling clips left could move them into a recording under way.
+                if let Some(by) = actor.recorder(&row.track) {
+                    bail!(Error::Locked { by: by.to_owned() });
+                }
                 removed.entry(row.track.clone()).or_default().push((row.start, row.length()));
             }
             scene.clips.retain(|clip| !ids.contains(&clip.id));
@@ -991,6 +997,19 @@ mod tests {
             Some(Error::Locked { .. })
         ));
         assert!(matches!(reason(apply(&mut released, &host, FreeOp::DeleteTrack { track: "c".into() })), Some(Error::Locked { .. })));
+        // Nor does anyone move, lengthen or ripple clips on it meanwhile; gains are fine.
+        released.clips.push(clip("cids", "c", "Cid", 20.0, 1.0));
+        normalize(&mut released);
+        let locked = [
+            FreeOp::TrimClip { clip: "cids".into(), start: 19.0, end: 21.0 },
+            FreeOp::MoveClips(vec![ClipMove { clip: "cids".into(), track: "c".into(), start: 25.0 }]),
+            FreeOp::MoveClips(vec![ClipMove { clip: "one".into(), track: "c".into(), start: 30.0 }]),
+            FreeOp::RippleDelete(vec!["cids".into()]),
+        ];
+        for op in locked {
+            assert_eq!(reason(apply(&mut released, &host, op.clone())), Some(Error::Locked { by: "Cid".into() }), "{op:?}");
+        }
+        apply(&mut released, &host, FreeOp::ClipGain { clips: vec!["cids".into()], gain: 0.5 })?;
         Ok(())
     }
 
