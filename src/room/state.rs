@@ -444,15 +444,17 @@ impl State {
             }
             Edit::Scene(op) => {
                 let editing = self.scene.editor_mode == EditorMode::Edit;
-                let allowed = match &op {
+                // Whether the operation is allowed in Edit mode (`true`) or in Dub mode.
+                let allowed_in = |editing: bool| match &op {
                     SceneOp::CreateLine(_)
                     | SceneOp::DeleteLines(_)
                     | SceneOp::MoveTrack { .. }
                     | SceneOp::DeleteTrack { .. }
                     | SceneOp::RenameTrack { .. } => editing,
-                    SceneOp::AddTrack(_) => permissions::can_add_track(&self.scene, host),
+                    SceneOp::AddTrack(_) => permissions::may_add_track(editing, host),
                     SceneOp::RestoreLines(_) => editing && moderator,
-                    SceneOp::PurgeLines(_) => host,
+                    // `host_trash_purge`: moderators in Edit mode; the host at any time.
+                    SceneOp::PurgeLines(_) => host || editing && moderator,
                     SceneOp::SetCharacter { ids, .. } => {
                         editing
                             || moderator
@@ -464,7 +466,7 @@ impl State {
                                     .is_some_and(|line| permissions::owns(&self.scene, line, author))
                             })
                     }
-                    SceneOp::ProjectMix(_) => permissions::can_mix(&self.scene, moderator),
+                    SceneOp::ProjectMix(_) => permissions::may_mix(editing, moderator),
                     SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
                         crate::voice::can_edit_role(&self.scene, role, author, moderator)
                     }
@@ -483,6 +485,9 @@ impl State {
                     },
                     SceneOp::AudioTracks { .. } => host,
                 };
+                let allowed = allowed_in(editing);
+                // Say to switch modes only when that would let the participant do it.
+                let reason = if !editing && allowed_in(true) { "Switch to Edit mode first" } else { "Only the host or a moderator can do this" };
                 match &op {
                     SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
                     _ => {}
@@ -491,10 +496,7 @@ impl State {
                 if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {
                     *created_by = author.to_owned();
                 }
-                ensure!(
-                    allowed,
-                    if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
-                );
+                ensure!(allowed, reason);
                 editor::apply_op(&mut self.scene, &mut self.trash, op)?;
             }
             Edit::RandomCast => {
@@ -1275,7 +1277,7 @@ mod tests {
             ("rename a track", Edit::Scene(SceneOp::RenameTrack { from: "Friend".into(), to: "Buddy".into() }), "NNNN YYYY"),
             ("delete a track", Edit::Scene(SceneOp::DeleteTrack { role: "Friend".into(), transfer: Some("Hero".into()) }), "NNNN YYYY"),
             ("restore from the trash", Edit::Scene(SceneOp::RestoreLines(vec![9])), "NNNN YYNN"),
-            ("purge the trash", Edit::Scene(SceneOp::PurgeLines(vec![9])), "YNNN YNNN"),
+            ("purge the trash", Edit::Scene(SceneOp::PurgeLines(vec![9])), "YNNN YYNN"),
             ("recast an owned line", Edit::Scene(SceneOp::SetCharacter { ids: vec![1], character: "Friend".into() }), "YYYN YYYY"),
             ("recast a free line", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), "YYNN YYYY"),
             ("add a track", Edit::Scene(SceneOp::AddTrack("Extra".into())), "YNNN YYYY"),

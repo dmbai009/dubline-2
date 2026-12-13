@@ -3197,9 +3197,11 @@ impl Studio {
                     action = Some((false, deleted.iter().map(|line| line.id).collect()));
                 }
             });
-            if !self.guest()
+            // `host_trash_purge`: moderators in Edit mode, the host at any time.
+            let can_purge = !self.guest() || self.scene.editor_mode == EditorMode::Edit;
+            if self.can_moderate()
                 && ui
-                    .add_enabled(!selected.is_empty(), CssButton::new(Kind::Delete, lang.tf("trash.purge", &[("n", &selected.len())])))
+                    .add_enabled(can_purge && !selected.is_empty(), CssButton::new(Kind::Delete, lang.tf("trash.purge", &[("n", &selected.len())])))
                     .clicked()
             {
                 action = Some((true, selected.iter().copied().collect()));

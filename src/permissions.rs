@@ -36,12 +36,22 @@ pub fn can_edit_voice(scene: &Scene, line: &Line, actor: &str, moderator: bool) 
 
 /// Changing the project mix: anyone in Edit mode, otherwise the host or a moderator.
 pub fn can_mix(scene: &Scene, moderator: bool) -> bool {
-    moderator || editing(scene)
+    may_mix(editing(scene), moderator)
+}
+
+/// [`can_mix`] in Edit mode (`editing`) or in Dub mode.
+pub fn may_mix(editing: bool, moderator: bool) -> bool {
+    moderator || editing
 }
 
 /// Adding an audio track: anyone in Edit mode, otherwise the host.
 pub fn can_add_track(scene: &Scene, host: bool) -> bool {
-    host || editing(scene)
+    may_add_track(editing(scene), host)
+}
+
+/// [`can_add_track`] in Edit mode (`editing`) or in Dub mode.
+pub fn may_add_track(editing: bool, host: bool) -> bool {
+    host || editing
 }
 
 #[cfg(test)]

@@ -759,3 +759,32 @@ fn only_the_host_and_moderators_set_or_clear_retake_notes() -> Result<()> {
     assert!(!current().needs_retake);
     Ok(())
 }
+
+#[test]
+fn moderators_purge_the_trash_in_edit_mode_and_are_told_why_not_in_dub_mode() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let carol = Guest::join(&invite, &host.code, "Carol")?;
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    host.apply(Edit::SetModerator { participant: "Carol".into(), enabled: true })?;
+    host.apply(Edit::SetEditMode(true))?;
+    host.apply(Edit::Scene(SceneOp::DeleteLines(vec![1, 2, 3])))?;
+    host.apply(Edit::SetEditMode(false))?;
+    let purge = |id: u64| Edit::Scene(SceneOp::PurgeLines(vec![id]));
+    // In Dub mode the moderator is told to switch modes; a guest who could not purge in
+    // either mode is told that it is for the host and moderators.
+    assert!(refusal(carol.edit(purge(1))).contains("Switch to Edit mode first"));
+    assert!(refusal(bob.edit(purge(1))).contains("Only the host or a moderator"));
+    host.apply(Edit::SetEditMode(true))?;
+    assert!(refusal(bob.edit(purge(1))).contains("Only the host or a moderator"));
+    carol.edit(purge(1))?;
+    // The host purges in either mode.
+    host.apply(Edit::SetEditMode(false))?;
+    host.apply(purge(2))?;
+    let trash: Vec<u64> = host.snapshot().trash.iter().map(|line| line.id).collect();
+    assert_eq!(trash, [3]);
+    // Other structural changes still point to Edit mode in Dub mode.
+    assert!(refusal(bob.edit(Edit::Scene(SceneOp::DeleteLines(vec![9])))).contains("Switch to Edit mode first"));
+    Ok(())
+}
