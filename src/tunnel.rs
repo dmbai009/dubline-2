@@ -259,6 +259,8 @@ fn find_cloudflared() -> Option<PathBuf> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Connecting,
+    /// The address exists; public DNS doesn't answer for it yet.
+    Verifying,
     Ready(String),
     Failed(String),
 }
@@ -295,11 +297,22 @@ impl Tunnel {
         let shared = status.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
+            let mut progress = Progress::default();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(url) = trycloudflare_url(&line) {
-                    *shared.lock().unwrap() = Status::Ready(url);
+                if let Some(url) = progress.read(&line) {
+                    // Announce the address only once public DNS has it (see `await_public_name`).
+                    *shared.lock().unwrap() = Status::Verifying;
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let host = url.trim_start_matches("https://").to_owned();
+                        await_public_name(&host, crate::desktop::public_name_resolves, |pause| std::thread::sleep(pause));
+                        let mut current = shared.lock().unwrap();
+                        if *current == Status::Verifying {
+                            *current = Status::Ready(url);
+                        }
+                    });
                 }
-                if started.elapsed() > Duration::from_secs(30) && *shared.lock().unwrap() == Status::Connecting {
+                if started.elapsed() > Duration::from_secs(30) && !progress.announced && *shared.lock().unwrap() == Status::Connecting {
                     *shared.lock().unwrap() = Status::Failed("Cloudflare did not create a public address within 30 seconds.".into());
                 }
             }
@@ -329,6 +342,59 @@ impl Drop for Tunnel {
         self.closed.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Waits until public DNS knows a new tunnel's name, so that guests who open the invitation at
+/// once can resolve it (an early "no such host" is cached by resolvers for minutes). Gives up
+/// after about 40 seconds, or after a few tries when the check itself is unavailable: the
+/// address may work anyway.
+fn await_public_name(host: &str, resolve: impl Fn(&str) -> Option<bool>, sleep: impl Fn(Duration)) {
+    let mut unknown = 0;
+    for _ in 0..40 {
+        match resolve(host) {
+            Some(true) => {
+                // Give Cloudflare's edge a moment beyond its own resolver.
+                sleep(Duration::from_millis(500));
+                return;
+            }
+            Some(false) => sleep(Duration::from_secs(1)),
+            None => {
+                unknown += 1;
+                if unknown >= 3 {
+                    return;
+                }
+                sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// Follows cloudflared's output. The public address is printed before Cloudflare can route
+/// it: a guest who opens it at once finds no such host (and Windows then remembers that for a
+/// while). It is ready once a tunnel connection is registered.
+#[derive(Default)]
+struct Progress {
+    url: Option<String>,
+    registered: bool,
+    announced: bool,
+}
+
+impl Progress {
+    /// The address, once, when both it and a registered connection have been seen.
+    fn read(&mut self, line: &str) -> Option<String> {
+        if let Some(url) = trycloudflare_url(line) {
+            self.url = Some(url);
+        }
+        if line.contains("Registered tunnel connection") {
+            self.registered = true;
+        }
+        if self.registered && !self.announced {
+            let url = self.url.clone()?;
+            self.announced = true;
+            return Some(url);
+        }
+        None
     }
 }
 
@@ -540,6 +606,30 @@ mod tests {
         assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(trycloudflare_url("INF |  https://quiet-river-1234.trycloudflare.com  |").as_deref(), Some("https://quiet-river-1234.trycloudflare.com"));
+        // The address is announced once public DNS answers for it; a broken check gives up soon.
+        let asked = std::cell::Cell::new(0);
+        let slept = std::cell::Cell::new(Duration::ZERO);
+        await_public_name("a.trycloudflare.com", |_| { asked.set(asked.get() + 1); Some(asked.get() > 3) }, |pause| slept.set(slept.get() + pause));
+        assert_eq!(asked.get(), 4);
+        assert_eq!(slept.get(), Duration::from_millis(3500));
+        asked.set(0);
+        await_public_name("a.trycloudflare.com", |_| { asked.set(asked.get() + 1); None }, |_| {});
+        assert_eq!(asked.get(), 3, "An unavailable check doesn't hold the room back");
+        asked.set(0);
+        await_public_name("a.trycloudflare.com", |_| { asked.set(asked.get() + 1); Some(false) }, |_| {});
+        assert_eq!(asked.get(), 40, "Bounded wait");
+        // Ready only once Cloudflare can route the address, in either order of the lines.
+        let mut progress = Progress::default();
+        assert_eq!(progress.read("INF |  https://quiet-river-1234.trycloudflare.com  |"), None);
+        assert_eq!(progress.read("INF Starting metrics server"), None);
+        assert_eq!(
+            progress.read("INF Registered tunnel connection connIndex=0 location=ams01 protocol=quic").as_deref(),
+            Some("https://quiet-river-1234.trycloudflare.com")
+        );
+        assert_eq!(progress.read("INF Registered tunnel connection connIndex=1"), None, "Announced once");
+        let mut progress = Progress::default();
+        assert_eq!(progress.read("INF Registered tunnel connection connIndex=0"), None);
+        assert_eq!(progress.read("|  https://a-b.trycloudflare.com |").as_deref(), Some("https://a-b.trycloudflare.com"));
     }
 
     #[cfg(windows)]

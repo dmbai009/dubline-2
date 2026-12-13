@@ -340,6 +340,28 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
     https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {}, &["api.github.com"])
 }
 
+/// Whether Cloudflare's public DNS already knows `host`: `Some(false)` while the name does
+/// not exist yet, `None` when the answer can't be had. It asks over HTTPS, so the computer's
+/// own DNS cache never remembers the name as missing.
+pub fn public_name_resolves(host: &str) -> Option<bool> {
+    if !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') || host.is_empty() {
+        return Some(false);
+    }
+    let path = format!("/dns-query?name={host}&type=A");
+    let bytes = https("cloudflare-dns.com", &path, "application/dns-json", 64 * 1024, &|_, _| {}, &["cloudflare-dns.com"]).ok()?;
+    dns_answer(&bytes)
+}
+
+/// Reads a DNS-over-HTTPS JSON answer: found, missing, or unreadable.
+fn dns_answer(bytes: &[u8]) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    match value["Status"].as_u64()? {
+        0 => Some(value["Answer"].as_array().is_some_and(|answers| !answers.is_empty())),
+        3 => Some(false),
+        _ => None,
+    }
+}
+
 /// Where releases of Dubline 2 publish their files.
 const RELEASE_DOWNLOADS: &str = "/dmbai009/dubline-2/releases/download/";
 
@@ -819,5 +841,15 @@ mod tests {
             assert_eq!(picked(list), None, "{list:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn dns_over_https_answers_are_read() {
+        assert_eq!(dns_answer(br#"{"Status":0,"Answer":[{"name":"a.trycloudflare.com","type":1,"data":"104.16.1.1"}]}"#), Some(true));
+        assert_eq!(dns_answer(br#"{"Status":0,"Answer":[]}"#), Some(false));
+        assert_eq!(dns_answer(br#"{"Status":3}"#), Some(false), "No such name yet");
+        assert_eq!(dns_answer(br#"{"Status":2}"#), None, "Server failure: unknown");
+        assert_eq!(dns_answer(b"<html>"), None);
+        assert_eq!(public_name_resolves("bad host/../"), Some(false));
     }
 }
