@@ -55,7 +55,10 @@ impl AudioSource for Engine {
         let mut resample = Resample::new();
         let outcome = run(path, pick, false, &mut |rate, frame| resample.push(rate, frame, consume))?;
         Ok(match outcome {
-            Outcome::Decoded(_) => Outcome::Decoded(resample.written),
+            Outcome::Decoded(_) => {
+                resample.finish(consume)?;
+                Outcome::Decoded(resample.written)
+            }
             refused => refused,
         })
     }

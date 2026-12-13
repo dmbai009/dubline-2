@@ -230,14 +230,19 @@ mod tests {
     #[test]
     fn peaks_follow_the_sound_a_hundred_times_a_second() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        // 2.005 s at 44.1 kHz: quiet for a second, then twice as loud.
+        // 2.005 s of a 441 Hz tone at 44.1 kHz: quiet for a second, then twice as loud.
         let path = dir.path().join("voice.wav");
-        wav(&path, 44_100, 88_421, |frame| if frame < 44_100 { 0.25 } else { 0.5 } * if frame % 2 == 0 { 1.0 } else { -1.0 })?;
+        wav(&path, 44_100, 88_421, |frame| {
+            let level = if frame < 44_100 { 0.25 } else { 0.5 };
+            level * (std::f32::consts::TAU * 441.0 * frame as f32 / 44_100.0).sin()
+        })?;
         let wave = compute(&path)?;
         assert!((wave.duration - 2.005).abs() < 0.001, "{}", wave.duration);
         // A partial last bucket still counts.
         assert_eq!((wave.peaks.len(), wave.rms.len()), (201, 201));
-        assert!((wave.peaks[50] - 0.5).abs() < 0.01 && (wave.peaks[150] - 1.0).abs() < 0.01, "{} {}", wave.peaks[50], wave.peaks[150]);
+        // The loud second is twice the quiet one and near the top (the abrupt end rings a little).
+        let (quiet, loud) = (wave.peaks[50], wave.peaks[150]);
+        assert!((loud / quiet - 2.0).abs() < 0.02 && loud > 0.9, "{quiet} {loud}");
         assert!(wave.rms.iter().zip(&wave.peaks).all(|(rms, peak)| rms <= &(peak + 1e-6)));
         // Near silence is not blown up to full height.
         let quiet = dir.path().join("quiet.wav");

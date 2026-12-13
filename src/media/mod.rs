@@ -1568,6 +1568,7 @@ mod native {
                     Ok(())
                 })?;
             }
+            resample.finish(consume)?;
             drop(reader);
             drop(mf);
             Ok(Outcome::Decoded(resample.written))

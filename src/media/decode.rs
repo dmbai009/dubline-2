@@ -157,27 +157,167 @@ fn unsupported(path: &Path, codec: Option<Codec>) -> anyhow::Error {
     problem(codec).into()
 }
 
-/// Converts any source rate to [`RATE`] by holding samples (the app's
-/// established resampling, fast and sync-exact).
+/// Converts any source rate to [`RATE`] with a windowed-sinc filter.
+///
+/// Output frame `k` sits at source time `k × rate / RATE`, so the first output is the first
+/// input and nothing shifts in time. [`Resample::finish`] writes the frames held back for the
+/// filter's look-ahead, making the total exactly `inputs × RATE / rate` (rounded down): as many
+/// frames as the source lasts. A source already at [`RATE`] passes through untouched.
 pub(crate) struct Resample {
-    phase: u32,
+    /// Frames handed to the consumer.
     pub written: u64,
+    filter: Option<Filter>,
+}
+
+/// Source frames on each side of an output frame the kernel reaches when upsampling.
+const HALF_WIDTH: usize = 32;
+/// The passband as a share of the lower of the two Nyquist rates.
+const CUTOFF: f64 = 0.91;
+/// The Kaiser window's shape: about 80 dB of stopband.
+const BETA: f64 = 8.0;
+/// Most kernel phases kept; a ratio that needs more uses the nearest one.
+const PHASES: u64 = 4096;
+
+struct Filter {
+    rate: u32,
+    /// Source frames on each side of an output frame.
+    half: usize,
+    /// Kernel phases: the source frame is cut in `phases` steps.
+    phases: u64,
+    /// `phases + 1` kernels of `2 × half` taps.
+    kernels: Vec<f32>,
+    /// Source frames from absolute index `start`; silence stands before the first.
+    frames: Vec<Stereo>,
+    start: i64,
+    /// Source frames pushed.
+    inputs: u64,
+    /// Output frames written.
+    outputs: u64,
+}
+
+impl Filter {
+    fn new(rate: u32) -> Self {
+        let scale = (f64::from(RATE) / f64::from(rate)).min(1.0);
+        let half = (HALF_WIDTH as f64 / scale).ceil() as usize;
+        let phases = (u64::from(RATE) / gcd(u64::from(rate), u64::from(RATE))).min(PHASES);
+        let cutoff = CUTOFF * scale;
+        let taps = 2 * half;
+        let peak = bessel0(BETA);
+        let mut kernels = Vec::with_capacity((phases as usize + 1) * taps);
+        for phase in 0..=phases {
+            let fraction = phase as f64 / phases as f64;
+            let first = kernels.len();
+            for tap in 0..taps {
+                // The source frame's distance from the output's time, in source frames.
+                let x = tap as f64 + 1.0 - half as f64 - fraction;
+                let edge = 1.0 - (x / half as f64).powi(2);
+                let weight = if edge <= 0.0 {
+                    0.0
+                } else {
+                    let arg = std::f64::consts::PI * cutoff * x;
+                    let sinc = if arg.abs() < 1e-12 { 1.0 } else { arg.sin() / arg };
+                    cutoff * sinc * bessel0(BETA * edge.sqrt()) / peak
+                };
+                kernels.push(weight as f32);
+            }
+            // Every phase passes a constant level unchanged.
+            let sum: f32 = kernels[first..].iter().sum();
+            if sum != 0.0 {
+                kernels[first..].iter_mut().for_each(|weight| *weight /= sum);
+            }
+        }
+        Self { rate, half, phases, kernels, frames: vec![[0.0; 2]; half], start: -(half as i64), inputs: 0, outputs: 0 }
+    }
+
+    /// Output frames the source makes so far.
+    fn total(&self) -> u64 {
+        self.inputs * u64::from(RATE) / u64::from(self.rate)
+    }
+
+    /// The source frame an output frame starts in, and its phase within it.
+    fn place(&self, k: u64) -> (i64, u64) {
+        let position = k * u64::from(self.rate);
+        let rate = u64::from(RATE);
+        let whole = (position / rate) as i64;
+        let phase = ((position % rate) * self.phases + rate / 2) / rate;
+        if phase == self.phases { (whole + 1, 0) } else { (whole, phase) }
+    }
+
+    /// Writes every output frame whose kernel the kept source frames cover.
+    fn drain(&mut self, consume: &mut dyn FnMut(Stereo) -> Result<()>, written: &mut u64) -> Result<()> {
+        let last = self.start + self.frames.len() as i64 - 1;
+        let taps = 2 * self.half;
+        while self.outputs < self.total() {
+            let (whole, phase) = self.place(self.outputs);
+            if whole + self.half as i64 > last {
+                break;
+            }
+            let kernel = &self.kernels[phase as usize * taps..][..taps];
+            let first = (whole + 1 - self.half as i64 - self.start) as usize;
+            let mut sum = [0.0_f32; 2];
+            for (weight, frame) in kernel.iter().zip(&self.frames[first..first + taps]) {
+                sum[0] += weight * frame[0];
+                sum[1] += weight * frame[1];
+            }
+            consume(sum)?;
+            *written += 1;
+            self.outputs += 1;
+        }
+        // Source frames no later output reaches.
+        let (whole, _) = self.place(self.outputs);
+        let unused = (whole - self.half as i64 - self.start).max(0) as usize;
+        if unused >= 8192 {
+            self.frames.drain(..unused);
+            self.start += unused as i64;
+        }
+        Ok(())
+    }
 }
 
 impl Resample {
     pub fn new() -> Self {
-        Self { phase: 0, written: 0 }
+        Self { written: 0, filter: None }
     }
 
     pub fn push(&mut self, rate: u32, frame: Stereo, consume: &mut dyn FnMut(Stereo) -> Result<()>) -> Result<()> {
-        self.phase += RATE;
-        while self.phase >= rate {
-            self.phase -= rate;
+        if self.filter.as_ref().is_some_and(|filter| filter.rate != rate) {
+            self.finish(consume)?;
+        }
+        if rate == RATE || rate == 0 {
             consume(frame)?;
             self.written += 1;
+            return Ok(());
         }
-        Ok(())
+        let filter = self.filter.get_or_insert_with(|| Filter::new(rate));
+        filter.frames.push(frame);
+        filter.inputs += 1;
+        filter.drain(consume, &mut self.written)
     }
+
+    /// Writes the frames held back for the filter's look-ahead, as if silence followed.
+    pub fn finish(&mut self, consume: &mut dyn FnMut(Stereo) -> Result<()>) -> Result<()> {
+        let Some(mut filter) = self.filter.take() else { return Ok(()) };
+        filter.frames.extend(std::iter::repeat_n([0.0; 2], filter.half + 2));
+        filter.drain(consume, &mut self.written)
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
+
+/// The zeroth-order modified Bessel function of the first kind.
+fn bessel0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0_f64, 1.0_f64, 1.0_f64);
+    while term > sum * 1e-15 {
+        term *= (x / (2.0 * k)).powi(2);
+        sum += term;
+        k += 1.0;
+    }
+    sum
 }
 
 pub(crate) fn registry() -> &'static CodecRegistry {
@@ -330,6 +470,7 @@ impl AudioSource for Symphonia {
                 }
             }
         }
+        resample.finish(consume)?;
         if resample.written == 0 && failures > 0 {
             return Ok(Outcome::Unsupported(Some(codec)));
         }
@@ -383,17 +524,58 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resamples_to_the_project_rate() -> Result<()> {
+    /// Resamples a mono signal of `inputs` frames, finishing the stream.
+    fn resampled(rate: u32, inputs: usize, signal: impl Fn(f64) -> f32) -> Result<Vec<f32>> {
         let mut resample = Resample::new();
-        let mut frames = 0;
-        for _ in 0..44_100 {
-            resample.push(44_100, [0.0; 2], &mut |_| {
-                frames += 1;
+        let mut out = Vec::new();
+        for n in 0..inputs {
+            let value = signal(n as f64 / f64::from(rate));
+            resample.push(rate, [value, value], &mut |frame| {
+                out.push(frame[0]);
                 Ok(())
             })?;
         }
-        assert_eq!((frames, resample.written), (48_000, 48_000));
+        resample.finish(&mut |frame| {
+            out.push(frame[0]);
+            Ok(())
+        })?;
+        assert_eq!(resample.written, out.len() as u64);
+        Ok(out)
+    }
+
+    #[test]
+    fn resamples_to_the_project_rate() -> Result<()> {
+        // As many frames as the source lasts, at every common rate.
+        for (rate, inputs, frames) in [(44_100, 44_100, 48_000), (22_050, 1_000, 2_176), (96_000, 9_601, 4_800), (8_000, 3, 18), (48_000, 7, 7), (44_056, 5_000, 5_447)] {
+            assert_eq!(resampled(rate, inputs, |_| 0.0)?.len(), frames, "{rate} Hz");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resamples_cleanly_and_on_time() -> Result<()> {
+        use std::f64::consts::TAU;
+        for rate in [44_100, 32_000, 22_050, 88_200, 96_000, 11_025] {
+            // A tone well inside both bands comes out as the same tone, with no time shift.
+            let tone = 997.0;
+            let out = resampled(rate, rate as usize / 2, |t| (TAU * tone * t).sin() as f32 * 0.5)?;
+            let (mut signal, mut noise) = (0.0, 0.0);
+            for (k, value) in out.iter().enumerate().skip(200).take(out.len() - 400) {
+                let ideal = (TAU * tone * k as f64 / f64::from(RATE)).sin() * 0.5;
+                signal += ideal * ideal;
+                noise += (f64::from(*value) - ideal).powi(2);
+            }
+            let snr = 10.0 * (signal / noise).log10();
+            assert!(snr > 70.0, "{rate} Hz: {snr:.1} dB");
+        }
+        // A tone above the project's band is removed, not folded back into it.
+        let out = resampled(96_000, 48_000, |t| (TAU * 30_000.0 * t).sin() as f32)?;
+        let level = out[200..out.len() - 200].iter().map(|value| value.abs()).fold(0.0, f32::max);
+        assert!(level < 1e-3, "{level}");
+        // A click lands where its time says.
+        let out = resampled(44_100, 4_410, |t| if (t * 44_100.0).round() as u32 == 2_205 { 1.0 } else { 0.0 })?;
+        let peak = out.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(at, _)| at);
+        assert_eq!(peak, Some(2_400));
         Ok(())
     }
 
