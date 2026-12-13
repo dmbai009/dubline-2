@@ -9,57 +9,13 @@
 use crate::media::demux::{Packet, Track};
 use crate::media::video::{Backend, Factory, PixelFormat, Player, VideoDecoder, VideoFrame};
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 fn clip(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media").join(name)
 }
 
-/// SHA-256 of a frame laid out as FFmpeg's planar formats (Y, Cb, Cr rows; samples deeper
-/// than 8 bits as 16-bit little-endian), whatever the frame's own layout: NV12 and P010 are
-/// split into planes, P010 shifted down to its 10 bits.
-fn hash(frame: &VideoFrame) -> String {
-    let mut sha = Sha256::new();
-    match frame.format {
-        PixelFormat::Nv12 | PixelFormat::P010 => {
-            let wide = frame.format == PixelFormat::P010;
-            let put = |sha: &mut Sha256, value: u16| if wide { sha.update((value >> 6).to_le_bytes()) } else { sha.update([value as u8]) };
-            let luma = &frame.planes[0];
-            for row in 0..frame.height {
-                for column in 0..frame.width {
-                    put(&mut sha, luma.samples.get(luma.offset + row * luma.stride + column));
-                }
-            }
-            let chroma = &frame.planes[1];
-            let (width, height) = (frame.width.div_ceil(2), frame.height.div_ceil(2));
-            for component in 0..2 {
-                for row in 0..height {
-                    for column in 0..width {
-                        put(&mut sha, chroma.samples.get(chroma.offset + row * chroma.stride + column * 2 + component));
-                    }
-                }
-            }
-        }
-        _ => {
-            let wide = frame.format.bit_depth() > 8;
-            for plane in &frame.planes {
-                for row in 0..plane.height {
-                    let start = plane.offset + row * plane.stride;
-                    for index in start..start + plane.width {
-                        let value = plane.samples.get(index);
-                        if wide {
-                            sha.update(value.to_le_bytes());
-                        } else {
-                            sha.update([value as u8]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    hex::encode(sha.finalize())
-}
+use super::engine::hash;
 
 fn reference_hashes(name: &str) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(clip(name))?;
@@ -425,6 +381,33 @@ fn damaged_files_on_the_graphics_card_fail_or_play_but_never_crash_or_hang() -> 
     });
     assert!(finished.recv_timeout(std::time::Duration::from_secs(240)).is_ok(), "A damaged file hung a graphics card decoder");
     assert!(worker.join().is_ok(), "A damaged file crashed a graphics card decoder");
+    Ok(())
+}
+
+
+#[test]
+fn windows_reader_hands_the_preview_its_nv12_frames() -> Result<()> {
+    // 8-bit H.264 goes through Windows' source reader: its frames reach the preview as the
+    // decoder's NV12, the same pictures FFmpeg decodes, on the processor and on the card.
+    let path = clip("h264_main.mp4");
+    let expected = reference_hashes("h264_main.sha256")?;
+    let mut shown = Vec::new();
+    for hardware in [false, true] {
+        let mut video = crate::media::open_video(&path, hardware)?;
+        let mut hashes = Vec::new();
+        for time in [0.0, 0.5, 1.3, 0.2, 1.9] {
+            let frame = video.video_frame(time)?;
+            assert_eq!(frame.format, PixelFormat::Nv12, "hardware {hardware}");
+            let hash = hash(&frame);
+            assert!(expected.contains(&hash), "hardware {hardware}: frame at {time} is none of the reference frames");
+            hashes.push(hash);
+        }
+        shown.push(hashes);
+        // RGB frames still come, converted from the same NV12.
+        let rgba = video.frame(0.5, Some((160, 90)))?;
+        assert_eq!((rgba.width, rgba.height), (160, 90));
+    }
+    assert_eq!(shown[0], shown[1], "The graphics card shows other frames than the processor");
     Ok(())
 }
 
