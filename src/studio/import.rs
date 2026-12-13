@@ -82,7 +82,7 @@ pub(super) fn import_video(
     // Large videos and codecs other PCs may lack get a compatible working
     // copy; exports keep the original.
     let size = fs::metadata(path)?.len();
-    let working = size > WORKING_COPY_ABOVE || report.needs_working_copy();
+    let working = size > WORKING_COPY_ABOVE || report.needs_working_copy() || !archive::shared_as_is(path);
     for (dir, needed) in import_space(store.root(), size, working) {
         crate::workspace::ensure_space(&dir, needed)?;
     }
@@ -359,6 +359,34 @@ mod tests {
         let form = VideoImport { lines: Some(vec![line("Hero", 0.5, 3.0)]), ..VideoImport::default() };
         assert!(import(&silent, form).is_err());
         assert_eq!(fs::read_dir(store.root().join("media"))?.count(), stored);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn videos_windows_cannot_play_import_with_a_working_copy_from_the_app_decoders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
+        for (name, sound) in [("hevc_main10_cra.mkv", true), ("av1_10.mp4", false), ("h264_high422.mkv", false), ("mpeg4.avi", false)] {
+            let notes = std::cell::RefCell::new(Vec::new());
+            let scene = import_video(&store, &corpus.join(name), VideoImport::default(), media::Acceleration::Off, &|_| Ok(()), &|problem| notes.borrow_mut().push(problem))?;
+            assert!(notes.borrow().is_empty(), "{name}: {:?}", notes.borrow());
+            // The original is kept for exports; the room shares an H.264 working copy.
+            assert!(scene.media.original_video.is_some(), "{name}");
+            let copy = store.path(scene.media.video.as_deref().unwrap())?;
+            let report = media::check(&copy)?;
+            assert!(report.portable && report.video.tag == "h264", "{name}");
+            assert_eq!((report.info.width, report.info.height), (320, 180), "{name}");
+            assert!((report.info.duration - 2.0).abs() < 0.1, "{name}: {}", report.info.duration);
+            assert_eq!(scene.media.video_has_audio, Some(sound), "{name}");
+            // The copy shows the frame the original shows (testsrc2's counter: frame 30 at 1.25 s).
+            let mut original = media::open_video(&corpus.join(name), false)?;
+            let mut working = media::open_video(&copy, false)?;
+            let (a, b) = (original.frame(1.25, Some((64, 36)))?, working.frame(1.25, Some((64, 36)))?);
+            let difference = a.rgba.iter().zip(b.rgba.iter()).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.rgba.len() as f64;
+            assert!(difference < 12.0, "{name}: the working copy differs by {difference}");
+        }
         Ok(())
     }
 

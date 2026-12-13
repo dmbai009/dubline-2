@@ -19,11 +19,18 @@ const FREE_FORMAT: u8 = 16;
 const ENTRY_LIMIT: usize = 10_000;
 pub const AUDIO_EXTENSIONS: &[&str] = &["m4a", "aac", "mp3", "wav", "ogg", "oga", "opus", "flac"];
 /// Videos a scene can be made from.
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm"];
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
 /// Videos as a project stores them: QuickTime and M4V files are kept as
 /// `.mp4`, which Media Foundation opens with the same MPEG-4 source and
-/// every Dubline version accepts.
-const STORED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm"];
+/// every Dubline version accepts. AVI is kept only as the original of a
+/// working copy (see [`shared_as_is`]).
+const STORED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "avi"];
+
+/// Whether a video of this file type may be shared with a room as it is: other
+/// Dubline versions read MP4, Matroska and WebM; others always get a working copy.
+pub fn shared_as_is(path: &Path) -> bool {
+    matches!(extension(path).as_deref(), Some("mp4" | "m4v" | "mov" | "mkv" | "webm"))
+}
 
 /// The extension a file of this extension is stored under.
 fn stored_extension(ext: &str) -> &str {
