@@ -32,6 +32,21 @@ pub enum EditorMode {
     Edit,
 }
 
+/// The audio a line's Original plays, from [`Scene::reference`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reference {
+    pub asset: String,
+    /// The span to play: timeline seconds for scene audio, file seconds for a line's own.
+    pub from: f64,
+    pub to: f64,
+    /// Where the source starts on the timeline.
+    pub offset: f64,
+    /// The Background stands in for a missing original audio.
+    pub backing: bool,
+    /// The line's own recording (Voxalike), cut to the line.
+    pub own: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scene {
@@ -520,6 +535,28 @@ impl Scene {
                 .get(index)
                 .map(|track| track.asset.as_str())
         })
+    }
+
+    /// What a line's Original plays (`DublineProjectAudio.reference`): its own Voxalike
+    /// recording, else the scene's original audio around it, else the Background, which
+    /// may hold only music and so needs the person's consent ([`Reference::backing`]).
+    /// A Voxalike line without its own recording has none: the scene audio is not its voice.
+    pub fn reference(&self, line: &Line, duration: f64) -> Option<Reference> {
+        if let Some(asset) = &line.reference {
+            return Some(Reference { asset: asset.clone(), from: 0.0, to: (line.end - line.start + 0.5).max(0.5), offset: 0.0, backing: false, own: true });
+        }
+        if self.kind == "pack" || !(line.start.is_finite() && line.end.is_finite() && line.end > line.start) {
+            return None;
+        }
+        let (asset, offset, backing) = match (self.original_audio(), self.backing_audio()) {
+            (Some(original), _) => (original, self.mix.original.offset, false),
+            (None, Some(backing)) => (backing, self.mix.backing.offset, true),
+            (None, None) => return None,
+        };
+        // Half a second around the line, within the scene and where the source has sound.
+        let to = if duration > 0.0 { (line.end + 0.5).min(duration) } else { line.end + 0.5 };
+        let from = (line.start - 0.5).max(offset).max(0.0);
+        (to > from).then(|| Reference { asset: asset.to_owned(), from, to, offset, backing, own: false })
     }
 
     pub fn backing_audio(&self) -> Option<&str> {

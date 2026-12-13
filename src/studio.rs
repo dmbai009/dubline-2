@@ -371,6 +371,8 @@ pub struct Studio {
     pending: crate::recovery::PendingTakes,
     /// The list of unsent takes is open.
     unsent_open: bool,
+    /// Background sources the person agreed to hear as a line's Original.
+    reference_backing: BTreeSet<String>,
     selected: BTreeSet<u64>,
     selected_role: Option<String>,
     draft: Option<Line>,
@@ -582,6 +584,7 @@ impl Studio {
             recording: None,
             pending: crate::recovery::PendingTakes::open(&data),
             unsent_open: false,
+            reference_backing: BTreeSet::new(),
             selected: BTreeSet::new(),
             selected_role: None,
             draft: None,
@@ -1608,35 +1611,22 @@ impl Studio {
     }
 
     fn reference(&mut self, line: &Line) {
-        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
-        if let Some(asset) = &line.reference {
-            let asset = asset.clone();
-            self.queue_play(
-                0.0,
-                (line.end - line.start + 0.5).max(0.5),
-                false,
-                move || Mixer::reference_cached(&store.path(&asset)?, 0.0, &cache),
-            );
-            return;
-        }
-        let Some((asset, offset)) = self
-            .scene
-            .original_audio()
-            .map(|asset| (asset, self.scene.mix.original.offset))
-            .or_else(|| {
-                self.scene
-                    .backing_audio()
-                    .map(|asset| (asset, self.scene.mix.backing.offset))
-            })
-        else {
-            self.status("status.noReference");
+        let Some(reference) = self.scene.reference(line, self.duration()) else {
+            self.status("reference.unavailable");
             return;
         };
-        let asset = asset.to_owned();
-        let end = (line.end + 0.5).min(self.duration());
-        self.queue_play((line.start - 0.5).max(0.0), end, false, move || {
-            Mixer::reference_cached(&store.path(&asset)?, offset, &cache)
-        });
+        // `reference.useBacking`: the Background may hold only music, so it stands in for
+        // the original voice only once the person agrees (per scene source).
+        if reference.backing && !self.reference_backing.contains(&reference.asset) {
+            self.ask(prompt::Prompt::confirm(
+                self.prefs.locale.tr("reference.useBacking").to_owned(),
+                prompt::PromptAction::ReferenceBacking(line.id, reference.asset),
+            ));
+            return;
+        }
+        let (store, cache) = (self.store.clone(), self.mix_cache.clone());
+        let (from, to, offset) = (reference.from, reference.to, reference.offset);
+        self.queue_play(from, to, false, move || Mixer::reference_cached(&store.path(&reference.asset)?, offset, &cache));
     }
 
     fn can_hear(&self, line: &Line, take: &Take) -> bool {
@@ -4759,7 +4749,7 @@ mod workflow_tests {
         key(&mut app, &ctx, egui::Key::Enter);
         assert_eq!(toast(&app), app.prefs.locale.tr("keys.noTake"));
         key(&mut app, &ctx, egui::Key::O);
-        assert_eq!(app.status, app.prefs.locale.tr("status.noReference"), "No original voice to play");
+        assert_eq!(app.status, app.prefs.locale.tr("reference.unavailable"), "No original voice to play");
         Ok(())
     }
 
@@ -4975,6 +4965,44 @@ mod workflow_tests {
         app.prefs.locale = Locale::Ukrainian;
         app.failure(workspace::check_space(10 << 20, Some(20 << 20)).expect_err("short").into());
         assert!(app.status.starts_with("На диску недостатньо вільного місця: потрібно близько 74 MB, доступно 20 MB."), "{}", app.status);
+        Ok(())
+    }
+
+    #[test]
+    fn the_background_plays_as_a_reference_only_after_the_person_agrees() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.prefs.locale = Locale::English;
+        let mut scene = scene();
+        scene.media.video = Some("media/video.mp4".into());
+        scene.media.video_has_audio = Some(false);
+        scene.media.backing = Some("media/music.mp3".into());
+        app.scene = scene;
+        let line = app.scene.lines[0].clone();
+        assert!(app.has_reference(&line), "The Original button offers the Background");
+        app.reference(&line);
+        let asked = app.prompt.take().context("A question")?;
+        assert_eq!(asked.title, Locale::English.tr("reference.useBacking"));
+        assert!(!app.transport.pending, "Nothing plays before the answer");
+        // Declining plays nothing and asks again next time.
+        app.answer(asked, false, false);
+        assert!(!app.transport.pending);
+        app.reference(&line);
+        let asked = app.prompt.take().context("Asked again")?;
+        app.answer(asked, true, false);
+        assert!(app.transport.pending, "The Background plays once agreed");
+        app.transport.stop();
+        // The answer holds for that source.
+        app.reference(&line);
+        assert!(app.prompt.is_none() && app.transport.pending);
+        app.transport.stop();
+        // A Voxalike line without its own recording has no Original.
+        app.scene.kind = "pack".into();
+        app.scene.media.video_has_audio = None;
+        assert!(!app.has_reference(&line));
+        app.reference(&line);
+        assert!(app.prompt.is_none() && !app.transport.pending);
+        assert_eq!(app.status, Locale::English.tr("reference.unavailable"));
         Ok(())
     }
 }

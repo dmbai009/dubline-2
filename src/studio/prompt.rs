@@ -35,6 +35,8 @@ pub(super) enum PromptAction {
     UseWorkspace(std::path::PathBuf),
     /// Mark a line for a retake with an optional note (timeline menu).
     RetakeNote(u64),
+    /// Play a line's Original from the Background (its asset), which may hold only music.
+    ReferenceBacking(u64, String),
 }
 
 pub(super) struct Prompt {
@@ -176,6 +178,11 @@ impl Studio {
             return;
         };
         let prompt = self.prompt.take().expect("prompt is open");
+        self.answer(prompt, accepted, third);
+    }
+
+    /// Carries out what the person answered to `prompt` (`third`: the extra answer).
+    pub(super) fn answer(&mut self, prompt: Prompt, accepted: bool, third: bool) {
         if let PromptAction::Fx(action) = prompt.action {
             let choice = if accepted { 1 } else if third { 2 } else { 0 };
             self.fx_prompt(action, choice, prompt.text.unwrap_or_default());
@@ -250,6 +257,12 @@ impl Studio {
                     next.needs_retake = true;
                     next.retake_comment = (!text.trim().is_empty()).then(|| text.trim().to_owned());
                     self.inspector_command(super::inspector::Command::Update(next), &line);
+                }
+            }
+            PromptAction::ReferenceBacking(id, asset) => {
+                self.reference_backing.insert(asset);
+                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                    self.reference(&line);
                 }
             }
             PromptAction::RandomCast => self.edit_room(Edit::RandomCast),
