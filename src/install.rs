@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 pub const MAGIC: &[u8; 8] = b"DLSETUP1";
 pub const APP_EXE: &str = "dubline.exe";
 pub const UNINSTALLER: &str = "uninstall.exe";
+/// The files and folders an installation made, so that removal takes only those.
+pub const MANIFEST: &str = "install-manifest.json";
+/// What installations made before the manifest shipped: removal takes these names only.
+const LEGACY_FILES: [&str; 5] = [APP_EXE, UNINSTALLER, "cloudflared.exe", "LICENSE", "README.md"];
+const LEGACY_LICENSES: &str = "Third-party licenses";
 const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Dubline2";
 const NAME: &str = "Dubline 2";
 
@@ -19,6 +24,27 @@ pub struct Options {
     pub desktop: bool,
     pub start_menu: bool,
     pub associate: bool,
+    /// Installs into a folder that holds other files (the person confirmed it).
+    pub allow_occupied: bool,
+}
+
+/// What an install folder holds now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Missing or empty.
+    Empty,
+    /// A Dubline 2 installation: an update or a repair.
+    Installation,
+    /// Other files: installing mixes Dubline 2 into them.
+    Occupied,
+}
+
+/// What `dir` holds, before installing into it.
+pub fn target(dir: &Path) -> Target {
+    if [APP_EXE, UNINSTALLER, MANIFEST].iter().any(|name| dir.join(name).is_file()) {
+        return Target::Installation;
+    }
+    if fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) { Target::Occupied } else { Target::Empty }
 }
 
 /// `%LOCALAPPDATA%\Programs\Dubline 2`, the per-user default.
@@ -98,13 +124,18 @@ fn quiet(command: &mut std::process::Command) -> &mut std::process::Command {
     command
 }
 
+/// Where a file in use is set aside during an update.
+fn aside(path: &Path) -> PathBuf {
+    path.with_extension(format!("{}.old", path.extension().and_then(|ext| ext.to_str()).unwrap_or("bin")))
+}
+
 /// Replaces a file that may be in use: a running executable can be renamed, not overwritten.
 fn put(path: &Path, reader: &mut impl Read) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     if path.exists() && fs::remove_file(path).is_err() {
-        let aside = path.with_extension(format!("{}.old", path.extension().and_then(|ext| ext.to_str()).unwrap_or("bin")));
+        let aside = aside(path);
         let _ = fs::remove_file(&aside);
         fs::rename(path, &aside).with_context(|| format!("{} is in use", path.display()))?;
     }
@@ -115,6 +146,11 @@ fn put(path: &Path, reader: &mut impl Read) -> Result<()> {
 
 /// Installs the payload of `setup` into `options.dir`; `progress` receives 0…1.
 pub fn install(setup: &Path, options: &Options, progress: &dyn Fn(f32)) -> Result<()> {
+    ensure!(
+        options.allow_occupied || target(&options.dir) != Target::Occupied,
+        "{} already holds other files. Choose an empty folder or a Dubline 2 installation.",
+        options.dir.display()
+    );
     extract(setup, &options.dir, progress)?;
     register(options)?;
     shortcuts(options)?;
@@ -125,28 +161,104 @@ pub fn install(setup: &Path, options: &Options, progress: &dyn Fn(f32)) -> Resul
     Ok(())
 }
 
-/// The files of an installation: the payload of `setup` and the uninstaller.
+/// The files of an installation: the payload of `setup`, the uninstaller and the manifest
+/// that lists both, with the folders the installation created.
 fn extract(setup: &Path, dir: &Path, progress: &dyn Fn(f32)) -> Result<()> {
     let (start, length) = payload(setup)?;
     let section = Section { file: File::open(setup)?, start, length, position: 0 };
     let mut archive = zip::ZipArchive::new(section)?;
+    // An update keeps what earlier installs recorded, so that removal still finds it.
+    let mut manifest = Manifest::read(dir).unwrap_or_default();
+    if !dir.exists() {
+        manifest.dirs.insert(String::new());
+    }
     fs::create_dir_all(dir)?;
     let count = archive.len().max(1);
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let Some(relative) = entry.enclosed_name() else { bail!("The setup payload has an unsafe path") };
-        let target = dir.join(relative);
+        let folder = if entry.is_dir() { Some(relative.as_path()) } else { relative.parent() };
+        for ancestor in folder.into_iter().flat_map(Path::ancestors).filter(|path| !path.as_os_str().is_empty()) {
+            if !dir.join(ancestor).exists() {
+                manifest.dirs.insert(Manifest::key(ancestor));
+            }
+        }
+        let target = dir.join(&relative);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
         } else {
             put(&target, &mut entry)?;
+            manifest.files.insert(Manifest::key(&relative));
         }
         progress((index + 1) as f32 / count as f32 * 0.9);
     }
     ensure!(dir.join(APP_EXE).is_file(), "The setup payload has no {APP_EXE}");
     // The uninstaller is the setup program without its payload.
     let mut stub = File::open(setup)?.take(start);
-    put(&dir.join(UNINSTALLER), &mut stub)
+    put(&dir.join(UNINSTALLER), &mut stub)?;
+    manifest.files.insert(UNINSTALLER.to_owned());
+    // Files of earlier versions that are gone need no removal.
+    manifest.files.retain(|file| dir.join(file).is_file());
+    manifest.write(dir)
+}
+
+/// The files (relative, `/`-separated) and the folders an installation created; `""`
+/// stands for the install folder itself.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Manifest {
+    files: std::collections::BTreeSet<String>,
+    dirs: std::collections::BTreeSet<String>,
+}
+
+impl Manifest {
+    fn key(relative: &Path) -> String {
+        relative.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+    }
+
+    fn read(dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        crate::archive::atomic_write(&dir.join(MANIFEST), |file| {
+            serde_json::to_writer_pretty(&mut *file, self)?;
+            Ok(())
+        })
+    }
+
+    /// What an installation without a manifest holds: only the names the setup ever
+    /// installed, never the rest of the folder.
+    fn legacy(dir: &Path) -> Self {
+        let mut manifest = Self::default();
+        manifest.files.extend(LEGACY_FILES.iter().map(|name| (*name).to_owned()));
+        fn walk(dir: &Path, relative: &Path, manifest: &mut Manifest) {
+            let Ok(entries) = fs::read_dir(dir.join(relative)) else { return };
+            manifest.dirs.insert(Manifest::key(relative));
+            for entry in entries.flatten() {
+                let inner = relative.join(entry.file_name());
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => walk(dir, &inner, manifest),
+                    Ok(kind) if kind.is_file() => {
+                        manifest.files.insert(Manifest::key(&inner));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(dir, Path::new(LEGACY_LICENSES), &mut manifest);
+        // The folder goes only when it is the one the setup names, and empty.
+        if dir.file_name().is_some_and(|name| name == NAME) {
+            manifest.dirs.insert(String::new());
+        }
+        manifest
+    }
+
+    /// A recorded path inside `dir`, unless it could reach outside of it.
+    fn path(dir: &Path, key: &str) -> Option<PathBuf> {
+        let relative = Path::new(key);
+        let safe = relative.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        safe.then(|| dir.join(relative))
+    }
 }
 
 fn size_kb(dir: &Path) -> u64 {
@@ -259,8 +371,18 @@ fn shortcuts(options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Removes the installation in `dir`; files still in use are reported.
-pub fn uninstall(dir: &Path) -> Result<Vec<PathBuf>> {
+/// What a removal left in the install folder.
+#[derive(Debug, Default, PartialEq)]
+pub struct Removal {
+    /// Files of Dubline 2 that are still in use.
+    pub in_use: Vec<PathBuf>,
+    /// Files and folders Dubline 2 did not install, which stay.
+    pub kept: Vec<PathBuf>,
+}
+
+/// Removes the installation in `dir`: the files and folders its manifest lists, never
+/// anything else in the folder, nor the projects and settings of Dubline 2.
+pub fn uninstall(dir: &Path) -> Result<Removal> {
     ensure_installation(dir)?;
     let (desktop, programs) = shortcut_paths();
     for link in [desktop, programs].into_iter().flatten() {
@@ -270,14 +392,67 @@ pub fn uninstall(dir: &Path) -> Result<Vec<PathBuf>> {
     if installed_dir().is_some_and(|installed| same(&installed, dir)) {
         let _ = reg(&["delete", UNINSTALL_KEY, "/f"]);
     }
-    let mut left = Vec::new();
-    remove_tree(dir, &mut left);
-    Ok(left)
+    Ok(remove_files(dir, &protected()))
+}
+
+/// The folders of Dubline 2 data: the settings folder and the chosen project storage.
+fn protected() -> Vec<PathBuf> {
+    let Ok(data) = crate::studio::data_dir() else { return Vec::new() };
+    let settings: serde_json::Value = fs::read(data.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let chosen = ["workspace", "pending_workspace"].map(|key| settings[key].as_str().map(PathBuf::from));
+    std::iter::once(data).chain(chosen.into_iter().flatten()).filter(|path| path.is_absolute()).collect()
+}
+
+/// Removes what the installation in `dir` recorded, except anything inside `protected`.
+fn remove_files(dir: &Path, protected: &[PathBuf]) -> Removal {
+    let manifest = Manifest::read(dir).unwrap_or_else(|| Manifest::legacy(dir));
+    let shielded = |path: &Path| protected.iter().any(|folder| inside(path, folder));
+    let mut removal = Removal::default();
+    for key in &manifest.files {
+        let Some(path) = Manifest::path(dir, key).filter(|path| !shielded(path)) else { continue };
+        for file in [path.clone(), aside(&path)] {
+            if file.is_file() && fs::remove_file(&file).is_err() {
+                removal.in_use.push(file);
+            }
+        }
+    }
+    if removal.in_use.is_empty() {
+        let _ = fs::remove_file(dir.join(MANIFEST));
+    }
+    // Deepest folders first; a folder that still holds anything stays.
+    let mut dirs: Vec<PathBuf> = manifest.dirs.iter().filter_map(|key| Manifest::path(dir, key)).collect();
+    dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for folder in dirs.iter().filter(|folder| !shielded(folder)) {
+        let _ = fs::remove_dir(folder);
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut kept: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !removal.in_use.contains(path) && !path.ends_with(MANIFEST))
+            .collect();
+        kept.sort();
+        removal.kept = kept;
+    }
+    removal
+}
+
+/// Whether `path` is `folder` or lies inside it.
+fn inside(path: &Path, folder: &Path) -> bool {
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path.starts_with(folder) || canonical(path).starts_with(canonical(folder))
 }
 
 /// Refuses to remove a folder that holds no Dubline 2 installation.
 fn ensure_installation(dir: &Path) -> Result<()> {
-    ensure!(dir.join(APP_EXE).is_file() || dir.join(UNINSTALLER).is_file(), "{} is not a Dubline 2 installation", dir.display());
+    ensure!(
+        [APP_EXE, UNINSTALLER, MANIFEST].iter().any(|name| dir.join(name).is_file()),
+        "{} is not a Dubline 2 installation",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -286,19 +461,6 @@ fn same(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
-}
-
-fn remove_tree(dir: &Path, left: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            remove_tree(&path, left);
-        } else if fs::remove_file(&path).is_err() {
-            left.push(path);
-        }
-    }
-    let _ = fs::remove_dir(dir);
 }
 
 /// Removes files a previous update set aside next to `exe`. Only updates of an installation
@@ -344,7 +506,7 @@ mod tests {
         let target = dir.path().join("installed");
         fs::create_dir_all(&target)?;
         fs::write(target.join(APP_EXE), b"app v1")?;
-        let options = Options { dir: target.clone(), desktop: false, start_menu: false, associate: false };
+        let options = Options { dir: target.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false };
         let (start, length) = payload(&setup)?;
         let mut archive = zip::ZipArchive::new(Section { file: File::open(&setup)?, start, length, position: 0 })?;
         for index in 0..archive.len() {
@@ -470,13 +632,121 @@ mod tests {
         extract(&setup(dir.path(), b"MZ", &[(APP_EXE, b"app"), ("cloudflared.exe", b"tunnel")])?, &target, &|_| {})?;
         ensure_installation(&target)?;
         let mut helper = running(&target.join("cloudflared.exe"))?;
-        let mut left = Vec::new();
-        remove_tree(&target, &mut left);
+        let removal = remove_files(&target, &[]);
         helper.kill()?;
         helper.wait()?;
-        assert_eq!(left, [target.join("cloudflared.exe")]);
+        assert_eq!(removal.in_use, [target.join("cloudflared.exe")]);
+        assert!(removal.kept.is_empty(), "{:?}", removal.kept);
         assert!(!target.join(APP_EXE).exists() && !target.join(UNINSTALLER).exists());
+        // The manifest stays while a file is left, so a second removal finishes the job.
+        let again = remove_files(&target, &[]);
+        assert_eq!(again, Removal::default());
+        assert!(!target.exists());
         assert_eq!(fs::read(projects.join("scene.dubline"))?, b"project");
+        Ok(())
+    }
+
+    #[test]
+    fn uninstalling_from_a_shared_folder_keeps_everything_it_did_not_install() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Someone installed into their desktop, which also holds their projects and the
+        // Dubline 2 storage folder.
+        let desktop = dir.path().join("Desktop");
+        fs::create_dir_all(desktop.join("Work"))?;
+        fs::write(desktop.join("notes.txt"), b"mine")?;
+        fs::write(desktop.join("Work").join("scene.dubline"), b"project")?;
+        let storage = desktop.join("Dubline");
+        fs::create_dir_all(storage.join("media"))?;
+        fs::write(storage.join("media").join("clip.mp4"), b"video")?;
+        assert_eq!(target(&desktop), Target::Occupied);
+        let program = setup(dir.path(), b"MZ", &[(APP_EXE, b"app"), ("cloudflared.exe", b"tunnel"), ("Third-party licenses/zip/LICENSE", b"MIT")])?;
+        let options = Options { dir: desktop.clone(), desktop: false, start_menu: false, associate: false, allow_occupied: false };
+        let refused = install(&program, &options, &|_| {}).expect_err("An occupied folder needs a confirmation");
+        assert!(format!("{refused:#}").contains("already holds other files"));
+        assert!(!desktop.join(APP_EXE).exists(), "Nothing was installed");
+        extract(&program, &desktop, &|_| {})?;
+        assert_eq!(target(&desktop), Target::Installation);
+        let manifest = Manifest::read(&desktop).context("manifest")?;
+        assert_eq!(
+            manifest.files.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["Third-party licenses/zip/LICENSE", "cloudflared.exe", APP_EXE, UNINSTALLER]
+        );
+        assert_eq!(manifest.dirs.iter().map(String::as_str).collect::<Vec<_>>(), ["Third-party licenses", "Third-party licenses/zip"]);
+        let removal = remove_files(&desktop, &[storage.clone()]);
+        assert!(removal.in_use.is_empty());
+        assert_eq!(removal.kept, [storage.clone(), desktop.join("Work"), desktop.join("notes.txt")]);
+        for name in [APP_EXE, UNINSTALLER, "cloudflared.exe", "Third-party licenses", MANIFEST] {
+            assert!(!desktop.join(name).exists(), "{name} was removed");
+        }
+        assert_eq!(fs::read(desktop.join("notes.txt"))?, b"mine");
+        assert_eq!(fs::read(desktop.join("Work").join("scene.dubline"))?, b"project");
+        assert_eq!(fs::read(storage.join("media").join("clip.mp4"))?, b"video");
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_keeps_the_record_of_the_first_install() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Dubline 2");
+        extract(&setup(dir.path(), b"MZ", &[(APP_EXE, b"v1"), ("old-helper.dll", b"x"), ("Third-party licenses/a/LICENSE", b"MIT")])?, &target, &|_| {})?;
+        // The folder existed for the update: it is still the installation's own.
+        extract(&setup(dir.path(), b"MZ", &[(APP_EXE, b"v2"), ("Third-party licenses/b/LICENSE", b"MIT")])?, &target, &|_| {})?;
+        let manifest = Manifest::read(&target).context("manifest")?;
+        assert!(manifest.dirs.contains("") && manifest.dirs.contains("Third-party licenses/a") && manifest.dirs.contains("Third-party licenses/b"));
+        assert!(manifest.files.contains("old-helper.dll"), "A file the update did not replace is still removed later");
+        assert_eq!(remove_files(&target, &[]), Removal::default());
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_installation_without_a_manifest_loses_only_known_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Tools");
+        fs::create_dir_all(target.join(LEGACY_LICENSES).join("zip"))?;
+        for name in LEGACY_FILES {
+            fs::write(target.join(name), b"ours")?;
+        }
+        fs::write(target.join("dubline.exe.old"), b"set aside")?;
+        fs::write(target.join(LEGACY_LICENSES).join("zip").join("LICENSE"), b"MIT")?;
+        fs::write(target.join("budget.xlsx"), b"theirs")?;
+        fs::create_dir_all(target.join("Recordings"))?;
+        fs::write(target.join("Recordings").join("take.wav"), b"theirs")?;
+        let removal = remove_files(&target, &[]);
+        assert!(removal.in_use.is_empty());
+        assert_eq!(removal.kept, [target.join("Recordings"), target.join("budget.xlsx")]);
+        for name in LEGACY_FILES.iter().chain(&["dubline.exe.old", LEGACY_LICENSES]) {
+            assert!(!target.join(name).exists(), "{name}");
+        }
+        // A folder not named like the setup's own stays even when empty.
+        let empty = dir.path().join("Apps");
+        fs::create_dir_all(&empty)?;
+        fs::write(empty.join(APP_EXE), b"ours")?;
+        remove_files(&empty, &[]);
+        assert!(empty.is_dir() && !empty.join(APP_EXE).exists());
+        let named = dir.path().join(NAME);
+        fs::create_dir_all(&named)?;
+        fs::write(named.join(UNINSTALLER), b"ours")?;
+        remove_files(&named, &[]);
+        assert!(!named.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_manifest_never_reaches_outside_the_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("Dubline 2");
+        fs::create_dir_all(&target)?;
+        fs::write(target.join(APP_EXE), b"ours")?;
+        fs::write(dir.path().join("outside.txt"), b"theirs")?;
+        let hostile = Manifest {
+            files: ["../outside.txt", APP_EXE, "C:/Windows/win.ini"].map(str::to_owned).into(),
+            dirs: ["..", ""].map(str::to_owned).into(),
+        };
+        hostile.write(&target)?;
+        remove_files(&target, &[]);
+        assert_eq!(fs::read(dir.path().join("outside.txt"))?, b"theirs");
+        assert!(dir.path().is_dir() && !target.exists());
         Ok(())
     }
 }

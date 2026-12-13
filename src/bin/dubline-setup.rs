@@ -53,6 +53,7 @@ fn update_options(dir: PathBuf) -> Options {
         desktop: shortcut_exists(true),
         start_menu: shortcut_exists(false),
         associate: association_owned(&dir.join(install::APP_EXE)),
+        allow_occupied: false,
         dir,
     }
 }
@@ -141,7 +142,13 @@ fn main() {
         }
         let dir = args.dir.clone().or_else(install::installed_dir).unwrap_or_else(install::default_dir);
         let mut options = if args.update { update_options(dir.clone()) } else {
-            Options { dir: dir.clone(), desktop: !args.no_desktop, start_menu: !args.no_start_menu, associate: args.associate.unwrap_or(true) }
+            Options {
+                dir: dir.clone(),
+                desktop: !args.no_desktop,
+                start_menu: !args.no_start_menu,
+                associate: args.associate.unwrap_or(true),
+                allow_occupied: false,
+            }
         };
         if let Some(associate) = args.associate {
             options.associate = associate;
