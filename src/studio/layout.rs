@@ -160,6 +160,9 @@ pub(super) fn set_palette(ctx: &Context, theme: Theme) {
     } else {
         egui::Theme::Dark
     });
-    ctx.set_visuals(visuals);
+    // egui keeps one style per system theme; ours applies whichever it considers current,
+    // otherwise stock widgets fall back to its defaults (dark fields in the light theme).
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(egui::Theme::Light, visuals);
 }
 
