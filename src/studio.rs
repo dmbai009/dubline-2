@@ -392,6 +392,8 @@ pub struct Studio {
     /// The preview on the GPU, once egui renders with wgpu: decoded frames go up as they
     /// are instead of as RGBA in `texture`.
     display: Option<crate::display::Display>,
+    /// Whether the GPU preview was set up already (or found unavailable).
+    display_checked: bool,
     /// Counts replacements of `scene`, for data derived from it ([`timeline::Derived`]).
     scene_generation: u64,
     derived: std::cell::RefCell<timeline::Derived>,
@@ -636,6 +638,7 @@ impl Studio {
             preview,
             texture: None,
             display: None,
+            display_checked: false,
             uploaded: None,
             scene_generation: 0,
             derived: Default::default(),
@@ -3080,11 +3083,12 @@ impl eframe::App for Studio {
         }
         self.save_pending(false);
         // With wgpu the GPU converts decoded frames itself; without (or before), RGBA.
-        if self.display.is_none()
+        if !self.display_checked
             && let Some(render_state) = frame.wgpu_render_state()
         {
-            self.display = Some(crate::display::Display::new(render_state, egui::Id::unique("video-preview")));
-            self.preview.set_planes(true);
+            self.display_checked = true;
+            self.display = crate::display::Display::new(render_state, egui::Id::unique("video-preview"));
+            self.preview.set_planes(self.display.is_some());
         }
         // Hidden, the decoder is let go and no frame goes to the GPU.
         let frame = if self.background.hidden { None } else { self.preview.frame() };

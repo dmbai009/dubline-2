@@ -475,7 +475,7 @@ fn render_ui(state: &eframe::egui_wgpu::RenderState, pixels_per_point: f32, size
 fn the_preview_draws_through_egui_pixel_for_pixel() {
     use eframe::egui;
     let Some(state) = render_state() else { return };
-    let mut display = crate::display::Display::new(&state, egui::Id::unique("test-preview"));
+    let mut display = crate::display::Display::new(&state, egui::Id::unique("test-preview")).expect("pipelines");
     let frame = synthetic(PixelFormat::Yuv { chroma: Chroma::C420, bits: 8 }, colour(BT709, false), 160, 90);
     assert!(display.show(frame.clone()));
     // The same picture again is not sent up again.
@@ -513,4 +513,36 @@ fn the_preview_draws_through_egui_pixel_for_pixel() {
     assert!(display.memory() > 0);
     display.clear();
     assert_eq!(display.memory(), 0);
+}
+
+/// The same picture as interleaved-chroma `Nv12` or `P010` (from planar 4:2:0).
+fn interleaved(planar: &VideoFrame) -> VideoFrame {
+    let deep = planar.format.bit_depth() > 8;
+    let sample = |plane: &Plane, index: usize| plane.samples.get(index);
+    let (y, u, v) = (&planar.planes[0], &planar.planes[1], &planar.planes[2]);
+    let luma: Vec<u16> = (0..y.width * y.height).map(|i| sample(y, i)).collect();
+    let chroma: Vec<u16> = (0..u.width * u.height).flat_map(|i| [sample(u, i), sample(v, i)]).collect();
+    let planes = if deep {
+        vec![Plane::packed(Samples::U16(Arc::new(luma.iter().map(|v| v << 6).collect())), y.width, y.height), Plane::packed(Samples::U16(Arc::new(chroma.iter().map(|v| v << 6).collect())), u.width * 2, u.height)]
+    } else {
+        vec![Plane::packed(Samples::U8(Arc::new(luma.iter().map(|&v| v as u8).collect())), y.width, y.height), Plane::packed(Samples::U8(Arc::new(chroma.iter().map(|&v| v as u8).collect())), u.width * 2, u.height)]
+    };
+    VideoFrame { format: if deep { PixelFormat::P010 } else { PixelFormat::Nv12 }, planes, ..planar.clone() }
+}
+
+#[test]
+fn nv12_and_p010_show_like_their_planar_twins() {
+    for (bits, color) in [(8, colour(BT709, false)), (10, colour(BT709, false)), (10, colour(PQ, false)), (10, colour(BT2020, true))] {
+        let planar = synthetic(PixelFormat::Yuv { chroma: Chroma::C420, bits }, color, 64, 36);
+        let twin = interleaved(&planar);
+        for (width, height) in [(64, 36), (40, 22)] {
+            let (largest, _) = difference(&convert::to_rgba(&planar, width, height), &convert::to_rgba(&twin, width, height));
+            assert!(largest <= 1, "{:?} {bits}-bit {color:?}: {largest}", twin.format);
+            if let Some(mut gpu) = gpu() {
+                gpu.dither = Some(false);
+                let (a, b) = (gpu.to_rgba(&planar, width as u32, height as u32).unwrap(), gpu.to_rgba(&twin, width as u32, height as u32).unwrap());
+                assert!(difference(&a, &b).0 <= 1, "GPU {:?} {bits}-bit", twin.format);
+            }
+        }
+    }
 }

@@ -186,7 +186,7 @@ struct Prepared {
     columns: [Taps; 2],
     lines: [Taps; 2],
     decoding: Decoding,
-    tone: Option<ToneTables>,
+    tone: Option<(Tone, &'static ToneTables)>,
 }
 
 impl Prepared {
@@ -209,7 +209,7 @@ impl Prepared {
             PixelFormat::Yuv { .. } => [(0, 1, 0), (1, 1, 0), (2, 1, 0)],
             PixelFormat::Nv12 | PixelFormat::P010 => [(0, 1, 0), (1, 2, 0), (1, 2, 1)],
         };
-        let tone = decoding.tone.map(ToneTables::new);
+        let tone = decoding.tone.map(|tone| (tone, ToneTables::get(tone.hlg)));
         Self { access, columns, lines, decoding, tone }
     }
 
@@ -265,7 +265,7 @@ impl Prepared {
     fn rgb(&self, y: f32, u: f32, v: f32) -> [f32; 3] {
         let rgb = self.decoding.matrix(y, u, v);
         match &self.tone {
-            Some(tone) => tone.apply(rgb),
+            Some((tone, tables)) => tables.apply(*tone, rgb),
             None => rgb,
         }
     }
@@ -274,7 +274,7 @@ impl Prepared {
 /// [`Tone::apply`] through tables: per-channel light, the tone curve's gain and the display
 /// gamma, interpolated.
 struct ToneTables {
-    tone: Tone,
+    hlg: bool,
     /// Signal 0–1 → light in cd/m² (PQ) or scene light 0–1 (HLG).
     linear: Vec<f32>,
     /// √(brightest light ÷ `range`) → the tone curve's gain, relative to SDR white.
@@ -288,10 +288,16 @@ struct ToneTables {
 const LUT: usize = 8192;
 
 impl ToneTables {
-    fn new(tone: Tone) -> Self {
+    /// The tables of PQ or HLG, made once.
+    fn get(hlg: bool) -> &'static Self {
+        static TABLES: std::sync::OnceLock<[ToneTables; 2]> = std::sync::OnceLock::new();
+        &TABLES.get_or_init(|| [Self::new(false), Self::new(true)])[usize::from(hlg)]
+    }
+
+    fn new(hlg: bool) -> Self {
         let position = |index: usize| index as f64 / LUT as f64;
-        let linear = (0..=LUT).map(|index| if tone.hlg { color::hlg_to_scene(position(index)) } else { color::pq_to_nits(position(index)) } as f32).collect();
-        let range = if tone.hlg { color::HDR_PEAK } else { 10_000.0 };
+        let linear = (0..=LUT).map(|index| if hlg { color::hlg_to_scene(position(index)) } else { color::pq_to_nits(position(index)) } as f32).collect();
+        let range = if hlg { color::HDR_PEAK } else { 10_000.0 };
         let gain = (0..=LUT)
             .map(|index| {
                 let light = position(index).powi(2) * range;
@@ -300,7 +306,7 @@ impl ToneTables {
             .collect();
         let encode = (0..=LUT).map(|index| position(index).powi(2).powf(1.0 / color::DISPLAY_GAMMA) as f32).collect();
         let gamut = color::BT2020_TO_BT709.map(|row| row.map(|value| value as f32));
-        Self { tone, linear, gain, range: range as f32, encode, gamut }
+        Self { hlg, linear, gain, range: range as f32, encode, gamut }
     }
 
     fn lookup(table: &[f32], value: f32) -> f32 {
@@ -310,9 +316,9 @@ impl ToneTables {
         table[index] + (table[index + 1] - table[index]) * fraction
     }
 
-    fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+    fn apply(&self, tone: Tone, rgb: [f32; 3]) -> [f32; 3] {
         let mut light = rgb.map(|value| Self::lookup(&self.linear, value));
-        if self.tone.hlg {
+        if self.hlg {
             let [r, g, b] = color::BT2020_LUMA.map(|weight| weight as f32);
             let luminance = r * light[0] + g * light[1] + b * light[2];
             let gain = color::HDR_PEAK as f32 * luminance.max(0.0).powf((color::HLG_GAMMA - 1.0) as f32);
@@ -321,7 +327,7 @@ impl ToneTables {
         let brightest = light[0].max(light[1]).max(light[2]);
         let gain = Self::lookup(&self.gain, (brightest / self.range).sqrt());
         light = light.map(|value| value * gain);
-        if self.tone.gamut {
+        if tone.gamut {
             let gamut = &self.gamut;
             light = [0, 1, 2].map(|row| gamut[row][0] * light[0] + gamut[row][1] * light[1] + gamut[row][2] * light[2]);
         }

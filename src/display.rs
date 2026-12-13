@@ -512,14 +512,21 @@ pub struct Display {
 }
 
 impl Display {
-    /// Sets up the pipelines in egui's renderer (once for every display).
-    pub fn new(render_state: &egui_wgpu::RenderState, key: egui::Id) -> Self {
+    /// Sets up the pipelines in egui's renderer (once for every display). `None` when the
+    /// device refuses them: the preview then stays with RGBA textures.
+    pub fn new(render_state: &egui_wgpu::RenderState, key: egui::Id) -> Option<Self> {
         let mut renderer = render_state.renderer.write();
         if renderer.callback_resources.get::<Resources>().is_none() {
-            renderer.callback_resources.insert(Resources::new(&render_state.device, render_state.target_format));
+            let device = &render_state.device;
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let resources = Resources::new(device, render_state.target_format);
+            if block_on(scope.pop()).is_some() {
+                return None;
+            }
+            renderer.callback_resources.insert(resources);
         }
         drop(renderer);
-        Self { render_state: render_state.clone(), key, frame: None, generation: 0 }
+        Some(Self { render_state: render_state.clone(), key, frame: None, generation: 0 })
     }
 
     /// Shows `frame` from the next paint on. False when it is the frame shown already (it
@@ -585,7 +592,7 @@ impl Offscreen {
 
     /// A headless device on the first adapter wgpu finds, if any.
     pub fn headless() -> Option<(Self, wgpu::AdapterInfo)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY), ..wgpu::InstanceDescriptor::new_without_display_handle() });
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
         Some((Self::new(&device, &queue), adapter.get_info()))
