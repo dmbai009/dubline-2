@@ -332,7 +332,9 @@ impl Studio {
                     });
                 }
                 ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // One row as tall as the button: a right-to-left layout on its own would centre
+                // the button in all the height left and stretch the dialog to the screen.
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(super::widgets::CssButton::new(super::widgets::Kind::Outline, lang.tr(CLOSE))).clicked() {
                         ui.close();
                     }
