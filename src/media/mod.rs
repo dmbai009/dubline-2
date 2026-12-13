@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub mod codecs;
 pub mod decode;
+pub mod demux;
+pub mod video;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod nv12;
 
@@ -135,12 +137,30 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
     native::probe(path)
 }
 
-/// A decoder of video frames. Media Foundation is the only one today; the
-/// trait keeps the seam for another backend.
+/// A reader of video frames: Media Foundation's source reader, or the in-app engine
+/// ([`video::Player`]: demuxers and decoders of [`demux`] and [`video`]).
 pub trait VideoSource {
     fn info(&self) -> VideoInfo;
     /// The frame shown at `time`, scaled down to fit `limit` when given.
     fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame>;
+    /// The decoded frame shown at `time` at its own size and pixel format, for consumers that
+    /// convert it themselves (GPU upload, encoding).
+    fn video_frame(&mut self, time: f64) -> Result<video::VideoFrame> {
+        let frame = self.frame(time, None)?;
+        let rgba = frame.rgba.to_vec();
+        let fps = f64::from(self.info().fps.max(1.0));
+        Ok(video::VideoFrame {
+            width: frame.width,
+            height: frame.height,
+            format: video::PixelFormat::Rgba8,
+            planes: vec![video::Plane::packed(video::Samples::U8(Arc::new(rgba)), frame.width * 4, frame.height)],
+            pts: time,
+            duration: 1.0 / fps,
+            color: video::ColorInfo::from_codes(1, 13, 0, Some(true)),
+        })
+    }
+    /// Lets a long decode stop early once `interrupt` returns true (a newer request came).
+    fn set_interrupt(&mut self, _interrupt: Box<dyn Fn() -> bool + Send>) {}
 }
 
 /// Opens a video for frame-by-frame reading.
