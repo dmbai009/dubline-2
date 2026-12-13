@@ -187,6 +187,7 @@ pub trait VideoDecoder: Send {
 
 /// Worker threads a software decoder may use: enough for 1080p in real time, few enough
 /// that the reference frames of every thread fit in memory.
+#[cfg_attr(not(any(feature = "sw-h264", feature = "sw-hevc", feature = "sw-av1", feature = "sw-vp9", feature = "sw-mpeg4")), allow(dead_code))]
 pub(crate) fn decoder_threads(width: u32, height: u32) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let limit = if u64::from(width) * u64::from(height) > 2_500_000 { 6 } else { 8 };

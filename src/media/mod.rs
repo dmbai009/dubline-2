@@ -160,22 +160,62 @@ enum First {
     Engine,
 }
 
-/// The reader to try first, and whether the app has a decoder of its own for the video.
-fn plan(path: &Path) -> (First, bool) {
-    let container = std::fs::File::open(path).ok().and_then(|mut file| {
-        use std::io::Read;
-        let mut head = [0u8; 4096];
-        let length = file.read(&mut head).ok()?;
-        demux::sniff(&head[..length])
-    });
-    if matches!(container, None | Some(demux::Container::MpegTs | demux::Container::MpegPs)) {
-        return (First::Windows, false);
+/// How to open a video: the reader to try first, whether the app has a decoder of its own
+/// for it, and the demuxer already opened to find out.
+struct Plan {
+    first: First,
+    own: bool,
+    demuxer: Option<Box<dyn demux::Demuxer>>,
+}
+
+impl Plan {
+    fn new(path: &Path) -> Self {
+        let windows = Plan { first: First::Windows, own: false, demuxer: None };
+        let container = std::fs::File::open(path).ok().and_then(|mut file| {
+            use std::io::Read;
+            let mut head = [0u8; 4096];
+            let length = file.read(&mut head).ok()?;
+            demux::sniff(&head[..length])
+        });
+        if matches!(container, None | Some(demux::Container::MpegTs | demux::Container::MpegPs)) {
+            return windows;
+        }
+        let Ok(demuxer) = demux::open(path) else { return windows };
+        let Some(track) = demuxer.tracks().iter().find(|track| track.kind == demux::TrackKind::Video) else { return windows };
+        let own = video::has_software_decoder(track);
+        let portable = track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
+        Plan { first: if portable { First::Windows } else { First::Engine }, own, demuxer: Some(demuxer) }
     }
-    let Ok(demuxer) = demux::open(path) else { return (First::Windows, false) };
-    let Some(track) = demuxer.tracks().iter().find(|track| track.kind == demux::TrackKind::Video) else { return (First::Windows, false) };
-    let own = video::has_software_decoder(track);
-    let portable = track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
-    (if portable { First::Windows } else { First::Engine }, own)
+
+    /// The demuxer, opened again when it was used already.
+    fn demuxer(&mut self, path: &Path) -> Result<Box<dyn demux::Demuxer>> {
+        match self.demuxer.take() {
+            Some(demuxer) => Ok(demuxer),
+            None => demux::open(path),
+        }
+    }
+
+    fn player(&mut self, path: &Path) -> Result<video::Player> {
+        video::Player::from_demuxer(self.demuxer(path)?, video::default_factories())
+    }
+
+    /// What the in-app demuxer reads about the video, without decoding.
+    fn probe(&mut self, path: &Path) -> Result<VideoInfo> {
+        Ok(video::player::describe(&mut *self.demuxer(path)?)?.1)
+    }
+
+    /// Tries `windows` and `engine` in the planned order. With both failed, the in-app
+    /// reader's reason counts when the app has a decoder for the codec (the file is at
+    /// fault), else Windows' (which names the Store package to install).
+    fn run<T>(mut self, path: &Path, windows: impl FnOnce() -> Result<T>, engine: impl FnOnce(&mut Self, &Path) -> Result<T>) -> Result<T> {
+        match self.first {
+            First::Windows => windows().or_else(|error| engine(&mut self, path).map_err(|_| error)),
+            First::Engine => {
+                let own = self.own;
+                engine(&mut self, path).or_else(|error| windows().map_err(|windows| if own || Unsupported::find(&windows).is_none() { error } else { windows }))
+            }
+        }
+    }
 }
 
 /// Whether an `avcC` record describes 8-bit 4:2:0 H.264 of a profile Windows decodes.
@@ -183,23 +223,8 @@ fn portable_h264(avcc: &[u8]) -> bool {
     matches!(avcc.get(1), Some(66 | 77 | 100))
 }
 
-/// With both readers failed: the in-app reader's reason when the app has a decoder for the
-/// codec (the file is at fault), else Windows' (which names the Store package to install).
-fn which_error(own: bool, engine: anyhow::Error, windows: anyhow::Error) -> anyhow::Error {
-    if own || Unsupported::find(&windows).is_none() { engine } else { windows }
-}
-
-/// What the in-app demuxer reads about a video, without decoding.
-fn engine_probe(path: &Path) -> Result<VideoInfo> {
-    let mut demuxer = demux::open(path)?;
-    Ok(video::player::describe(&mut *demuxer)?.1)
-}
-
 pub fn probe(path: &Path) -> Result<VideoInfo> {
-    match plan(path) {
-        (First::Windows, _) => native::probe(path).or_else(|error| engine_probe(path).map_err(|_| error)),
-        (First::Engine, own) => engine_probe(path).or_else(|error| native::probe(path).map_err(|windows| which_error(own, error, windows))),
-    }
+    Plan::new(path).run(path, || native::probe(path), Plan::probe)
 }
 
 /// A reader of video frames: Media Foundation's source reader, or the in-app engine
@@ -228,15 +253,14 @@ pub trait VideoSource {
     fn set_interrupt(&mut self, _interrupt: Box<dyn Fn() -> bool + Send>) {}
 }
 
-/// Opens a video for frame-by-frame reading, with the reader [`plan`] picks and the other one
+/// Opens a video for frame-by-frame reading, with the reader [`Plan`] picks and the other one
 /// when it fails.
 pub fn open_video(path: &Path, hardware: bool) -> Result<Box<dyn VideoSource>> {
-    let windows = || native::Reader::open(path, hardware).map(|reader| Box::new(reader) as Box<dyn VideoSource>);
-    let engine = || video::Player::open(path).map(|player| Box::new(player) as Box<dyn VideoSource>);
-    match plan(path) {
-        (First::Windows, _) => windows().or_else(|error| engine().map_err(|_| error)),
-        (First::Engine, own) => engine().or_else(|error| windows().map_err(|windows| which_error(own, error, windows))),
-    }
+    Plan::new(path).run(
+        path,
+        || native::Reader::open(path, hardware).map(|reader| Box::new(reader) as Box<dyn VideoSource>),
+        |plan, path| plan.player(path).map(|player| Box::new(player) as Box<dyn VideoSource>),
+    )
 }
 
 /// Decodes the first audio track of any media file (see [`decode::decode`]).
@@ -323,20 +347,17 @@ pub fn check(path: &Path) -> Result<Report> {
 
 /// The video's description, codec and portability, from the reader that decodes it.
 fn check_video(path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
-    match plan(path) {
-        (First::Windows, _) => native::check_video(path).or_else(|error| engine_check(path).map_err(|_| error)),
-        (First::Engine, own) => engine_check(path).or_else(|error| native::check_video(path).map_err(|windows| which_error(own, error, windows))),
-    }
+    Plan::new(path).run(path, || native::check_video(path), engine_check)
 }
 
 /// Checks that the in-app engine decodes the first frame of a video. A decoder that hangs
 /// is given up after a deadline.
-fn engine_check(path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
+fn engine_check(plan: &mut Plan, path: &Path) -> Result<(VideoInfo, codecs::Codec, bool)> {
     let (done, result) = bounded(1);
-    let file = path.to_owned();
+    let demuxer = plan.demuxer(path)?;
     std::thread::spawn(move || {
         let checked = (|| {
-            let mut player = video::Player::open(&file)?;
+            let mut player = video::Player::from_demuxer(demuxer, video::default_factories())?;
             let frame = player.frame_at(0.0)?;
             anyhow::ensure!(frame.is_valid(), "The video decoder produced a damaged frame");
             Ok((player.info(), codecs::video_tag(&player.track().codec.tag())))
@@ -1766,16 +1787,13 @@ mod native {
     impl Feed {
         fn open(source: &Path, hardware: bool, width: u32, height: u32) -> Result<Self> {
             let size = (width as usize, height as usize);
-            let engine = || super::video::Player::open(source).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
+            let engine = |plan: &mut super::Plan, path: &Path| plan.player(path).map(|player| Feed::Engine(player, size, vec![0; size.0 * size.1 * 3 / 2]));
             let windows = || {
                 Reader::scaled(source, hardware, width, height).map(Feed::Scaled).or_else(|_| {
                     Reader::open(source, hardware).map(|reader| Feed::Rgb(reader, super::nv12::Converter::new(size.0, size.1), vec![0; size.0 * size.1 * 3 / 2]))
                 })
             };
-            match super::plan(source) {
-                (super::First::Windows, _) => windows().or_else(|error| engine().map_err(|_| error)),
-                (super::First::Engine, own) => engine().or_else(|error| windows().map_err(|windows| super::which_error(own, error, windows))),
-            }
+            super::Plan::new(source).run(source, windows, |plan, path| engine(plan, path))
         }
 
         fn duration(&self) -> f64 {

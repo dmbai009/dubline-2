@@ -6,7 +6,11 @@
 //! the earliest time still waiting ([`Pending`]). That second way is also right for AVI, whose
 //! times count frames in decoding order. After a seek, packets presented before the keyframe
 //! (open-GOP leading pictures) are left out: the decoder could not show them.
-#![cfg_attr(not(any(feature = "sw-h264", feature = "sw-hevc", feature = "sw-av1", feature = "sw-vp9", feature = "sw-vp8", feature = "sw-mpeg2", feature = "sw-mpeg4", feature = "sw-mjpeg")), allow(dead_code, unused_imports))]
+// A build without some decoders leaves helpers and branches unused.
+#![cfg_attr(
+    not(all(feature = "sw-h264", feature = "sw-hevc", feature = "sw-av1", feature = "sw-vp9", feature = "sw-vp8", feature = "sw-mpeg2", feature = "sw-mpeg4", feature = "sw-mjpeg")),
+    allow(dead_code, unused_imports, unused_variables, unreachable_code)
+)]
 use super::{Chroma, ColorInfo, PixelFormat, Plane, Samples, VideoDecoder, VideoFrame, nal};
 use crate::media::demux::{CodecId, Packet, Track};
 use anyhow::{Result, bail};
