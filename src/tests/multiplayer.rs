@@ -406,25 +406,75 @@ fn concurrent_edits_of_several_guests_converge_everywhere() -> Result<()> {
     Ok(())
 }
 
+/// A short mono recording in `store`, as a guest's take.
+fn recording(store: &Store) -> Result<String> {
+    let (name, mut temp) = store.allocate("wav", true)?;
+    {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::new(temp.as_file_mut(), spec)?;
+        for index in 0..4_800 {
+            writer.write_sample(((index % 100) as i16 - 50) * 100)?;
+        }
+        writer.finalize()?;
+    }
+    store.commit(&name, temp)?;
+    Ok(name)
+}
+
 #[test]
-fn a_saturated_connection_pool_spares_live_sessions_and_recovers() -> Result<()> {
+fn idle_connections_cannot_keep_guests_out_of_the_room() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
     let invite = host.invite("127.0.0.1");
     let live = Guest::join(&invite, &host.code, "Live")?;
     let polling = Guest::join(&invite, &host.code, "Poll")?;
+    polling.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
     let follower = follow(&live);
     eventually("the session opens", || follower.caught_up(&host))?;
-    // Connections that never say anything take every place for one-shot requests.
-    let idle = (0..24).map(|_| TcpStream::connect(("127.0.0.1", host.port))).collect::<std::io::Result<Vec<_>>>()?;
-    eventually("one-shot requests are turned away", || polling.poll(0).is_err())?;
-    // The live session still carries edits both ways.
+    // Far more connections than the room has places, all silent. They come over loopback,
+    // as relays and tunnels bring guests, so no limit per address applies to them.
+    let idle = (0..60).map(|_| TcpStream::connect(("127.0.0.1", host.port))).collect::<std::io::Result<Vec<_>>>()?;
+    std::thread::sleep(Duration::from_millis(200));
+    // Joins, polls, edits and uploads still go through.
+    let fresh = Guest::join(&invite, &host.code, "Fresh")?;
+    fresh.poll(0)?.context("The newcomer sees the room")?;
+    polling.poll(0)?.context("The poll is answered")?;
+    polling.edit(Edit::Chat("still here".into()))?;
+    let local = Store::new(directory.path().join("guest"))?;
+    let take = Take { asset: Some(recording(&local)?), upload_id: Some("upload".into()), ..Take::default() };
+    polling.upload(&local, 1, None, take)?;
+    assert_eq!(host.snapshot().scene.lines[0].take.recorded_by.as_deref(), Some("Poll"));
+    // The live session carries edits both ways.
     live.edit(Edit::Chat("through the session".into()))?;
     host.apply(Edit::Chat("pushed".into()))?;
     eventually("the push arrives", || follower.caught_up(&host))?;
-    // Once those connections go, the room answers again.
-    drop(idle);
-    eventually("one-shot requests work again", || polling.poll(0).is_ok())?;
+    // Connections that never send a request are closed within seconds.
+    let started = Instant::now();
+    for mut socket in idle {
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut byte = [0u8; 1];
+        let closed = matches!(std::io::Read::read(&mut socket, &mut byte), Ok(0) | Err(_));
+        assert!(closed, "An idle connection got an answer");
+    }
+    assert!(started.elapsed() < Duration::from_secs(6), "Idle connections lingered for {:?}", started.elapsed());
+    // A connection that trickles its handshake byte by byte is closed all the same.
+    let mut trickle = TcpStream::connect(("127.0.0.1", host.port))?;
+    trickle.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let started = Instant::now();
+    let mut answered = false;
+    while started.elapsed() < Duration::from_secs(8) {
+        if std::io::Write::write_all(&mut trickle, &[1]).is_err() {
+            break;
+        }
+        let mut byte = [0u8; 1];
+        match std::io::Read::read(&mut trickle, &mut byte) {
+            Ok(0) => break,
+            Ok(_) => answered = true,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!answered && started.elapsed() < Duration::from_secs(5), "A trickling connection stayed {:?}", started.elapsed());
     polling.edit(Edit::Chat("back".into()))?;
     Ok(())
 }
@@ -584,5 +634,159 @@ fn a_room_opens_on_another_port_when_its_usual_one_is_taken() -> Result<()> {
     // The invitation carries the port the room really listens on.
     let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
     assert!(guest.poll(0)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_silent_peer_costs_one_timeout_per_download_batch() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host_store = Store::new(directory.path().join("host"))?;
+    let mut scene = scene();
+    let mut names = Vec::new();
+    for line in &mut scene.lines {
+        let name = recording(&host_store)?;
+        line.take = Take { asset: Some(name.clone()), id: Some(format!("take-{}", line.id)), ..Take::default() };
+        names.push(name);
+    }
+    let host = Host::start(0, "Alice".into(), scene, host_store)?;
+    let invite = host.invite("127.0.0.1");
+    // A participant offers every file from a server that accepts connections and then says nothing.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let port = silent.local_addr()?.port();
+    let accepted: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+    {
+        let accepted = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in silent.incoming().flatten() {
+                accepted.lock().unwrap().push(socket);
+            }
+        });
+    }
+    let ghost = Guest::join(&invite, &host.code, "Ghost")?;
+    ghost.set_peer_sharing(true);
+    ghost.poll_peer(0, None, None, None, Some(crate::room::PeerInfo { port, key: "ab".repeat(32), have: names.clone() }))?;
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    bob.set_peer_sharing(true);
+    let local = Store::new(directory.path().join("bob"))?;
+    let snapshot = bob.poll(0)?.context("snapshot")?;
+    let started = Instant::now();
+    bob.sync(&local, &snapshot.scene)?;
+    let elapsed = started.elapsed();
+    assert_eq!(accepted.lock().unwrap().len(), 1, "The silent participant was asked once for three files");
+    assert!(elapsed < Duration::from_secs(8), "The batch took {elapsed:?}");
+    assert_eq!(bob.peer_downloads(), 0);
+    for name in &names {
+        assert!(local.path(name)?.is_file(), "{name} came from the host");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_owner_of_a_line_can_say_they_are_recording_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    let mallory = Guest::join(&invite, &host.code, "Mallory")?;
+    bob.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    // Another guest cannot mark Bob's line, nor a line nobody claimed, by request or over a
+    // live session.
+    for line in [1, 2] {
+        let refused = mallory.edit(Edit::Recording(Some(line))).err().context("Refused")?;
+        assert_eq!(Error::find(&refused), Some(&Error::NotOwner), "line {line}");
+    }
+    let follower = follow(&mallory);
+    eventually("the session opens", || follower.caught_up(&host))?;
+    assert_eq!(Error::find(&mallory.edit(Edit::Recording(Some(1))).err().context("Refused")?), Some(&Error::NotOwner));
+    assert!(host.snapshot().signals.recording.is_empty(), "Nobody shows as recording");
+    // The owner can, and so can the host, who records any line.
+    bob.edit(Edit::Recording(Some(3)))?;
+    host.apply(Edit::Recording(Some(2)))?;
+    let marks = host.snapshot().signals.recording;
+    assert_eq!((marks.get("Bob"), marks.get("Alice"), marks.get("Mallory")), (Some(&3), Some(&2), None));
+    // Nobody records in Edit mode; stopping is always possible.
+    host.apply(Edit::SetEditMode(true))?;
+    assert!(bob.edit(Edit::Recording(Some(1))).is_err());
+    bob.edit(Edit::Recording(None))?;
+    assert!(!host.snapshot().signals.recording.contains_key("Bob"));
+    Ok(())
+}
+
+#[test]
+fn only_the_host_and_moderators_set_or_clear_retake_notes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut scene = scene();
+    let take = |id: &str| Take { asset: Some(format!("recordings/{id}.wav")), id: Some(id.into()), recorded_by: Some("Bob".into()), ..Take::default() };
+    scene.lines[0].take = take("second");
+    scene.lines[0].take_history = vec![take("first")];
+    let host = Host::start(0, "Alice".into(), scene, Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    let carol = Guest::join(&invite, &host.code, "Carol")?;
+    bob.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    let current = || host.snapshot().scene.lines[0].clone();
+    let note = |line: &Line, needs: bool, comment: Option<&str>| Edit::UpdateLine {
+        expected: line.clone(),
+        line: Line { needs_retake: needs, retake_comment: comment.map(str::to_owned), ..line.clone() },
+    };
+    // The owner who recorded the take cannot ask for a retake of it, even with another change.
+    assert!(refusal(bob.edit(note(&current(), true, Some("Mine")))).contains("host or a moderator"));
+    let line = current();
+    let mixed = Edit::UpdateLine { expected: line.clone(), line: Line { caption: "Louder now".into(), needs_retake: true, ..line } };
+    assert!(bob.edit(mixed).is_err());
+    assert!(!current().needs_retake && current().caption == "Line 1");
+    // A moderator asks; neither the owner nor another guest can change or clear the note.
+    host.apply(Edit::SetModerator { participant: "Carol".into(), enabled: true })?;
+    carol.edit(note(&current(), true, Some("Louder")))?;
+    assert_eq!(current().retake_comment.as_deref(), Some("Louder"));
+    assert!(bob.edit(note(&current(), false, None)).is_err());
+    assert!(bob.edit(note(&current(), true, Some("It was fine"))).is_err());
+    assert_eq!((current().needs_retake, current().retake_comment.as_deref()), (true, Some("Louder")));
+    // The owner still edits the line's text, and the note stays.
+    let line = current();
+    bob.edit(Edit::UpdateLine { expected: line.clone(), line: Line { caption: "Hello there".into(), ..line } })?;
+    assert_eq!((current().caption.as_str(), current().needs_retake), ("Hello there", true));
+    // Bringing back an earlier take answers the note, as in the original's take history.
+    let line = current();
+    let mut restored = line.clone();
+    restored.take_history[0].id = line.take.id.clone();
+    restored.take_history[0].asset = line.take.asset.clone();
+    restored.take = line.take_history[0].clone();
+    restored.needs_retake = true;
+    bob.edit(Edit::UpdateLine { expected: line, line: restored })?;
+    assert_eq!((current().take.id.as_deref(), current().needs_retake, current().retake_comment.clone()), (Some("first"), false, None));
+    // The host clears a note as well as setting it.
+    host.apply(note(&current(), true, None))?;
+    host.apply(note(&current(), false, None))?;
+    assert!(!current().needs_retake);
+    Ok(())
+}
+
+#[test]
+fn moderators_purge_the_trash_in_edit_mode_and_are_told_why_not_in_dub_mode() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let carol = Guest::join(&invite, &host.code, "Carol")?;
+    let bob = Guest::join(&invite, &host.code, "Bob")?;
+    host.apply(Edit::SetModerator { participant: "Carol".into(), enabled: true })?;
+    host.apply(Edit::SetEditMode(true))?;
+    host.apply(Edit::Scene(SceneOp::DeleteLines(vec![1, 2, 3])))?;
+    host.apply(Edit::SetEditMode(false))?;
+    let purge = |id: u64| Edit::Scene(SceneOp::PurgeLines(vec![id]));
+    // In Dub mode the moderator is told to switch modes; a guest who could not purge in
+    // either mode is told that it is for the host and moderators.
+    assert!(refusal(carol.edit(purge(1))).contains("Switch to Edit mode first"));
+    assert!(refusal(bob.edit(purge(1))).contains("Only the host or a moderator"));
+    host.apply(Edit::SetEditMode(true))?;
+    assert!(refusal(bob.edit(purge(1))).contains("Only the host or a moderator"));
+    carol.edit(purge(1))?;
+    // The host purges in either mode.
+    host.apply(Edit::SetEditMode(false))?;
+    host.apply(purge(2))?;
+    let trash: Vec<u64> = host.snapshot().trash.iter().map(|line| line.id).collect();
+    assert_eq!(trash, [3]);
+    // Other structural changes still point to Edit mode in Dub mode.
+    assert!(refusal(bob.edit(Edit::Scene(SceneOp::DeleteLines(vec![9])))).contains("Switch to Edit mode first"));
     Ok(())
 }

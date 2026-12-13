@@ -18,8 +18,8 @@ pub fn can_claim_line(scene: &Scene, line: &Line, actor: &str, host: bool) -> bo
     host || scene.owner(line).is_none_or(|owner| owner == actor)
 }
 
-/// Changing a line's take, retake note or timing: a moderator, the owner of the line or
-/// whoever recorded its take.
+/// Changing a line's take or timing: a moderator, the owner of the line or whoever
+/// recorded its take. Retake notes are for the host and moderators only.
 pub fn can_edit_line(scene: &Scene, line: &Line, actor: &str, moderator: bool) -> bool {
     moderator || owns(scene, line, actor) || line.take.recorded_by.as_deref() == Some(actor)
 }
@@ -36,12 +36,22 @@ pub fn can_edit_voice(scene: &Scene, line: &Line, actor: &str, moderator: bool) 
 
 /// Changing the project mix: anyone in Edit mode, otherwise the host or a moderator.
 pub fn can_mix(scene: &Scene, moderator: bool) -> bool {
-    moderator || editing(scene)
+    may_mix(editing(scene), moderator)
+}
+
+/// [`can_mix`] in Edit mode (`editing`) or in Dub mode.
+pub fn may_mix(editing: bool, moderator: bool) -> bool {
+    moderator || editing
 }
 
 /// Adding an audio track: anyone in Edit mode, otherwise the host.
 pub fn can_add_track(scene: &Scene, host: bool) -> bool {
-    host || editing(scene)
+    may_add_track(editing(scene), host)
+}
+
+/// [`can_add_track`] in Edit mode (`editing`) or in Dub mode.
+pub fn may_add_track(editing: bool, host: bool) -> bool {
+    host || editing
 }
 
 #[cfg(test)]

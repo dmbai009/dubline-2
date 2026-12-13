@@ -352,7 +352,12 @@ impl State {
             Edit::Recording(line) => {
                 match line {
                     Some(id) => {
-                        ensure!(self.scene.lines.iter().any(|line| line.id == id), Error::LineUnavailable);
+                        let line = self.scene.lines.iter().find(|line| line.id == id).ok_or(Error::LineUnavailable)?;
+                        // Only whoever may record the line says so (`recording_status`).
+                        if !host {
+                            ensure!(self.scene.editor_mode == EditorMode::Dub, "Switch to Dub mode to record");
+                            ensure!(permissions::owns(&self.scene, line, author), Error::NotOwner);
+                        }
                         self.recording.insert(author.into(), (id, Instant::now()));
                     }
                     None => {
@@ -439,15 +444,17 @@ impl State {
             }
             Edit::Scene(op) => {
                 let editing = self.scene.editor_mode == EditorMode::Edit;
-                let allowed = match &op {
+                // Whether the operation is allowed in Edit mode (`true`) or in Dub mode.
+                let allowed_in = |editing: bool| match &op {
                     SceneOp::CreateLine(_)
                     | SceneOp::DeleteLines(_)
                     | SceneOp::MoveTrack { .. }
                     | SceneOp::DeleteTrack { .. }
                     | SceneOp::RenameTrack { .. } => editing,
-                    SceneOp::AddTrack(_) => permissions::can_add_track(&self.scene, host),
+                    SceneOp::AddTrack(_) => permissions::may_add_track(editing, host),
                     SceneOp::RestoreLines(_) => editing && moderator,
-                    SceneOp::PurgeLines(_) => host,
+                    // `host_trash_purge`: moderators in Edit mode; the host at any time.
+                    SceneOp::PurgeLines(_) => host || editing && moderator,
                     SceneOp::SetCharacter { ids, .. } => {
                         editing
                             || moderator
@@ -459,7 +466,7 @@ impl State {
                                     .is_some_and(|line| permissions::owns(&self.scene, line, author))
                             })
                     }
-                    SceneOp::ProjectMix(_) => permissions::can_mix(&self.scene, moderator),
+                    SceneOp::ProjectMix(_) => permissions::may_mix(editing, moderator),
                     SceneOp::RoleEffects { role, .. } | SceneOp::RoleVoice { role, .. } => {
                         crate::voice::can_edit_role(&self.scene, role, author, moderator)
                     }
@@ -478,6 +485,9 @@ impl State {
                     },
                     SceneOp::AudioTracks { .. } => host,
                 };
+                let allowed = allowed_in(editing);
+                // Say to switch modes only when that would let the participant do it.
+                let reason = if !editing && allowed_in(true) { "Switch to Edit mode first" } else { "Only the host or a moderator can do this" };
                 match &op {
                     SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
                     _ => {}
@@ -486,10 +496,7 @@ impl State {
                 if let SceneOp::Preset(PresetOp::Create { created_by, .. }) = &mut op {
                     *created_by = author.to_owned();
                 }
-                ensure!(
-                    allowed,
-                    if editing { "Only the host or a moderator can do this" } else { "Switch to Edit mode first" }
-                );
+                ensure!(allowed, reason);
                 editor::apply_op(&mut self.scene, &mut self.trash, op)?;
             }
             Edit::RandomCast => {
@@ -831,6 +838,19 @@ impl State {
                             && (line.claimed_by == previous.claimed_by || moderates && line.claimed_by.is_none()),
                         "This change requires the host"
                     );
+                    if !moderates {
+                        // Retake notes belong to the host and moderators (`set_needs_retake`);
+                        // a new active take answers the note, as a restore or deletion does.
+                        if line.take.id != previous.take.id || line.take.asset != previous.take.asset {
+                            line.needs_retake = false;
+                            line.retake_comment = None;
+                        } else {
+                            ensure!(
+                                line.needs_retake == previous.needs_retake && line.retake_comment == previous.retake_comment,
+                                "Only the host or a moderator can do this"
+                            );
+                        }
+                    }
                     if !(owns || took) {
                         // Moderators review lines: retake notes and releases only.
                         let mut kept = previous.clone();
@@ -1135,12 +1155,13 @@ mod tests {
     #[test]
     fn departed_and_silent_guests_leave_no_marks_behind() -> Result<()> {
         let mut state = State::new("Ann".into(), scene(), Vec::new());
-        state.scene.editor_mode = EditorMode::Edit;
-        for (token, name) in [("t-bob", "Bob"), ("t-cid", "Cid"), ("t-dan", "Dan")] {
+        for (token, name, line) in [("t-bob", "Bob", 1), ("t-cid", "Cid", 2), ("t-dan", "Dan", 3)] {
             guest(&mut state, token, name);
-            state.edit(name, Edit::Recording(Some(1)), false)?;
+            state.edit(name, Edit::ClaimLine { id: line, release: false }, false)?;
+            state.edit(name, Edit::Recording(Some(line)), false)?;
             offer(&mut state, name, 4000, "192.0.2.7");
         }
+        state.scene.editor_mode = EditorMode::Edit;
         state.moderators.insert("Cid".into());
         state.report_presence("Bob", Presence { editing: vec![2], ..Presence::default() });
         state.report_presence("Cid", Presence { editing: vec![3], ..Presence::default() });
@@ -1256,7 +1277,7 @@ mod tests {
             ("rename a track", Edit::Scene(SceneOp::RenameTrack { from: "Friend".into(), to: "Buddy".into() }), "NNNN YYYY"),
             ("delete a track", Edit::Scene(SceneOp::DeleteTrack { role: "Friend".into(), transfer: Some("Hero".into()) }), "NNNN YYYY"),
             ("restore from the trash", Edit::Scene(SceneOp::RestoreLines(vec![9])), "NNNN YYNN"),
-            ("purge the trash", Edit::Scene(SceneOp::PurgeLines(vec![9])), "YNNN YNNN"),
+            ("purge the trash", Edit::Scene(SceneOp::PurgeLines(vec![9])), "YNNN YYNN"),
             ("recast an owned line", Edit::Scene(SceneOp::SetCharacter { ids: vec![1], character: "Friend".into() }), "YYYN YYYY"),
             ("recast a free line", Edit::Scene(SceneOp::SetCharacter { ids: vec![2], character: "Hero".into() }), "YYNN YYYY"),
             ("add a track", Edit::Scene(SceneOp::AddTrack("Extra".into())), "YNNN YYYY"),
@@ -1292,11 +1313,14 @@ mod tests {
             ("chat 1001 characters", Edit::Chat("я".repeat(1001)), "NNNN NNNN"),
             ("set one's microphone", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 120.0 }, "YYYY YYYY"),
             ("set an absurd delay", Edit::ActorAudio { noise: crate::model::NoiseSetting::default(), delay: 5_000.0 }, "NNNN NNNN"),
-            ("mark a line as recording", Edit::Recording(Some(1)), "YYYY YYYY"),
+            ("mark a line as recording", Edit::Recording(Some(1)), "YNYN YNNN"),
+            ("mark a free line as recording", Edit::Recording(Some(2)), "YNNN YNNN"),
+            ("stop recording", Edit::Recording(None), "YYYY YYYY"),
             ("mark a missing line", Edit::Recording(Some(99)), "NNNN NNNN"),
             ("patch a caption", Edit::PatchLines(vec![patch]), "NNNN YYYY"),
             ("recaption an owned line", update(&first, &|line| line.caption = "Mine".into()), "YYYN YYYN"),
-            ("ask for a retake", update(&first, &|line| line.needs_retake = true), "YYYN YYYN"),
+            ("ask for a retake", update(&first, &|line| line.needs_retake = true), "YYNN YYNN"),
+            ("ask for a retake while recaptioning", update(&first, &|line| { line.caption = "Mine".into(); line.needs_retake = true; }), "YYNN YYNN"),
             ("remove the take", update(&first, &|line| line.take = Take::default()), "YYYN YYYN"),
             ("smuggle in a recording", update(&first, &|line| line.take = take("forged")), "YNNN YNNN"),
             ("recast through an update", update(&first, &|line| line.character = "Friend".into()), "YNNN YNNN"),
