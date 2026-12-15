@@ -843,7 +843,6 @@ impl Studio {
             return;
         };
         let port = host.port;
-        let _ = port;
         match self.dialogs.connection {
             ConnectionTab::Relay => self.relay_controls(ui),
             ConnectionTab::Cloudflare => self.tunnel_controls(ui),
@@ -880,19 +879,34 @@ impl Studio {
                         .hint_text(hint)
                         .desired_width(f32::INFINITY),
                 );
-                let address = address.trim();
+                let address = address.trim().to_owned();
                 let valid = if method == ConnectionTab::Tunnel {
                     address.rsplit_once(':').is_some_and(|(host, port)| {
                         !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
                     })
                 } else {
-                    !address.is_empty()
+                    address.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+                        !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+                    })
                 };
+                if matches!(method, ConnectionTab::Direct | ConnectionTab::Vpn) {
+                    let access = format!("{}#{}", host.code, host.public_key);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{}: {port}", lang.tr("entry.direct.port")));
+                        if ui.add_enabled(valid, super::widgets::CssButton::new(
+                            super::widgets::Kind::Outline, lang.tr("entry.direct.copy"),
+                        )).clicked() {
+                            ui.ctx().copy_text(format!("IP: {address} Port: {port} Code: {access}"));
+                            self.overlays.toast(lang.tr("desktop.copiedAll"));
+                        }
+                    });
+                    muted(ui, lang.tr("entry.direct.hostHelp"));
+                }
                 let invitation = valid.then(|| {
                     if method == ConnectionTab::Tunnel {
                         format!("{address}#{}", host.public_key)
                     } else {
-                        host.invite(address)
+                        host.invite(&address)
                     }
                 });
                 self.share_buttons(ui, invitation);

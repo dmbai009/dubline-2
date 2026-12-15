@@ -4315,9 +4315,9 @@ impl Studio {
                 }
             }
         });
-        if let Some((url, invitation)) = ready {
+        if let Some((_, invitation)) = ready {
             ui.label(RichText::new(lang.tr("desktop.status.ready")).color(palette.success).strong());
-            ui.add(egui::Label::new(RichText::new(url).monospace().size(11.5).color(palette.secondary)).wrap());
+            ui.add(egui::Label::new(RichText::new(lang.tr("entry.invite.hostHelp")).size(12.0).color(palette.secondary)).wrap());
             ui.add_space(4.0);
             self.share_buttons(ui, invitation);
             if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.cloudflareOff")))
