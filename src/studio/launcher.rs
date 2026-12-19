@@ -178,7 +178,7 @@ impl Studio {
             // Project entry.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 8.0);
-                let has_scene = self.info.is_some() || !self.scene.lines.is_empty();
+                let has_scene = self.scene.free() || self.info.is_some() || !self.scene.lines.is_empty();
                 if has_scene
                     && ui
                         .add(primary(lang.tr(CONTINUE).replace("{title}", &header::truncate_chars(&self.scene.title, 28))))
@@ -191,11 +191,12 @@ impl Studio {
                     // Dub or Free: the kind is chosen once, here.
                     self.ask_new_scene(super::dialogs::NewSceneFrom::Launcher);
                 }
-                if ui.add(CssButton::new(Kind::Outline, text(lang, OPEN)).padding(15.0, 10.0).size(14.0)).clicked() {
+                let open = if self.launch.project_mode == 1 { "launcher.openProjectHost" } else { "launcher.openProjectSolo" };
+                if ui.add(CssButton::new(Kind::Outline, lang.tr(open)).padding(15.0, 10.0).size(14.0)).clicked() {
                     self.launch_project();
                 }
                 let modes = vec![text(lang, OPEN_SINGLE).to_owned(), text(lang, OPEN_MULTI).to_owned()];
-                if let Some(index) = select(ui, "launcher-project-mode", "Project mode", self.launch.project_mode, &modes, None) {
+                if let Some(index) = select(ui, "launcher-project-mode", text(lang, OPEN), self.launch.project_mode, &modes, None) {
                     self.launch.project_mode = index;
                 }
             });

@@ -1,5 +1,5 @@
 use super::*;
-use std::{io, mem};
+use std::io;
 
 const PACK: Key = "files.packs";
 const VIDEO: Key = "files.videoAndSubtitles";
@@ -20,6 +20,7 @@ impl Studio {
         let previous = self.dialogs.files;
         tabs(ui, "files-tabs", &mut self.dialogs.files, &options);
         if previous != self.dialogs.files {
+            self.dialogs.host_video = None;
             ui.ctx().request_repaint();
         }
     }
@@ -266,6 +267,11 @@ impl Studio {
                         &mut form.video,
                         archive::VIDEO_EXTENSIONS,
                     );
+                    if self.dialogs.host_video != form.video {
+                        self.dialogs.host_video = None;
+                    } else if self.dialogs.host_video.is_some() {
+                        muted(ui, lang.tr("launcher.openAsMultiplayerHost"));
+                    }
                     embedded_subtitles(ui, lang, form);
                     path_field(
                         ui,
@@ -274,8 +280,15 @@ impl Studio {
                         &mut form.subtitles,
                         &["ass", "ssa", "srt", "vtt"],
                     );
+                    let audio_without_video = free && form.video.is_none() && (form.original.is_some() || form.backing.is_some());
+                    if audio_without_video {
+                        muted(ui, lang.tr("files.audioNeedsVideo"));
+                    }
                     egui::CollapsingHeader::new(lang.tr("files.extraAudio"))
                     .show(ui, |ui| {
+                        if free && form.video.is_none() && !audio_without_video {
+                            muted(ui, lang.tr("files.audioNeedsVideo"));
+                        }
                         path_field(
                             ui,
                             lang,
@@ -304,7 +317,7 @@ impl Studio {
                     // subtitles as captions to read along.
                     if ui
                         .add_enabled(
-                            form.video.is_some() || free,
+                            form.video.is_some() || free && !audio_without_video,
                             primary(lang.tr("files.createScene"))
                             .min_size(Vec2::new(ui.available_width(), 33.0)),
                         )
@@ -382,7 +395,7 @@ impl Studio {
 
     /// A Free scene without a video: empty, or with the chosen subtitles as captions.
     pub(in crate::studio) fn create_free_scene(&mut self) {
-        let form = mem::take(&mut self.dialogs.form);
+        let form = self.dialogs.form.clone();
         let lang = self.prefs.locale;
         let title = Some(form.title.trim().to_owned()).filter(|title| !title.is_empty()).unwrap_or_else(|| {
             form.subtitles.as_ref().and_then(|path| path.file_stem()).map_or_else(|| lang.tr("studio.untitledScene").to_owned(), |stem| stem.to_string_lossy().into_owned())
@@ -401,9 +414,9 @@ impl Studio {
             scene.validate()?;
             self.switch_document(uuid::Uuid::new_v4().to_string(), scene, Vec::new())
         })();
-        self.dialogs.form.kind = crate::model::SceneKind::Free;
         match result {
             Ok(()) => {
+                self.dialogs.form = SceneForm { kind: crate::model::SceneKind::Free, ..Default::default() };
                 self.window = Window::None;
                 self.status("status.sceneLoaded");
             }
@@ -412,7 +425,9 @@ impl Studio {
     }
 
     fn create_scene(&mut self) {
-        let form = mem::take(&mut self.dialogs.form);
+        let form = self.dialogs.form.clone();
+        self.launch_after_open = self.dialogs.take_video_host_request();
+        self.dialogs.importing_form = true;
         let store = self.store.clone();
         let cancel = self.begin("task.importingScene");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -452,6 +467,15 @@ impl Studio {
         let source = self.scene.media.video.is_some();
         let exportable = idle && source && self.duration() > 0.0;
         let free = self.scene.free();
+        // The same range applies to the picture and the WAV mix. Stems are always full length.
+        self.dialogs.export_range &= self.transport.range.is_some();
+        if let Some((from, to)) = self.transport.range {
+            ui.horizontal_wrapped(|ui| {
+                switch(ui, &mut self.dialogs.export_range, lang.tr("files.selectedRange"));
+                muted(ui, format!("{} – {}", clock(from), clock(to)));
+            });
+            muted(ui, lang.tr("files.mixRange"));
+        }
         // A Free scene without a video exports its sound only.
         if free && !source {
             muted(ui, lang.tr("free.exportHelp"));
@@ -465,29 +489,6 @@ impl Studio {
                     lang.tr("files.renderProjectMixWith"),
                 );
                 self.export_metadata(ui);
-                let range = self.transport.range;
-                ui.horizontal(|ui| {
-                    ui.label(lang.tr("files.export2"));
-                    let whole = lang.tr("range.all");
-                    let selection =
-                        lang.tr("files.selectedRange");
-                    self.dialogs.export_range &= range.is_some();
-                    egui::ComboBox::from_id_salt("export-range")
-                        .selected_text(if self.dialogs.export_range {
-                            selection
-                        } else {
-                            whole
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.dialogs.export_range, false, whole);
-                            ui.add_enabled_ui(range.is_some(), |ui| {
-                                ui.selectable_value(&mut self.dialogs.export_range, true, selection)
-                            });
-                        });
-                    if let Some((from, to)) = range.filter(|_| self.dialogs.export_range) {
-                        muted(ui, format!("{} – {}", clock(from), clock(to)));
-                    }
-                });
                 let export = &mut self.dialogs.export;
                 ui.columns(3, |columns| {
                     for (ui, (quality, title, description)) in columns.iter_mut().zip([
@@ -635,15 +636,6 @@ impl Studio {
                     }
                 });
                 if free {
-                    // The range applies to the mix, as for videos.
-                    let range = self.transport.range;
-                    self.dialogs.export_range &= range.is_some();
-                    if let Some((from, to)) = range {
-                        ui.horizontal(|ui| {
-                            switch(ui, &mut self.dialogs.export_range, lang.tr("files.selectedRange"));
-                            muted(ui, format!("{} – {}", clock(from), clock(to)));
-                        });
-                    }
                     muted(ui, lang.tr("free.stemsHelp"));
                 }
             },

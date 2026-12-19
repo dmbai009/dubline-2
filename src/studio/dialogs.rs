@@ -51,6 +51,15 @@ enum ConnectionTab {
     Tunnel,
 }
 
+/// The regular invitation accepts machine names and DNS names, too. Only the
+/// separate IP, port and code message needs an IPv4 address.
+fn accepts_host(address: &str) -> bool {
+    !address.is_empty()
+        && !address.contains(char::is_whitespace)
+        && !address.contains('#')
+        && (address.parse::<std::net::Ipv4Addr>().is_err() || entry::direct_ip(address).is_some())
+}
+
 /// The two pages of Help: the workflow guide and the keyboard shortcut sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HelpTab {
@@ -136,7 +145,7 @@ impl VideoExport {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SceneForm {
     video: Option<PathBuf>,
     /// The text subtitle tracks inside the chosen Matroska video.
@@ -167,6 +176,9 @@ pub(super) struct DialogState {
     workshop: String,
     pub saved_packs: Option<Vec<(PathBuf, u64)>>,
     pub(super) form: SceneForm,
+    /// Host only the file chosen in the launcher, and only if the dialog is confirmed.
+    host_video: Option<PathBuf>,
+    pub(super) importing_form: bool,
     export: VideoExport,
     export_range: bool,
     /// What the picture of the export's source allows, checked in the background.
@@ -197,9 +209,14 @@ impl DialogState {
     }
 
     /// Fills the video import form with a video whose subtitle track needs choosing.
-    pub(super) fn open_video_form(&mut self, video: PathBuf) {
+    pub(super) fn open_video_form(&mut self, video: PathBuf, host: bool) {
         self.files = FilesTab::Video;
+        self.host_video = host.then(|| video.clone());
         self.form = SceneForm { video: Some(video), ..SceneForm::default() };
+    }
+
+    fn take_video_host_request(&mut self) -> bool {
+        self.host_video.take().is_some_and(|path| self.form.video.as_ref() == Some(&path))
     }
 
     /// Opens the Files dialog on Export with the timeline range preselected.
@@ -342,6 +359,9 @@ impl Studio {
                 });
             });
         if self.window == view && result.should_close() {
+            if view == Window::Files {
+                self.dialogs.host_video = None;
+            }
             self.window = Window::None;
         }
     }
@@ -517,7 +537,8 @@ impl Studio {
         if self.scene.media.video.is_none() || self.info.is_none() {
             issues.push((lang.tr("review.noVideo").into(), None, true));
         }
-        let pending = usize::from(self.recording.is_some()) + self.pending.items().iter().filter(|item| item.held.is_none()).count();
+        let pending = usize::from(self.recording.is_some()) + self.pending.items().iter()
+            .filter(|item| item.held.is_none() && self.pending_here(item)).count();
         if pending > 0 {
             issues.push((lang.tf("review.pending", &[("n", &pending)]), None, true));
         }
@@ -843,7 +864,6 @@ impl Studio {
             return;
         };
         let port = host.port;
-        let _ = port;
         match self.dialogs.connection {
             ConnectionTab::Relay => self.relay_controls(ui),
             ConnectionTab::Cloudflare => self.tunnel_controls(ui),
@@ -886,8 +906,21 @@ impl Studio {
                         !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
                     })
                 } else {
-                    !address.is_empty()
+                    accepts_host(address)
                 };
+                if matches!(method, ConnectionTab::Direct | ConnectionTab::Vpn) {
+                    let ipv4 = entry::direct_ip(address).is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{}: {port}", lang.tr("entry.direct.port")));
+                        if ui.add_enabled(ipv4, super::widgets::CssButton::new(
+                            super::widgets::Kind::Outline, lang.tr("entry.direct.copy"),
+                        )).clicked() {
+                            ui.ctx().copy_text(format!("IP: {address} Port: {port} Code: {}#{}", host.code, host.public_key));
+                            self.overlays.toast(lang.tr("desktop.copiedAll"));
+                        }
+                    });
+                    muted(ui, lang.tr("entry.direct.hostHelp"));
+                }
                 let invitation = valid.then(|| {
                     if method == ConnectionTab::Tunnel {
                         format!("{address}#{}", host.public_key)
@@ -1057,6 +1090,31 @@ pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosting_after_subtitle_choice_is_for_the_original_file_once() {
+        let mut dialogs = DialogState::default();
+        dialogs.open_video_form("episode.mkv".into(), true);
+        assert!(dialogs.take_video_host_request());
+        assert!(!dialogs.take_video_host_request());
+        dialogs.open_video_form("episode.mkv".into(), true);
+        dialogs.form.video = Some("other.mkv".into());
+        assert!(!dialogs.take_video_host_request());
+        dialogs.open_video_form("episode.mkv".into(), false);
+        assert!(!dialogs.take_video_host_request());
+    }
+
+    #[test]
+    fn normal_invitations_also_accept_computer_names() {
+        for name in ["studio-pc", "studio-pc.example.org"] {
+            assert!(accepts_host(name));
+            assert!(entry::direct_ip(name).is_none());
+        }
+        assert!(accepts_host("192.168.0.20"));
+        for name in ["", "room name", "0.0.0.0", "255.255.255.255"] {
+            assert!(!accepts_host(name));
+        }
+    }
 
     fn info(width: u32, height: u32, fps: f32) -> VideoInfo {
         VideoInfo { duration: 10.0, width, height, fps, has_audio: true }

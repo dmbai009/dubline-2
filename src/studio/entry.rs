@@ -59,8 +59,10 @@ pub(super) struct EntryState {
     pub show_code: bool,
     /// The join error's technical details are open.
     pub details: bool,
-    /// The invitation field asked for the clipboard (Paste).
-    paste: bool,
+    direct: bool,
+    direct_ip: String,
+    direct_port: String,
+    direct_access: String,
 }
 
 impl EntryState {
@@ -73,7 +75,10 @@ impl EntryState {
             remember: prefs.always.is_some(),
             show_code: false,
             details: false,
-            paste: false,
+            direct: false,
+            direct_ip: String::new(),
+            direct_port: String::new(),
+            direct_access: String::new(),
         }
     }
 }
@@ -81,7 +86,9 @@ impl EntryState {
 /// Whether `text` is a Dubline invitation: an address, `#` and the host's 64-digit key.
 pub(super) fn is_invitation(text: &str) -> bool {
     let Some((address, key)) = text.trim().split_once('#') else { return false };
-    !address.trim().is_empty()
+    // All supported addresses include a scheme or a port. A direct access code
+    // (PIN#key) must never be treated as a shareable address.
+    address.contains(':')
         && !address.contains(char::is_whitespace)
         && key.len() == 64
         && key.chars().all(|c| c.is_ascii_hexdigit())
@@ -90,16 +97,59 @@ pub(super) fn is_invitation(text: &str) -> bool {
 /// The invitation and PIN in pasted text, such as the message the host's "Copy all" makes
 /// (`{url}` and `PIN: {pin}` on two lines).
 pub(super) fn split_shared(text: &str) -> (Option<String>, Option<String>) {
+    if let Some((ip, port, access)) = split_direct_share(text)
+        && let Some((invite, pin)) = direct_invite(ip, port, access)
+    {
+        return (Some(invite), Some(pin));
+    }
     let invite = text
         .split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"')
         .map(|word| word.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '\'')))
         .find(|word| is_invitation(word))
         .map(str::to_owned);
-    let pin = text.lines().find_map(|line| {
-        let (label, value) = line.split_once(':')?;
-        label.trim().eq_ignore_ascii_case("pin").then(|| value.split_whitespace().next().unwrap_or_default().to_owned())
-    });
-    (invite, pin.filter(|pin| !pin.is_empty()))
+    // egui replaces newlines with spaces when pasting into a single-line field.
+    let mut words = text.split_whitespace();
+    let mut pin = None;
+    while let Some(word) = words.next() {
+        if let Some((label, value)) = word.split_once(':')
+            && label.eq_ignore_ascii_case("pin")
+        {
+            pin = (if value.is_empty() { words.next() } else { Some(value) }).map(str::to_owned);
+            break;
+        }
+    }
+    (invite, pin)
+}
+
+pub(super) fn direct_ip(ip: &str) -> Option<std::net::Ipv4Addr> {
+    let ip = ip.trim().parse::<std::net::Ipv4Addr>().ok()?;
+    (!ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()).then_some(ip)
+}
+
+fn access_code(access: &str) -> Option<(&str, &str)> {
+    let (pin, key) = access.trim().split_once('#')?;
+    (!pin.is_empty() && !pin.contains(':') && !pin.contains(char::is_whitespace)
+        && key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some((pin, key))
+}
+
+/// Builds the existing authenticated invitation without changing the room protocol.
+fn direct_invite(ip: &str, port: &str, access: &str) -> Option<(String, String)> {
+    let ip = direct_ip(ip)?;
+    let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0)?;
+    let (pin, key) = access_code(access)?;
+    Some((format!("{ip}:{port}#{key}"), pin.to_owned()))
+}
+
+/// Accept the host’s complete direct invitation in the access-code field, too.
+fn split_direct_share(text: &str) -> Option<(&str, &str, &str)> {
+    let mut words = text.split_whitespace();
+    if words.next()? != "IP:" { return None; }
+    let ip = words.next()?;
+    if words.next()? != "Port:" { return None; }
+    let port = words.next()?;
+    if words.next()? != "Code:" { return None; }
+    let access = words.next()?;
+    (words.next().is_none() && access_code(access).is_some()).then_some((ip, port, access))
 }
 
 /// The host part of an invitation, short enough for a button.
@@ -173,6 +223,7 @@ impl Studio {
         self.entry.page = if guest && self.entry.page != Page::Host { Page::Guest } else { Page::Host };
         self.entry.details = false;
         self.invite_code.clear();
+        self.entry.direct_access.clear();
     }
 
     /// The window background, the column and the scrolling of the start pages.
@@ -390,10 +441,58 @@ impl Studio {
         });
     }
 
+    /// Split a complete host message before the text field paints it or stores
+    /// it in its undo history. Leave ordinary editing and partial pastes alone.
+    fn paste_guest_details(&mut self, ui: &mut Ui) {
+        let fields: &[&str] = if self.entry.direct {
+            &["entry.direct.ip", "entry.direct.port", "entry.direct.access"]
+        } else {
+            &["entry-invitation", "entry-pin"]
+        };
+        if !ui.memory(|m| fields.iter().any(|id| m.has_focus(egui::Id::unique(*id)))) {
+            return;
+        }
+        let direct = self.entry.direct;
+        ui.input_mut(|input| input.events.retain(|event| {
+            let egui::Event::Paste(text) = event else { return true };
+            if let Some((ip, port, access)) = split_direct_share(text) {
+                self.entry.direct = true;
+                self.entry.direct_ip = ip.to_owned();
+                self.entry.direct_port = port.to_owned();
+                self.entry.direct_access = access.to_owned();
+            } else if access_code(text).is_some() {
+                self.entry.direct = true;
+                self.entry.direct_access = text.trim().to_owned();
+            } else if let (Some(invite), Some(pin)) = split_shared(text) {
+                self.entry.direct = false;
+                self.invite_input = invite;
+                self.invite_code = pin;
+            } else {
+                return true;
+            }
+            self.entry.show_code = false;
+            self.launch.error.clear();
+            false
+        }));
+        if self.entry.direct != direct {
+            let next = if !self.entry.direct {
+                "entry-pin"
+            } else if self.entry.direct_ip.is_empty() {
+                "entry.direct.ip"
+            } else {
+                "entry.direct.access"
+            };
+            ui.memory_mut(|m| m.request_focus(egui::Id::unique(next)));
+        }
+    }
+
     fn guest_form(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let joining = self.task.as_ref().is_some_and(|task| task.description == TaskLabel::Key("task.joiningRoom".into()));
+        if !joining {
+            self.paste_guest_details(ui);
+        }
         let width = ui.available_width();
         egui::Frame::new()
             .fill(palette.panel)
@@ -404,9 +503,17 @@ impl Studio {
                 ui.set_width(width - 44.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(RichText::new(lang.tr("launcher.connectToFriend")).font(bold(20.0)).color(palette.text));
-                ui.add(egui::Label::new(RichText::new(lang.tr("launcher.pasteInvitationAndRoom")).size(13.5).color(palette.secondary)).wrap());
+                if joining {
+                    ui.disable();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.entry.direct, false, lang.tr("entry.mode.invite"));
+                    ui.selectable_value(&mut self.entry.direct, true, lang.tr("entry.mode.direct"));
+                });
+                let hint = if self.entry.direct { "entry.direct.help" } else { "entry.invite.help" };
+                ui.add(egui::Label::new(RichText::new(lang.tr(hint)).size(13.5).color(palette.secondary)).wrap());
                 let last = self.prefs.start.last_invite.clone();
-                if is_invitation(&last) && self.invite_input.trim().is_empty() {
+                if !self.entry.direct && is_invitation(&last) && self.invite_input.trim().is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(lang.tf("entry.lastRoom", &[("host", &invitation_host(&last))])).size(13.0).color(palette.text));
                         if ui.add(CssButton::new(Kind::Outline, lang.tr("entry.useLastRoom")).padding(10.0, 5.0).size(12.0)).clicked() {
@@ -421,34 +528,32 @@ impl Studio {
                     egui::TextEdit::singleline(&mut self.prefs.name).char_limit(16).margin(Vec2::new(12.0, 10.0)),
                 )
                 .labelled_by(label.id);
-                let invitation_label = ui.label(RichText::new(lang.tr("dialog.roomInvitation")).font(bold(13.0)).color(palette.text));
-                let field = egui::Id::unique("entry-invitation");
-                let invitation = ui
-                    .horizontal(|ui| {
-                        let paste = CssButton::new(Kind::Outline, lang.tr("entry.paste")).padding(12.0, 9.0).size(13.0).min_size(Vec2::new(0.0, 38.0));
-                        let paste_width = paste.natural_width(ui);
-                        let response = ui.add_sized(
-                            [ui.available_width() - paste_width - 8.0, 38.0],
-                            egui::TextEdit::singleline(&mut self.invite_input)
-                                .id(field)
-                                .hint_text("192.168.1.20:27850#…")
-                                .margin(Vec2::new(12.0, 10.0)),
-                        )
-                        .labelled_by(invitation_label.id);
-                        if ui.add(paste).on_hover_text(lang.tr("entry.pasteHelp")).clicked() {
-                            ui.memory_mut(|memory| memory.request_focus(field));
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                            self.entry.paste = true;
-                        }
-                        response
-                    })
-                    .inner;
-                // A pasted "Copy all" message fills both fields.
-                if invitation.changed() || self.entry.paste && invitation.has_focus() {
-                    self.entry.paste = false;
-                    let text = self.invite_input.clone();
-                    if text.trim() != text || text.contains('\n') || text.to_ascii_lowercase().contains("pin") {
-                        let (invite, pin) = split_shared(&text);
+                let (ready, enter) = if self.entry.direct {
+                    self.direct_fields(ui)
+                } else {
+                    let invitation_label = ui.label(RichText::new(lang.tr("dialog.roomInvitation")).font(bold(13.0)).color(palette.text));
+                    let field = egui::Id::unique("entry-invitation");
+                    let invitation = ui
+                        .horizontal(|ui| {
+                            let paste = CssButton::new(Kind::Outline, lang.tr("entry.paste")).padding(12.0, 9.0).size(13.0).min_size(Vec2::new(0.0, 38.0));
+                            let paste_width = paste.natural_width(ui);
+                            let response = ui.add_sized(
+                                [ui.available_width() - paste_width - 8.0, 38.0],
+                                egui::TextEdit::singleline(&mut self.invite_input)
+                                    .id(field)
+                                    .hint_text("https://…trycloudflare.com/…#…")
+                                    .margin(Vec2::new(12.0, 10.0)),
+                            )
+                            .labelled_by(invitation_label.id);
+                            if ui.add(paste).on_hover_text(lang.tr("entry.pasteHelp")).clicked() {
+                                ui.memory_mut(|memory| memory.request_focus(field));
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            }
+                            response
+                        })
+                        .inner;
+                    if invitation.changed() {
+                        let (invite, pin) = split_shared(&self.invite_input);
                         if let Some(invite) = invite {
                             self.invite_input = invite;
                         }
@@ -456,34 +561,37 @@ impl Studio {
                             self.invite_code = pin;
                         }
                     }
-                }
-                let typed = self.invite_input.trim();
-                if !typed.is_empty() && !is_invitation(typed) {
-                    ui.label(RichText::new(lang.tr("entry.invitationShape")).size(12.0).color(palette.warning));
-                }
-                let code_label = ui.label(RichText::new(lang.tr("room.roomCode")).font(bold(13.0)).color(palette.text));
-                let mut enter = false;
-                ui.horizontal(|ui| {
-                    let toggle = CssButton::new(Kind::Outline, lang.tr(if self.entry.show_code { "desktop.hidePin" } else { "desktop.showPin" })).padding(12.0, 9.0).size(13.0).min_size(Vec2::new(0.0, 38.0));
-                    let toggle_width = toggle.natural_width(ui);
-                    let response = ui.add_sized(
-                        [ui.available_width() - toggle_width - 8.0, 38.0],
-                        egui::TextEdit::singleline(&mut self.invite_code).password(!self.entry.show_code).margin(Vec2::new(12.0, 10.0)),
-                    )
-                    .labelled_by(code_label.id);
-                    enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui.add(toggle).clicked() {
-                        self.entry.show_code = !self.entry.show_code;
+                    let typed = self.invite_input.trim();
+                    let valid_invitation = is_invitation(typed);
+                    if !typed.is_empty() && !valid_invitation {
+                        ui.label(RichText::new(lang.tr("entry.invitationShape")).size(12.0).color(palette.warning));
                     }
-                });
+                    let code_label = ui.label(RichText::new(lang.tr("room.roomCode")).font(bold(13.0)).color(palette.text));
+                    let mut enter = invitation.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        let toggle = CssButton::new(Kind::Outline, lang.tr(if self.entry.show_code { "desktop.hidePin" } else { "desktop.showPin" })).padding(12.0, 9.0).size(13.0).min_size(Vec2::new(0.0, 38.0));
+                        let toggle_width = toggle.natural_width(ui);
+                        let response = ui.add_sized(
+                            [ui.available_width() - toggle_width - 8.0, 38.0],
+                            egui::TextEdit::singleline(&mut self.invite_code).id(egui::Id::unique("entry-pin"))
+                                .password(!self.entry.show_code).margin(Vec2::new(12.0, 10.0)),
+                        )
+                        .labelled_by(code_label.id);
+                        enter |= response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if ui.add(toggle).clicked() {
+                            self.entry.show_code = !self.entry.show_code;
+                        }
+                    });
+                    (valid_invitation && !self.invite_code.trim().is_empty(), enter)
+                };
                 ui.add_space(4.0);
-                let ready = !self.invite_input.trim().is_empty() && !self.invite_code.trim().is_empty() && model::nickname(self.prefs.name.trim());
+                let ready = ready && model::nickname(self.prefs.name.trim());
                 let label = if joining { format!("⏳  {}", lang.tr("entry.connecting")) } else { lang.tr("entry.join").to_owned() };
                 let button = CssButton::new(Kind::Accent, label).padding(22.0, 12.0).font(bold(15.0)).radius(10.0).full_width();
                 if (ui.add_enabled(ready && self.task.is_none(), button).clicked() || enter && ready && self.task.is_none()) && !joining {
                     self.launch.error.clear();
                     self.entry.details = false;
-                    self.join_room();
+                    self.submit_guest_form();
                 }
                 if joining {
                     ui.horizontal(|ui| {
@@ -493,6 +601,7 @@ impl Studio {
                 } else if !self.launch.error.is_empty() {
                     self.join_error(ui);
                 }
+                if self.entry.direct { return; }
                 egui::Frame::new()
                     .fill(if palette.light { palette.warning_soft } else { rgb(0x211b12) })
                     .corner_radius(9)
@@ -509,6 +618,51 @@ impl Studio {
                         );
                     });
             });
+    }
+
+    fn submit_guest_form(&mut self) {
+        if self.entry.direct {
+            let Some((invite, pin)) = direct_invite(&self.entry.direct_ip, &self.entry.direct_port, &self.entry.direct_access) else { return };
+            self.invite_input = invite;
+            self.invite_code = pin;
+        }
+        self.join_room();
+    }
+
+    fn direct_fields(&mut self, ui: &mut Ui) -> (bool, bool) {
+        let lang = self.prefs.locale;
+        let palette = self.prefs.theme.palette();
+        let mut enter = false;
+        for (key, value, hint) in [
+            ("entry.direct.ip", &mut self.entry.direct_ip, "192.168.1.20"),
+            ("entry.direct.port", &mut self.entry.direct_port, "27850"),
+            ("entry.direct.access", &mut self.entry.direct_access, ""),
+        ] {
+            let label = ui.label(RichText::new(lang.tr(key)).font(bold(13.0)).color(palette.text));
+            let response = ui.add_sized(
+                [ui.available_width(), 38.0],
+                egui::TextEdit::singleline(value).id(egui::Id::unique(key)).hint_text(hint)
+                    .password(key == "entry.direct.access" && !self.entry.show_code)
+                    .margin(Vec2::new(12.0, 10.0)),
+            ).labelled_by(label.id);
+            enter |= response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if key == "entry.direct.access" {
+                if ui.button(lang.tr(if self.entry.show_code { "desktop.hidePin" } else { "desktop.showPin" })).clicked() {
+                    self.entry.show_code = !self.entry.show_code;
+                }
+            }
+        }
+        if let Some((ip, port, access)) = split_direct_share(&self.entry.direct_access) {
+            let (ip, port, access) = (ip.to_owned(), port.to_owned(), access.to_owned());
+            self.entry.direct_ip = ip;
+            self.entry.direct_port = port;
+            self.entry.direct_access = access;
+        }
+        let valid = direct_invite(&self.entry.direct_ip, &self.entry.direct_port, &self.entry.direct_access).is_some();
+        if !valid && !self.entry.direct_access.trim().is_empty() {
+            ui.label(RichText::new(lang.tr("entry.direct.invalid")).size(12.0).color(palette.warning));
+        }
+        (valid, enter)
     }
 
     fn join_error(&mut self, ui: &mut Ui) {
@@ -579,11 +733,69 @@ mod tests {
         // The host's "Copy all".
         let shared = Locale::English.tf("desktop.shareText", &[("url", &invite), ("pin", &"K7QZ")]);
         assert_eq!(split_shared(&shared), (Some(invite.clone()), Some("K7QZ".into())));
+        let cloud = format!("https://quiet-sun.trycloudflare.com/dubline#{KEY}");
+        let clipboard = Locale::Russian.tf("desktop.shareText", &[("url", &cloud), ("pin", &"K7QZ")]);
+        assert_eq!(split_shared(&clipboard.replace(['\r', '\n'], " ")), (Some(cloud), Some("K7QZ".into())));
         assert_eq!(split_shared(&Locale::Russian.tf("desktop.shareText", &[("url", &invite), ("pin", &"K7QZ")])).1.as_deref(), Some("K7QZ"));
         // A chat message around it.
         assert_eq!(split_shared(&format!("Join me: {invite}, the PIN is in the call")), (Some(invite.clone()), None));
         assert_eq!(split_shared(&format!("  {invite}\n")).0, Some(invite));
         assert_eq!(split_shared("nothing here"), (None, None));
+    }
+
+    #[test]
+    fn direct_details_preserve_host_authentication() {
+        let access = format!("K7QZ#{KEY}");
+        assert_eq!(direct_invite(" 192.168.1.20 ", " 27850 ", &access), Some((format!("192.168.1.20:27850#{KEY}"), "K7QZ".into())));
+        for (ip, port, code) in [
+            ("0.0.0.0", "27850", access.as_str()),
+            ("https://abc.trycloudflare.com", "443", access.as_str()),
+            ("127.0.0.1", "0", access.as_str()),
+            ("127.0.0.1", "65536", access.as_str()),
+            ("127.0.0.1", "27850", "K7QZ"),
+            ("127.0.0.1", "27850", "K7QZ#bad"),
+        ] {
+            assert_eq!(direct_invite(ip, port, code), None);
+        }
+    }
+
+    #[test]
+    fn copied_direct_details_fill_all_three_values() {
+        let message = format!("IP: 192.168.1.20 Port: 27850 Code: K7QZ#{KEY}");
+        assert_eq!(split_direct_share(&message), Some(("192.168.1.20", "27850", &message[message.find("K7QZ").unwrap()..])));
+        assert_eq!(split_shared(&message), (Some(format!("192.168.1.20:27850#{KEY}")), Some("K7QZ".into())));
+        assert!(!is_invitation(&format!("K7QZ#{KEY}")));
+        assert!(split_direct_share("IP: 192.168.1.20 Port: 27850 Code: K7QZ").is_none());
+    }
+
+    #[test]
+    fn paste_fills_the_correct_form_without_putting_the_pin_in_the_address() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        settings(dir.path(), serde_json::json!({ "check_updates": false, "name": "Bob" }))?;
+        let (mut app, ctx) = studio(dir.path(), None)?;
+        app.enter_as(Role::Guest);
+        frame(&mut app, &ctx, Vec::new());
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("entry-invitation")));
+        app.entry.show_code = true;
+        let access = format!("K7QZ#{KEY}");
+        frame(&mut app, &ctx, vec![egui::Event::Paste(format!("IP: 192.168.1.20 Port: 34567 Code: {access}"))]);
+        assert!(app.entry.direct && !app.entry.show_code);
+        assert_eq!(app.entry.direct_ip, "192.168.1.20");
+        assert_eq!(app.entry.direct_port, "34567");
+        assert_eq!(app.entry.direct_access, access);
+        assert!(app.invite_input.is_empty());
+        let cloud = format!("https://quiet-sun.trycloudflare.com/dubline#{KEY}");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("entry.direct.ip")));
+        frame(&mut app, &ctx, vec![egui::Event::Paste(format!("{cloud}\r\nPIN: ABCD"))]);
+        assert!(!app.entry.direct);
+        assert_eq!(app.invite_input, cloud);
+        assert_eq!(app.invite_code, "ABCD");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("entry-invitation")));
+        frame(&mut app, &ctx, vec![egui::Event::Paste(format!("studio-pc:27850#{KEY} PIN: 1234"))]);
+        assert_eq!(app.invite_input, format!("studio-pc:27850#{KEY}"));
+        assert_eq!(app.invite_code, "1234");
+        assert!(app.task.is_none());
+        Ok(())
     }
 
     #[test]
@@ -719,6 +931,33 @@ mod tests {
         frame(&mut app, &ctx, Vec::new());
         app.enter_as(Role::Guest);
         assert_eq!(app.entry.page, Page::Guest);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_guest_form_joins_with_the_hosts_actual_port() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), Store::new(dir.path().join("host"))?)?;
+        let data = dir.path().join("guest");
+        settings(&data, serde_json::json!({ "check_updates": false, "name": "Bob" }))?;
+        let (mut app, ctx) = studio(&data, None)?;
+        app.enter_as(Role::Guest);
+        app.entry.direct = true;
+        app.entry.direct_ip = "127.0.0.1".into();
+        app.entry.direct_port = host.port.to_string();
+        app.entry.direct_access = format!("{}#{}", host.code, host.public_key);
+        frame(&mut app, &ctx, Vec::new());
+        app.submit_guest_form();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.task.is_some() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.launching && app.guest(), "{}", app.launch.error);
+        assert_eq!(app.prefs.start.last_invite, host.invite("127.0.0.1"));
+        assert!(!fs::read_to_string(data.join("settings.json"))?.contains(&host.code));
+        app.leave_room();
+        assert!(app.entry.direct_access.is_empty());
         Ok(())
     }
 

@@ -268,6 +268,7 @@ pub enum Status {
 /// A running Cloudflare quick tunnel to the room.
 pub struct Tunnel {
     child: Child,
+    started: Instant,
     status: Arc<Mutex<Status>>,
     closed: Arc<AtomicBool>,
 }
@@ -278,8 +279,6 @@ impl Tunnel {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let bridge = listener.local_addr()?.port();
         let closed = Arc::new(AtomicBool::new(false));
-        let stop = closed.clone();
-        std::thread::spawn(move || serve_bridge(listener, room_port, stop));
         let mut command = Command::new(program);
         command
             .args(["tunnel", "--url", &format!("http://127.0.0.1:{bridge}"), "--no-autoupdate"])
@@ -292,16 +291,23 @@ impl Tunnel {
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
+        let stop = closed.clone();
+        std::thread::spawn(move || serve_bridge(listener, room_port, stop));
+        let started = Instant::now();
         let status = Arc::new(Mutex::new(Status::Connecting));
         let stderr = child.stderr.take().context("cloudflared output is unavailable")?;
         let shared = status.clone();
         std::thread::spawn(move || {
-            let started = Instant::now();
             let mut progress = Progress::default();
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(url) = progress.read(&line) {
                     // Announce the address only once public DNS has it (see `await_public_name`).
-                    *shared.lock().unwrap() = Status::Verifying;
+                    let mut current = shared.lock().unwrap();
+                    if *current != Status::Connecting {
+                        continue;
+                    }
+                    *current = Status::Verifying;
+                    drop(current);
                     let shared = shared.clone();
                     std::thread::spawn(move || {
                         let host = url.trim_start_matches("https://").to_owned();
@@ -312,20 +318,20 @@ impl Tunnel {
                         }
                     });
                 }
-                if started.elapsed() > Duration::from_secs(30) && !progress.announced && *shared.lock().unwrap() == Status::Connecting {
-                    *shared.lock().unwrap() = Status::Failed("Cloudflare did not create a public address within 30 seconds.".into());
-                }
             }
             let mut current = shared.lock().unwrap();
             if !matches!(*current, Status::Failed(_)) {
                 *current = Status::Failed("The Cloudflare tunnel stopped.".into());
             }
         });
-        Ok(Self { child, status, closed })
+        Ok(Self { child, started, status, closed })
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        // The reader can block forever on a silent child. The window polls even then.
+        let mut status = self.status.lock().unwrap();
+        status.check_timeout(self.started.elapsed());
+        status.clone()
     }
 
     /// The invitation for guests once the tunnel is ready.
@@ -333,6 +339,14 @@ impl Tunnel {
         match self.status() {
             Status::Ready(url) => Some(format!("{url}{PATH}#{public_key}")),
             _ => None,
+        }
+    }
+}
+
+impl Status {
+    fn check_timeout(&mut self, elapsed: Duration) {
+        if *self == Status::Connecting && elapsed >= Duration::from_secs(30) {
+            *self = Status::Failed("Cloudflare did not create a public address within 30 seconds.".into());
         }
     }
 }
@@ -600,6 +614,18 @@ mod windows_socket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_tunnel_times_out_without_another_log_line() {
+        let mut status = Status::Connecting;
+        status.check_timeout(Duration::from_secs(29));
+        assert_eq!(status, Status::Connecting);
+        status.check_timeout(Duration::from_secs(30));
+        assert!(matches!(status, Status::Failed(_)));
+        let mut status = Status::Verifying;
+        status.check_timeout(Duration::from_secs(35));
+        assert_eq!(status, Status::Verifying);
+    }
 
     #[test]
     fn websocket_handshake_matches_rfc_6455() {

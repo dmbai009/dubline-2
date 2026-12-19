@@ -111,11 +111,26 @@ pub struct PendingTake {
 }
 
 impl PendingTake {
+    /// Only the upload identifier proves that this exact recording arrived. An
+    /// audible take on the same line may be an older recording.
+    pub fn installed_in(&self, scene: &crate::model::Scene) -> bool {
+        if self.clip.is_some() {
+            return scene.clips.iter().any(|clip| clip.upload_id.as_ref() == Some(&self.upload_id));
+        }
+        scene.lines.iter().filter(|line| line.id == self.line).any(|line| {
+            std::iter::once(&line.take).chain(&line.take_history)
+                .any(|take| take.asset.is_some() && take.upload_id.as_ref() == Some(&self.upload_id))
+        })
+    }
+
     /// Whether this take belongs to the room open now.
     pub fn belongs_to(&self, scene: Option<&str>, invite: &str) -> bool {
+        // A scene-only lookup needs no invitation. When joining as a guest
+        // the invitation can change, but local takes must never be sent.
         match (self.scene.as_deref(), scene) {
-            (Some(own), Some(current)) => own == current,
-            _ => !self.invite.is_empty() && self.invite == invite.trim(),
+            (Some(own), Some(current)) => own == current && (invite.trim().is_empty() || !self.invite.is_empty()),
+            (Some(_), None) => false,
+            (None, _) => !self.invite.is_empty() && self.invite == invite.trim(),
         }
     }
 }
@@ -181,6 +196,9 @@ impl PendingTakes {
     /// (`in_flight` is being sent and stays); the replaced entries are returned. Free
     /// recordings never replace each other: each is its own piece of the timeline.
     pub fn push(&mut self, entry: PendingTake, in_flight: Option<&str>) -> Result<Vec<PendingTake>> {
+        // Commit the replacement before retiring the previous queue file. If the
+        // disk refuses it, keep the new recording in memory and the old one on disk.
+        let saved = self.save(&entry);
         let mut replaced = Vec::new();
         let mut index = 0;
         while index < self.items.len() {
@@ -195,14 +213,14 @@ impl PendingTakes {
                 && entry.held.is_none()
             {
                 let old = self.items.remove(index);
-                let _ = fs::remove_file(self.file(&old.upload_id));
+                if saved.is_ok() && old.upload_id != entry.upload_id {
+                    let _ = fs::remove_file(self.file(&old.upload_id));
+                }
                 replaced.push(old);
             } else {
                 index += 1;
             }
         }
-        // Kept in memory even when the disk refuses the record; the error says so.
-        let saved = self.save(&entry);
         self.items.push(entry);
         saved.map(|()| replaced)
     }
@@ -313,6 +331,33 @@ mod tests {
         // Takes follow their scene, not the invitation, which changes when the host restarts.
         assert_eq!(reopened.next(Some("scene-a"), "other:2#new").map(|item| item.line), Some(2));
         assert!(reopened.next(Some("scene-b"), "host:1#key").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn joining_as_guest_never_sends_a_local_take_of_the_same_scene() {
+        let guest = entry(1, "scene-a");
+        let local = PendingTake { invite: String::new(), ..guest.clone() };
+        assert!(local.belongs_to(Some("scene-a"), ""));
+        assert!(!local.belongs_to(Some("scene-a"), &guest.invite));
+        assert!(guest.belongs_to(Some("scene-a"), ""));
+        assert!(guest.belongs_to(Some("scene-a"), "new:1#key"));
+    }
+
+    #[test]
+    fn failed_replacement_keeps_the_last_durable_take() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = PendingTakes::open(dir.path());
+        let first = entry(1, "scene-a");
+        queue.push(first.clone(), None)?;
+        let next = entry(1, "scene-a");
+        // A directory at the target path makes the atomic rename fail.
+        fs::create_dir(queue.file(&next.upload_id))?;
+        assert!(queue.push(next.clone(), None).is_err());
+        assert_eq!(queue.get(&next.upload_id), Some(&next));
+        let reopened = PendingTakes::open(dir.path());
+        assert_eq!(reopened.get(&first.upload_id), Some(&first));
+        assert!(reopened.next(None, &first.invite).is_none());
         Ok(())
     }
 

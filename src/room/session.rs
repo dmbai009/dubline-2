@@ -4,7 +4,7 @@
 //! their own one-shot connections.
 use super::{
     Control, Edit, Guest, MANIFEST_LIMIT, MAX_SESSIONS, MESSAGE_LIMIT, Error, PeerInfo, PeerStatus, Presence,
-    Request, Response, Snapshot, State, Wire, WireReader, WireWriter, refusal,
+    Request, Response, Snapshot, State, Target, Wire, WireReader, WireWriter, refusal,
     delta::{self, Delta},
     lock, verify,
 };
@@ -55,7 +55,7 @@ enum Up {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Call {
-    Edit { edit: Box<Edit>, operation: Option<String> },
+    Edit { edit: Box<Edit>, operation: Option<String>, #[serde(default)] target: Option<Target> },
 }
 
 /// What the host sends on a session.
@@ -516,8 +516,8 @@ fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remo
     };
     let mut notify = false;
     match message {
-        Up::Call { id, call: Call::Edit { edit, operation } } => {
-            let result = room.guest_edit(&session.token, *edit, operation);
+        Up::Call { id, call: Call::Edit { edit, operation, target } } => {
+            let result = room.guest_edit(&session.token, target, *edit, operation);
             let error = result.err();
             session.send_now(&Down::Reply {
                 id,
@@ -697,9 +697,9 @@ pub(super) enum Called {
     Offline(Edit),
 }
 
-pub(super) fn call(slot: &Slot, edit: Edit, operation: String) -> Called {
+pub(super) fn call(slot: &Slot, edit: Edit, operation: String, target: Target) -> Called {
     match lock(slot).upgrade() {
-        Some(shared) => shared.call(edit, operation),
+        Some(shared) => shared.call(edit, operation, target),
         None => Called::Offline(edit),
     }
 }
@@ -714,7 +714,7 @@ pub(super) fn announce(slot: &Slot, peer: PeerInfo) {
 }
 
 impl Shared {
-    fn call(&self, edit: Edit, operation: String) -> Called {
+    fn call(&self, edit: Edit, operation: String, target: Target) -> Called {
         let (sender, answer) = mpsc::channel();
         let id = {
             let mut state = lock(&self.state);
@@ -723,7 +723,7 @@ impl Shared {
             }
             state.next_call += 1;
             let id = state.next_call;
-            state.calls.push_back((id, Call::Edit { edit: Box::new(edit), operation: Some(operation) }));
+            state.calls.push_back((id, Call::Edit { edit: Box::new(edit), operation: Some(operation), target: Some(target) }));
             state.waiting.insert(id, sender);
             id
         };
@@ -884,6 +884,7 @@ impl Shared {
                         if state.snapshot.as_ref().is_none_or(|held| held.revision != delta.from) {
                             // Another connection brought a newer room meanwhile: this update is old.
                         } else if applied.is_ok() {
+                            lock(&self.guest.target).id = snapshot.active_session.clone();
                             state.snapshot = Some(snapshot.clone());
                             drop(state);
                             (self.sink)(LinkEvent::Snapshot(snapshot));
@@ -914,7 +915,7 @@ impl Shared {
             Down::Reply { id, error, reason } => {
                 if let Some(waiting) = lock(&self.state).waiting.remove(&id) {
                     let _ = waiting.send(match (reason, error) {
-                        (Some(reason), _) => Err(reason.into()),
+                        (Some(reason), _) => Err(reason.received().into()),
                         (None, Some(message)) => Err(Error::from_text(&message).into()),
                         (None, None) => Ok(()),
                     });
@@ -1095,6 +1096,23 @@ mod tests {
         let seen = snapshot_at(&events, host.snapshot().revision)?;
         assert_eq!(seen.chat.last().map(|message| message.text.as_str()), Some("over the session"));
         assert_eq!(fulls(&link), 1, "Only the first update was a whole snapshot");
+        Ok(())
+    }
+
+    #[test]
+    fn live_edits_keep_the_scene_of_the_job_that_queued_them() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let (link, events) = listen(&guest);
+        let old = guest.for_scene(snapshot_at(&events, 0)?.active_session);
+        host.replace(host.snapshot().scene, vec![])?;
+        snapshot_at(&events, host.snapshot().revision)?;
+        assert!(link.online());
+        let refused = old.edit(Edit::Chat("old scene".into())).unwrap_err();
+        assert_eq!(Error::find(&refused), Some(&Error::SceneChanged));
+        guest.edit(Edit::Chat("new scene".into()))?;
+        assert!(host.snapshot().chat.iter().all(|message| message.text != "old scene"));
         Ok(())
     }
 

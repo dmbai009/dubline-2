@@ -24,6 +24,10 @@ pub enum Error {
     LineUnavailable,
     /// The line's active take changed while the take was recorded.
     TakeChanged,
+    /// This operation belongs to a scene the host has since closed.
+    SceneChanged,
+    /// The active take cannot be archived until a previous take is unpinned.
+    HistoryFull,
     /// Recording needs a claim on the role or the line.
     NotOwner,
     /// The take upload or its recording is malformed.
@@ -57,6 +61,8 @@ impl fmt::Display for Error {
             Error::Conflict => formatter.write_str("The scene changed after your edit; nothing was undone"),
             Error::LineUnavailable => formatter.write_str("Line is unavailable"),
             Error::TakeChanged => formatter.write_str("The active take changed while you were recording"),
+            Error::SceneChanged => formatter.write_str("The host switched scenes"),
+            Error::HistoryFull => formatter.write_str("Unpin a previous take before replacing the active take"),
             Error::NotOwner => formatter.write_str("Claim this role or line before recording"),
             Error::InvalidTake => formatter.write_str("Invalid take upload"),
             Error::TrackUnavailable => formatter.write_str("Track is unavailable"),
@@ -87,6 +93,8 @@ impl Error {
             Error::Conflict,
             Error::LineUnavailable,
             Error::TakeChanged,
+            Error::SceneChanged,
+            Error::HistoryFull,
             Error::NotOwner,
             Error::InvalidTake,
             Error::TrackUnavailable,
@@ -123,6 +131,8 @@ impl Error {
             Error::Removed
                 | Error::LineUnavailable
                 | Error::TakeChanged
+                | Error::SceneChanged
+                | Error::HistoryFull
                 | Error::NotOwner
                 | Error::InvalidTake
                 | Error::TrackUnavailable
@@ -135,11 +145,23 @@ impl Error {
     /// The reason as a guest of `protocol` can read it: reasons newer than its protocol
     /// travel as [`Error::Other`] with their text, which every guest decodes.
     pub fn for_protocol(self, protocol: u16) -> Self {
+        // Keep the wire readable by earlier builds of protocol 6.
+        if matches!(self, Error::SceneChanged | Error::HistoryFull) {
+            return Error::Other(self.to_string());
+        }
         let newer = matches!(
             self,
             Error::TrackUnavailable | Error::TrackClaimed { .. } | Error::Overlap | Error::ClipUnavailable | Error::NotYours | Error::AlreadyRecording
         );
         if newer && protocol < 6 { Error::Other(self.to_string()) } else { self }
+    }
+
+    pub(super) fn received(self) -> Self {
+        match self {
+            Error::Other(text) if text == Error::SceneChanged.to_string() => Error::SceneChanged,
+            Error::Other(text) if text == Error::HistoryFull.to_string() => Error::HistoryFull,
+            other => other,
+        }
     }
 
     /// Whether this guest's place in the room is gone (join again, or not at all).
@@ -163,6 +185,8 @@ mod tests {
             Error::Conflict,
             Error::LineUnavailable,
             Error::TakeChanged,
+            Error::SceneChanged,
+            Error::HistoryFull,
             Error::NotOwner,
             Error::InvalidTake,
             Error::TrackUnavailable,

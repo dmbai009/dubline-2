@@ -61,7 +61,9 @@ The first time you join a room, Dubline offers a two-minute **sound check**: pic
 
 ## Dubbing together
 
-The host opens a room and sends two things to friends: the **invitation link** and the **PIN** (there's a button that copies both). Guests choose **Enter as guest**, paste them and join. Everyone needs Dubline 2.
+Everyone needs Dubline 2. The host chooses **Copy link and PIN** and sends the whole message privately. Choose **Enter as guest**, paste the message into the invitation field, check your nickname and join. A bare Cloudflare URL is missing the host key.
+
+On a LAN or VPN the host can also copy the IPv4 address, port and access code. Paste the whole message into the same invitation field and Dubline fills in all three values. To enter them separately, choose **IP and port**. The access code includes the PIN and host key. Keep it private. For a computer name or DNS name, use **Copy link and PIN**.
 
 How guests reach the host:
 

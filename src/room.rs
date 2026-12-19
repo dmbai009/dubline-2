@@ -204,6 +204,20 @@ impl Edit {
     }
 }
 
+/// A missing target denotes a legacy client. An explicit target with no id
+/// addresses the initial, unnamed scene only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Target {
+    id: Option<String>,
+}
+
+impl Target {
+    fn check(state: &State, target: Option<&Self>) -> Result<()> {
+        ensure!(target.is_none_or(|target| target.id == state.active_session), Error::SceneChanged);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
     Join {
@@ -212,6 +226,8 @@ enum Request {
         author: String,
         #[serde(default)]
         device: String,
+        #[serde(default)]
+        include_scene: bool,
     },
     Poll {
         token: String,
@@ -241,6 +257,8 @@ enum Request {
     },
     Edit {
         token: String,
+        #[serde(default)]
+        target: Option<Target>,
         edit: Box<Edit>,
         /// Identifies the operation so that a replay after a lost answer applies once.
         #[serde(default)]
@@ -252,6 +270,8 @@ enum Request {
     },
     Record {
         token: String,
+        #[serde(default)]
+        target: Option<Target>,
         line: u64,
         previous: Option<String>,
         take: Box<Take>,
@@ -261,6 +281,8 @@ enum Request {
     /// the guest's file; the host stores it under a name of its own.
     RecordClip {
         token: String,
+        #[serde(default)]
+        target: Option<Target>,
         clip: Box<Clip>,
         asset: Asset,
     },
@@ -288,6 +310,7 @@ enum Response {
         error: Error,
     },
     Joined(String),
+    JoinedScene { token: String, scene: Option<String> },
     Snapshot(Option<Box<Snapshot>>),
     /// A poll answer with the host clock, used to synchronize watch-together.
     Polled {
@@ -666,7 +689,7 @@ impl WireReader {
     fn response(&mut self) -> Result<Response> {
         match self.receive(MESSAGE_LIMIT)? {
             Response::Error(message) => Err(Error::from_text(&message).into()),
-            Response::Failed { error, .. } => Err(error.into()),
+            Response::Failed { error, .. } => Err(error.received().into()),
             response => Ok(response),
         }
     }
@@ -870,6 +893,20 @@ impl Host {
         store: Store,
         identity: Option<&Identity>,
     ) -> Result<Self> {
+        Self::start_document(port, author, scene, trash, store, identity, None)
+    }
+
+    /// A returning guest can reconnect as soon as the listener starts. Bind the
+    /// document before the first request can read it or upload a take.
+    pub(crate) fn start_document(
+        port: u16,
+        author: String,
+        scene: Scene,
+        trash: Vec<Line>,
+        store: Store,
+        identity: Option<&Identity>,
+        document: Option<(String, Saver)>,
+    ) -> Result<Self> {
         let author = author.trim().to_owned();
         ensure!(
             nickname(&author),
@@ -899,7 +936,12 @@ impl Host {
             }
         };
         let identity = Identity { private_key: hex::encode(&private_key), public_key: public_key.clone(), code: code.clone() };
-        let state = Arc::new(Mutex::new(State::new(author, scene, trash)));
+        let mut room = State::new(author, scene, trash);
+        if let Some((id, saver)) = document {
+            room.active_session = Some(id);
+            room.saver = Some(saver);
+        }
+        let state = Arc::new(Mutex::new(room));
         let closed = Arc::new(AtomicBool::new(false));
         let gate = Gate::new(MAX_BULK, MAX_PER_ADDRESS);
         let stores = Arc::new(Mutex::new(store));
@@ -979,6 +1021,21 @@ impl Host {
     /// Keeps the room scene on disk before guests' takes are acknowledged.
     pub fn set_saver(&self, saver: Option<Saver>) {
         lock(&self.state).saver = saver;
+    }
+
+    /// Serialize autosaves with incoming takes, including the write to disk.
+    pub(crate) fn save_document(&self, id: &str, library: &crate::workspace::Library) -> Result<crate::workspace::Entry> {
+        let state = lock(&self.state);
+        ensure!(state.active_session.as_deref().is_none_or(|active| active == id), "The open scene has changed");
+        library.save(id, &state.scene, &state.trash)?;
+        Ok(crate::workspace::Entry::of(id, &state.scene, timestamp_ms()))
+    }
+
+    /// Stop accepting uploads before handing the last room state back to the studio.
+    pub(crate) fn close_snapshot(&self) -> Snapshot {
+        let mut state = lock(&self.state);
+        self.closed.store(true, Ordering::Release);
+        state.snapshot()
     }
 
     /// Installs a take recorded by the host on `line`, whatever the room revision is now:
@@ -1092,6 +1149,31 @@ impl Host {
         self.hub.changed();
         Ok(())
     }
+
+    /// Save the outgoing scene and switch its content, id and writer together.
+    /// Return the revision of this switch so later guest edits reach the next poll.
+    pub(crate) fn replace_document(
+        &self,
+        scene: Scene,
+        trash: Vec<Line>,
+        id: String,
+        saver: Saver,
+    ) -> Result<(u64, Option<crate::workspace::Entry>)> {
+        let mut state = lock(&self.state);
+        ensure!(state.active_session.as_ref() != Some(&id), "This scene is already open");
+        if let Some(save) = &state.saver {
+            save(&state.scene, &state.trash)?;
+        }
+        let previous = state.active_session.as_deref().map(|old| crate::workspace::Entry::of(old, &state.scene, timestamp_ms()));
+        saver(&scene, &trash)?;
+        state.replace(scene, trash)?;
+        state.active_session = Some(id);
+        state.saver = Some(saver);
+        let revision = state.revision;
+        drop(state);
+        self.hub.changed();
+        Ok((revision, previous))
+    }
 }
 
 impl Drop for Host {
@@ -1153,6 +1235,7 @@ fn answer(
             code: candidate,
             author,
             device,
+            include_scene,
         } => {
             ensure!(
                 (OLDEST_PROTOCOL..=PROTOCOL).contains(&version),
@@ -1165,7 +1248,7 @@ fn answer(
             );
             let token = Uuid::new_v4().simple().to_string();
             let author = author.trim().to_owned();
-            {
+            let reply = {
                 let mut state = lock(state);
                 while state.failures.front().is_some_and(|at| at.elapsed() > FAILURE_WINDOW) {
                     state.failures.pop_front();
@@ -1221,8 +1304,13 @@ fn answer(
                     },
                 );
                 state.revision += 1;
-            }
-            wire.send(&Response::Joined(token))?;
+                if include_scene {
+                    Response::JoinedScene { token, scene: state.active_session.clone() }
+                } else {
+                    Response::Joined(token)
+                }
+            };
+            wire.send(&reply)?;
         }
         Request::Poll { token, revision, ping, activity, presence, peer } => {
             let response = {
@@ -1249,8 +1337,8 @@ fn answer(
             lock(state).leave(&token);
             wire.send(&Response::Ok)?;
         }
-        Request::Edit { token, edit, operation } => {
-            lock(state).guest_edit(&token, *edit, operation)?;
+        Request::Edit { token, target, edit, operation } => {
+            lock(state).guest_edit(&token, target, *edit, operation)?;
             wire.send(&Response::Ok)?;
         }
         // Sessions are served before requests reach here.
@@ -1294,6 +1382,7 @@ fn answer(
         }
         Request::Record {
             token,
+            target,
             line,
             previous,
             mut take,
@@ -1306,9 +1395,10 @@ fn answer(
                     && asset.size <= MAX_TAKE_BYTES,
                 Error::InvalidTake
             );
-            let author = {
+            let (author, scene) = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
+                Target::check(&state, target.as_ref())?;
                 // A retried upload that already arrived is accepted once, never installed twice.
                 let duplicate = take.upload_id.as_ref().is_some_and(|id| {
                     state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
@@ -1321,7 +1411,7 @@ fn answer(
                     return Ok(());
                 }
                 state.can_record(line, &author, previous.as_deref())?;
-                author
+                (author, state.active_session.clone())
             };
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
@@ -1345,14 +1435,16 @@ fn answer(
             let mut state = lock(state);
             ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
             state.authorize(&token)?;
+            ensure!(state.active_session == scene, Error::SceneChanged);
             state.can_record(line, &author, previous.as_deref())?;
             let mut candidate = state.scene.clone();
-            candidate
+            let row = candidate
                 .lines
                 .iter_mut()
                 .find(|current| current.id == line)
-                .ok_or(Error::LineUnavailable)?
-                .install_take(*take)?;
+                .ok_or(Error::LineUnavailable)?;
+            crate::model::preserve_take_mix(&row.take, &mut take);
+            row.install_take(*take)?;
             candidate.validate()?;
             store.commit(&name, temp)?;
             // The take is acknowledged only once the scene that holds it is on disk.
@@ -1364,7 +1456,7 @@ fn answer(
             drop(state);
             wire.send(&Response::Ok)?;
         }
-        Request::RecordClip { token, mut clip, asset } => {
+        Request::RecordClip { token, target, mut clip, asset } => {
             ensure!(
                 archive::valid_asset(&asset)
                     && asset.path.starts_with("recordings/")
@@ -1372,9 +1464,10 @@ fn answer(
                     && asset.size <= crate::free::MAX_RECORDING_BYTES,
                 Error::InvalidTake
             );
-            let author = {
+            let (author, scene) = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
+                Target::check(&state, target.as_ref())?;
                 // A retried upload that already arrived is accepted once, never installed twice.
                 let duplicate = clip.upload_id.as_ref().is_some_and(|id| state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id)));
                 if duplicate {
@@ -1384,7 +1477,7 @@ fn answer(
                 }
                 // Refused before the file travels when it could not be placed anyway.
                 state.check_clip(&author, &clip)?;
-                author
+                (author, state.active_session.clone())
             };
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
@@ -1407,6 +1500,7 @@ fn answer(
             let mut state = lock(state);
             ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
             state.authorize(&token)?;
+            ensure!(state.active_session == scene, Error::SceneChanged);
             state.check_clip(&author, &clip)?;
             // The recording is on disk before the scene that refers to it, and the scene is
             // saved (by the room's saver) before the guest hears that it arrived.
@@ -1444,6 +1538,8 @@ pub struct Guest {
     peer_sharing: Arc<AtomicBool>,
     /// Sharing stopped and the host may still offer this guest: the next poll says so.
     withdraw: Arc<AtomicBool>,
+    /// Last scene received. Queued jobs pin their own copy with `for_scene`.
+    target: Arc<Mutex<Target>>,
     key: Vec<u8>,
     token: String,
     /// The room protocol the host accepted.
@@ -1493,6 +1589,7 @@ impl Guest {
             peer_downloads: Arc::new(AtomicUsize::new(0)),
             peer_sharing: Arc::new(AtomicBool::new(false)),
             withdraw: Arc::new(AtomicBool::new(false)),
+            target: Arc::new(Mutex::new(Target { id: None })),
             key,
             token: String::new(),
             protocol,
@@ -1521,15 +1618,25 @@ impl Guest {
             code: code.into(),
             author: author.into(),
             device: device.into(),
+            include_scene: true,
         })
         .context("Sending the room admission request")?;
-        let Response::Joined(token) = wire
+        match wire
             .response()
             .context("Reading the room admission response")?
-        else {
-            bail!("Unexpected room response");
-        };
-        Ok(token)
+        {
+            Response::JoinedScene { token, scene } => {
+                lock(&self.target).id = scene;
+                Ok(token)
+            }
+            Response::Joined(token) => Ok(token),
+            _ => bail!("Unexpected room response"),
+        }
+    }
+
+    /// Binds a job to the scene shown when the edit or recording was made.
+    pub fn for_scene(&self, scene: Option<String>) -> Self {
+        Self { target: Arc::new(Mutex::new(Target { id: scene })), ..self.clone() }
     }
 
     /// Whether the host keeps redo steps for guests.
@@ -1666,6 +1773,7 @@ impl Guest {
             snapshot.scene.media.original_video = None;
             snapshot.scene.media.original_video_name = None;
             verify(&snapshot)?;
+            lock(&self.target).id = snapshot.active_session.clone();
             Ok(Some(*snapshot))
         } else {
             Ok(None)
@@ -1679,13 +1787,15 @@ impl Guest {
     /// Sends an edit identified by `operation`; sending it again never applies it twice.
     /// It goes over the live session when one is connected, else over its own connection.
     pub fn edit_once(&self, edit: Edit, operation: String) -> Result<()> {
-        let edit = match session::call(&self.live, edit, operation.clone()) {
+        let target = lock(&self.target).clone();
+        let edit = match session::call(&self.live, edit, operation.clone(), target.clone()) {
             session::Called::Done(result) => return result,
             session::Called::Offline(edit) => edit,
         };
         let mut wire = self.connect()?;
         wire.send(&Request::Edit {
             token: self.token.clone(),
+            target: Some(target),
             edit: Box::new(edit),
             operation: Some(operation),
         })?;
@@ -1720,18 +1830,46 @@ impl Guest {
         self.sync_progress(store, scene, &|_| {})
     }
 
+    /// Until the first download finishes there is no live link to renew this guest's
+    /// place. A single file can take much longer than the host's 60 s presence timeout.
+    /// Dropping the sender wakes the worker on success, cancellation and errors.
+    fn keep_alive(&self, mut revision: u64, interval: Duration) -> std::sync::mpsc::Sender<()> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (stop, wait) = channel();
+        let guest = self.clone();
+        std::thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(interval) {
+                if let Ok(Some(snapshot)) = guest.poll(revision) {
+                    revision = snapshot.revision;
+                }
+            }
+        });
+        stop
+    }
+
+    pub(crate) fn sync_on_join(&self, store: &Store, snapshot: &Snapshot, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+        self.sync_media(store, &snapshot.scene, Some(snapshot.revision), cancel, progress)
+    }
+
     /// Downloads missing scene media, reporting overall progress from 0 to 1.
     pub fn sync_progress(&self, store: &Store, scene: &Scene, progress: &dyn Fn(f32)) -> Result<()> {
+        self.sync_media(store, scene, None, &AtomicBool::new(false), progress)
+    }
+
+    fn sync_media(&self, store: &Store, scene: &Scene, revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
         let missing: Vec<&str> = scene
             .asset_refs()
             .into_iter()
             .filter(|name| store.path(name).is_ok_and(|path| !path.is_file()))
             .collect();
+        // Legacy polling also passes snapshots without any new media.
+        let _keep_alive = revision.filter(|_| !missing.is_empty()).map(|rev| self.keep_alive(rev, Duration::from_secs(15)));
         let count = missing.len().max(1) as f32;
         // A participant that fails once is not asked again in this batch: an unreachable
         // one would otherwise cost a timeout for every file.
         let mut failed: BTreeSet<(String, String)> = BTreeSet::new();
         for (index, name) in missing.into_iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
             if store.path(name)?.is_file() {
                 continue;
             }
@@ -1768,12 +1906,13 @@ impl Guest {
                 token: self.token.clone(),
                 asset: name.into(),
             })?;
-            let Response::Asset(info) = wire.response()? else {
+            let Response::Asset(info) = wire.response().with_context(|| format!("Requesting {name} from the host"))? else {
                 bail!("Unexpected media response");
             };
             ensure!(info.path == name, "Unexpected asset");
             {
                 struct Counting<'a> {
+                    cancel: &'a AtomicBool,
                     inner: &'a mut tempfile::NamedTempFile,
                     done: u64,
                     size: u64,
@@ -1781,6 +1920,9 @@ impl Guest {
                 }
                 impl Write for Counting<'_> {
                     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                        if self.cancel.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::other("Join cancelled"));
+                        }
                         let written = self.inner.write(data)?;
                         self.done += written as u64;
                         (self.report)(self.done as f64 / self.size.max(1) as f64);
@@ -1791,8 +1933,8 @@ impl Guest {
                     }
                 }
                 let report = |fraction: f64| progress(((index as f64 + fraction) / f64::from(count)) as f32);
-                let mut counting = Counting { inner: &mut file, done: 0, size: info.size, report: &report };
-                wire.receive_file(&mut counting, &info)?;
+                let mut counting = Counting { cancel, inner: &mut file, done: 0, size: info.size, report: &report };
+                wire.receive_file(&mut counting, &info).with_context(|| format!("Downloading {name} from the host"))?;
             }
             match store.commit(name, file) {
                 Ok(()) => {}
@@ -1813,10 +1955,12 @@ impl Guest {
         previous: Option<String>,
         take: Take,
     ) -> Result<()> {
+        let target = lock(&self.target).clone();
         let asset = store.describe(take.asset.as_deref().context("Take has no recording")?)?;
         let mut wire = self.connect()?;
         wire.send(&Request::Record {
             token: self.token.clone(),
+            target: Some(target),
             line,
             previous,
             take: Box::new(take),
@@ -1841,10 +1985,11 @@ impl Guest {
     /// Uploads a Free recording held in `store` (`clip.asset`) and places it as `clip`.
     /// Sending it again after a lost answer installs it once (`clip.upload_id`).
     pub fn upload_clip(&self, store: &Store, clip: Clip) -> Result<()> {
+        let target = lock(&self.target).clone();
         ensure!(self.protocol >= FREE_PROTOCOL, Error::Unsupported);
         let asset = store.describe(&clip.asset)?;
         let mut wire = self.connect()?;
-        wire.send(&Request::RecordClip { token: self.token.clone(), clip: Box::new(clip), asset: asset.clone() })?;
+        wire.send(&Request::RecordClip { token: self.token.clone(), target: Some(target), clip: Box::new(clip), asset: asset.clone() })?;
         match wire.response()? {
             Response::Ready => {}
             // The host already has this upload.
@@ -2005,6 +2150,43 @@ mod tests {
     use crate::{editor::PresetOp, model::EditorMode};
 
     #[test]
+    fn initial_download_renews_presence_before_the_live_link_starts() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, _) = claimed_room(workspace.path())?;
+        let revision = host.snapshot().revision;
+        let seen = || lock(&host.state).clients[&guest.token].seen;
+        let before = seen();
+        let _keep_alive = guest.keep_alive(revision, Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen() == before {
+            ensure!(Instant::now() < deadline, "guest presence was never renewed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.snapshot().revision, revision);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_initial_download_does_not_publish_a_partial_file() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("host"))?;
+        let (name, file) = store.allocate("mp4", false)?;
+        file.as_file().set_len((CHUNK * 3) as u64)?;
+        store.commit(&name, file)?;
+        let mut scene = Scene::new("Studio".into());
+        scene.media.video = Some(name.clone());
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let local = Store::new(workspace.path().join("guest"))?;
+        let snapshot = guest.poll(0)?.context("snapshot")?;
+        let cancel = AtomicBool::new(false);
+        let result = guest.sync_on_join(&local, &snapshot, &cancel, &|_| cancel.store(true, Ordering::Relaxed));
+        assert!(cancel.load(Ordering::Relaxed) && result.is_err());
+        assert!(!local.path(&name)?.exists());
+        Ok(())
+    }
+
+    #[test]
     fn guests_report_ping_and_progress_and_get_the_host_clock() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let store = Store::new(workspace.path().join("assets"))?;
@@ -2062,6 +2244,7 @@ mod tests {
         assert_eq!(host.snapshot().revision, listed + 1);
         // Edits still do.
         let revision = host.snapshot().revision;
+        guest.poll(0)?;
         guest.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
         let answer = guest.poll_full(revision, Some(12), None, None, None)?;
         assert!(answer.snapshot.is_some_and(|snapshot| snapshot.revision > revision));
@@ -2563,6 +2746,82 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_switch_refuses_late_edits_and_uploads_even_when_line_ids_match() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let take = Take { asset: Some(wav(&local)?), ..Take::default() };
+        let asset = local.describe(take.asset.as_deref().unwrap())?;
+        // The host agreed to receive this file before switching scenes.
+        let mut wire = raw(&host)?;
+        wire.send(&Request::Record {
+            token: guest.token.clone(), target: Some(Target { id: None }), line: 1,
+            previous: None, take: Box::new(take.clone()), asset: asset.clone(),
+        })?;
+        assert!(matches!(wire.response()?, Response::Ready));
+        let mut next = host.snapshot().scene;
+        next.lines[0].caption = "Different episode".into();
+        host.replace(next, vec![])?;
+        wire.send_file(File::open(local.path(&asset.path)?)?, asset.size)?;
+        assert_eq!(Error::find(&wire.response().unwrap_err()), Some(&Error::SceneChanged));
+        let refused = guest.upload(&local, 1, None, take.clone()).unwrap_err();
+        assert_eq!(Error::find(&refused), Some(&Error::SceneChanged));
+        let release = Edit::ClaimRole { role: "Narrator".into(), release: true };
+        assert_eq!(Error::find(&guest.edit(release).unwrap_err()), Some(&Error::SceneChanged));
+        assert!(host.snapshot().scene.lines[0].take.asset.is_none());
+        guest.poll(0)?;
+        guest.upload(&local, 1, None, take)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_free_recording_stays_with_its_original_scene() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let mut scene = Scene::with_kind("Free".into(), crate::model::SceneKind::Free);
+        let mut track = crate::model::FreeTrack::new("a".into(), "A".into());
+        track.claimed_by = Some("Bob".into());
+        scene.tracks.push(track);
+        host.replace(scene.clone(), vec![])?;
+        let first = guest.poll(0)?.context("scene")?;
+        let job = guest.for_scene(first.active_session);
+        let clip = crate::free::recorded_clip("a", wav(&local)?, 0.1, 0.0, "Bob", Some(Uuid::new_v4().to_string()), None);
+        host.replace(scene, vec![])?;
+        guest.poll(0)?;
+        assert_eq!(Error::find(&job.upload_clip(&local, clip.clone()).unwrap_err()), Some(&Error::SceneChanged));
+        assert!(host.snapshot().scene.clips.is_empty());
+        guest.upload_clip(&local, clip)?;
+        Ok(())
+    }
+
+    #[test]
+    fn guest_retakes_keep_the_mix_and_hold_when_the_history_is_pinned() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let mut scene = host.snapshot().scene;
+        let store = lock(&host.store).clone();
+        let row = &mut scene.lines[0];
+        row.take = Take { asset: Some(wav(&store)?), id: Some("previous".into()), volume: 0.42, pan: 0.3, ..Take::default() };
+        host.replace(scene, vec![])?;
+        guest.poll(0)?;
+        let take = Take { asset: Some(wav(&local)?), ..Take::default() };
+        guest.upload(&local, 1, Some("previous".into()), take.clone())?;
+        let mut scene = host.snapshot().scene;
+        let row = &mut scene.lines[0];
+        assert_eq!((row.take.volume, row.take.pan), (0.42, 0.3));
+        row.take_history[0].pinned = true;
+        for index in 1..crate::model::MAX_HISTORY {
+            row.take_history.push(Take { asset: Some(wav(&store)?), id: Some(format!("old{index}")), pinned: true, ..Take::default() });
+        }
+        let previous = row.take.id.clone();
+        host.replace(scene, vec![])?;
+        guest.poll(0)?;
+        let error = guest.upload(&local, 1, previous, take).unwrap_err();
+        assert_eq!(Error::find(&error), Some(&Error::HistoryFull));
+        assert!(Error::HistoryFull.keeps_take());
+        Ok(())
+    }
+
+    #[test]
     fn the_host_saves_a_guest_take_before_acknowledging_it() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let (host, guest, local) = claimed_room(workspace.path())?;
@@ -2753,9 +3012,9 @@ mod tests {
         // Take uploads that are not room recordings, too large, or not what they claim.
         let take = wav(&local)?;
         let asset = local.describe(&take)?;
-        let stranger = Request::Record { token: "0".repeat(32), line: 1, previous: None, take: Box::new(Take::default()), asset: asset.clone() };
+        let stranger = Request::Record { token: "0".repeat(32), target: None, line: 1, previous: None, take: Box::new(Take::default()), asset: asset.clone() };
         assert!(refused(&host, &stranger)?.contains("expired"), "Takes come only from participants");
-        let record = |asset: Asset| Request::Record { token: guest.token.clone(), line: 1, previous: None, take: Box::new(Take::default()), asset };
+        let record = |asset: Asset| Request::Record { token: guest.token.clone(), target: None, line: 1, previous: None, take: Box::new(Take::default()), asset };
         for bad in [
             Asset { path: "media/take.wav".into(), ..asset.clone() },
             Asset { path: "recordings/take.exe".into(), ..asset.clone() },
@@ -2792,6 +3051,21 @@ mod tests {
         assert_eq!(recordings(), before, "Refused uploads leave no files in the room storage");
         guest.edit(Edit::Chat("still fine".into()))?;
         assert!(guest.poll(0)?.is_some_and(|snapshot| snapshot.chat.iter().any(|message| message.text == "still fine")));
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_guests_can_still_join_and_edit_without_scene_fields() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), Scene::new("Studio".into()), Store::new(directory.path().join("host"))?)?;
+        host.set_sessions(Vec::new(), Some("episode-a".into()));
+        let mut wire = raw(&host)?;
+        wire.send(&serde_json::json!({"Join": {"version": 6, "code": host.code, "author": "Bob"}}))?;
+        let Response::Joined(token) = wire.response()? else { bail!("Expected the original join reply") };
+        let mut wire = raw(&host)?;
+        wire.send(&serde_json::json!({"Edit": {"token": token, "edit": {"Chat": "Hello"}}}))?;
+        assert!(matches!(wire.response()?, Response::Ok));
+        assert_eq!(host.snapshot().chat.last().unwrap().text, "Hello");
         Ok(())
     }
 

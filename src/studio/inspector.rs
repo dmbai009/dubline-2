@@ -19,6 +19,8 @@ enum Group {
 
 pub(super) enum Command {
     Update(Line),
+    SaveDraft(Line),
+    RetryTake(String),
     Claim { role: Option<String>, line: u64, release: bool },
     Record,
     PlayTake(Take),
@@ -399,13 +401,9 @@ impl Studio {
                 });
             });
         }
-        let room = self.room_sessions.1.clone();
-        let waiting = self
-            .pending
-            .items()
-            .iter()
-            .any(|item| item.line == line.id && item.held.is_none() && item.belongs_to(room.as_deref(), &self.invite_input));
-        if waiting && self.guest() && mine {
+        if self.guest() && mine && let Some(item) = self.pending.items().iter()
+            .find(|item| item.line == line.id && item.held.is_none() && self.pending_here(item))
+        {
             egui::Frame::new()
                 .fill(rgba(0xeab308, 0.12))
                 .stroke(Stroke::new(1.0, rgba(0xeab308, 0.4)))
@@ -414,15 +412,20 @@ impl Studio {
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(lang.tr("take.pendingNotice")).size(11.0).color(palette.warning_text)).wrap());
                     if ui
-                        .add_enabled(self.upload_in_flight.is_none(), CssButton::new(Kind::Outline, lang.tr("take.sendNow")).padding(9.0, 4.0).size(11.0))
+                        .add_enabled(self.upload_in_flight.is_none() && self.recording.is_none(), CssButton::new(Kind::Outline, lang.tr("take.sendNow")).padding(9.0, 4.0).size(11.0))
                         .clicked()
                     {
-                        self.last_upload = std::time::Instant::now() - std::time::Duration::from_secs(10);
+                        commands.push(Command::RetryTake(item.upload_id.clone()));
                     }
                 });
         }
         let recording = self.recording.as_ref().is_some_and(|recording| recording.line == line.id);
         let recorded = line.take.asset.is_some();
+        let history_full = !recording && recorded && line.take_history.len() == model::MAX_HISTORY
+            && line.take_history.iter().all(|take| take.pinned);
+        if mine && history_full {
+            ui.add(egui::Label::new(RichText::new(lang.tr("takeHistory.full")).size(12.0).color(palette.warning_text)).wrap());
+        }
         // One row of equally tall actions; labels shrink to their icons when the inspector is narrow.
         ui.horizontal(|ui| {
             const GAP: f32 = 5.0;
@@ -470,7 +473,7 @@ impl Studio {
                     record = record.fill(Fill::Diagonal(rgba(0xef4444, 1.0), rgba(0xb91c1c, 1.0)));
                 }
                 if ui
-                    .add_enabled(self.task.is_none() && self.scene.editor_mode == EditorMode::Dub, record)
+                    .add_enabled(!history_full && self.task.is_none() && self.scene.editor_mode == EditorMode::Dub, record)
                     .clicked()
                 {
                     commands.push(Command::Record);
@@ -902,11 +905,63 @@ impl Studio {
         }
     }
 
+    fn draft_scene(&self) -> String {
+        if self.guest() {
+            format!("guest:{}", self.room_key())
+        } else {
+            format!("local:{}", self.prefs.active_scene.as_deref().unwrap_or_default())
+        }
+    }
+
+    pub(super) fn has_scene_drafts(&self) -> bool {
+        if self.line_drafts.is_empty() {
+            return false;
+        }
+        let scene = self.draft_scene();
+        self.line_drafts.keys().any(|(key, _)| *key == scene)
+    }
+
+    /// Only restore fields the actor changed. New audio, claims and changes to
+    /// other fields must survive reopening and then saving an old draft.
+    pub(super) fn line_draft(&self, line: &Line) -> (Line, Line) {
+        let mut base = line.clone();
+        let mut draft = line.clone();
+        if let Some((original, edited)) = self.line_drafts.get(&(self.draft_scene(), line.id)) {
+            if original.caption != edited.caption {
+                base.caption.clone_from(&original.caption);
+                draft.caption.clone_from(&edited.caption);
+            }
+            if original.character != edited.character {
+                base.character.clone_from(&original.character);
+                draft.character.clone_from(&edited.character);
+            }
+            if original.start != edited.start {
+                base.start = original.start;
+                draft.start = edited.start;
+            }
+            if original.end != edited.end {
+                base.end = original.end;
+                draft.end = edited.end;
+            }
+        }
+        (base, draft)
+    }
+
+    pub(super) fn remember_line_draft(&mut self, line: &Line, base: Line, draft: Line) {
+        let key = (self.draft_scene(), line.id);
+        if draft == *line {
+            self.line_drafts.remove(&key);
+        } else {
+            self.line_drafts.insert(key, (base.clone(), draft.clone()));
+        }
+        self.draft_base = Some(base);
+        self.draft = Some(draft);
+    }
+
     fn editing_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let mut draft = self.draft.clone().filter(|draft| draft.id == line.id).unwrap_or_else(|| line.clone());
-        let base = self.draft_base.clone().filter(|base| base.id == line.id).unwrap_or_else(|| line.clone());
+        let (base, mut draft) = self.line_draft(line);
         let timing = self.scene.protect_timings;
         // Another participant's edit lease on this line (`editor.locked`).
         let locked_by = self
@@ -928,6 +983,7 @@ impl Studio {
                 ui.label(RichText::new(lang.tr("editor.caption")).size(11.0).color(palette.secondary));
                 ui.add(
                     egui::TextEdit::multiline(&mut draft.caption)
+                        .id(egui::Id::unique(("caption", self.draft_scene(), line.id)))
                         .desired_rows(4)
                         .char_limit(2000)
                         .desired_width(f32::INFINITY),
@@ -964,7 +1020,10 @@ impl Studio {
                         .add_enabled(draft != *line && draft.end > draft.start, CssButton::new(Kind::Play, lang.tr("save")).min_size(Vec2::new(width, 0.0)))
                         .clicked()
                     {
-                        commands.push(Command::Update(draft.clone()));
+                        commands.push(Command::SaveDraft(draft.clone()));
+                    }
+                    if draft != *line && ui.add(CssButton::new(Kind::Outline, lang.tr("editor.resetDraft"))).clicked() {
+                        draft = line.clone();
                     }
                     if ui.add(CssButton::new(Kind::Outline, lang.tr("editor.seek"))).clicked() {
                         commands.push(Command::Seek(line.start));
@@ -977,10 +1036,7 @@ impl Studio {
                     }
                 });
             });
-        self.draft = Some(draft);
-        if self.draft_base.as_ref().is_none_or(|base| base.id != line.id) {
-            self.draft_base = Some(line.clone());
-        }
+        self.remember_line_draft(line, base, draft);
     }
 
     fn multi_inspector(&mut self, ui: &mut Ui) {
@@ -1172,6 +1228,16 @@ impl Studio {
 
     pub(super) fn inspector_command(&mut self, command: Command, line: &Line) {
         match command {
+            Command::SaveDraft(next) => {
+                match self.apply_edit(Edit::UpdateLine { expected: line.clone(), line: next.clone() }) {
+                    Ok(()) => {
+                        self.line_drafts.remove(&(self.draft_scene(), line.id));
+                        self.draft = Some(next.clone());
+                        self.draft_base = Some(next);
+                    }
+                    Err(error) => self.failure(error),
+                }
+            }
             Command::Update(next) => {
                 self.edit_room(Edit::UpdateLine { expected: line.clone(), line: next.clone() });
                 self.draft = Some(next.clone());
@@ -1180,6 +1246,7 @@ impl Studio {
             Command::Claim { role: Some(role), release, .. } => self.edit_room(Edit::ClaimRole { role, release }),
             Command::Claim { role: None, line, release } => self.edit_room(Edit::ClaimLine { id: line, release }),
             Command::Record => self.start_recording(),
+            Command::RetryTake(id) => self.retry_unsent(&id),
             Command::PlayTake(take) => self.audition(line.clone(), take),
             Command::Reference => self.reference(line),
             Command::DeleteTake => {

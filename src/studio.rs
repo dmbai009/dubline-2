@@ -320,12 +320,14 @@ enum Event {
     Output { serial: u64, mixer: Result<Mixer>, from: f64, until: f64, update_position: bool },
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
-    Joined(Result<(Guest, Snapshot)>),
+    Joined(Arc<AtomicBool>, Result<(Guest, Snapshot)>),
+    JoinProgress(Arc<AtomicBool>, f32),
     /// A guest poll answer with its round trip in milliseconds.
     GuestSnapshot(u64, Result<(crate::room::PollAnswer, u32)>),
     /// What the live room session of guest generation `0` reports.
     Live(u64, crate::room::LinkEvent),
-    Download(Option<f32>),
+    Download(u64, Option<f32>),
+    MediaFailed(u64, String),
     WorkspaceCopied(Result<PathBuf>),
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
     Storage(Option<String>),
@@ -343,7 +345,7 @@ enum Event {
     Panicked(String, Option<usize>),
     FxPreview(u64, Result<Mixer>),
     Tools(crate::desktop::NetworkTools),
-    EditSent(String, Result<()>),
+    EditSent(u64, String, Result<()>),
 }
 
 pub struct Studio {
@@ -423,6 +425,8 @@ pub struct Studio {
     selected_role: Option<String>,
     draft: Option<Line>,
     draft_base: Option<Line>,
+    /// Unsaved inspector edits, private to this visit and scoped to a scene and line.
+    line_drafts: BTreeMap<(String, u64), (Line, Line)>,
     filter: String,
     show_search: bool,
     focus_search: bool,
@@ -658,6 +662,7 @@ impl Studio {
             selected_role: None,
             draft: None,
             draft_base: None,
+            line_drafts: BTreeMap::new(),
             filter: String::new(),
             show_search: false,
             focus_search: false,
@@ -728,12 +733,15 @@ impl Studio {
         }
         // Takes a crash cut off are repaired before anything collects files.
         app.recover_recordings();
+        app.confirm_installed_takes();
         if let Some(log) = crate::recovery::take_crash_notice(&data) {
             let lang = app.prefs.locale;
             app.overlays.toast(lang.tf("crash.previous", &[("path", &log.display())]));
         }
         // A storage move chosen during a room runs now that no room is open.
-        if let Some(parent) = app.prefs.pending_workspace.clone() {
+        if let Some(parent) = app.prefs.pending_workspace.clone()
+            && app.storage_problem.is_none()
+        {
             app.move_workspace(parent);
         } else {
             app.collect_garbage();
@@ -774,11 +782,11 @@ impl Studio {
             Some("recording")
         } else if self.session.queued_edits() > 0 {
             Some("pending")
-        } else if self.upload_in_flight.is_some() || self.room_has_unsent() {
+        } else if self.room_has_unsent() {
             Some("upload")
         } else if self.clip_drag.is_some() || self.tl.take_drag.is_some() || self.free_view.gesture.is_some() {
             Some("gesture")
-        } else if !editing.is_empty() || !self.free_leases.is_empty() {
+        } else if !editing.is_empty() || !self.free_leases.is_empty() || self.has_scene_drafts() {
             Some("draft")
         } else {
             None
@@ -834,16 +842,17 @@ impl Studio {
     /// Sends the oldest queued room edit.
     fn flush_edits(&mut self) {
         let Some(session) = self.session.joined_mut() else { return };
-        if session.edit_in_flight || session.edit_retry.is_some_and(|at| at > Instant::now()) {
+        if session.awaiting_snapshot || session.edit_in_flight || session.edit_retry.is_some_and(|at| at > Instant::now()) {
             return;
         }
         let Some((id, edit)) = session.edit_queue.front().cloned() else {
             return;
         };
         session.edit_in_flight = true;
-        let guest = session.guest.clone();
+        let guest = session.guest.for_scene(self.room_sessions.1.clone());
+        let generation = self.guest_generation;
         let failed = id.clone();
-        self.job_or(move || Event::EditSent(id.clone(), guest.edit_once(edit, id)), move |error| Event::EditSent(failed, Err(error)));
+        self.job_or(move || Event::EditSent(generation, id.clone(), guest.edit_once(edit, id)), move |error| Event::EditSent(generation, failed, Err(error)));
     }
 
     fn guest(&self) -> bool {
@@ -967,8 +976,13 @@ impl Studio {
                 .active_scene
                 .clone()
                 .context("No active scene")?;
-            self.library.save(&id, &self.scene, &self.trash)?;
-            self.note_saved(&id);
+            let entry = if let Some(host) = self.session.host() {
+                host.save_document(&id, &self.library)?
+            } else {
+                self.library.save(&id, &self.scene, &self.trash)?;
+                SceneEntry::of(&id, &self.scene, model::timestamp_ms())
+            };
+            self.note_saved(entry);
             self.save_prefs()
         })();
         self.save_failed.set(result.is_err());
@@ -976,10 +990,9 @@ impl Studio {
     }
 
     /// Keeps the room scene on disk before the room acknowledges a guest's take.
-    fn install_saver(&self) {
-        let Some(host) = self.session.host() else { return };
-        let (library, id) = (self.library.clone(), self.prefs.active_scene.clone());
-        host.set_saver(id.map(|id| -> crate::room::Saver { Arc::new(move |scene: &Scene, trash: &[Line]| library.save(&id, scene, trash)) }));
+    fn scene_saver(&self, id: String) -> crate::room::Saver {
+        let library = self.library.clone();
+        Arc::new(move |scene, trash| library.save(&id, scene, trash))
     }
 
     /// Saves the open scene within [`SAVE_DELAY`]: edits in quick succession share one write.
@@ -1017,9 +1030,8 @@ impl Studio {
 
     /// Keeps the in-memory session list current after saving `id`, so that the room's list
     /// is published without reading every scene file again.
-    fn note_saved(&mut self, id: &str) {
-        let entry = SceneEntry::of(id, &self.scene, model::timestamp_ms());
-        self.library_entries.retain(|existing| existing.id != id);
+    fn note_saved(&mut self, entry: SceneEntry) {
+        self.library_entries.retain(|existing| existing.id != entry.id);
         self.library_entries.insert(0, entry);
     }
 
@@ -1057,17 +1069,26 @@ impl Studio {
             !self.guest() && self.recording.is_none() && !self.workspace_moving,
             "Close the current operation before switching scenes"
         );
-        if !self.scene.lines.is_empty() || self.scene.media.video.is_some() || self.scene.free() {
-            self.persist()?;
+        if self.local() {
+            if !self.scene.lines.is_empty() || self.scene.media.video.is_some() || self.scene.free() {
+                self.persist()?;
+            }
+            self.library.save(&id, &scene, &trash)?;
+        } else {
+            let saver = self.scene_saver(id.clone());
+            let session = self.session.hosting_mut().context("No hosted room")?;
+            let (revision, previous) = session.host.replace_document(scene.clone(), trash.clone(), id.clone(), saver)?;
+            session.revision = revision;
+            session.sessions_published = Instant::now() - Duration::from_secs(60);
+            if let Some(entry) = previous {
+                self.note_saved(entry);
+            }
+            self.unsaved = None;
         }
-        self.library.save(&id, &scene, &trash)?;
-        if let Some(session) = self.session.hosting_mut() {
-            session.host.replace(scene.clone(), trash.clone())?;
-            session.revision = session.host.snapshot().revision;
-        }
+        self.note_saved(SceneEntry::of(&id, &scene, model::timestamp_ms()));
         self.prefs.active_scene = Some(id);
-        self.install_saver();
         self.scene = scene;
+        self.confirm_installed_takes();
         self.scene_generation += 1;
         self.local_video = None;
         self.trash = trash;
@@ -1189,9 +1210,22 @@ impl Studio {
     }
 
     fn take_snapshot(&mut self, snapshot: Snapshot) {
+        let switched = self.guest() && self.room_sessions.1 != snapshot.active_session;
+        if switched {
+            // Finish against the previous scene, before its id, lines and tracks change.
+            self.pause_guest_work();
+            self.draft = None;
+            self.draft_base = None;
+            self.selected.clear();
+            self.selected_role = None;
+            self.clip_drag = None;
+        }
         match &mut self.session {
             Session::Hosting(session) => session.revision = snapshot.revision,
-            Session::Joined(session) => session.revision = snapshot.revision,
+            Session::Joined(session) => {
+                session.revision = snapshot.revision;
+                session.awaiting_snapshot = false;
+            }
             Session::Local { .. } => {}
         }
         self.notice_room(&snapshot);
@@ -1201,7 +1235,27 @@ impl Studio {
         self.moderators = snapshot.moderators;
         self.messages = snapshot.chat;
         self.adopt(snapshot.scene, snapshot.trash);
+        self.confirm_installed_takes();
         self.apply_signals(snapshot.signals);
+        if switched {
+            self.restore_edit_queue();
+        }
+    }
+
+    /// Keep unsent work with its original scene across a switch or forced disconnect.
+    fn pause_guest_work(&mut self) {
+        let Some(session) = self.session.joined_mut() else { return };
+        session.awaiting_snapshot = true;
+        if !session.edit_queue.is_empty() {
+            self.save_edit_queue();
+        }
+        self.stop_recording();
+        if let Some(session) = self.session.joined_mut() {
+            session.edit_queue.clear();
+            session.edit_in_flight = false;
+            session.edit_retry = None;
+            session.delivered.clear();
+        }
     }
 
     fn edit_room(&mut self, edit: Edit) {
@@ -1387,10 +1441,10 @@ impl Studio {
             return;
         }
         // Several embedded subtitle tracks: let the import form offer the choice.
-        if archive::is_matroska(&path)
+        if subtitles.is_none() && archive::is_matroska(&path)
             && crate::mkv::subtitle_tracks(&path).is_ok_and(|tracks| tracks.len() > 1)
         {
-            self.dialogs.open_video_form(path);
+            self.dialogs.open_video_form(path, std::mem::take(&mut self.launch_after_open));
             self.window = Window::Files;
             return;
         }
@@ -1491,13 +1545,16 @@ impl Studio {
 
     /// Saves the project; a host first waits for participants whose changes are in flight.
     pub(in crate::studio) fn save_project_checked(&mut self, force: bool) {
-        if self.session.host().is_some() && !force {
+        if !force && (self.session.host().is_some() || self.has_scene_drafts()) {
             let lang = self.prefs.locale;
-            let busy: Vec<String> = self
+            let mut busy: Vec<String> = self
                 .remote_presence
                 .iter()
                 .filter_map(|(name, presence)| presence.busy.as_ref().map(|reason| format!("{name}: {}", lang.tr(&format!("snapshot.reason.{reason}")))))
                 .collect();
+            if self.has_scene_drafts() {
+                busy.push(lang.tr("editor.unsavedDrafts").to_owned());
+            }
             if !busy.is_empty() {
                 let mut prompt = prompt::Prompt::confirm(
                     format!("{}\n\n{}", lang.tr("snapshot.notReady"), busy.join("\n")),
@@ -1517,7 +1574,9 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        // The room can receive takes while the native file picker is open.
+        let scene = self.session.host().map_or_else(|| self.scene.clone(), |host| host.snapshot().scene);
+        let (store, lang) = (self.store.clone(), self.prefs.locale);
         self.begin("task.savingProject");
         self.task_output(&path);
         self.job(move || {
@@ -1552,7 +1611,8 @@ impl Studio {
         else {
             return;
         };
-        let (scene, store, lang) = (self.scene.clone(), self.store.clone(), self.prefs.locale);
+        let scene = self.session.host().map_or_else(|| self.scene.clone(), |host| host.snapshot().scene);
+        let (store, lang) = (self.store.clone(), self.prefs.locale);
         self.begin("task.exportingPack");
         self.task_output(&path);
         self.job(move || {
@@ -1574,13 +1634,18 @@ impl Studio {
             + self.scene.clips.iter().filter(|clip| !free::can_hear(&self.scene, clip, &self.prefs.name, self.local())).count();
         if hidden > 0 {
             let lang = self.prefs.locale;
-            self.ask(prompt::Prompt::confirm(
+            let mut prompt = prompt::Prompt::confirm(
                 lang.tf("blind.exportConfirm", &[("n", &hidden)]),
                 prompt::PromptAction::ExportBlind(video, stems, selected),
-            ));
+            );
+            prompt.confirm_key = "blind.exportAll";
+            prompt.third = Some("blind.exportAudible");
+            self.ask(prompt);
             return;
         }
-        self.export_media_with(video, stems, selected, true);
+        // A hidden take may arrive during the file picker. Including it requires
+        // the explicit choice in the Blind Mode dialog.
+        self.export_media_with(video, stems, selected, false);
     }
 
     pub(in crate::studio) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
@@ -1603,6 +1668,9 @@ impl Studio {
         let Some(path) = dialog.save_file() else {
             return;
         };
+        if let Some(snapshot) = self.session.hosting().and_then(|session| session.host.since(session.revision)) {
+            self.take_snapshot(snapshot);
+        }
         // A Free scene exports up to its last sound (or the end of its video).
         let duration = if self.scene.free() { free::export_length(&self.scene, self.info.map(|video| video.duration)) } else { self.duration() };
         let (from, to) = if selected {
@@ -1801,8 +1869,9 @@ impl Studio {
             self.selected.remove(&id);
         }
         if let Some(line) = self.scene.lines.iter().find(|line| line.id == id) {
-            self.draft = Some(line.clone());
-            self.draft_base = self.draft.clone();
+            let (base, draft) = self.line_draft(line);
+            self.draft = Some(draft);
+            self.draft_base = Some(base);
             self.selected_role = Some(line.character.clone());
         }
     }
@@ -1962,6 +2031,10 @@ impl Studio {
         };
         if self.guest() && !crate::permissions::owns(&self.scene, &line, &self.prefs.name) {
             self.status("status.claimFirst");
+            return;
+        }
+        if line.take.asset.is_some() && line.take_history.len() == model::MAX_HISTORY && line.take_history.iter().all(|take| take.pinned) {
+            self.status("takeHistory.full");
             return;
         }
         self.stop();
@@ -2237,21 +2310,68 @@ impl Studio {
         self.failure(anyhow::anyhow!(lang.tf("unsent.kept", &[("reason", &reason)])));
     }
 
+    fn pending_here(&self, item: &crate::recovery::PendingTake) -> bool {
+        if self.guest() {
+            item.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input)
+        } else {
+            item.invite.is_empty() && item.scene.is_some() && item.scene == self.prefs.active_scene
+        }
+    }
+
+    /// An accepted take can reach us through a snapshot before (or instead of)
+    /// the upload reply. Acknowledging it here also works while Edit pauses uploads.
+    fn confirm_installed_takes(&mut self) {
+        let confirmed: Vec<_> = self.pending.items().iter()
+            .filter(|item| self.pending_here(item) && item.installed_in(&self.scene))
+            .map(|item| item.upload_id.clone())
+            .collect();
+        for id in confirmed {
+            self.finish_upload(&id);
+        }
+    }
+
+    fn finish_upload(&mut self, id: &str) {
+        if self.upload_in_flight.as_deref() == Some(id) {
+            self.upload_in_flight = None;
+        }
+        let Some(item) = self.pending.remove(id) else { return };
+        if !self.pending_here(&item) {
+            return;
+        }
+        if let Some(session) = self.session.joined_mut() {
+            session.delivered.push((item.upload_id, item.line, item.previous));
+            if session.delivered.len() > 64 {
+                session.delivered.remove(0);
+            }
+        }
+        self.upload_failures = 0;
+        self.last_upload = Instant::now() - Duration::from_secs(10);
+    }
+
     /// Sends the oldest unsent take of this room, one at a time (`now`: without waiting for
     /// the retry interval).
     fn send_pending(&mut self, now: bool) {
-        let Some(guest) = self.session.guest().cloned() else { return };
+        self.send_queued_take(now, None);
+    }
+
+    fn send_queued_take(&mut self, now: bool, requested: Option<&str>) {
+        let Some(session) = self.session.joined() else { return };
         // Free scenes take recordings in either mode.
-        if self.upload_in_flight.is_some()
+        if session.awaiting_snapshot || self.upload_in_flight.is_some()
             || self.recording.is_some()
             || self.scene.editor_mode == EditorMode::Edit && !self.scene.free()
             || (!now && self.last_upload.elapsed() < Duration::from_secs(5))
         {
             return;
         }
-        let Some(mut entry) = self.pending.next(self.room_sessions.1.as_deref(), &self.invite_input).cloned() else {
+        let next = match requested {
+            Some(id) => self.pending.get(id).filter(|entry| entry.held.is_none() && self.pending_here(entry)),
+            None => self.pending.next(self.room_sessions.1.as_deref(), &self.invite_input),
+        };
+        let Some(mut entry) = next.cloned() else {
             return;
         };
+        let guest = session.guest.for_scene(entry.scene.clone().or_else(|| self.room_sessions.1.clone()));
         if let Some(clip) = entry.clip.clone() {
             // The new track or claim it needs goes to the host first.
             if self.session.queued_edits() > 0 {
@@ -2396,11 +2516,11 @@ impl Studio {
                             }
                             if let Some(snapshot) = &answer.snapshot {
                                 let report = |fraction: f32| {
-                                    let _ = events.send(Event::Download(Some(fraction)));
+                                    let _ = events.send(Event::Download(generation, Some(fraction)));
                                     ctx.request_repaint();
                                 };
-                                let result = guest.sync_progress(&store, &snapshot.scene, &report);
-                                let _ = events.send(Event::Download(None));
+                                let result = guest.sync_on_join(&store, snapshot, &AtomicBool::new(false), &report);
+                                let _ = events.send(Event::Download(generation, None));
                                 result?;
                             }
                             return Ok((answer, rtt));
@@ -2416,18 +2536,23 @@ impl Studio {
             match event {
                 Event::NewScene(result) => {
                     self.task = None;
+                    let start_room = std::mem::take(&mut self.launch_after_open);
+                    let from_form = std::mem::take(&mut self.dialogs.importing_form);
                     self.dialogs.saved_packs = None;
                     match result.and_then(|mut scene| {
                         self.starter_track(&mut scene);
                         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
                     }) {
                         Ok(()) => {
+                            if from_form {
+                                self.dialogs.form = Default::default();
+                            }
                             self.selected.clear();
                             self.selected_role = None;
                             self.draft = None;
                             self.draft_base = None;
                             self.status("status.sceneLoaded");
-                            if std::mem::take(&mut self.launch_after_open) && self.session.host().is_none() {
+                            if start_room && self.session.host().is_none() {
                                 self.start_host();
                             }
                         }
@@ -2486,7 +2611,22 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::Joined(result) => match result {
+                Event::JoinProgress(attempt, fraction) => {
+                    if let Some(task) = &mut self.task && Arc::ptr_eq(&task.cancel, &attempt) {
+                        task.progress = fraction;
+                    }
+                }
+                Event::Joined(attempt, result) if attempt.load(Ordering::Relaxed)
+                    || self.task.as_ref().is_none_or(|task| !Arc::ptr_eq(&task.cancel, &attempt)) => {
+                    if let Ok((guest, _)) = result {
+                        std::thread::spawn(move || { let _ = guest.leave(); });
+                    }
+                    if self.task.as_ref().is_some_and(|task| Arc::ptr_eq(&task.cancel, &attempt)) {
+                        self.task = None;
+                        self.status("media.transfer.state.cancelled");
+                    }
+                }
+                Event::Joined(_, result) => match result {
                     Ok((guest, snapshot)) => {
                         self.task = None;
                         self.launching = false;
@@ -2507,7 +2647,10 @@ impl Studio {
                             self.upload_failures = 1;
                             self.last_upload = Instant::now() - Duration::from_secs(10);
                         }
-                        self.restore_edit_queue();
+                        // Named scenes were restored by take_snapshot on the scene change.
+                        if self.room_sessions.1.is_none() {
+                            self.restore_edit_queue();
+                        }
                         if hidden != self.prefs.hide_my_takes {
                             self.edit_room(Edit::BlindPreference(self.prefs.hide_my_takes));
                         }
@@ -2601,6 +2744,7 @@ impl Studio {
                     let lang = self.prefs.locale;
                     let old_root = self.store.root().to_path_buf();
                     match result.and_then(|path| {
+                        ensure!(self.local(), "Close the room before moving projects");
                         let store = Store::new(path.clone())?;
                         let library = Library::open(&store)?;
                         let previous = self.prefs.workspace.replace(path);
@@ -2611,17 +2755,8 @@ impl Studio {
                         }
                         // Takes that reached the old folder during the copy move along too.
                         let leftovers = workspace::finish_move(&old_root, store.root());
-                        if let Some(host) = self.session.host() {
-                            host.set_store(store.clone());
-                        }
-                        if let Some(session) = self.session.joined_mut()
-                            && session.peer_server.is_some()
-                        {
-                            session.peer_server = crate::room::PeerServer::start(store.clone()).ok();
-                        }
                         self.store = store;
                         self.library = library;
-                        self.install_saver();
                         self.storage_problem = None;
                         self.invalidate_mix();
                         self.reload_video();
@@ -2652,10 +2787,16 @@ impl Studio {
                     let session = self.session.joined_mut();
                     match (result, session) {
                         (Ok(guest), Some(session)) => {
+                            self.guest_generation += 1;
                             session.guest = guest;
                             session.polling = false;
                             session.revision = 0;
                             session.link = None;
+                            session.awaiting_snapshot = true;
+                            session.edit_in_flight = false;
+                            session.edit_retry = None;
+                            session.peer_announced = Instant::now() - Duration::from_secs(60);
+                            self.apply_sharing();
                         }
                         (Ok(_), None) => {}
                         (Err(error), session) => {
@@ -2669,7 +2810,11 @@ impl Studio {
                     }
                 }
                 Event::Rejoined(..) | Event::Garbage => {}
-                Event::Download(fraction) => self.download = fraction,
+                Event::Download(generation, fraction) if generation == self.guest_generation => self.download = fraction,
+                Event::MediaFailed(generation, message) if generation == self.guest_generation => {
+                    let label = self.prefs.locale.tr("media.transfer.state.failed");
+                    self.failure(anyhow::anyhow!("{label}: {message}"));
+                }
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
                 Event::UpdateReady(result) => {
@@ -2679,21 +2824,24 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::EditSent(id, result) => {
+                Event::EditSent(generation, id, result) if generation == self.guest_generation => {
                     let Some(session) = self.session.joined_mut() else { continue };
+                    if session.edit_queue.front().is_none_or(|(front, _)| *front != id) {
+                        continue;
+                    }
                     session.edit_in_flight = false;
-                    let front = session.edit_queue.front().is_some_and(|(front, _)| *front == id);
-                    let undo = front && matches!(session.edit_queue.front(), Some((_, Edit::UndoCaptionEdit | Edit::Redo)));
-                    let answered = result.as_ref().err().is_none_or(|error| RoomError::find(error).is_some());
-                    if answered && front {
+                    let undo = matches!(session.edit_queue.front(), Some((_, Edit::UndoCaptionEdit | Edit::Redo)));
+                    // These replies reject the session or scene, not the edit itself.
+                    let answered = result.as_ref().err().is_none_or(|error| {
+                        !matches!(RoomError::find(error), None | Some(RoomError::Expired | RoomError::SceneChanged))
+                    });
+                    if answered {
                         session.edit_queue.pop_front();
                     }
                     match result {
                         Ok(()) => {
                             session.edit_retry = None;
-                            if front {
-                                self.save_edit_queue();
-                            }
+                            self.save_edit_queue();
                             if undo {
                                 self.undo_result(Ok(()));
                             } else {
@@ -2702,9 +2850,7 @@ impl Studio {
                         }
                         // The host refused it: dropping it keeps the queue moving.
                         Err(error) if answered => {
-                            if front {
-                                self.save_edit_queue();
-                            }
+                            self.save_edit_queue();
                             if undo {
                                 self.undo_result(Err(error));
                             } else {
@@ -2719,6 +2865,15 @@ impl Studio {
                     if self.upload_in_flight.as_deref() == Some(id.as_str()) {
                         self.upload_in_flight = None;
                     }
+                    // A snapshot may already have confirmed this job. Late errors
+                    // must not mark the next upload as failed.
+                    let Some(item) = self.pending.get(&id) else { continue };
+                    if !self.pending_here(item) {
+                        if result.is_ok() {
+                            self.pending.remove(&id);
+                        }
+                        continue;
+                    }
                     let lang = self.prefs.locale;
                     match result {
                         Ok(()) => {
@@ -2727,24 +2882,14 @@ impl Studio {
                             } else {
                                 self.status("status.takeUploaded");
                             }
-                            self.upload_failures = 0;
-                            if let Some(item) = self.pending.remove(&id)
-                                && let Some(session) = self.session.joined_mut()
-                            {
-                                session.delivered.push((id, item.line, item.previous));
-                                if session.delivered.len() > 64 {
-                                    session.delivered.remove(0);
-                                }
-                            }
-                            // The next take goes at once.
-                            self.last_upload = Instant::now() - Duration::from_secs(10);
+                            self.finish_upload(&id);
                         }
                         Err(error) => {
                             let message = format!("{error:#}");
                             let reason = RoomError::find(&error);
                             // This guest's own earlier take of the line moved it: the take
                             // follows once the room's update arrives.
-                            let own = reason == Some(&RoomError::TakeChanged)
+                            let own = reason == Some(&RoomError::TakeChanged) && self.upload_failures < 3
                                 && self.pending.get(&id).zip(self.session.joined()).is_some_and(|(item, session)| {
                                     session.delivered.iter().any(|(_, line, previous)| *line == item.line && *previous == item.previous)
                                 });
@@ -3038,12 +3183,16 @@ impl eframe::App for Studio {
                 || self.room_has_unsent()
                 || self.upload_in_flight.is_some()
                 || self.session.queued_edits() > 0
+                || !self.line_drafts.is_empty()
                 || self.task.is_some()
                 || !saved;
             if busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let lang = self.prefs.locale;
                 let mut reasons = Vec::new();
+                if !self.line_drafts.is_empty() {
+                    reasons.push(lang.tr("editor.unsavedDrafts").to_owned());
+                }
                 if self.recording.is_some() || self.room_has_unsent() || self.upload_in_flight.is_some() || self.task.is_some() {
                     reasons.push(lang.tr("unload.pendingTakes").to_owned());
                 }
@@ -4005,6 +4154,7 @@ impl Studio {
         let library = Library::open(&store)?;
         let newest = library.list()?.into_iter().find_map(|entry| library.read(&entry.id).ok().map(|document| (entry.id, document)));
         let previous = self.prefs.workspace.replace(dir.clone());
+        let pending = self.prefs.pending_workspace.take();
         let previous_scene = self.prefs.active_scene.clone();
         let (id, scene, trash) = match newest {
             Some((id, document)) => (id, document.scene, document.trash),
@@ -4013,6 +4163,7 @@ impl Studio {
         self.prefs.active_scene = Some(id);
         if let Err(error) = self.save_prefs() {
             self.prefs.workspace = previous;
+            self.prefs.pending_workspace = pending;
             self.prefs.active_scene = previous_scene;
             return Err(error);
         }
@@ -4039,18 +4190,38 @@ impl Studio {
 
     /// Sends a held take again, or places a take recorded here on its line now.
     fn retry_unsent(&mut self, id: &str) {
+        self.confirm_installed_takes();
         let Some(entry) = self.pending.get(id).cloned() else { return };
-        if let Some(clip) = entry.clip.clone() {
-            if self.guest() {
-                if entry.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input) {
-                    let _ = self.pending.update(id, |item| item.held = None);
-                    self.send_pending(true);
+        if !self.pending_here(&entry) {
+            self.status("unsent.otherScene");
+            return;
+        }
+        if self.guest() {
+            if self.scene.editor_mode == EditorMode::Edit && !self.scene.free() {
+                self.status("status.switchToDub");
+                return;
+            }
+            if self.session.joined().is_some_and(|session| session.awaiting_snapshot) {
+                self.status("conn.lost");
+                return;
+            }
+            // Only a deliberate retry of a held take may replace the line's new take.
+            if entry.held.is_some() {
+                let current = self.scene.lines.iter().find(|line| line.id == entry.line).map(|line| line.take.id.clone());
+                if let Err(error) = self.pending.update(id, |item| {
+                    item.held = None;
+                    if item.clip.is_none() && let Some(previous) = current {
+                        item.previous = previous;
+                    }
+                }) {
+                    self.failure(error);
+                    return;
                 }
-                return;
             }
-            if entry.scene.is_none() || entry.scene != self.prefs.active_scene || !entry.invite.is_empty() {
-                return;
-            }
+            self.send_queued_take(true, Some(id));
+            return;
+        }
+        if let Some(clip) = entry.clip.clone() {
             match self.apply_edit(Edit::Free(FreeOp::InstallClip(Box::new(clip)))) {
                 Ok(()) => {
                     self.pending.remove(id);
@@ -4062,21 +4233,6 @@ impl Studio {
         }
         // Sent or placed over the take the line has now: the person asked for it.
         let current = self.scene.lines.iter().find(|line| line.id == entry.line).map(|line| line.take.id.clone());
-        if self.guest() {
-            if !entry.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input) {
-                return;
-            }
-            let previous = current.unwrap_or(entry.previous.clone());
-            let _ = self.pending.update(id, |item| {
-                item.held = None;
-                item.previous = previous;
-            });
-            self.send_pending(true);
-            return;
-        }
-        if entry.scene.is_none() || entry.scene != self.prefs.active_scene || !entry.invite.is_empty() {
-            return;
-        }
         let Some(previous) = current else {
             self.failure(anyhow::anyhow!("Line was deleted"));
             return;
@@ -4096,11 +4252,7 @@ impl Studio {
             Some(clip) => self.scene.free() && free::track(&self.scene, &clip.track).is_some_and(|track| track.deleted.is_none()),
             None => self.scene.lines.iter().any(|line| line.id == entry.line),
         };
-        if self.guest() {
-            line && entry.belongs_to(self.room_sessions.1.as_deref(), &self.invite_input)
-        } else {
-            line && entry.invite.is_empty() && entry.scene.is_some() && entry.scene == self.prefs.active_scene
-        }
+        line && self.pending_here(entry)
     }
 
     /// Saves the recording of an unsent take as a WAV file the person chooses.
@@ -4170,6 +4322,19 @@ impl Studio {
 
     /// Moves project data to `<parent>/Dubline`, then removes it from the old folder.
     fn move_workspace(&mut self, parent: PathBuf) {
+        // A live upload holds the store it connected to. Defer the move until
+        // startup, before a room can serve files or acknowledge a recording.
+        if !self.local() {
+            let destination = workspace::destination_for(&parent);
+            let previous = self.prefs.pending_workspace.replace(parent);
+            if let Err(error) = self.save_prefs() {
+                self.prefs.pending_workspace = previous;
+                self.failure(error);
+            } else {
+                self.overlays.toast(self.prefs.locale.tf("storage.pending", &[("path", &destination.display())]));
+            }
+            return;
+        }
         if let Err(error) = self.persist() {
             self.failure(error);
             return;
@@ -4317,9 +4482,12 @@ impl Studio {
         });
         if let Some((url, invitation)) = ready {
             ui.label(RichText::new(lang.tr("desktop.status.ready")).color(palette.success).strong());
-            ui.add(egui::Label::new(RichText::new(url).monospace().size(11.5).color(palette.secondary)).wrap());
+            ui.add(egui::Label::new(RichText::new(lang.tr("entry.invite.hostHelp")).size(12.0).color(palette.secondary)).wrap());
             ui.add_space(4.0);
             self.share_buttons(ui, invitation);
+            ui.collapsing(lang.tr("media.details"), |ui| {
+                ui.add(egui::Label::new(RichText::new(url).monospace().size(11.5).color(palette.secondary)).wrap().selectable(true));
+            });
             if ui.add(CssButton::new(Kind::Outline, lang.tr("desktop.cloudflareOff")))
                 .clicked()
                 && let Some(session) = self.session.hosting_mut()
@@ -4494,19 +4662,25 @@ impl Studio {
 
     /// Opens a room for the current scene on `self.port`.
     pub(super) fn start_host(&mut self) -> bool {
+        if self.workspace_moving {
+            self.overlays.toast(self.prefs.locale.tr("storage.error.busy"));
+            return false;
+        }
         // The room knows participants by their trimmed names.
         self.prefs.name = self.prefs.name.trim().to_owned();
         // Soon after a restart the room keeps its invitation, so guests can come back.
         let now = model::timestamp_ms();
         let recent = now.saturating_sub(self.prefs.room_identity_used) < 24 * 3_600_000;
         let identity = self.prefs.room_identity.clone().filter(|_| recent);
-        match Host::start_as(
+        let document = self.prefs.active_scene.clone().map(|id| (id.clone(), self.scene_saver(id)));
+        match Host::start_document(
             self.port,
             self.prefs.name.clone(),
             self.scene.clone(),
             self.trash.clone(),
             self.store.clone(),
             identity.as_ref(),
+            document,
         ) {
             Ok(host) => {
                 self.prefs.room_identity = Some(host.identity().clone());
@@ -4518,7 +4692,6 @@ impl Studio {
                 host.set_waker(move || ctx.request_repaint());
                 let snapshot = host.snapshot();
                 self.session = Session::Hosting(Box::new(HostSession::new(host)));
-                self.install_saver();
                 self.take_snapshot(snapshot);
                 self.refresh_library();
                 let _ = self.save_prefs();
@@ -4535,6 +4708,9 @@ impl Studio {
 
     /// Joins the room in `invite_input` with `invite_code` in the background.
     pub(super) fn join_room(&mut self) {
+        if self.workspace_moving {
+            return;
+        }
         self.prefs.name = self.prefs.name.trim().to_owned();
         let (invite, code, name, store) = (
             self.invite_input.trim().to_owned(),
@@ -4543,14 +4719,32 @@ impl Studio {
             self.store.clone(),
         );
         let device = self.prefs.device.clone();
-        self.begin("task.joiningRoom");
+        let cancel = self.begin("task.joiningRoom");
+        let events = self.events.clone();
         self.job(move || {
-            Event::Joined((|| {
+            let result = (|| {
                 let guest = Guest::join_as(&invite, &code, &name, &device)?;
-                let snapshot = guest.poll(0)?.context("Room snapshot is missing")?;
-                guest.sync(&store, &snapshot.scene)?;
-                Ok((guest, snapshot))
-            })())
+                let last = std::cell::Cell::new(0);
+                let report = |fraction: f32| {
+                    let percent = (fraction * 100.0) as u8;
+                    if last.replace(percent) != percent {
+                        let _ = events.send(Event::JoinProgress(cancel.clone(), fraction));
+                    }
+                };
+                let snapshot = guest.poll(0).and_then(|snapshot| {
+                    let snapshot = snapshot.context("Room snapshot is missing")?;
+                    guest.sync_on_join(&store, &snapshot, &cancel, &report)?;
+                    Ok(snapshot)
+                });
+                match snapshot {
+                    Ok(snapshot) => Ok((guest, snapshot)),
+                    Err(error) => {
+                        std::thread::spawn(move || { let _ = guest.leave(); });
+                        Err(error)
+                    }
+                }
+            })();
+            Event::Joined(cancel, result)
         });
     }
 
@@ -4565,6 +4759,7 @@ impl Studio {
         let generation = self.guest_generation;
         if let Some(session) = self.session.joined_mut() {
             session.polling = true;
+            session.awaiting_snapshot = true;
         }
         self.job_or(
             move || Event::Rejoined(generation, Guest::join_as(&invite, &code, &name, &device)),
@@ -4628,6 +4823,11 @@ impl Studio {
 
     /// Closes the hosted room or leaves the joined one.
     pub(super) fn leave_room(&mut self) {
+        self.pause_guest_work();
+        if let Some(host) = self.session.host() {
+            let snapshot = host.close_snapshot();
+            self.adopt(snapshot.scene, snapshot.trash);
+        }
         self.save_pending(true);
         let guest = self.guest();
         self.remote_presence.clear();
@@ -4654,6 +4854,7 @@ impl Studio {
         self.peers.clear();
         self.guest_generation += 1;
         self.participants.clear();
+        self.room_sessions = (Vec::new(), None);
         self.moderators.clear();
         self.messages.clear();
         if guest {
@@ -4824,6 +5025,101 @@ mod reliability_tests {
     }
 
     #[test]
+    fn retrying_an_already_placed_host_take_keeps_one_audible_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.switch_document(Uuid::new_v4().to_string(), scene(), vec![])?;
+        app.port = 0;
+        assert!(app.start_host());
+        let mut take = captured(&app, 1.0, 0.1)?;
+        take.id = Some(Uuid::new_v4().to_string());
+        take.recorded_by = Some("Bob".into());
+        app.place_take(1, None, take.clone())?;
+        // Simulate a crash between committing the document and retiring a held entry.
+        let pending = app.pending_entry(1, None, take, Some("unsent.recovered".into()));
+        let id = pending.upload_id.clone();
+        app.pending.push(pending, None)?;
+        app.retry_unsent(&id);
+        assert!(app.pending.is_empty());
+        let saved = app.library.read(app.prefs.active_scene.as_deref().unwrap())?;
+        assert_eq!(saved.scene.lines[0].take.upload_id.as_deref(), Some(id.as_str()));
+        assert!(saved.scene.lines[0].take_history.is_empty());
+        let mut mixer = Mixer::prepare(&saved.scene, &app.store, None, None)?;
+        let output = dir.path().join("mix.wav");
+        mixer.output_wav(&mut fs::File::create(&output)?, 0.0, 2.0, |_| Ok(()))?;
+        let mut wav = hound::WavReader::open(output)?;
+        assert!(wav.samples::<i16>().any(|sample| sample.is_ok_and(|value| value != 0)));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_sends_the_requested_line_and_preserves_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        app.invite_input = host.invite("127.0.0.1");
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        app.take_snapshot(host.snapshot());
+        let first = queue_take(&mut app, 1)?;
+        let second = queue_take(&mut app, 2)?;
+        app.retry_unsent(&second);
+        assert_eq!(app.upload_in_flight.as_deref(), Some(second.as_str()));
+        wait(&mut app, |app| app.upload_in_flight.is_none());
+        assert_eq!(host.snapshot().scene.lines[1].take.upload_id.as_deref(), Some(second.as_str()));
+        assert!(app.pending.get(&first).is_some() && app.pending.get(&second).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_confirms_a_lost_upload_reply_even_in_edit_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("host"))?;
+        let mut episode = scene();
+        episode.lines.truncate(1);
+        episode.media.video = Some(store.add(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/h264.mov"), false)?);
+        let host = Host::start(0, "Alice".into(), episode, store.clone())?;
+        host.set_sessions(vec![], Some("episode-a".into()));
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.invite_input = host.invite("127.0.0.1");
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest.clone())));
+        let snapshot = guest.poll(0)?.context("joined")?;
+        guest.sync(&app.store, &snapshot.scene)?;
+        app.take_snapshot(snapshot);
+        let id = queue_take(&mut app, 1)?;
+        app.upload_in_flight = Some(id.clone());
+        assert_eq!(app.own_presence().busy.as_deref(), Some("upload"));
+        // The host installed it but the upload worker never got its acknowledgment.
+        guest.upload(&app.store, 1, None, app.pending.get(&id).unwrap().take.clone())?;
+        host.apply(Edit::SetEditMode(true))?;
+        app.take_snapshot(guest.poll(0)?.context("updated scene")?);
+        assert_eq!(app.own_presence().busy, None, "the host must not wait for a take it already has");
+        assert!(app.upload_in_flight.is_none() && app.pending.is_empty());
+        assert!(crate::recovery::PendingTakes::open(&app.data_dir).is_empty());
+        app.events.send(Event::Uploaded(id.clone(), Err(anyhow::anyhow!("late timeout"))))?;
+        app.process_events();
+        assert_eq!(app.upload_failures, 0);
+        let project = dir.path().join("scene.dubline");
+        archive::save(&project, &host.snapshot().scene, &store)?;
+        let reopened = archive::open(&project, &Store::new(dir.path().join("copy"))?)?;
+        assert!(reopened.lines[0].take.asset.is_some() && reopened.lines[0].take_history.is_empty());
+
+        // An audible older take must not acknowledge a new recording of the same line.
+        let new_id = queue_take(&mut app, 1)?;
+        app.take_snapshot(host.snapshot());
+        assert!(app.pending.get(&new_id).is_some());
+        host.set_sessions(vec![], Some("episode-b".into()));
+        app.take_snapshot(host.snapshot());
+        let warning = app.prefs.locale.tf("review.pending", &[("n", &1)]);
+        assert!(!app.review_issues(&BTreeSet::new(), &[]).iter().any(|(message, _, _)| *message == warning));
+        assert!(app.pending.get(&new_id).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn two_takes_reach_the_host_when_the_second_fails_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
@@ -4919,6 +5215,61 @@ mod reliability_tests {
     }
 
     #[test]
+    fn a_guest_take_acknowledged_between_polls_survives_autosave_and_switch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("host"))?;
+        let id = Uuid::new_v4().to_string();
+        app.switch_document(id.clone(), scene(), vec![])?;
+        app.port = 0;
+        assert!(app.start_host());
+        let host = app.session.host().unwrap();
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Alice")?;
+        assert_eq!(guest.poll(0)?.unwrap().active_session.as_deref(), Some(id.as_str()));
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        let local = Store::new(dir.path().join("guest"))?;
+        guest.upload(&local, 1, None, Take { asset: Some(recording(&local)?), ..Take::default() })?;
+        let saved = app.library.read(&id)?.scene.lines[0].take.clone();
+        assert!(saved.asset.is_some());
+        assert!(app.scene.lines[0].take.asset.is_none(), "the host window has not polled yet");
+        app.persist()?;
+        assert_eq!(app.library.read(&id)?.scene.lines[0].take, saved);
+        app.new_scene(SceneKind::Free)?;
+        assert_eq!(app.library.read(&id)?.scene.lines[0].take, saved);
+        let next = guest.poll(0)?.unwrap();
+        assert!(next.scene.free());
+        assert_ne!(next.active_session.as_ref(), Some(&id));
+        assert_eq!(next.active_session, app.prefs.active_scene);
+        Ok(())
+    }
+
+    #[test]
+    fn a_workspace_move_requested_in_a_room_waits_for_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("host");
+        let parent = dir.path().join("destination");
+        let mut app = studio(&data)?;
+        app.switch_document(Uuid::new_v4().to_string(), scene(), vec![])?;
+        app.port = 0;
+        assert!(app.start_host());
+        app.move_workspace(parent.clone());
+        assert!(!app.workspace_moving && !parent.exists());
+        assert_eq!(app.prefs.pending_workspace.as_ref(), Some(&parent));
+        let take = Take { asset: Some(recording(&app.store)?), id: Some("late".into()), ..Take::default() };
+        app.session.host().unwrap().install_take(1, None, take)?;
+        app.leave_room();
+        assert_eq!(app.scene.lines[0].take.id.as_deref(), Some("late"));
+        drop(app);
+
+        let mut restarted = Studio::new_at(Context::default(), "test".into(), None, data)?;
+        wait(&mut restarted, |app| !app.workspace_moving);
+        assert_eq!(restarted.store.root(), workspace::destination_for(&parent));
+        assert!(restarted.prefs.pending_workspace.is_none());
+        let asset = restarted.scene.lines[0].take.asset.as_deref().context("saved take")?;
+        assert!(restarted.store.path(asset)?.is_file());
+        Ok(())
+    }
+
+    #[test]
     fn the_host_keeps_its_take_when_guests_move_the_revision() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut app = studio(dir.path())?;
@@ -4927,7 +5278,7 @@ mod reliability_tests {
         let revision = host.snapshot().revision;
         let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
         app.session = Session::Hosting(Box::new(HostSession { revision, ..HostSession::new(host) }));
-        app.install_saver();
+        app.session.host().unwrap().set_saver(app.prefs.active_scene.clone().map(|id| app.scene_saver(id)));
         // A guest changes the room between the last poll and the end of the take.
         guest.edit(Edit::Chat("one moment".into()))?;
         let take = Take { asset: Some(recording(&app.store)?), id: Some("take".into()), ..Take::default() };
@@ -5004,6 +5355,133 @@ mod reliability_tests {
         // Another scene starts with its own history.
         app.adopt(scene(), Vec::new());
         assert!(!app.can_undo(false));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_and_superseded_joins_cannot_open_a_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let snapshot = guest.poll(0)?.context("snapshot")?;
+        let first = app.begin("task.joiningRoom");
+        first.store(true, Ordering::Relaxed);
+        let next = app.begin("task.joiningRoom");
+        app.events.send(Event::JoinProgress(first.clone(), 0.8))?;
+        app.events.send(Event::Joined(first, Ok((guest, snapshot))))?;
+        app.process_events();
+        assert!(app.launching && !app.guest());
+        assert_eq!(app.task.as_ref().unwrap().progress, 0.0);
+        next.store(true, Ordering::Relaxed);
+        app.events.send(Event::Joined(next, Err(anyhow::anyhow!("cancelled"))))?;
+        app.process_events();
+        assert!(app.launching && !app.guest() && app.task.is_none());
+        assert!(app.launch.error.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_drafts_follow_the_scene_and_line_without_restoring_stale_audio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let id = Uuid::new_v4().to_string();
+        app.switch_document(id.clone(), scene(), Vec::new())?;
+        app.select(1, false);
+        let line = app.draft.clone().context("line")?;
+        let mut edit = line.clone();
+        edit.caption = "Draft".into();
+        app.remember_line_draft(&line, line.clone(), edit);
+        app.select(2, false);
+        assert!(app.has_scene_drafts());
+        app.save_project_checked(false);
+        assert!(app.prompt.take().is_some());
+        app.switch_document(Uuid::new_v4().to_string(), scene(), Vec::new())?;
+        app.select(1, false);
+        assert!(!app.has_scene_drafts());
+        assert_eq!(app.draft.as_ref().unwrap().caption, line.caption);
+        let mut original = scene();
+        original.lines[0].start = 0.8;
+        original.lines[0].take.volume = 0.42;
+        app.switch_document(id, original, Vec::new())?;
+        app.select(1, false);
+        let restored = app.draft.as_ref().context("draft")?;
+        assert_eq!(restored.caption, "Draft");
+        assert_eq!(restored.start, 0.8);
+        assert_eq!(restored.take.volume, 0.42);
+        let current = app.scene.lines[0].clone();
+        app.remember_line_draft(&current, current.clone(), current.clone());
+        assert!(!app.has_scene_drafts());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_imports_keep_the_selected_subtitle_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let missing = dir.path().join("missing.srt");
+        app.dialogs.form.subtitles = Some(missing.clone());
+        app.create_free_scene();
+        assert_eq!(app.dialogs.form.subtitles.as_ref(), Some(&missing));
+        app.dialogs.importing_form = true;
+        app.events.send(Event::NewScene(Err(anyhow::anyhow!("bad media"))))?;
+        app.process_events();
+        assert_eq!(app.dialogs.form.subtitles.as_ref(), Some(&missing));
+        app.dialogs.importing_form = true;
+        app.events.send(Event::NewScene(Ok(scene())))?;
+        app.process_events();
+        assert!(app.dialogs.form.subtitles.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_project_open_does_not_host_the_next_scene() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.launch_after_open = true;
+        app.events.send(Event::NewScene(Err(anyhow::anyhow!("invalid project"))))?;
+        app.events.send(Event::NewScene(Ok(scene())))?;
+        app.process_events();
+        assert!(app.session.host().is_none());
+        assert_eq!(app.scene.lines.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_edit_waits_for_its_scene_after_rejoining() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        host.set_sessions(Vec::new(), Some("A".into()));
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.invite_input = host.invite("127.0.0.1");
+        app.invite_code = host.code.clone();
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest.clone())));
+        app.take_snapshot(guest.poll(0)?.context("initial snapshot")?);
+        app.decide_sharing(true);
+        // Invalidate the token without waiting a minute for the host to forget it.
+        guest.leave()?;
+        assert_eq!(RoomError::find(&guest.poll(0).unwrap_err()), Some(&RoomError::Expired));
+        app.edit_room(Edit::ClaimRole { role: "Narrator".into(), release: false });
+        wait(&mut app, |app| !app.session.joined().unwrap().edit_in_flight);
+        let id = joined(&mut app).edit_queue.front().context("edit dropped")?.0.clone();
+        assert!(app.edit_queue_path().exists());
+        host.set_sessions(Vec::new(), Some("B".into()));
+        app.rejoin();
+        wait(&mut app, |app| !app.session.joined().unwrap().polling);
+        let guest = joined(&mut app).guest.clone();
+        assert!(guest.peer_sharing());
+        app.flush_edits();
+        assert!(!joined(&mut app).edit_in_flight);
+        app.take_snapshot(guest.poll(0)?.context("B")?);
+        assert_eq!(app.session.queued_edits(), 0);
+        assert_eq!(app.edit_queues()["A"][0][0], id);
+        assert!(host.snapshot().scene.role_claims.is_empty());
+        host.set_sessions(Vec::new(), Some("A".into()));
+        app.take_snapshot(guest.poll(0)?.context("A")?);
+        wait(&mut app, |app| app.session.queued_edits() == 0);
+        assert_eq!(host.snapshot().scene.role_claims.get("Narrator").map(String::as_str), Some("Bob"));
+        assert!(!app.edit_queue_path().exists());
         Ok(())
     }
 
@@ -5213,13 +5691,16 @@ mod frame_tests {
             ..Default::default()
         };
         let frame = |studio: &mut Studio| {
-            let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+            let mut output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+            // This headless benchmark has no renderer to consume texture updates.
+            output.textures_delta.clear();
             ctx.tessellate(output.shapes, output.pixels_per_point).len()
         };
         for _ in 0..10 {
             frame(&mut studio);
         }
-        let output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+        let mut output = ctx.run_ui(input(), |ui| studio.workspace(ui));
+        output.textures_delta.clear();
         let vertices: usize = ctx
             .tessellate(output.shapes, output.pixels_per_point)
             .iter()

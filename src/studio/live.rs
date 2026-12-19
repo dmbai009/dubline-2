@@ -87,6 +87,7 @@ fn admit(gate: &Arc<Gate>, guest: &Guest, store: &Store, generation: u64, events
 
 /// Downloads the media of the newest waiting update, then hands it to the window.
 fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: &Sender<Event>, ctx: &eframe::egui::Context) {
+    let mut last_error = None;
     loop {
         let snapshot = {
             let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -99,18 +100,28 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
             }
         };
         let report = |fraction: f32| {
-            let _ = events.send(Event::Download(Some(fraction)));
+            let _ = events.send(Event::Download(generation, Some(fraction)));
             ctx.request_repaint();
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guest.sync_progress(store, &snapshot.scene, &report)))
             .unwrap_or_else(|payload| Err(anyhow::anyhow!("Internal error: {}", crate::recovery::panic_message(payload.as_ref()))));
-        let _ = events.send(Event::Download(None));
+        let _ = events.send(Event::Download(generation, None));
+        if gate.closed.load(Ordering::Acquire) {
+            return;
+        }
         match result {
             Ok(()) => {
+                last_error = None;
                 let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
             }
             Err(error) => {
-                let _ = events.send(Event::Live(generation, LinkEvent::Lost(format!("{error:#}"))));
+                // A file can be missing or the local disk full while the link is healthy.
+                let message = format!("{error:#}");
+                if last_error.as_ref() != Some(&message) {
+                    let _ = events.send(Event::MediaFailed(generation, message.clone()));
+                    last_error = Some(message);
+                    ctx.request_repaint();
+                }
                 // Try the same update again unless a newer one arrived meanwhile.
                 let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.latest.is_none() {

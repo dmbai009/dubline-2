@@ -2,7 +2,6 @@
 use super::layout::semibold;
 use super::widgets::{CssButton, Kind};
 use super::*;
-use egui::{Align, Layout};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PromptAction {
@@ -134,7 +133,7 @@ impl Studio {
                     submit |= response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui.add(CssButton::new(Kind::Outline, lang.tr(prompt.cancel_key))).clicked() {
                         result = Some(false);
@@ -201,7 +200,9 @@ impl Studio {
             return;
         }
         if let PromptAction::ExportBlind(video, stems, selected) = prompt.action {
-            self.export_media_with(video, stems, selected, accepted);
+            if accepted || third {
+                self.export_media_with(video, stems, selected, accepted);
+            }
             return;
         }
         if !accepted {

@@ -147,6 +147,9 @@ impl State {
     pub fn replace(&mut self, scene: Scene, trash: Vec<Line>) -> Result<()> {
         scene.validate()?;
         crate::workspace::validate_trash(&trash)?;
+        // Unnamed rooms also need a new identity for requests still in flight.
+        // A library-backed host sets its actual id under the same lock.
+        self.active_session = Some(Uuid::new_v4().to_string());
         self.scene = scene;
         self.trash = trash;
         self.undo.clear();
@@ -196,8 +199,8 @@ impl State {
     /// Edits of the scene become undo steps of their author.
     pub fn edit(&mut self, author: &str, edit: Edit, host: bool) -> Result<()> {
         match edit {
-            Edit::UndoCaptionEdit => return self.step(author, false),
-            Edit::Redo => return self.step(author, true),
+            Edit::UndoCaptionEdit => return self.step(author, false, host),
+            Edit::Redo => return self.step(author, true, host),
             _ => {}
         }
         let undoable = edit.undoable();
@@ -223,11 +226,19 @@ impl State {
     }
 
     /// Undoes (or redoes) the author's latest step, if what it changed is still as it left it.
-    fn step(&mut self, author: &str, redo: bool) -> Result<()> {
+    fn step(&mut self, author: &str, redo: bool, host: bool) -> Result<()> {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let change = from.get(author).and_then(|steps| steps.last()).ok_or(Error::NothingToUndo)?;
         let (mut scene, mut trash) = (self.scene.clone(), self.trash.clone());
         let inverse = change.revert(&mut scene, &mut trash)?;
+        // Moderator controls remain protected even if access changed after the edit.
+        ensure!(
+            host || self.moderators.contains(author)
+                || (scene.protect_timings == self.scene.protect_timings
+                    && scene.editor_mode == self.scene.editor_mode
+                    && scene.blind_mode == self.scene.blind_mode),
+            "Only the host or a moderator can do this"
+        );
         // Protected timings hold for undo too: no line may appear, leave or move.
         let timings = |scene: &Scene| scene.lines.iter().map(|line| (line.id, line.start.to_bits(), line.end.to_bits())).collect::<BTreeSet<_>>();
         ensure!(
@@ -329,6 +340,7 @@ impl State {
                 .retain(|name| self.clients.values().any(|peer| &peer.author == name));
             for author in &gone {
                 self.forget_marks(author);
+                self.forget_history(author);
             }
             self.revision += 1;
         }
@@ -728,8 +740,10 @@ impl State {
                 );
                 if enabled {
                     self.moderators.insert(participant);
-                } else {
-                    self.moderators.remove(&participant);
+                } else if self.moderators.remove(&participant) {
+                    // The moderator's stack can also contain changes to other actors'
+                    // tracks, claims and takes which a regular guest cannot make.
+                    self.forget_history(&participant);
                 }
             }
             Edit::DisconnectParticipant(participant) => {
@@ -1062,10 +1076,11 @@ impl State {
     }
 
     /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
-    pub(super) fn guest_edit(&mut self, token: &str, edit: Edit, operation: Option<String>) -> Result<()> {
+    pub(super) fn guest_edit(&mut self, token: &str, target: Option<super::Target>, edit: Edit, operation: Option<String>) -> Result<()> {
         let author = self.authorize(token)?;
         let seen = operation.as_ref().is_some_and(|id| self.operations.contains(id));
         if !seen {
+            super::Target::check(self, target.as_ref())?;
             self.edit(&author, edit, false)?;
             if let Some(id) = operation {
                 if self.operations.len() == OPERATION_MEMORY {
@@ -1157,6 +1172,11 @@ impl State {
         ensure!(
             line.take.id.as_deref() == previous,
             Error::TakeChanged
+        );
+        ensure!(
+            line.take.asset.is_none() || line.take_history.len() < crate::model::MAX_HISTORY
+                || line.take_history.iter().any(|take| !take.pinned),
+            Error::HistoryFull
         );
         Ok(())
     }
@@ -1313,6 +1333,25 @@ mod tests {
     }
 
     #[test]
+    fn former_moderators_cannot_undo_or_redo_protected_changes() -> Result<()> {
+        for redo in [false, true] {
+            let mut state = State::new("Ann".into(), scene(), Vec::new());
+            guest(&mut state, "token", "Bob");
+            let role = |enabled| Edit::SetModerator { participant: "Bob".into(), enabled };
+            state.edit("Ann", role(true), true)?;
+            state.edit("Bob", Edit::ProtectTimings(true), false)?;
+            if redo {
+                state.edit("Bob", Edit::UndoCaptionEdit, false)?;
+            }
+            state.edit("Ann", role(false), true)?;
+            let edit = if redo { Edit::Redo } else { Edit::UndoCaptionEdit };
+            assert!(state.edit("Bob", edit, false).is_err());
+            assert_eq!(state.scene.protect_timings, !redo);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn departed_and_silent_guests_leave_no_marks_behind() -> Result<()> {
         let mut state = State::new("Ann".into(), scene(), Vec::new());
         for (token, name, line) in [("t-bob", "Bob", 1), ("t-cid", "Cid", 2), ("t-dan", "Dan", 3)] {
@@ -1338,7 +1377,7 @@ mod tests {
         assert!(snapshot.revision > revision && !snapshot.participants.contains(&"Cid".to_owned()));
         assert!(!snapshot.moderators.contains("Cid") && !snapshot.signals.recording.contains_key("Cid"));
         assert!(state.edit("Ann", Edit::Scene(SceneOp::DeleteLines(vec![3])), true).is_ok(), "Cid's lease went with him");
-        assert_eq!(Error::find(&state.guest_edit("t-cid", Edit::Chat("late".into()), None).unwrap_err()), Some(&Error::Expired));
+        assert_eq!(Error::find(&state.guest_edit("t-cid", None, Edit::Chat("late".into()), None).unwrap_err()), Some(&Error::Expired));
         // Dan renames himself: his lease moves with him, so it binds others and not him.
         state.edit("Dan", Edit::Rename("Daniel".into()), false)?;
         let line = line(&state, 1);

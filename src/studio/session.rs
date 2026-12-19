@@ -47,6 +47,8 @@ pub(super) struct GuestSession {
     pub guest: Guest,
     /// A poll or a rejoin is under way.
     pub polling: bool,
+    /// While reconnecting, do not replay anything before seeing which scene is open.
+    pub awaiting_snapshot: bool,
     /// The room revision the window shows.
     pub revision: u64,
     pub last_poll: Instant,
@@ -72,6 +74,7 @@ impl GuestSession {
         Self {
             guest,
             polling: false,
+            awaiting_snapshot: false,
             revision: 0,
             last_poll: Instant::now() - Duration::from_secs(60),
             link: None,

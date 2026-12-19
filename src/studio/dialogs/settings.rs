@@ -410,6 +410,10 @@ impl Studio {
                     let danger = Palette::of(ui.ctx()).danger;
                     ui.add(egui::Label::new(RichText::new(lang.tf("storage.error.unavailable", &[("message", problem)])).color(danger)).wrap());
                 }
+                if let Some(parent) = &self.prefs.pending_workspace {
+                    let destination = crate::workspace::destination_for(parent);
+                    ui.label(lang.tf("storage.pending", &[("path", &destination.display())]));
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("storage.change"))).clicked() {
                         self.choose_workspace();
