@@ -678,6 +678,8 @@ mod tests {
     fn versions_compare_like_releases() {
         assert!(newer("v2.0.0", "2.0.0-dev.2"));
         assert!(newer("2.0.0-dev.3", "2.0.0-dev.2"));
+        assert!(newer("v2.0.0-dev.10", "2.0.0-dev.9"));
+        assert!(!newer("v2.0.0-dev.9", "2.0.0-dev.10"));
         assert!(newer("2.1.0", "2.0.9"));
         assert!(!newer("2.0.0-dev.2", "2.0.0-dev.2"));
         assert!(!newer("1.9.0", "2.0.0-dev.2"));
