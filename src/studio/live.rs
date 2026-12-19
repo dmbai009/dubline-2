@@ -103,7 +103,7 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
             let _ = events.send(Event::Download(generation, Some(fraction)));
             ctx.request_repaint();
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guest.sync_progress(store, &snapshot.scene, &report)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guest.sync_media(store, &snapshot.scene, None, &gate.closed, &report)))
             .unwrap_or_else(|payload| Err(anyhow::anyhow!("Internal error: {}", crate::recovery::panic_message(payload.as_ref()))));
         let _ = events.send(Event::Download(generation, None));
         if gate.closed.load(Ordering::Acquire) {

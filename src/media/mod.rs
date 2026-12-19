@@ -160,9 +160,20 @@ impl Preview {
     }
 
     pub fn request(&self, seconds: f64) {
+        // A small manual seek can still cross a frame boundary.
+        self.request_if_changed(seconds, 1e-6);
+    }
+
+    /// During playback or capture the live clock can advance on every UI
+    /// pass. Throttle these requests until the final, exact pause position.
+    pub(crate) fn request_playing(&self, seconds: f64) {
+        self.request_if_changed(seconds, 0.01);
+    }
+
+    fn request_if_changed(&self, seconds: f64, tolerance: f64) {
         let (lock, signal) = &*self.latest;
         let mut work = lock.lock().unwrap();
-        if (work.seconds - seconds).abs() > 0.01 {
+        if (work.seconds - seconds).abs() > tolerance {
             work.seconds = seconds;
             work.serial += 1;
             signal.notify_one();
@@ -232,9 +243,13 @@ impl Plan {
             return windows;
         }
         let Ok(demuxer) = demux::open(path) else { return windows };
-        let Some(track) = demuxer.tracks().iter().find(|track| track.kind == demux::TrackKind::Video) else { return windows };
+        let Some(track) = demux::video_track(demuxer.tracks()) else { return windows };
         let own = video::has_software_decoder(track);
-        let portable = track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
+        // The Windows source reader asks for the first video stream. Use the
+        // engine when another angle is marked as the default instead.
+        let first_video = demuxer.tracks().iter().find(|t| t.kind == demux::TrackKind::Video);
+        let portable = first_video.is_some_and(|t| t.index == track.index)
+            && track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
         Plan { first: if portable { First::Windows } else { First::Engine }, own, demuxer: Some(demuxer) }
     }
 
@@ -601,11 +616,8 @@ pub fn export(
 ) -> Result<()> {
     crate::audio::check_range(settings.from, settings.to)?;
     let format = mux::Format::of(path);
-    if settings.copy_video {
-        match copy_picture(path, source, mixer, settings, format, &progress) {
-            Ok(()) => return Ok(()),
-            Err(_) => progress(0.0)?,
-        }
+    if settings.copy_video && try_export(&progress, |report| copy_picture(path, source, mixer, settings, format, report))? {
+        return Ok(());
     }
     match format {
         mux::Format::Mp4 => encode_mp4(path, source, mixer, settings, &progress),
@@ -617,6 +629,20 @@ pub fn export(
             crate::archive::atomic_write(path, |file| {
                 mux::copy(file, format, &encoded, mux::Start::Beginning, None, Some(&encoded), false, &|value| progress(0.97 + value * 0.03))
             })
+        }
+    }
+}
+
+/// Retry a failed copy or hardware encoder, but never retry a cancelled job.
+/// The caller may consume the cancellation request on the first callback.
+fn try_export(progress: &dyn Fn(f32) -> Result<()>, attempt: impl FnOnce(&dyn Fn(f32) -> Result<()>) -> Result<()>) -> Result<bool> {
+    let cancelled = std::cell::Cell::new(false);
+    match attempt(&|value| progress(value).inspect_err(|_| cancelled.set(true))) {
+        Ok(()) => Ok(true),
+        Err(error) if cancelled.get() => Err(error),
+        Err(_) => {
+            progress(0.0)?;
+            Ok(false)
         }
     }
 }
@@ -647,9 +673,8 @@ fn copy_picture(path: &Path, source: &Path, mixer: &mut Mixer, settings: VideoOp
 /// when acceleration is automatic.
 fn encode_mp4(path: &Path, source: &Path, mixer: &mut Mixer, settings: VideoOptions, progress: &dyn Fn(f32) -> Result<()>) -> Result<()> {
     if settings.acceleration == Acceleration::Auto {
-        match native::encode(path, source, mixer, settings, progress) {
-            Ok(()) => return Ok(()),
-            Err(_) => progress(0.0)?,
+        if try_export(progress, |report| native::encode(path, source, mixer, settings, report))? {
+            return Ok(());
         }
         native::encode(path, source, mixer, VideoOptions { acceleration: Acceleration::Off, ..settings }, progress)
     } else {
@@ -660,6 +685,21 @@ fn encode_mp4(path: &Path, source: &Path, mixer: &mut Mixer, settings: VideoOpti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_stress_pausing_requests_the_exact_time_once() {
+        let preview = Preview::new(|| {});
+        let requested = || {
+            let request = preview.latest.0.lock().unwrap();
+            (request.seconds, request.serial)
+        };
+        preview.request_playing(0.499);
+        preview.request_playing(0.501);
+        assert_eq!(requested(), (0.499, 1));
+        preview.request(0.501);
+        preview.request(0.501);
+        assert_eq!(requested(), (0.501, 2));
+    }
 
     #[test]
     fn measures_the_frame_rate_from_timestamps() {
@@ -1319,6 +1359,14 @@ mod native {
                 let (width, height) = video::player::fit((frame.width, frame.height), limit);
                 return Ok(Frame { width, height, rgba: video::convert::to_rgba(&frame, width, height).into() });
             }
+            let source_width = self.info.width as usize;
+            let source_height = self.info.height as usize;
+            let (width, height) = video::player::fit((source_width, source_height), limit);
+            // The source reader is already past the cached picture. To resize
+            // it again, seek back to the original sample instead of reading on.
+            if self.last.as_ref().is_some_and(|(_, frame)| (frame.width, frame.height) != (width, height)) {
+                self.last = None;
+            }
             let (target, tolerance) = self.clamp(time);
             if let Some((when, frame)) = &self.last
                 && (target - when).abs() < tolerance
@@ -1330,18 +1378,6 @@ mod native {
                 self.last = None;
             }
             if let Some((position, sample)) = found {
-                let source_width = self.info.width as usize;
-                let source_height = self.info.height as usize;
-                let (width, height) =
-                    limit.map_or((source_width, source_height), |(max_width, max_height)| {
-                        let scale = (max_width as f64 / source_width as f64)
-                            .min(max_height as f64 / source_height as f64)
-                            .min(1.0);
-                        (
-                            (scale * source_width as f64).round().max(1.0) as usize,
-                            (scale * source_height as f64).round().max(1.0) as usize,
-                        )
-                    });
                 let frame = with_video_rows(
                     &sample,
                     source_width * 4,
@@ -2007,7 +2043,12 @@ mod native {
             writer.BeginWriting()?;
             (video, audio)
         };
-        let count = ((to - from) * f64::from(fps)).ceil() as u64;
+        // A decimal range such as 0.1..0.8 at 30 fps can round to
+        // 21.000000000000004 frames. Never append a zero-duration sample.
+        let mut count = ((to - from) * f64::from(fps)).ceil() as u64;
+        if count > 1 && ticks((count - 1) as f64 / f64::from(fps)) >= ticks(to - from) {
+            count -= 1;
+        }
         let first_audio = (from * f64::from(RATE)).round() as u64;
         let mut audio = AudioMux::new(mixer, audio_stream, first_audio);
         let last_audio = ((to - from) * f64::from(RATE)).round() as u64;

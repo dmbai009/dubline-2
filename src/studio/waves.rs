@@ -28,7 +28,32 @@ pub(super) struct Waves {
 #[derive(Default)]
 struct Queue {
     waiting: std::sync::Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+    closed: AtomicBool,
     ready: std::sync::Condvar,
+}
+
+impl Drop for Waves {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue {
+            // Each idle worker can keep the others alive while waiting.
+            let mut waiting = queue.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.closed.store(true, Ordering::Release);
+            waiting.clear();
+            queue.ready.notify_all();
+        }
+    }
+}
+
+impl Waves {
+    pub(super) fn retain_scene(&mut self, scene: &Scene) {
+        if self.states.is_empty() { return; }
+        let assets = scene.asset_refs();
+        self.states.retain(|key, _| assets.contains(key.as_str()));
+        if let Some(queue) = &self.queue {
+            queue.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(key, _)| assets.contains(key.as_str()));
+        }
+    }
 }
 
 /// Decoding threads shared by all waveforms.
@@ -38,25 +63,23 @@ impl Queue {
     fn start(events: Sender<Event>, ctx: Context) -> Arc<Self> {
         let queue = Arc::new(Self::default());
         for _ in 0..WORKERS {
-            let (queue, events, ctx) = (Arc::downgrade(&queue), events.clone(), ctx.clone());
+            let (shared, events, ctx) = (queue.clone(), events.clone(), ctx.clone());
             std::thread::spawn(move || {
                 loop {
-                    let Some(shared) = queue.upgrade() else { return };
                     let next = {
                         let waiting = shared.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let (mut waiting, _) = shared
+                        let mut waiting = shared
                             .ready
-                            .wait_timeout_while(waiting, Duration::from_secs(5), |waiting| waiting.is_empty())
+                            .wait_while(waiting, |waiting| waiting.is_empty() && !shared.closed.load(Ordering::Acquire))
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if shared.closed.load(Ordering::Acquire) { return; }
                         waiting.pop_back()
                     };
-                    // Holding no reference while decoding lets the queue go with the studio.
-                    drop(shared);
                     if let Some((key, path)) = next {
                         if events.send(Event::Wave(
                             key,
                             // A decoder that panics must not take the worker (and every later waveform) down.
-                            std::panic::catch_unwind(|| compute(&path))
+                            std::panic::catch_unwind(|| compute_until(&path, &shared.closed))
                                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Waveform decoding failed"))),
                         )).is_err() {
                             return;
@@ -79,7 +102,12 @@ impl Queue {
 }
 
 /// Decodes an asset and reduces it to normalized peaks.
-pub(super) fn compute(path: &Path) -> Result<Wave> {
+#[cfg(test)]
+fn compute(path: &Path) -> Result<Wave> {
+    compute_until(path, &AtomicBool::new(false))
+}
+
+fn compute_until(path: &Path, closed: &AtomicBool) -> Result<Wave> {
     let bucket = (f64::from(audio::RATE) / PEAKS_PER_SECOND) as usize;
     let mut peaks = Vec::new();
     let mut rms = Vec::new();
@@ -93,6 +121,7 @@ pub(super) fn compute(path: &Path) -> Result<Wave> {
         count += 1;
         frames += 1;
         if count == bucket {
+            ensure!(!closed.load(Ordering::Relaxed), "Waveform cancelled");
             peaks.push(current);
             rms.push((energy / count as f64).sqrt() as f32);
             current = 0.0;
@@ -216,6 +245,23 @@ fn columns(painter: &egui::Painter, rect: Rect, peaks: &[f32], zoom: f32, origin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_scenes_frees_peaks_and_closing_stops_idle_workers() {
+        let (send, events) = crossbeam_channel::unbounded();
+        let queue = Queue::start(send, Context::default());
+        let mut waves = Waves { queue: Some(queue), states: HashMap::new() };
+        let data = Arc::new(Wave { peaks: vec![0.1; 100_000], rms: vec![], duration: 1000.0 });
+        for i in 0..1000 {
+            waves.states.insert(format!("recordings/{i}.wav"), WaveState::Ready(data.clone()));
+            waves.states.insert(format!("media/{i}.wav"), WaveState::Failed);
+            waves.retain_scene(&Scene::new("Next".into()));
+        }
+        assert_eq!(Arc::strong_count(&data), 1);
+        assert!(waves.states.is_empty());
+        drop(waves);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(2)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)));
+    }
 
     fn wav(path: &Path, rate: u32, frames: usize, sample: impl Fn(usize) -> f32) -> Result<()> {
         let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };

@@ -206,7 +206,9 @@ impl Library {
 fn scene_id(path: &Path) -> Option<&str> {
     let stem = path.file_stem()?.to_str()?;
     let canonical = Uuid::parse_str(stem).is_ok_and(|id| id.hyphenated().to_string().eq_ignore_ascii_case(stem));
-    (canonical && path.extension().is_some_and(|ext| ext == "json")).then_some(stem)
+    let ext = path.extension()?.to_str()?;
+    let json = ext == "json" || cfg!(windows) && ext.eq_ignore_ascii_case("json");
+    (canonical && json).then_some(stem)
 }
 
 /// Assets referenced by a scene and its trash.
@@ -228,6 +230,9 @@ pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<S
 fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
     let mut referenced = keep.clone();
     referenced.extend(library.all_references()?);
+    // NTFS can return another spelling of the same file (e.g. TAKE.WAV).
+    #[cfg(windows)]
+    let referenced: std::collections::BTreeSet<_> = referenced.into_iter().map(|name| name.to_ascii_lowercase()).collect();
     let mut found = Vec::new();
     for folder in ["media", "recordings"] {
         let Ok(files) = fs::read_dir(store.root().join(folder)) else {
@@ -235,11 +240,20 @@ fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTree
         };
         for file in files.flatten() {
             let name = format!("{folder}/{}", file.file_name().to_string_lossy());
+            #[cfg(windows)]
+            let name = name.to_ascii_lowercase();
             let Ok(meta) = file.metadata() else { continue };
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             let young = modified.elapsed().map_or(true, |age| age.as_secs() < 600);
             let partial = name.ends_with(crate::audio::PARTIAL);
             if !meta.is_file() || young || partial || referenced.contains(&name) || !archive::safe_asset(&name) {
+                continue;
+            }
+            // The recorder has renamed the WAV, but a crash may have prevented
+            // its line or queue entry from reaching disk. Recovery owns it.
+            if folder == "recordings" && let Ok(note) = crate::audio::partial_note(store, &name)
+                && note.try_exists()?
+            {
                 continue;
             }
             found.push((file.path(), meta.len(), modified));
@@ -297,11 +311,28 @@ fn purge_recycled(store: &Store, age: u64) {
     let now = timestamp_ms();
     for file in files.flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
-        let recycled = name.split('-').next().and_then(|stamp| stamp.parse::<u64>().ok()).unwrap_or(0);
-        if now.saturating_sub(recycled) > age {
+        let Some((stamp, original)) = name.split_once('-') else { continue };
+        let Ok(recycled) = stamp.parse::<u64>() else { continue };
+        if now.saturating_sub(recycled) > age && archive::safe_asset(&format!("recordings/{original}")) {
             let _ = fs::remove_file(file.path());
         }
     }
+}
+
+/// JSON turns non-finite floats into null. A take with null gain or pan
+/// cannot be loaded, even if it only occurs in the trash or upload queue.
+pub(crate) fn validate_take_numbers(take: &crate::model::Take) -> Result<()> {
+    ensure!(
+        [take.volume, take.pan, take.pitch, take.effect_amount].into_iter().all(f32::is_finite)
+            && [take.duration, take.audio_start, take.recorded_start, take.trim_start, take.trim_end]
+                .into_iter().flatten().all(f64::is_finite)
+            && take.quality.as_ref().is_none_or(|quality| quality.finite()),
+        "Invalid take data"
+    );
+    if let Some(effects) = &take.effects {
+        crate::model::validate_effects(effects)?;
+    }
+    Ok(())
 }
 
 /// The checks [`Library::save`] makes of a scene's trash, for callers that save later.
@@ -310,43 +341,24 @@ pub fn validate_trash(trash: &[Line]) -> Result<()> {
         trash.len() <= crate::model::MAX_LINES,
         "Scene trash is too large"
     );
-    ensure!(
-        trash
-            .iter()
-            .flat_map(|line| {
-                line.reference.iter().chain(
-                    std::iter::once(&line.take)
-                        .chain(&line.take_history)
-                        .filter_map(|take| take.asset.as_ref()),
-                )
-            })
-            .all(|name| archive::safe_asset(name)),
-        "Invalid stored media path"
-    );
+    for line in trash {
+        ensure!(line.start.is_finite() && line.end.is_finite(), "Invalid line timing");
+        ensure!(line.reference.as_deref().is_none_or(archive::safe_asset), "Invalid stored media path");
+        for take in std::iter::once(&line.take).chain(&line.take_history) {
+            validate_take_numbers(take)?;
+            ensure!(take.asset.as_deref().is_none_or(archive::safe_asset), "Invalid stored media path");
+        }
+    }
     Ok(())
 }
 
 fn validate(scene: &Scene, trash: &[Line]) -> Result<()> {
     scene.validate()?;
-    ensure!(
-        trash.len() <= crate::model::MAX_LINES,
-        "Scene trash is too large"
-    );
-    let restored = trash
-        .iter()
-        .flat_map(|line| {
-            line.reference.iter().chain(
-                std::iter::once(&line.take)
-                    .chain(&line.take_history)
-                    .filter_map(|take| take.asset.as_ref()),
-            )
-        })
-        .map(String::as_str);
+    validate_trash(trash)?;
     ensure!(
         scene
             .asset_refs()
             .into_iter()
-            .chain(restored)
             .all(archive::safe_asset),
         "Invalid stored media path"
     );
@@ -570,15 +582,23 @@ pub fn destination_for(parent: &Path) -> PathBuf {
 /// removed once its copy is in place.
 /// Returns the files that stay in the old folder.
 pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
+    let Ok(files) = workspace_files(old) else { return vec![old.to_owned()] };
+    // Never delete files when the destination disappeared or resolves back
+    // to the source (e.g. a changed drive mapping since the initial copy).
+    if !matches!((fs::canonicalize(old), fs::canonicalize(new)), (Ok(a), Ok(b)) if a != b) {
+        return files.into_iter().map(|(path, _, _)| path).collect();
+    }
     let mut leftovers = Vec::new();
-    for (path, subdir, size) in workspace_files(old).unwrap_or_default() {
+    for (path, subdir, size) in files {
         let Some(name) = path.file_name() else { continue };
         let target = new.join(&subdir).join(name);
         // Media and takes never change once written, but a scene is saved again in place (a
         // room keeps saving during the copy): then the old folder holds the newer version.
         let scene = subdir == LIBRARY;
-        let current = fs::metadata(&target)
-            .is_ok_and(|meta| meta.len() == size && (!scene || fs::read(&path).ok() == fs::read(&target).ok()));
+        let current = fs::metadata(&target).is_ok_and(|meta| {
+            meta.is_file() && meta.len() == size
+                && (!scene || matches!((fs::read(&path), fs::read(&target)), (Ok(a), Ok(b)) if a == b))
+        });
         let copied = current
             || (|| -> Result<()> {
                 fs::create_dir_all(new.join(&subdir))?;

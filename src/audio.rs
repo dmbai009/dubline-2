@@ -161,20 +161,35 @@ pub struct Recovered {
     pub note: Option<Vec<u8>>,
 }
 
-/// Repairs the recordings a crash left unfinished and names them like finished ones; empty
-/// ones are deleted.
+/// Repair partials and rediscover finalized WAVs whose placement hasn't been
+/// committed. The studio retires the note after the scene or queue is durable.
 pub fn recover_partials(store: &Store) -> Vec<Recovered> {
     let mut found = Vec::new();
     let Ok(files) = std::fs::read_dir(store.root().join("recordings")) else {
         return found;
     };
-    for file in files.flatten() {
+    // Take a single inventory: renaming partials during enumeration can yield
+    // both the note and the new WAV for the same recording.
+    let ids: std::collections::BTreeSet<_> = files.flatten().filter_map(|file| {
         let name = file.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(PARTIAL) else { continue };
+        name.strip_suffix(PARTIAL).or_else(|| name.strip_suffix(PARTIAL_NOTE)).map(str::to_owned)
+    }).collect();
+    for id in ids {
         let key = format!("recordings/{id}.wav");
         let (Ok(target), Ok(path), Ok(note_path)) = (store.path(&key), partial_path(store, &key), partial_note(store, &key)) else {
             continue;
         };
+        if target.exists() {
+            // A crash can occur after the WAV rename but before the queue write.
+            // Never repair or replace an existing finalized file.
+            if !path.exists() && let Ok(note) = std::fs::read(&note_path)
+                && let Ok(reader) = hound::WavReader::open(&target)
+            {
+                let duration = f64::from(reader.duration()) / f64::from(reader.spec().sample_rate.max(1));
+                found.push(Recovered { key, duration, note: Some(note) });
+            }
+            continue;
+        }
         // Files that cannot be read now are left for a later start.
         let Ok(frames) = repair_wav(&path) else { continue };
         let rate = hound::WavReader::open(&path).map(|reader| reader.spec().sample_rate).unwrap_or(RATE).max(1);
@@ -184,10 +199,9 @@ pub fn recover_partials(store: &Store) -> Vec<Recovered> {
             let _ = std::fs::remove_file(&note_path);
             continue;
         }
-        if target.exists() || std::fs::rename(&path, &target).is_err() {
+        if std::fs::rename(&path, &target).is_err() {
             continue;
         }
-        let _ = std::fs::remove_file(&note_path);
         found.push(Recovered { key, duration: frames as f64 / f64::from(rate), note });
     }
     found
@@ -546,7 +560,24 @@ struct Cached {
 
 const CACHE_BYTES: u64 = 3 << 30;
 
+/// Every batch can leave completed files behind, including auditions and
+/// preparations that were cancelled or failed partway through.
+struct CacheBatch<'a> {
+    cache: &'a MixCache,
+    keep: std::collections::HashSet<String>,
+}
+
+impl Drop for CacheBatch<'_> {
+    fn drop(&mut self) {
+        self.cache.trim(&self.keep);
+    }
+}
+
 impl MixCache {
+    fn batch(&self) -> CacheBatch<'_> {
+        CacheBatch { cache: self, keep: Default::default() }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -674,7 +705,7 @@ impl Mixer {
                 channel.volume
             }
         };
-        let mut used = std::collections::HashSet::new();
+        let mut batch = cache.batch();
         let mut plain = Vec::new();
         if role.is_none() {
             for (asset, channel) in [(original, &mix.original), (backing, &mix.backing)] {
@@ -783,7 +814,7 @@ impl Mixer {
         for ((asset, path, channel, tolerated), result) in plain.into_iter().zip(decoded) {
             match result {
                 Ok(entry) => {
-                    used.insert(format!("source|{}", path.display()));
+                    batch.keep.insert(format!("source|{}", path.display()));
                     sources.push(Source {
                         file: entry.file,
                         frames: entry.frames,
@@ -811,11 +842,11 @@ impl Mixer {
                     }
                 },
             };
-            used.insert(key);
+            batch.keep.insert(key);
             if let Voice::Clip(clip, _) = voice
                 && let Ok(path) = store.path(&clip.asset)
             {
-                used.insert(recording_key(&path, clip_noise(scene, clip), mix.normalize_voices));
+                batch.keep.insert(recording_key(&path, clip_noise(scene, clip), mix.normalize_voices));
             }
             let source = match voice {
                 Voice::Take(line) => place_take(scene, line, &line.take, &entry, dub_gain),
@@ -825,7 +856,6 @@ impl Mixer {
             intervals.push((start, start + source.frames as f64 / f64::from(RATE)));
             sources.push(source);
         }
-        cache.trim(&used);
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (start, end) in intervals {
@@ -875,7 +905,9 @@ impl Mixer {
 
     /// [`Self::reference`] that decodes the file once per cache.
     pub fn reference_cached(path: &Path, offset: f64, cache: &MixCache) -> Result<Self> {
+        let mut batch = cache.batch();
         let entry = cache.source(path, &AtomicBool::new(false))?;
+        batch.keep.insert(format!("source|{}", path.display()));
         Ok(Self {
             sources: vec![Source {
                 file: entry.file,
@@ -920,15 +952,17 @@ impl Mixer {
 
     /// [`Self::take`] that reuses and fills `cache`.
     pub fn take_cached(scene: &Scene, store: &Store, line: &Line, take: &Take, cache: &MixCache) -> Result<Self> {
+        let mut batch = cache.batch();
         let normalize = scene.mix.normalize_voices;
         let key = take_key(scene, store, line, take, normalize)?.context("No take")?;
         let entry = match cache.get(&key) {
             Some(entry) => entry,
             None => {
                 let (file, frames, level) = process_take(scene, store, line, take, normalize, &AtomicBool::new(false))?;
-                cache.insert(key, file, frames, level)
+                cache.insert(key.clone(), file, frames, level)
             }
         };
+        batch.keep.insert(key);
         let mut source = place_take(scene, line, take, &entry, 1.0);
         source.offset = 0;
         Ok(Self {
@@ -942,6 +976,7 @@ impl Mixer {
 
     /// One Free clip as its track plays it, from the clip's start (auditioning a clip).
     pub fn clip_cached(scene: &Scene, store: &Store, clip: &Clip, cache: &MixCache) -> Result<Self> {
+        let mut batch = cache.batch();
         let track = crate::free::track(scene, &clip.track).context("Track is unavailable")?;
         let normalize = scene.mix.normalize_voices;
         let voice = Voice::Clip(clip, track);
@@ -950,9 +985,10 @@ impl Mixer {
             Some(entry) => entry,
             None => {
                 let (file, frames, level) = voice.process(scene, store, normalize, cache, &AtomicBool::new(false))?;
-                cache.insert(key, file, frames, level)
+                cache.insert(key.clone(), file, frames, level)
             }
         };
+        batch.keep.insert(key);
         let mut source = place_clip(clip, track, &entry, track.volume);
         source.offset = 0;
         Ok(Self { sources: vec![source], intervals: Vec::new(), duck_amount: 0.0, scratch: Vec::new(), duck: Vec::new() })
@@ -1134,6 +1170,26 @@ mod cache_tests {
         let mut out = vec![[0.0; 2]; (mixer.length() * f64::from(RATE)) as usize];
         mixer.render(0, &mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn media_stress_cache_evicts_unused_files_after_auditions_and_failed_preparations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = scene(&store, 2)?;
+        let cache = MixCache::default();
+        // Account for a full cache without writing gigabytes of silence.
+        let fill = || cache.insert("old".into(), Arc::new(Mutex::new(tempfile::tempfile().unwrap())), CACHE_BYTES / 8, 1.0);
+        fill();
+        let line = &scene.lines[1];
+        let mut preview = Mixer::take_cached(&scene, &store, line, &line.take, &cache)?;
+        assert!(cache.bytes() <= CACHE_BYTES, "Audition left the cache over budget");
+        fill();
+        scene.lines[1].take.asset = Some("recordings/missing.wav".into());
+        assert!(Mixer::prepare_cached(&scene, &store, None, None, &cache).is_err());
+        assert!(cache.bytes() <= CACHE_BYTES, "Failed preparation left the cache over budget");
+        assert!(render(&mut preview)?.iter().any(|sample| sample[0] != 0.0));
+        Ok(())
     }
 
     #[test]
@@ -2238,7 +2294,12 @@ mod capture_tests {
         let reader = hound::WavReader::open(store.path(&key)?)?;
         assert_eq!(u64::from(reader.duration()), (take.duration * f64::from(RATE)).round() as u64);
         assert_eq!(reader.into_samples::<i16>().count() as u32, (take.duration * f64::from(RATE)).round() as u32);
-        assert!(!path.exists() && !partial_note(&store, &key)?.exists());
+        assert!(!path.exists() && partial_note(&store, &key)?.exists());
+        let retry = recover_partials(&store);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].key, key);
+        std::fs::remove_file(partial_note(&store, &key)?)?;
+        assert!(recover_partials(&store).is_empty());
         Ok(())
     }
 

@@ -217,6 +217,13 @@ pub fn copy_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64
     Ok((count, hex::encode(hash.finalize())))
 }
 
+fn valid_video(scene: &Scene) -> bool {
+    match &scene.media.video {
+        Some(video) => extension(Path::new(video)).is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str())),
+        None => scene.free(),
+    }
+}
+
 pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
     scene.validate()?;
     // Free scenes may be audio only.
@@ -224,8 +231,11 @@ pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
         scene.media.video.is_some() || scene.free(),
         "Add scene video before saving a portable project"
     );
-    let assets = scene
-        .asset_refs()
+    // Never replace a good project with one our own reader cannot open.
+    ensure!(valid_video(scene), "Missing or invalid scene video");
+    let refs = scene.asset_refs();
+    ensure!(refs.len() < ENTRY_LIMIT, "Too many project files");
+    let assets = refs
         .into_iter()
         .map(|asset| store.describe(asset))
         .collect::<Result<Vec<_>>>()?;
@@ -338,14 +348,7 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
             && (!manifest.project.free() || manifest.format_version >= FREE_FORMAT),
         "Unsupported project format"
     );
-    let video = manifest.project.media.video.as_deref();
-    ensure!(
-        video
-            .and_then(|path| extension(Path::new(path)))
-            .is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str()))
-            || video.is_none() && manifest.project.free(),
-        "Missing or invalid scene video"
-    );
+    ensure!(valid_video(&manifest.project), "Missing or invalid scene video");
     migrate(&mut manifest.project, manifest.format_version);
     manifest.project.validate()?;
     let declared: BTreeSet<_> = manifest

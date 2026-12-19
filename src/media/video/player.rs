@@ -119,7 +119,12 @@ impl Player {
         self.chain.reset_for_seek();
         self.ahead.clear();
         self.current = None;
+        // Delivery and fallback bookkeeping describe the previous decoding
+        // run. The first packet after a rewind may itself require a fallback.
+        self.delivered = None;
+        self.skip_until = None;
         self.ended = false;
+        self.in_sync = false;
         self.started_at = self.demuxer.seek(self.track.index, time)?;
         self.in_sync = true;
         Ok(())
@@ -279,8 +284,7 @@ impl Player {
 /// to know about the file, leaving the demuxer at the start with only that track selected.
 pub fn describe(demuxer: &mut dyn Demuxer) -> Result<(Track, VideoInfo)> {
     let tracks = demuxer.tracks();
-    let video: Vec<&Track> = tracks.iter().filter(|track| track.kind == TrackKind::Video).collect();
-    let mut track = video.iter().find(|track| track.default).or(video.first()).map(|track| (*track).clone()).context("File has no supported video track")?;
+    let mut track = demux::video_track(tracks).context("File has no supported video track")?.clone();
     let has_audio = tracks.iter().any(|track| track.kind == TrackKind::Audio);
     demuxer.select(&[track.index]);
     let measured = measure_rate(demuxer, &track);

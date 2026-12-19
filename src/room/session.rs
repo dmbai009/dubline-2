@@ -223,6 +223,10 @@ impl Hub {
     /// the ring still has them, else the whole room.
     fn attach(&self, session: &Arc<Session>, epoch: u64, revision: u64) {
         let mut inner = lock(&self.inner);
+        if self.closed.load(Ordering::Acquire) {
+            session.close();
+            return;
+        }
         for old in inner.sessions.iter().filter(|old| old.token == session.token) {
             old.close();
         }
@@ -455,7 +459,7 @@ pub(super) fn serve(mut wire: Wire, state: &Mutex<State>, hub: &Arc<Hub>, token:
     }
     let protocol = lock(state).clients.get(token).map_or(0, |peer| peer.protocol);
     let admitted = (|| -> Result<()> {
-        anyhow::ensure!(!hub.closed.load(Ordering::Acquire), "The room has closed");
+        anyhow::ensure!(!hub.closed.load(Ordering::Acquire), Error::Expired);
         lock(state).authorize(token)?;
         let others = lock(&hub.inner).sessions.iter().filter(|session| session.token != token).count();
         anyhow::ensure!(others < MAX_SESSIONS, "That name is in use or the room is full");
@@ -505,6 +509,9 @@ fn write(session: &Session, hub: &Hub, mut writer: WireWriter) {
 /// Handles one message of a guest; false ends the session.
 fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remote: IpAddr) -> bool {
     let mut room = lock(state);
+    if hub.closed.load(Ordering::Acquire) {
+        return false;
+    }
     let before = room.revision;
     let author = match room.authorize(&session.token) {
         Ok(author) => author,
@@ -698,7 +705,9 @@ pub(super) enum Called {
 }
 
 pub(super) fn call(slot: &Slot, edit: Edit, operation: String, target: Target) -> Called {
-    match lock(slot).upgrade() {
+    // Allow a new connection or peer withdrawal while the edit awaits its reply.
+    let shared = lock(slot).upgrade();
+    match shared {
         Some(shared) => shared.call(edit, operation, target),
         None => Called::Offline(edit),
     }
@@ -1113,6 +1122,105 @@ mod tests {
         assert_eq!(Error::find(&refused), Some(&Error::SceneChanged));
         guest.edit(Edit::Chat("new scene".into()))?;
         assert!(host.snapshot().chat.iter().all(|message| message.text != "old scene"));
+        Ok(())
+    }
+
+    #[test]
+    fn no_live_edit_can_be_accepted_after_the_final_snapshot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let (_link, events) = listen(&guest);
+        snapshot_at(&events, 0)?;
+        let saved = host.close_snapshot();
+        assert!(guest.edit(Edit::Chat("too late".into())).is_err());
+        assert_eq!(host.snapshot().revision, saved.revision);
+        Ok(())
+    }
+
+    /// cargo test --locked --lib ten_person_room -- --ignored
+    /// Set DUBLINE_STRESS_ROUNDS to run more eight-second rounds (default 8).
+    #[test]
+    #[ignore = "runs longer than the host's 60 second presence timeout"]
+    fn ten_person_room_survives_concurrent_recording_and_lost_replies() -> Result<()> {
+        let rounds = std::env::var("DUBLINE_STRESS_ROUNDS").ok()
+            .map(|text| text.parse::<u64>()).transpose()?.unwrap_or(8);
+        anyhow::ensure!(rounds >= 8 && rounds <= u64::MAX / 8, "Expected at least 8 eight-second rounds");
+        let directory = tempfile::tempdir()?;
+        let mut scene = Scene::new("Episode".into());
+        for id in 1..=8 {
+            let role = format!("Role{id}");
+            scene.roles.push(role.clone());
+            scene.role_claims.insert(role.clone(), format!("Actor{id}"));
+            scene.lines.push(Line { id, character: role, start: id as f64, end: id as f64 + 0.5, ..Default::default() });
+        }
+        let host = Host::start(0, "Host".into(), scene, Store::new(directory.path().join("host"))?)?;
+        let mut guests = Vec::new();
+        let mut links = Vec::new();
+        for id in 0..=8 {
+            let name = format!("Actor{id}");
+            let guest = Guest::join_as(&host.invite("127.0.0.1"), &host.code, &name, &name)?;
+            let link = Link::start(&guest, Timing::default(), |_| {});
+            guests.push(guest);
+            links.push(link);
+        }
+        let caught_up = || -> Result<()> {
+            let expected = settled(stripped(host.snapshot()));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while links.iter().any(|link| {
+                let state = lock(&link.shared.state);
+                !state.online || state.snapshot.clone().map(settled).as_ref() != Some(&expected)
+            }) {
+                anyhow::ensure!(Instant::now() < deadline, "Guests did not converge on revision {}", expected.revision);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        caught_up()?;
+        let operation = Uuid::new_v4().to_string();
+        guests[0].edit_once(Edit::Chat("once".into()), operation.clone())?;
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::new();
+            for (index, guest) in guests.iter().enumerate().skip(1) {
+                let store = Store::new(directory.path().join(format!("actor-{index}")))?;
+                let host = &host;
+                jobs.push(scope.spawn(move || -> Result<()> {
+                    let id = index as u64;
+                    for round in 0..rounds * 8 {
+                        guest.edit(Edit::Recording(Some(id)))?;
+                        if round % 8 == 0 {
+                            let take = crate::model::Take {
+                                asset: Some(crate::room::tests::wav(&store)?),
+                                upload_id: Some(Uuid::new_v4().to_string()), ..Default::default()
+                            };
+                            let previous = host.snapshot().scene.lines[index - 1].take.id.clone();
+                            guest.upload(&store, id, previous, take)?;
+                        }
+                        guest.edit(Edit::Recording(None))?;
+                        std::thread::sleep(Duration::from_secs(round + 1).saturating_sub(start.elapsed()));
+                    }
+                    Ok(())
+                }));
+            }
+            for round in 0..rounds {
+                let control = lock(&links[0].shared.state).control.clone().context("reviewer disconnected")?;
+                control.abort();
+                host.apply(Edit::SetTitle(format!("Episode {round}")))?;
+                std::thread::sleep(Duration::from_secs(8));
+            }
+            for job in jobs {
+                job.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        guests[0].edit_once(Edit::Chat("once".into()), operation)?;
+        caught_up()?;
+        let snapshot = host.snapshot();
+        assert_eq!(snapshot.participants.len(), 10);
+        assert!(snapshot.signals.recording.is_empty());
+        assert!(snapshot.scene.lines.iter().all(|line| line.take.asset.is_some() && line.take_history.len() == crate::model::MAX_HISTORY));
+        assert_eq!(snapshot.chat.iter().filter(|entry| entry.text == "once").count(), 1);
         Ok(())
     }
 

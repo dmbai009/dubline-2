@@ -164,7 +164,17 @@ impl PendingTakes {
         let legacy = data_dir.join(LEGACY_PENDING);
         if let Ok(bytes) = fs::read(&legacy) {
             if let Some(entry) = legacy_entry(&bytes) {
-                if queue.items.iter().all(|item| item.upload_id != entry.upload_id) && queue.save(&entry).is_ok() {
+                // A crash can leave both files after the queue commit. Early
+                // records lack upload IDs, so also recognize the original WAV.
+                let imported = queue.items.iter().any(|item| {
+                    item.upload_id == entry.upload_id || (item.scene.is_none()
+                        && item.invite == entry.invite
+                        && item.line == entry.line
+                        && item.take.asset == entry.take.asset)
+                });
+                if imported {
+                    let _ = fs::remove_file(&legacy);
+                } else if queue.save(&entry).is_ok() {
                     queue.items.push(entry);
                     let _ = fs::remove_file(&legacy);
                 }
@@ -212,6 +222,14 @@ impl PendingTakes {
                 && in_flight != Some(item.upload_id.as_str())
                 && entry.held.is_none()
             {
+                if saved.is_err() && item.upload_id != entry.upload_id {
+                    // The old WAV is still the only durable copy of a queued
+                    // take. Protect it from cache cleanup without sending it
+                    // ahead of the newer take.
+                    self.items[index].held = Some("unsent.recovered".into());
+                    index += 1;
+                    continue;
+                }
                 let old = self.items.remove(index);
                 if saved.is_ok() && old.upload_id != entry.upload_id {
                     let _ = fs::remove_file(self.file(&old.upload_id));
@@ -255,6 +273,14 @@ impl PendingTakes {
 
     fn save(&self, entry: &PendingTake) -> Result<()> {
         Uuid::parse_str(&entry.upload_id).context("Invalid upload identifier")?;
+        crate::workspace::validate_take_numbers(&entry.take)?;
+        if let Some(clip) = &entry.clip {
+            anyhow::ensure!(
+                [clip.start, clip.duration, clip.source_in, clip.source_out, clip.fade_in, clip.fade_out].into_iter().all(f64::is_finite)
+                    && clip.gain.is_finite() && clip.quality.as_ref().is_none_or(|quality| quality.finite()),
+                "Invalid clip data"
+            );
+        }
         fs::create_dir_all(&self.dir)?;
         archive::atomic_write(&self.file(&entry.upload_id), |file| Ok(serde_json::to_writer(file, entry)?))
     }
@@ -355,6 +381,8 @@ mod tests {
         fs::create_dir(queue.file(&next.upload_id))?;
         assert!(queue.push(next.clone(), None).is_err());
         assert_eq!(queue.get(&next.upload_id), Some(&next));
+        assert!(queue.assets().any(|asset| Some(asset) == first.take.asset.as_ref()));
+        assert_eq!(queue.next(Some("scene-a"), &first.invite), Some(&next));
         let reopened = PendingTakes::open(dir.path());
         assert_eq!(reopened.get(&first.upload_id), Some(&first));
         assert!(reopened.next(None, &first.invite).is_none());

@@ -113,6 +113,29 @@ fn every_free_edit_undoes_and_redoes() -> Result<()> {
 }
 
 #[test]
+fn undo_and_redo_wait_for_free_recordings() -> Result<()> {
+    let mut start = scene();
+    start.tracks[0].claimed_by = Some("Bob".into());
+    let take = clip("recordings/host.wav", "b", "Host", 1.0, 3.0);
+    let id = take.id.clone();
+    start.clips.push(take);
+    let mut state = State::new("Host".into(), start, vec![]);
+    let recording = || edit(FreeOp::Recording(Some(FreeRecording { track: "a".into(), start: 1.0 })));
+    let movement = ClipMove { clip: id.clone(), track: "a".into(), start: 1.0 };
+    state.edit("Host", edit(FreeOp::MoveClips(vec![movement])), true)?;
+    state.edit("Host", Edit::UndoCaptionEdit, true)?;
+    state.edit("Bob", recording(), false)?;
+    assert_eq!(reason(state.edit("Host", Edit::Redo, true)), Some(Error::Locked { by: "Bob".into() }));
+    assert!(state.can_redo("Host") && state.scene().clips[0].track == "b");
+    state.edit("Bob", edit(FreeOp::Recording(None)), false)?;
+    state.edit("Host", Edit::Redo, true)?;
+    state.edit("Host", edit(FreeOp::DeleteClips(vec![id])), true)?;
+    state.edit("Bob", recording(), false)?;
+    assert_eq!(reason(state.edit("Host", Edit::UndoCaptionEdit, true)), Some(Error::Locked { by: "Bob".into() }));
+    Ok(())
+}
+
+#[test]
 fn undo_leaves_other_peoples_newer_clip_edits_alone() -> Result<()> {
     let mut start = scene();
     start.tracks[0].claimed_by = Some("Ann".into());

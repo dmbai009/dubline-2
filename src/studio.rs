@@ -821,6 +821,7 @@ impl Studio {
     fn install_update(&mut self, setup: &Path) {
         let Ok(exe) = std::env::current_exe() else { return };
         let Some(dir) = exe.parent() else { return };
+        self.stop_recording();
         if let Err(error) = self.persist() {
             self.failure(error);
             return;
@@ -832,7 +833,6 @@ impl Studio {
         {
             Ok(_) => {
                 self.close_confirmed = true;
-                self.recording = None;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(error) => self.failure(error.into()),
@@ -1088,10 +1088,11 @@ impl Studio {
         self.note_saved(SceneEntry::of(&id, &scene, model::timestamp_ms()));
         self.prefs.active_scene = Some(id);
         self.scene = scene;
+        self.trash = trash;
+        self.waves.retain_scene(&self.scene);
         self.confirm_installed_takes();
         self.scene_generation += 1;
         self.local_video = None;
-        self.trash = trash;
         self.selected.clear();
         self.selected_role = None;
         self.draft = None;
@@ -1138,6 +1139,7 @@ impl Studio {
         let changed = scene != self.scene || trash != self.trash;
         if scene != self.scene {
             self.invalidate_mix();
+            self.waves.retain_scene(&scene);
         }
         self.scene = scene;
         self.trash = trash;
@@ -1255,6 +1257,23 @@ impl Studio {
             session.edit_in_flight = false;
             session.edit_retry = None;
             session.delivered.clear();
+        }
+    }
+
+    fn request_rename(&mut self, next: String) {
+        if self.prefs.name == next { return; }
+        match self.apply_edit(Edit::Rename(next.clone())) {
+            Err(error) => self.failure(error),
+            Ok(()) if self.guest() => {} // Save only after the room accepts the nickname.
+            Ok(()) => self.accept_rename(next),
+        }
+    }
+
+    fn accept_rename(&mut self, name: String) {
+        self.prefs.name = name;
+        self.dialogs.nickname.clone_from(&self.prefs.name);
+        if let Err(error) = self.save_prefs() {
+            self.failure(error);
         }
     }
 
@@ -1736,6 +1755,9 @@ impl Studio {
     }
 
     fn stop(&mut self) {
+        if self.transport.playback.as_ref().is_some_and(|p| p.update_position) && !self.background.hidden {
+            self.preview.request(self.transport.position);
+        }
         self.transport.stop();
     }
 
@@ -1899,7 +1921,7 @@ impl Studio {
     /// Applies the room-wide pause and watch-together signals of a snapshot.
     fn apply_signals(&mut self, signals: crate::room::Signals) {
         if self.pause_serial.is_some_and(|serial| serial != signals.pause) {
-            self.recording = None;
+            self.stop_recording();
             self.stop();
         }
         self.pause_serial = Some(signals.pause);
@@ -1940,7 +1962,7 @@ impl Studio {
             Some(watch) if previous != Some(watch.serial) => {
                 self.watch_left = false;
                 self.watch_started = None;
-                self.recording = None;
+                self.stop_recording();
                 self.stop();
                 self.transport.position = watch.position.clamp(0.0, self.duration());
                 self.preview.request(self.transport.position);
@@ -2090,22 +2112,42 @@ impl Studio {
         }
     }
 
+    fn retire_recording_note(&self, key: &str) {
+        if let Ok(note) = audio::partial_note(&self.store, key) {
+            let _ = fs::remove_file(note);
+        }
+    }
+
+    /// Keep the recovery marker through the WAV rename and the subsequent
+    /// scene/queue write. In a room the host already saves during installation.
+    fn commit_recording(&mut self, key: &str) {
+        if self.local() && let Err(error) = self.persist() {
+            self.failure(error);
+            return;
+        }
+        self.retire_recording_note(key);
+    }
+
+    fn queue_recording(&mut self, entry: crate::recovery::PendingTake) -> Result<()> {
+        let key = entry.take.asset.clone();
+        self.pending.push(entry, self.upload_in_flight.as_deref())?;
+        if let Some(key) = key { self.retire_recording_note(&key); }
+        Ok(())
+    }
+
     fn stop_recording(&mut self) {
         let Some(recording) = self.recording.take() else {
             return;
         };
-        let note = audio::partial_note(&self.store, &recording.key).ok();
+        self.preview.request(self.transport.position);
         match recording.input.finish(
-            recording.key,
+            recording.key.clone(),
             &self.store,
             &self.prefs.name,
             recording.start,
             recording.clock,
         ) {
             Ok((mut take, partial)) => {
-                if let Some(note) = note {
-                    let _ = fs::remove_file(note);
-                }
                 take.upload_id = Some(Uuid::new_v4().to_string());
                 if !self.prefs.check_recordings {
                     take.quality = None;
@@ -2117,13 +2159,16 @@ impl Studio {
                 let (line, previous) = (recording.line, recording.previous);
                 if self.guest() {
                     let entry = self.pending_entry(line, previous, take, None);
-                    if let Err(error) = self.pending.push(entry, self.upload_in_flight.as_deref()) {
+                    if let Err(error) = self.queue_recording(entry) {
                         self.failure(error.context("The take could not be kept for sending"));
                     }
                     self.send_pending(true);
                 } else {
                     match self.place_take(line, previous.clone(), take.clone()) {
-                        Ok(()) => self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" }),
+                        Ok(()) => {
+                            self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" });
+                            self.commit_recording(&recording.key);
+                        }
                         // Never drop a recording: it waits in the unsent takes.
                         Err(error) => self.keep_unplaced(line, previous, take, &error),
                     }
@@ -2213,7 +2258,7 @@ impl Studio {
         let clip = free::recorded_clip(&track, asset, take.duration.unwrap_or(0.0), start, &name, take.upload_id.clone(), take.quality.clone());
         if self.guest() {
             let entry = self.pending_clip_entry(clip, take, None);
-            if let Err(error) = self.pending.push(entry, self.upload_in_flight.as_deref()) {
+            if let Err(error) = self.queue_recording(entry) {
                 self.failure(error.context("The take could not be kept for sending"));
             }
             self.send_pending(true);
@@ -2226,12 +2271,16 @@ impl Studio {
                     self.free_view.clips = BTreeSet::from([placed.id.clone()]);
                     self.free_view.track = Some(placed.track.clone());
                 }
-                self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" })
+                self.status(if partial { "status.takeSavedInterrupted" } else { "status.takeSaved" });
+                self.commit_recording(&clip.asset);
             }
             Err(error) => {
                 let reason = format!("{error:#}");
                 let entry = self.pending_clip_entry(clip, take, Some(reason.clone()));
-                let _ = self.pending.push(entry, None);
+                if let Err(error) = self.queue_recording(entry) {
+                    self.failure(error);
+                    return;
+                }
                 self.failure(anyhow::anyhow!(self.prefs.locale.tf("unsent.kept", &[("reason", &reason)])));
             }
         }
@@ -2305,7 +2354,10 @@ impl Studio {
     fn keep_unplaced(&mut self, line: u64, previous: Option<String>, take: Take, error: &anyhow::Error) {
         let reason = format!("{error:#}");
         let entry = self.pending_entry(line, previous, take, Some(reason.clone()));
-        let _ = self.pending.push(entry, None);
+        if let Err(error) = self.queue_recording(entry) {
+            self.failure(error);
+            return;
+        }
         let lang = self.prefs.locale;
         self.failure(anyhow::anyhow!(lang.tf("unsent.kept", &[("reason", &reason)])));
     }
@@ -2325,6 +2377,10 @@ impl Studio {
             .filter(|item| self.pending_here(item) && item.installed_in(&self.scene))
             .map(|item| item.upload_id.clone())
             .collect();
+        if !confirmed.is_empty() && self.local() && let Err(error) = self.persist() {
+            self.failure(error);
+            return;
+        }
         for id in confirmed {
             self.finish_upload(&id);
         }
@@ -2335,6 +2391,7 @@ impl Studio {
             self.upload_in_flight = None;
         }
         let Some(item) = self.pending.remove(id) else { return };
+        if let Some(key) = &item.take.asset { self.retire_recording_note(key); }
         if !self.pending_here(&item) {
             return;
         }
@@ -2835,12 +2892,13 @@ impl Studio {
                     let answered = result.as_ref().err().is_none_or(|error| {
                         !matches!(RoomError::find(error), None | Some(RoomError::Expired | RoomError::SceneChanged))
                     });
-                    if answered {
-                        session.edit_queue.pop_front();
-                    }
+                    let completed = if answered { session.edit_queue.pop_front() } else { None };
                     match result {
                         Ok(()) => {
                             session.edit_retry = None;
+                            if let Some((_, Edit::Rename(name))) = completed {
+                                self.accept_rename(name);
+                            }
                             self.save_edit_queue();
                             if undo {
                                 self.undo_result(Ok(()));
@@ -2926,6 +2984,10 @@ impl Studio {
                     self.release = version.filter(|release| release.version != self.prefs.dismissed_update);
                 }
                 Event::Wave(key, result) => {
+                    // The worker can finish after a scene switch or a discarded take.
+                    if !matches!(self.waves.states.get(&key), Some(waves::WaveState::Loading)) {
+                        continue;
+                    }
                     self.waves.states.insert(
                         key,
                         match result {
@@ -3287,7 +3349,7 @@ impl eframe::App for Studio {
         if let Some(recording) = &mut self.recording {
             self.transport.position =
                 (recording.start + recording.clock.elapsed().as_secs_f64()).min(recording.stop);
-            self.preview.request(self.transport.position);
+            self.preview.request_playing(self.transport.position);
             if self.transport.position >= recording.stop {
                 self.stop_recording();
             }
@@ -3297,7 +3359,7 @@ impl eframe::App for Studio {
                 self.transport.position =
                     (playback.start + playback.output.elapsed().as_secs_f64()).min(playback.until);
                 if !self.background.hidden {
-                    self.preview.request(self.transport.position);
+                    self.preview.request_playing(self.transport.position);
                 }
             }
             if let Some(error) = playback.output.error() {
@@ -4170,6 +4232,7 @@ impl Studio {
         self.store = store;
         self.library = library;
         self.storage_problem = None;
+        self.waves = waves::Waves::default();
         self.scene = scene;
         self.trash = trash;
         self.local_video = None;
@@ -4196,6 +4259,8 @@ impl Studio {
             self.status("unsent.otherScene");
             return;
         }
+        // Still pending after the confirmation pass means the disk write failed.
+        if entry.installed_in(&self.scene) { return; }
         if self.guest() {
             if self.scene.editor_mode == EditorMode::Edit && !self.scene.free() {
                 self.status("status.switchToDub");
@@ -4223,10 +4288,7 @@ impl Studio {
         }
         if let Some(clip) = entry.clip.clone() {
             match self.apply_edit(Edit::Free(FreeOp::InstallClip(Box::new(clip)))) {
-                Ok(()) => {
-                    self.pending.remove(id);
-                    self.status("status.takeSaved");
-                }
+                Ok(()) => self.confirm_placement(id),
                 Err(error) => self.failure(error),
             }
             return;
@@ -4238,12 +4300,14 @@ impl Studio {
             return;
         };
         match self.place_take(entry.line, previous, entry.take.clone()) {
-            Ok(()) => {
-                self.pending.remove(id);
-                self.status("status.takeSaved");
-            }
+            Ok(()) => self.confirm_placement(id),
             Err(error) => self.failure(error),
         }
+    }
+
+    fn confirm_placement(&mut self, id: &str) {
+        self.confirm_installed_takes();
+        if self.pending.get(id).is_none() { self.status("status.takeSaved"); }
     }
 
     /// Whether an unsent take can be sent or placed from here right now.
@@ -4271,8 +4335,16 @@ impl Studio {
     fn recover_recordings(&mut self) {
         let lang = self.prefs.locale;
         let recovered = audio::recover_partials(&self.store);
-        let count = recovered.len();
+        if recovered.is_empty() { return; }
+        let saved = self.library.all_references().unwrap_or_default();
+        let mut count = 0;
         for recording in recovered {
+            // A second crash may have happened after the document/queue was
+            // saved but before its recovery marker was removed.
+            if saved.contains(&recording.key) || self.pending.assets().any(|asset| *asset == recording.key) {
+                self.retire_recording_note(&recording.key);
+                continue;
+            }
             let note: serde_json::Value = recording
                 .note
                 .as_deref()
@@ -4312,7 +4384,10 @@ impl Studio {
                 held: Some("unsent.recovered".into()),
                 clip,
             };
-            let _ = self.pending.push(entry, None);
+            if let Err(error) = self.queue_recording(entry) {
+                self.failure(error);
+            }
+            count += 1;
         }
         if count > 0 {
             self.unsent_open = true;
@@ -5021,6 +5096,61 @@ mod reliability_tests {
         assert!(app.pending.is_empty());
         let mine: Vec<f64> = host.snapshot().scene.clips.iter().filter(|clip| clip.recorded_by == "Bob").map(|clip| clip.start).collect();
         assert_eq!(mine, [1.0, 4.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn finalized_wav_survives_restart_between_rename_queue_and_document_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let id = Uuid::new_v4().to_string();
+        app.switch_document(id.clone(), scene(), vec![])?;
+        let asset = recording(&app.store)?;
+        let note = audio::partial_note(&app.store, &asset)?;
+        let context = serde_json::json!({"scene":id,"author":"Bob","line":1,"start":1.0});
+        fs::write(&note, context.to_string())?;
+        // Simulate restart after WAV finalization but before queue insertion.
+        app.recover_recordings();
+        assert!(!note.exists());
+        let item = app.pending.items().first().context("recovered recording")?.clone();
+        assert_eq!(item.take.asset.as_ref(), Some(&asset));
+        assert_eq!(item.line, 1);
+        assert!(item.held.is_some());
+        // The queue was written but the marker was still on disk.
+        fs::write(&note, context.to_string())?;
+        app.pending = crate::recovery::PendingTakes::open(&app.data_dir);
+        app.recover_recordings();
+        assert_eq!(app.pending.items().len(), 1);
+        assert!(!note.exists());
+        app.retry_unsent(&item.upload_id);
+        assert!(app.pending.is_empty());
+        let saved = app.library.read(&id)?;
+        assert_eq!(saved.scene.lines[0].take.asset.as_ref(), Some(&asset));
+        // A committed recording with a stale marker is never offered twice.
+        fs::write(&note, context.to_string())?;
+        app.recover_recordings();
+        assert!(app.pending.is_empty() && !note.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_rename_does_not_change_the_guest_or_host_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        app.invite_input = host.invite("127.0.0.1");
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        app.take_snapshot(host.snapshot());
+        for (requested, accepted) in [("Alice", "Bob"), ("Robert", "Robert")] {
+            app.request_rename(requested.into());
+            assert_eq!(app.prefs.name, "Bob");
+            wait(&mut app, |app| app.session.queued_edits() == 0);
+            assert_eq!(app.prefs.name, accepted);
+            assert_eq!(host.snapshot().participants, ["Alice", accepted]);
+        }
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(app.data_dir.join("settings.json"))?)?;
+        assert_eq!(saved["name"], "Robert");
         Ok(())
     }
 

@@ -259,7 +259,8 @@ fn colour_comes_from_the_bitstream_with_the_container_as_fallback() -> Result<()
 struct Failing {
     inner: Box<dyn VideoDecoder>,
     packets: usize,
-    fail_after: usize,
+    fail_after: Option<usize>,
+    seeks: usize,
 }
 
 impl VideoDecoder for Failing {
@@ -268,7 +269,7 @@ impl VideoDecoder for Failing {
     }
     fn decode(&mut self, packet: &Packet) -> Result<()> {
         self.packets += 1;
-        if self.packets > self.fail_after {
+        if self.fail_after.map_or(self.seeks >= 2, |limit| self.packets > limit) {
             bail!("injected failure");
         }
         self.inner.decode(packet)
@@ -280,14 +281,42 @@ impl VideoDecoder for Failing {
         self.inner.receive()
     }
     fn reset_for_seek(&mut self) {
+        self.seeks += 1;
         self.inner.reset_for_seek();
     }
 }
 
-fn failing_after(packets: usize) -> Factory {
+/// With no packet limit, fail on the first packet after the second seek.
+fn failing_after(packets: Option<usize>) -> Factory {
     Factory::new(Backend::Nvdec, move |track: &Track| {
-        Ok(Box::new(Failing { inner: crate::media::video::software_decoder(track)?, packets: 0, fail_after: packets }) as Box<dyn VideoDecoder>)
+        Ok(Box::new(Failing { inner: crate::media::video::software_decoder(track)?, packets: 0, fail_after: packets, seeks: 0 }) as Box<dyn VideoDecoder>)
     })
+}
+
+#[test]
+#[cfg(windows)]
+fn media_stress_resizing_a_paused_windows_picture_honours_the_new_size() -> Result<()> {
+    let mut reader = crate::media::windows_video(&clip("h264_main.mp4"))?;
+    let full = reader.frame(0.5, None)?;
+    let thumbnail = reader.frame(0.5, Some((160, 90)))?;
+    assert_eq!((thumbnail.width, thumbnail.height), (160, 90));
+    assert_eq!(reader.frame(0.5, None)?.rgba, full.rgba);
+    Ok(())
+}
+
+#[test]
+fn media_stress_decoder_failure_on_the_first_packet_after_rewinding() -> Result<()> {
+    let path = clip("vp9_8.webm");
+    let mut player = Player::with_factories(&path, vec![failing_after(None), Factory::software()])?;
+    let first = player.frame_at(1.5)?;
+    assert_eq!(player.backend(), Some(Backend::Nvdec));
+    assert!((first.pts - 1.5).abs() < 1e-3);
+    let expected = Player::with_factories(&path, software())?.frame_at(0.0)?;
+    let rewound = player.frame_at(0.0)?;
+    assert_eq!(player.backend(), Some(Backend::Software));
+    assert_eq!(rewound.pts, expected.pts);
+    assert_eq!(hash(&rewound), hash(&expected));
+    Ok(())
 }
 
 #[test]
@@ -296,13 +325,13 @@ fn a_failing_decoder_hands_over_to_the_next_one_without_losing_frames() -> Resul
         let expected = decode_all(&mut Player::with_factories(&clip(name), software())?)?;
         // Fails in the middle of the second GOP: the software decoder starts again from its
         // keyframe and the frames already handed out are not repeated.
-        let mut player = Player::with_factories(&clip(name), vec![failing_after(17), Factory::software()])?;
+        let mut player = Player::with_factories(&clip(name), vec![failing_after(Some(17)), Factory::software()])?;
         assert_eq!(player.backend(), Some(Backend::Nvdec));
         let frames = decode_all(&mut player)?;
         assert_eq!(player.backend(), Some(Backend::Software), "{name}");
         assert_eq!(frames, expected, "{name}");
         // A failure during a seek still lands on the right frame.
-        let mut player = Player::with_factories(&clip(name), vec![failing_after(3), Factory::software()])?;
+        let mut player = Player::with_factories(&clip(name), vec![failing_after(Some(3)), Factory::software()])?;
         let frame = player.frame_at(1.3)?;
         let shown = expected.iter().rev().find(|(pts, _)| *pts <= 1.3 + 1e-6).context("frame")?;
         assert_eq!(hash(&frame), shown.1, "{name}");
@@ -389,6 +418,31 @@ fn imports_check_and_preview_the_new_formats() -> Result<()> {
         // testsrc2 is bright and colourful, never black.
         let mean = frame.rgba.iter().map(|byte| f64::from(*byte)).sum::<f64>() / frame.rgba.len() as f64;
         assert!(mean > 60.0, "{name}: mean {mean}");
+    }
+    Ok(())
+}
+
+#[test]
+fn media_stress_a_small_seek_crosses_a_frame_boundary_while_paused() -> Result<()> {
+    let path = clip("vp9_8.webm");
+    let mut reference = Player::with_factories(&path, software())?;
+    let mut preview = crate::media::Preview::new(|| {});
+    preview.set_planes(true);
+    preview.load(Some(path));
+    for at in [0.499, 0.501, 0.499] {
+        let expected = reference.frame_at(at)?.pts;
+        preview.request(at);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = preview.frame()
+                && let crate::media::PreviewFrame::Planes(frame) = result?
+                && (frame.pts - expected).abs() < 1e-6
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "Preview missed {expected} after seeking to {at}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     Ok(())
 }

@@ -154,7 +154,7 @@ impl Stream {
 }
 
 fn video_track(demuxer: &dyn demux::Demuxer) -> Result<&Track> {
-    demuxer.tracks().iter().find(|track| track.kind == TrackKind::Video).context("The file has no video")
+    demux::video_track(demuxer.tracks()).context("The file has no video")
 }
 
 /// The name of a codec for the export dialog.

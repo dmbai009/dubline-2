@@ -327,6 +327,66 @@ fn every_structural_edit_undoes_and_redoes_exactly() -> Result<()> {
 }
 
 #[test]
+fn branching_history_matches_full_document_snapshots() -> Result<()> {
+    // An independent reference model keeps complete snapshots. The application
+    // stores field deltas, so this also checks the reconstruction of the trash.
+    let mut initial = scene();
+    initial.editor_mode = EditorMode::Edit;
+    let mut state = State::new("Ann".into(), initial, Vec::new());
+    let snapshot = |s: &State| (s.scene().clone(), s.trash().to_vec());
+    let mut past = Vec::new();
+    let mut future = Vec::new();
+    let mut seed = 0x1fee_59c1_u32;
+    let mut count = [0; 3];
+    for index in 0..1600 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let before = snapshot(&state);
+        let action = seed >> 28;
+        let id = u64::from((seed >> 12) % 4 + 1);
+        let row = state.scene().lines.iter().find(|line| line.id == id);
+        let edit = match action {
+            0..=5 => Edit::UndoCaptionEdit,
+            6..=8 => Edit::Redo,
+            9 => Edit::SetTitle(format!("Title {index}")),
+            10 => Edit::ClaimRole { role: "Hero".into(), release: !state.scene().role_claims.is_empty() },
+            11 if row.is_some() => Edit::Scene(SceneOp::DeleteLines(vec![id])),
+            _ if row.is_none() => Edit::Scene(SceneOp::RestoreLines(vec![id])),
+            12 => Edit::InstallTake {
+                line: id, previous: row.unwrap().take.id.clone(), take: Box::new(take(&format!("audio{index}"))),
+            },
+            13 => Edit::PatchLines(vec![patch(&state, id, |fields| fields.end += 0.125)]),
+            _ => Edit::PatchLines(vec![patch(&state, id, |fields| fields.caption = format!("Edited {index}"))]),
+        };
+        let result = state.edit("Ann", edit, true);
+        if action <= 8 {
+            let (from, to) = if action < 6 { (&mut past, &mut future) } else { (&mut future, &mut past) };
+            if let Some(expected) = from.pop() {
+                result.with_context(|| format!("History step {index}"))?;
+                assert_eq!(snapshot(&state), expected, "step {index}");
+                to.push(before);
+                count[usize::from(action >= 6)] += 1;
+            } else {
+                assert!(result.is_err());
+                assert_eq!(snapshot(&state), before);
+            }
+        } else {
+            result.with_context(|| format!("Edit {index}"))?;
+            if snapshot(&state) != before {
+                if past.len() == 40 { past.remove(0); }
+                past.push(before);
+                future.clear();
+                count[2] += 1;
+            }
+        }
+        assert_eq!(state.can_undo("Ann"), !past.is_empty());
+        assert_eq!(state.can_redo("Ann"), !future.is_empty());
+        state.scene().validate()?;
+    }
+    assert!(count.iter().all(|n| *n > 100), "{count:?}");
+    Ok(())
+}
+
+#[test]
 fn undo_history_keeps_the_latest_forty_steps_of_each_author() -> Result<()> {
     let mut state = editing()?;
     for index in 0..45 {

@@ -1035,6 +1035,7 @@ impl Host {
     pub(crate) fn close_snapshot(&self) -> Snapshot {
         let mut state = lock(&self.state);
         self.closed.store(true, Ordering::Release);
+        self.hub.close();
         state.snapshot()
     }
 
@@ -1194,7 +1195,9 @@ fn respond(
     shutdown: &AtomicBool,
     remote: std::net::IpAddr,
 ) -> Result<()> {
-    ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
+    // The client's operation queue retries expired sessions. A generic
+    // refusal would discard the edit as if the host had rejected its content.
+    ensure!(!shutdown.load(Ordering::Acquire), Error::Expired);
     let before = lock(state).revision;
     let mut notify = false;
     let result = answer(wire, state, store, code, shutdown, remote, request, &mut notify);
@@ -1214,6 +1217,25 @@ fn respond(
         && let Some(wake) = wake
     {
         wake();
+    }
+    result
+}
+
+/// Persist a fresh upload before the document that refers to it. When the
+/// document cannot be saved, a retry must not leave another WAV on the host.
+fn commit_upload(
+    store: &Store,
+    name: &str,
+    temp: tempfile::NamedTempFile,
+    room: &mut State,
+    install: impl FnOnce(&mut State) -> Result<()>,
+) -> Result<()> {
+    let path = store.path(name)?;
+    store.commit(name, temp)?;
+    let result = install(room);
+    if result.is_err() && !room.scene.asset_refs().contains(name) {
+        // commit uses persist_noclobber, so this file belongs to this job alone.
+        let _ = std::fs::remove_file(path);
     }
     result
 }
@@ -1338,7 +1360,10 @@ fn answer(
             wire.send(&Response::Ok)?;
         }
         Request::Edit { token, target, edit, operation } => {
-            lock(state).guest_edit(&token, target, *edit, operation)?;
+            let mut room = lock(state);
+            ensure!(!shutdown.load(Ordering::Acquire), Error::Expired);
+            room.guest_edit(&token, target, *edit, operation)?;
+            drop(room);
             wire.send(&Response::Ok)?;
         }
         // Sessions are served before requests reach here.
@@ -1395,23 +1420,24 @@ fn answer(
                     && asset.size <= MAX_TAKE_BYTES,
                 Error::InvalidTake
             );
-            let (author, scene) = {
+            // A retry can arrive while the first copy is still in transit.
+            // Check again under the commit lock before creating a recording.
+            let installed = |state: &State| take.upload_id.as_ref().is_some_and(|id| {
+                state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
+                    std::iter::once(&row.take).chain(&row.take_history).any(|existing| existing.upload_id.as_ref() == Some(id))
+                })
+            });
+            let scene = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 Target::check(&state, target.as_ref())?;
-                // A retried upload that already arrived is accepted once, never installed twice.
-                let duplicate = take.upload_id.as_ref().is_some_and(|id| {
-                    state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
-                        std::iter::once(&row.take).chain(&row.take_history).any(|existing| existing.upload_id.as_ref() == Some(id))
-                    })
-                });
-                if duplicate {
+                if installed(&state) {
                     drop(state);
                     wire.send(&Response::Ok)?;
                     return Ok(());
                 }
                 state.can_record(line, &author, previous.as_deref())?;
-                (author, state.active_session.clone())
+                state.active_session.clone()
             };
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
@@ -1428,15 +1454,19 @@ fn answer(
             take.duration = Some(f64::from(wav.duration()) / f64::from(spec.sample_rate));
             take.asset = Some(name.clone());
             take.id = Some(Uuid::new_v4().to_string());
-            take.recorded_by = Some(author.clone());
             take.pinned = false;
             take.created_at = Some(timestamp_ms());
             take.archived_at = None;
             let mut state = lock(state);
-            ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
-            state.authorize(&token)?;
+            ensure!(!shutdown.load(Ordering::Acquire), Error::Expired);
+            let author = state.authorize(&token)?;
             ensure!(state.active_session == scene, Error::SceneChanged);
+            if installed(&state) {
+                drop(state);
+                return wire.send(&Response::Ok);
+            }
             state.can_record(line, &author, previous.as_deref())?;
+            take.recorded_by = Some(author);
             let mut candidate = state.scene.clone();
             let row = candidate
                 .lines
@@ -1446,13 +1476,14 @@ fn answer(
             crate::model::preserve_take_mix(&row.take, &mut take);
             row.install_take(*take)?;
             candidate.validate()?;
-            store.commit(&name, temp)?;
-            // The take is acknowledged only once the scene that holds it is on disk.
-            if let Some(saver) = state.saver.clone() {
-                saver(&candidate, &state.trash).context("Saving the scene")?;
-            }
-            state.scene = candidate;
-            state.revision += 1;
+            commit_upload(store, &name, temp, &mut state, |state| {
+                if let Some(saver) = &state.saver {
+                    saver(&candidate, &state.trash).context("Saving the scene")?;
+                }
+                state.scene = candidate;
+                state.revision += 1;
+                Ok(())
+            })?;
             drop(state);
             wire.send(&Response::Ok)?;
         }
@@ -1464,20 +1495,20 @@ fn answer(
                     && asset.size <= crate::free::MAX_RECORDING_BYTES,
                 Error::InvalidTake
             );
-            let (author, scene) = {
+            let installed = |state: &State| clip.upload_id.as_ref().is_some_and(|id| state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id)));
+            let scene = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 Target::check(&state, target.as_ref())?;
                 // A retried upload that already arrived is accepted once, never installed twice.
-                let duplicate = clip.upload_id.as_ref().is_some_and(|id| state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id)));
-                if duplicate {
+                if installed(&state) {
                     drop(state);
                     wire.send(&Response::Ok)?;
                     return Ok(());
                 }
                 // Refused before the file travels when it could not be placed anyway.
                 state.check_clip(&author, &clip)?;
-                (author, state.active_session.clone())
+                state.active_session.clone()
             };
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
@@ -1498,14 +1529,15 @@ fn answer(
             clip.asset = name.clone();
             clip.created = timestamp_ms();
             let mut state = lock(state);
-            ensure!(!shutdown.load(Ordering::Acquire), "The room has closed");
-            state.authorize(&token)?;
+            ensure!(!shutdown.load(Ordering::Acquire), Error::Expired);
+            let author = state.authorize(&token)?;
             ensure!(state.active_session == scene, Error::SceneChanged);
+            if installed(&state) {
+                drop(state);
+                return wire.send(&Response::Ok);
+            }
             state.check_clip(&author, &clip)?;
-            // The recording is on disk before the scene that refers to it, and the scene is
-            // saved (by the room's saver) before the guest hears that it arrived.
-            store.commit(&name, temp)?;
-            state.install_upload(&author, *clip)?;
+            commit_upload(store, &name, temp, &mut state, |state| state.install_upload(&author, *clip))?;
             drop(state);
             wire.send(&Response::Ok)?;
         }
@@ -1856,7 +1888,7 @@ impl Guest {
         self.sync_media(store, scene, None, &AtomicBool::new(false), progress)
     }
 
-    fn sync_media(&self, store: &Store, scene: &Scene, revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+    pub(crate) fn sync_media(&self, store: &Store, scene: &Scene, revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
         let missing: Vec<&str> = scene
             .asset_refs()
             .into_iter()
@@ -2523,7 +2555,7 @@ mod tests {
         flagged.retake_comment = Some("Louder".into());
         host.apply(Edit::UpdateLine { expected: line, line: flagged })?;
         let notice = host.snapshot().signals.notices.last().cloned().context("notice")?;
-        assert_eq!((notice.to.as_str(), notice.by.as_str(), notice.comment.as_str()), ("Bob", "Alice", "Louder"));
+        assert_eq!((notice.to.as_str(), notice.by.as_str(), notice.comment.as_str()), ("Robert", "Alice", "Louder"));
         // Removal bans the device until the host lets it back.
         host.apply(Edit::DisconnectParticipant("Robert".into()))?;
         assert_eq!(Error::find(&bob.poll(0).unwrap_err()), Some(&Error::Removed));
@@ -2731,7 +2763,7 @@ mod tests {
         Ok((host, guest, local))
     }
 
-    fn wav(store: &Store) -> Result<String> {
+    pub(super) fn wav(store: &Store) -> Result<String> {
         let (name, mut temp) = store.allocate("wav", true)?;
         {
             let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -2743,6 +2775,77 @@ mod tests {
         }
         store.commit(&name, temp)?;
         Ok(name)
+    }
+
+    #[test]
+    fn an_edit_in_transit_at_shutdown_is_retryable() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, _) = claimed_room(workspace.path())?;
+        // The connection reached the room before the host closed it, but
+        // the edit itself arrived after the final document was handed back.
+        let mut wire = raw(&host)?;
+        let snapshot = host.close_snapshot();
+        wire.send(&Request::Edit {
+            token: guest.token.clone(), target: Some(Target { id: None }),
+            edit: Box::new(Edit::Chat("in flight".into())), operation: Some("sent".into()),
+        })?;
+        assert_eq!(Error::find(&wire.response().unwrap_err()), Some(&Error::Expired));
+        assert_eq!(host.snapshot().revision, snapshot.revision);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_take_retries_and_renames_follow_the_accepted_upload() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let take = Take { asset: Some(wav(&local)?), upload_id: Some(Uuid::new_v4().to_string()), ..Default::default() };
+        let asset = local.describe(take.asset.as_deref().unwrap())?;
+        let mut first = raw(&host)?;
+        let mut retry = raw(&host)?;
+        for wire in [&mut first, &mut retry] {
+            wire.send(&Request::Record {
+                token: guest.token.clone(), target: Some(Target { id: None }), line: 1,
+                previous: None, take: Box::new(take.clone()), asset: asset.clone(),
+            })?;
+            assert!(matches!(wire.response()?, Response::Ready));
+        }
+        guest.edit(Edit::Rename("Bobby".into()))?;
+        for wire in [&mut first, &mut retry] {
+            wire.send_file(File::open(local.path(&asset.path)?)?, asset.size)?;
+            assert!(matches!(wire.response()?, Response::Ok));
+        }
+        let line = &host.snapshot().scene.lines[0];
+        assert_eq!(line.take.recorded_by.as_deref(), Some("Bobby"));
+        assert!(line.take_history.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_free_retries_do_not_leave_extra_wavs() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let mut scene = Scene::with_kind("Free".into(), crate::model::SceneKind::Free);
+        scene.tracks.push(crate::model::FreeTrack::new("a".into(), "A".into()));
+        host.replace(scene, vec![])?;
+        let target = Some(Target { id: guest.poll(0)?.context("scene")?.active_session });
+        let clip = crate::free::recorded_clip("a", wav(&local)?, 0.1, 0.0, "Bob", Some(Uuid::new_v4().to_string()), None);
+        let asset = local.describe(&clip.asset)?;
+        let mut first = raw(&host)?;
+        let mut retry = raw(&host)?;
+        for wire in [&mut first, &mut retry] {
+            wire.send(&Request::RecordClip {
+                token: guest.token.clone(), target: target.clone(), clip: Box::new(clip.clone()), asset: asset.clone(),
+            })?;
+            assert!(matches!(wire.response()?, Response::Ready));
+        }
+        for wire in [&mut first, &mut retry] {
+            wire.send_file(File::open(local.path(&asset.path)?)?, asset.size)?;
+            assert!(matches!(wire.response()?, Response::Ok));
+        }
+        assert_eq!(host.snapshot().scene.clips.len(), 1);
+        let recordings = workspace.path().join("host/recordings");
+        assert_eq!(std::fs::read_dir(recordings)?.flatten().filter(|file| file.path().extension().is_some_and(|e| e == "wav")).count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -2837,6 +2940,7 @@ mod tests {
         // A scene the disk refuses is not acknowledged, and the room does not change.
         assert!(guest.upload(&local, 1, None, take.clone()).is_err());
         assert!(host.snapshot().scene.lines[0].take.asset.is_none());
+        assert_eq!(std::fs::read_dir(workspace.path().join("host/recordings"))?.count(), 0);
         refuse.store(false, Ordering::Relaxed);
         guest.upload(&local, 1, None, take)?;
         let on_disk = lock(&saved).last().cloned().context("saved scene")?;

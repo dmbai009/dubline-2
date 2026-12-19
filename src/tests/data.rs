@@ -560,6 +560,153 @@ fn narrated(title: &str, takes: usize) -> Scene {
 }
 
 #[test]
+fn durability_hard_exit_mid_write_keeps_the_last_complete_scene() -> Result<()> {
+    // A separate test process exits without unwinding, so NamedTempFile's
+    // destructor cannot do the cleanup that a panic test would perform.
+    const CHILD: &str = "DUBLINE_TEST_CRASH_SCENE";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let data = fs::read(&path)?;
+        return archive::atomic_write(&path, |file| {
+            file.write_all(&data[..data.len() / 2])?;
+            file.sync_all()?;
+            std::process::exit(87);
+        });
+    }
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("studio"))?;
+    let library = Library::open(&store)?;
+    let id = Uuid::new_v4().to_string();
+    let mut scene = narrated("Resumable", 0);
+    scene.media.video = Some("media/movie.mp4".into());
+    fs::write(store.path("media/movie.mp4")?, b"video")?;
+    for round in 0..60 {
+        let line = &mut scene.lines[round % 3];
+        line.caption = format!("Дубль {round}");
+        let asset = format!("recordings/take{round}.wav");
+        fs::write(store.path(&asset)?, format!("take {round}"))?;
+        line.install_take(Take {
+            id: Some(format!("t{round}")), asset: Some(asset), effects: Some(vec![]), ..Default::default()
+        })?;
+        if round % 7 == 0 && !line.take_history.is_empty() {
+            line.restore_take(0)?;
+        }
+        library.save(&id, &scene, &[])?;
+        assert_eq!(library.read(&id)?.scene, scene);
+    }
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "tests::data::durability_hard_exit_mid_write_keeps_the_last_complete_scene"])
+        .env(CHILD, store.root().join("scenes").join(format!("{id}.json")))
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    assert_eq!(status.code(), Some(87));
+    let restarted = Library::open(&store)?;
+    assert_eq!(restarted.list()?.len(), 1);
+    assert_eq!(restarted.read(&id)?.scene, scene);
+    scene.title = "After restart".into();
+    restarted.save(&id, &scene, &[])?;
+    let project = dir.path().join("latest.dubline");
+    archive::save(&project, &restarted.read(&id)?.scene, &store)?;
+    let target = Store::new(dir.path().join("portable"))?;
+    let mut imported = archive::open(&project, &target)?;
+    by_content(&mut imported, &target)?;
+    by_content(&mut scene, &store)?;
+    assert_eq!(scene, imported);
+    Ok(())
+}
+
+#[test]
+fn durability_non_finite_trash_cannot_overwrite_a_readable_scene() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let library = Library::open(&Store::new(dir.path().to_owned())?)?;
+    let id = Uuid::new_v4().to_string();
+    let scene = narrated("Safe", 0);
+    library.save(&id, &scene, &[])?;
+    let mut trash = narrated("Deleted", 1).lines;
+    trash[0].take.pan = f32::NAN;
+    assert!(library.save(&id, &scene, &trash).is_err());
+    assert!(library.read(&id)?.trash.is_empty());
+    Ok(())
+}
+
+#[test]
+fn durability_portable_save_checks_that_the_reader_accepts_the_video() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("studio"))?;
+    let mut scene = narrated("Safe", 0);
+    let target = dir.path().join("project.dubline");
+    fs::write(&target, b"last good version")?;
+    fs::write(store.path("media/reference.wav")?, b"audio")?;
+    scene.media.video = Some("media/reference.wav".into());
+    assert!(archive::save(&target, &scene, &store).is_err());
+    assert_eq!(fs::read(target)?, b"last good version");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn durability_collect_respects_the_case_insensitive_store() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("studio"))?;
+    let library = Library::open(&store)?;
+    let scene = narrated("Safe", 1);
+    let file = store.path("recordings/TAKE0.WAV")?;
+    fs::write(&file, b"audio")?;
+    age(&file, Duration::from_secs(3600))?;
+    library.save(&Uuid::new_v4().to_string(), &scene, &[])?;
+    assert!(store.path("recordings/take0.wav")?.is_file());
+    assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 0);
+    assert!(file.exists());
+    Ok(())
+}
+
+#[test]
+fn durability_collection_ignores_non_recycled_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("studio"))?;
+    let library = Library::open(&store)?;
+    let recycle = store.root().join(workspace::RECYCLE);
+    fs::create_dir_all(&recycle)?;
+    for name in ["notes.txt", "manual-backup.wav", "1-diary.txt"] {
+        fs::write(recycle.join(name), b"keep")?;
+    }
+    workspace::collect_garbage(&store, &library, &Default::default(), 0)?;
+    assert_eq!(tree(&recycle).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn durability_bad_queue_update_keeps_the_original_audio_reference() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut queue = PendingTakes::open(dir.path());
+    let entry = pending(1, Some("scene"), 1);
+    queue.push(entry.clone(), None)?;
+    assert!(queue.update(&entry.upload_id, |record| record.take.volume = f32::INFINITY).is_err());
+    assert_eq!(PendingTakes::open(dir.path()).items(), [entry]);
+    Ok(())
+}
+
+#[test]
+fn durability_migration_after_a_crash_cannot_resurrect_a_sent_take() -> Result<()> {
+    for has_id in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("pending-take.json");
+        let mut queued = pending(2, None, 1);
+        PendingTakes::open(dir.path()).push(queued.clone(), None)?;
+        if !has_id {
+            queued.take.upload_id = None;
+        }
+        // The old file still exists after the queue file was committed.
+        fs::write(&legacy, serde_json::to_vec(&json!({ "line": 2, "invite": queued.invite, "take": queued.take }))?)?;
+        let mut queue = PendingTakes::open(dir.path());
+        assert_eq!(queue.items().len(), 1);
+        queue.remove(&queued.upload_id);
+        assert!(PendingTakes::open(dir.path()).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn the_library_lists_readable_scenes_and_skips_damaged_or_foreign_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path().join("workspace"))?;
@@ -696,6 +843,8 @@ fn collection_spares_partial_young_and_foreign_files_and_trims_the_oldest_first(
     let spared = [
         write("recordings/capture.partial.wav", 48)?,
         write("recordings/capture.partial.json", 48)?,
+        write("recordings/completed.wav", 48)?,
+        write("recordings/completed.partial.json", 48)?,
         write("media/readme.txt", 48)?,
         write("media/nested/old.wav", 48)?,
         write("media/.import.mp4", 48)?,
@@ -860,6 +1009,39 @@ fn a_copy_that_fails_midway_removes_what_it_wrote_and_keeps_the_source() -> Resu
     holds(store.root(), &files);
     let moved = workspace::copy_workspace(&store, &existing, &|_, _| Ok(()))?;
     holds(&moved, &files);
+    Ok(())
+}
+
+#[test]
+fn durability_finishing_a_move_to_the_same_folder_does_not_erase_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("Old"))?;
+    let path = store.path("recordings/take.wav")?;
+    fs::write(&path, b"audio")?;
+    let _ = workspace::finish_move(store.root(), &store.root().join("."));
+    assert_eq!(fs::read(&path)?, b"audio");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn durability_unreadable_scene_copies_are_not_assumed_equal() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir()?;
+    let old = Store::new(dir.path().join("Old"))?;
+    let library = Library::open(&old)?;
+    let id = Uuid::new_v4().to_string();
+    library.save(&id, &narrated("First", 0), &[])?;
+    let new = workspace::copy_workspace(&old, &dir.path().join("New"), &|_, _| Ok(()))?;
+    library.save(&id, &narrated("Final", 0), &[])?;
+    let path = PathBuf::from("scenes").join(format!("{id}.json"));
+    // Both handles still allow deletion, but neither allows reading.
+    let _old_lock = File::options().write(true).share_mode(4).open(old.root().join(&path))?;
+    let _new_lock = File::options().write(true).share_mode(4).open(new.join(&path))?;
+    let leftovers = workspace::finish_move(old.root(), &new);
+    assert!(leftovers.contains(&old.root().join(&path)));
+    drop((_old_lock, _new_lock));
+    assert_eq!(library.read(&id)?.scene.title, "Final");
     Ok(())
 }
 

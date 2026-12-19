@@ -287,7 +287,7 @@ impl Studio {
             PromptAction::ForcePause => self.edit_room(Edit::ForcePause),
             PromptAction::CloseAnyway => {
                 self.close_confirmed = true;
-                self.recording = None;
+                self.stop_recording();
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PromptAction::ClearData => self.clear_all_data(),

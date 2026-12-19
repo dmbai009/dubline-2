@@ -298,6 +298,12 @@ pub struct Quality {
     pub warnings: Vec<String>,
 }
 
+impl Quality {
+    pub(crate) fn finite(&self) -> bool {
+        self.duration.is_finite() && self.peak.is_finite() && self.rms.is_finite() && self.silence_ratio.is_finite()
+    }
+}
+
 impl Default for Take {
     fn default() -> Self {
         Self {
@@ -892,7 +898,8 @@ impl Scene {
                         && (-1.0..=1.0).contains(&take.pan)
                         && (0.0..=1.0).contains(&take.effect_amount)
                         && (-12.0..=12.0).contains(&take.pitch)
-                        && take.recorded_by.as_deref().is_none_or(nickname),
+                        && take.recorded_by.as_deref().is_none_or(nickname)
+                        && take.quality.as_ref().is_none_or(Quality::finite),
                     "Invalid clip mix"
                 );
                 ensure!(

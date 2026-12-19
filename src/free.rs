@@ -319,6 +319,7 @@ pub(crate) fn validate(scene: &Scene) -> Result<()> {
                 && crate::archive::safe_asset(&clip.asset)
                 && clip.asset.starts_with("recordings/")
                 && nickname(&clip.recorded_by)
+                && clip.quality.as_ref().is_none_or(crate::model::Quality::finite)
                 && clip.upload_id.as_deref().is_none_or(|id| valid_id(id) && uploads.insert(id)),
             "Invalid clip"
         );

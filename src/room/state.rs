@@ -30,7 +30,8 @@ pub(super) struct Peer {
     pub(super) activity: Option<u8>,
 }
 
-/// Recently applied edit operations, so that a replayed edit applies once.
+/// Recently applied edits per device. Other participants must not evict
+/// a disconnected guest's last operation before it can replay a lost reply.
 const OPERATION_MEMORY: usize = 500;
 
 /// Presence older than this is dropped, healing lost updates.
@@ -65,7 +66,7 @@ pub struct State {
     pub(super) presence: BTreeMap<String, (Presence, Instant)>,
     pub(super) sessions: Vec<crate::workspace::Entry>,
     pub(super) active_session: Option<String>,
-    pub(super) operations: VecDeque<String>,
+    operations: VecDeque<(String, VecDeque<String>)>,
     /// Guests' peer servers: info, the address they connect from, and when reported.
     pub(super) peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
     /// Sizes and hashes of room files, computed once.
@@ -156,6 +157,8 @@ impl State {
         self.redo.clear();
         self.recording.clear();
         self.free_recording.clear();
+        self.presence.clear();
+        self.asset_info.clear();
         // Guests that do not know Free scenes leave; joining again tells them to update.
         if self.scene.free() {
             let outdated: Vec<String> = self
@@ -184,6 +187,9 @@ impl State {
     /// Moves an author's history to a new name.
     fn rename_history(&mut self, from: &str, to: &str) {
         for history in [&mut self.undo, &mut self.redo] {
+            for change in history.values_mut().flatten() {
+                change.rename(from, to);
+            }
             if let Some(steps) = history.remove(from) {
                 history.insert(to.to_owned(), steps);
             }
@@ -227,10 +233,11 @@ impl State {
 
     /// Undoes (or redoes) the author's latest step, if what it changed is still as it left it.
     fn step(&mut self, author: &str, redo: bool, host: bool) -> Result<()> {
-        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let from = if redo { &self.redo } else { &self.undo };
         let change = from.get(author).and_then(|steps| steps.last()).ok_or(Error::NothingToUndo)?;
         let (mut scene, mut trash) = (self.scene.clone(), self.trash.clone());
         let inverse = change.revert(&mut scene, &mut trash)?;
+        self.check_history_locks(author, &scene)?;
         // Moderator controls remain protected even if access changed after the edit.
         ensure!(
             host || self.moderators.contains(author)
@@ -246,6 +253,7 @@ impl State {
             "Timings are protected"
         );
         (self.scene, self.trash) = (scene, trash);
+        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         from.get_mut(author).map(Vec::pop);
         let steps = to.entry(author.to_owned()).or_default();
         if steps.len() == HISTORY {
@@ -253,6 +261,43 @@ impl State {
         }
         steps.push(inverse);
         self.revision += 1;
+        Ok(())
+    }
+
+    /// Undo and redo must respect the same live locks as direct edits. Compare
+    /// the result, since a role claim can affect lines outside the undo rows.
+    fn check_history_locks(&self, author: &str, next: &Scene) -> Result<()> {
+        let line = |id| next.lines.iter().find(|row| row.id == id);
+        for (name, (id, at)) in &self.recording {
+            if at.elapsed() >= Duration::from_secs(900) { continue; }
+            if let Some(old) = self.scene.lines.iter().find(|row| row.id == *id) {
+                ensure!(line(*id).is_some_and(|new| {
+                    new.take.id == old.take.id && new.start == old.start && new.end == old.end
+                        && next.owner(new) == self.scene.owner(old)
+                }), Error::Locked { by: name.clone() });
+            }
+        }
+        for (name, (presence, at)) in &self.presence {
+            if name == author || at.elapsed() >= PRESENCE_TTL { continue; }
+            let busy = || Error::Locked { by: name.clone() };
+            if self.scene.editor_mode == EditorMode::Edit {
+                for id in &presence.editing {
+                    if let Some(old) = self.scene.lines.iter().find(|row| row.id == *id) {
+                        ensure!(line(*id).is_some_and(|new| new.caption == old.caption && new.character == old.character
+                            && new.start == old.start && new.end == old.end), busy());
+                    }
+                }
+            }
+            for id in &presence.clips {
+                ensure!(free::clip(&self.scene, id) == free::clip(next, id), busy());
+            }
+        }
+        for (name, track) in self.free_recorders() {
+            let old = free::track(&self.scene, &track);
+            let new = free::track(next, &track);
+            ensure!(new.is_some_and(|row| row.deleted.is_none() && row.claimed_by.as_ref() == old.and_then(|t| t.claimed_by.as_ref()))
+                && free::clips_on(&self.scene, &track).eq(free::clips_on(next, &track)), Error::Locked { by: name });
+        }
         Ok(())
     }
 
@@ -327,15 +372,17 @@ impl State {
     }
 
     pub(super) fn refresh_presence(&mut self) {
-        let gone: Vec<String> = self
-            .clients
-            .values()
-            .filter(|peer| peer.seen.elapsed() >= Duration::from_secs(60))
-            .map(|peer| peer.author.clone())
-            .collect();
+        // Decide a peer's expiry once. Otherwise a second peer crossing the
+        // timeout between two passes could disappear while leaving its locks.
+        let mut gone = Vec::new();
+        self.clients.retain(|_, peer| {
+            if peer.seen.elapsed() < Duration::from_secs(60) {
+                return true;
+            }
+            gone.push(peer.author.clone());
+            false
+        });
         if !gone.is_empty() {
-            self.clients
-                .retain(|_, peer| peer.seen.elapsed() < Duration::from_secs(60));
             self.moderators
                 .retain(|name| self.clients.values().any(|peer| &peer.author == name));
             for author in &gone {
@@ -456,10 +503,14 @@ impl State {
                 for owner in self.scene.role_claims.values_mut().filter(|owner| *owner == author) {
                     *owner = next.clone();
                 }
-                for line in &mut self.scene.lines {
-                    if line.claimed_by.as_deref() == Some(author) {
-                        line.claimed_by = Some(next.clone());
-                    }
+                for line in self.scene.lines.iter_mut().chain(&mut self.trash) {
+                    super::history::rename_line(line, author, &next);
+                }
+                for preset in self.scene.voice_presets.values_mut().filter(|preset| preset.created_by == author) {
+                    preset.created_by = next.clone();
+                }
+                for notice in self.signals.notices.iter_mut().filter(|notice| notice.to == author) {
+                    notice.to = next.clone();
                 }
                 if let Some(value) = self.scene.take_latency.remove(author) {
                     self.scene.take_latency.insert(next.clone(), value);
@@ -778,8 +829,11 @@ impl State {
                 ensure!(host, "This change requires the host");
                 let title = title.trim();
                 ensure!(!title.is_empty(), "Enter a scene title");
-                self.scene.title = title.to_owned();
-                self.scene.validate()?;
+                let previous = std::mem::replace(&mut self.scene.title, title.to_owned());
+                if let Err(error) = self.scene.validate() {
+                    self.scene.title = previous;
+                    return Err(error);
+                }
             }
             Edit::SetBacking(backing) => {
                 ensure!(host, "This change requires the host");
@@ -883,14 +937,17 @@ impl State {
             }
             Edit::UpdateLines(changes) => {
                 ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
-                let (scene, notices) = (self.scene.clone(), self.signals.notices.clone());
+                let (scene, notices, revision) = (self.scene.clone(), self.signals.notices.clone(), self.revision);
                 for (expected, line) in changes {
                     if let Err(error) = self.apply(author, Edit::UpdateLine { expected, line }, host) {
                         self.scene = scene;
                         self.signals.notices = notices;
+                        self.revision = revision;
                         return Err(error);
                     }
                 }
+                // The batch is published as a single revision and one undo step.
+                self.revision = revision;
             }
             Edit::UpdateLine { expected, mut line } => {
                 if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
@@ -1078,15 +1135,26 @@ impl State {
     /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
     pub(super) fn guest_edit(&mut self, token: &str, target: Option<super::Target>, edit: Edit, operation: Option<String>) -> Result<()> {
         let author = self.authorize(token)?;
-        let seen = operation.as_ref().is_some_and(|id| self.operations.contains(id));
-        if !seen {
-            super::Target::check(self, target.as_ref())?;
-            self.edit(&author, edit, false)?;
-            if let Some(id) = operation {
-                if self.operations.len() == OPERATION_MEMORY {
-                    self.operations.pop_front();
-                }
-                self.operations.push_back(id);
+        let device = &self.clients[token].device;
+        let key = if device.is_empty() { token.to_owned() } else { device.clone() };
+        let previous = self.operations.iter().position(|(owner, _)| owner == &key);
+        if let (Some(index), Some(id)) = (previous, &operation)
+            && self.operations[index].1.contains(id)
+        {
+            return Ok(());
+        }
+        super::Target::check(self, target.as_ref())?;
+        self.edit(&author, edit, false)?;
+        if let Some(id) = operation {
+            let mut recent = previous.and_then(|index| self.operations.remove(index)).map(|(_, ids)| ids).unwrap_or_default();
+            if recent.len() == OPERATION_MEMORY {
+                recent.pop_front();
+            }
+            recent.push_back(id);
+            self.operations.push_back((key, recent));
+            // Keep some room for returning devices without growing as people come and go.
+            if self.operations.len() > 2 * super::MAX_SESSIONS {
+                self.operations.pop_front();
             }
         }
         Ok(())
@@ -1274,6 +1342,69 @@ mod tests {
     }
 
     #[test]
+    fn failed_title_and_batch_edits_leave_a_saveable_room_at_the_same_revision() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.scene.editor_mode = EditorMode::Edit;
+        let original = state.scene.clone();
+        let revision = state.revision();
+        assert!(state.edit("Host", Edit::SetTitle("x".repeat(2001)), true).is_err());
+        assert_eq!(state.scene, original);
+        let update = |id: u64, title: &str| {
+            let before = line(&state, id);
+            (before.clone(), Line { caption: title.to_owned(), ..before })
+        };
+        let batch = vec![update(1, "first"), update(2, &"z".repeat(2001))];
+        assert!(state.edit("Host", Edit::UpdateLines(batch), true).is_err());
+        assert_eq!(state.scene, original);
+        assert_eq!(state.revision(), revision);
+        assert!(!state.can_undo("Host"));
+        state.scene.validate()
+    }
+
+    #[test]
+    fn independent_claims_survive_undo_redo_and_rename() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        let claim = |role: &str| Edit::ClaimRole { role: role.into(), release: false };
+        state.edit("Ann", claim("Hero"), false)?;
+        state.edit("Bob", claim("Friend"), false)?;
+        state.edit("Ann", Edit::UndoCaptionEdit, false)?;
+        assert_eq!(state.scene.role_claims, BTreeMap::from([("Friend".into(), "Bob".into())]));
+        state.edit("Ann", Edit::Rename("Anna".into()), false)?;
+        state.edit("Anna", Edit::Redo, false)?;
+        assert_eq!(state.scene.owner(&state.scene.lines[0]), Some("Anna"));
+        state.edit("Anna", Edit::UndoCaptionEdit, false)?;
+        state.edit("Host", claim("Hero"), true)?;
+        assert!(state.edit("Anna", Edit::Redo, false).is_err());
+        assert_eq!(state.scene.owner(&state.scene.lines[0]), Some("Host"));
+        assert!(state.can_redo("Anna"));
+        Ok(())
+    }
+
+    #[test]
+    fn undo_waits_for_the_other_editor_and_the_recorder() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.scene.editor_mode = EditorMode::Edit;
+        let before = line(&state, 1);
+        let mut patch = Patch::line(&before, &before);
+        patch.value.caption = "Revised".into();
+        state.edit("Ann", Edit::PatchLines(vec![patch]), false)?;
+        state.report_presence("Bob", Presence { editing: vec![1], ..Presence::default() });
+        let revision = state.revision();
+        assert!(state.edit("Ann", Edit::UndoCaptionEdit, false).is_err());
+        assert_eq!(state.revision(), revision);
+        state.presence.clear();
+        state.edit("Ann", Edit::UndoCaptionEdit, false)?;
+        assert_eq!(line(&state, 1), before);
+        state.scene.editor_mode = EditorMode::Dub;
+        state.edit("Bob", Edit::ClaimRole { role: "Hero".into(), release: false }, false)?;
+        state.edit("Bob", Edit::Recording(Some(1)), false)?;
+        assert!(state.edit("Bob", Edit::UndoCaptionEdit, false).is_err());
+        state.edit("Bob", Edit::Recording(None), false)?;
+        state.edit("Bob", Edit::UndoCaptionEdit, false)?;
+        Ok(())
+    }
+
+    #[test]
     fn undo_keeps_newer_edits_of_others() -> Result<()> {
         let mut state = State::new("Ann".into(), scene(), Vec::new());
         state.edit("Ann", Edit::SetEditMode(true), true)?;
@@ -1330,6 +1461,35 @@ mod tests {
     fn offer(state: &mut State, author: &str, port: u16, ip: &str) {
         let info = PeerInfo { port, key: "ab".repeat(32), have: vec!["media/backing.wav".into()] };
         state.report_peer(author, Some(info), ip.parse().expect("address"));
+    }
+
+    #[test]
+    fn a_rejoining_device_does_not_repeat_an_edit_after_a_busy_interval() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), vec![]);
+        guest(&mut state, "first", "Bob");
+        guest(&mut state, "other", "Cat");
+        state.guest_edit("first", None, Edit::Chat("once".into()), Some("lost".into()))?;
+        state.leave("first");
+        for index in 0..OPERATION_MEMORY {
+            state.guest_edit("other", None, Edit::Recording(None), Some(index.to_string()))?;
+        }
+        guest(&mut state, "second", "Bob");
+        state.clients.get_mut("second").unwrap().device = "device-first".into();
+        let revision = state.revision();
+        state.guest_edit("second", None, Edit::Chat("once".into()), Some("lost".into()))?;
+        assert_eq!(state.revision(), revision);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_scenes_drops_the_previous_edit_leases() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), vec![]);
+        state.report_presence("Bob", Presence { editing: vec![1], ..Default::default() });
+        let mut next = scene();
+        next.editor_mode = EditorMode::Edit;
+        state.replace(next, vec![])?;
+        state.leased("Ann", &[1])?;
+        Ok(())
     }
 
     #[test]

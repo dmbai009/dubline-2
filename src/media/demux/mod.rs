@@ -183,6 +183,13 @@ pub struct Track {
     pub pcm: Option<PcmFormat>,
 }
 
+/// Preview, codec selection and export must use the same camera angle.
+pub(super) fn video_track(tracks: &[Track]) -> Option<&Track> {
+    let mut video = tracks.iter().filter(|track| track.kind == TrackKind::Video);
+    let first = video.next()?;
+    if first.default { Some(first) } else { video.find(|track| track.default).or(Some(first)) }
+}
+
 /// The sample layout of uncompressed audio: interleaved, every channel `bits` wide.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PcmFormat {

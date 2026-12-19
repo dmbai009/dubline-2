@@ -201,6 +201,81 @@ fn onset(path: &Path) -> Result<f64> {
     Ok(found.context("no click")? as f64 / f64::from(RATE))
 }
 
+#[test]
+fn media_stress_copy_keeps_the_same_video_track_as_the_preview() -> Result<()> {
+    use filmcraft_matroska as mkv;
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("angles.mkv");
+    let (one, a) = video_packets(&clip("vp8.webm"))?;
+    let (two, b) = video_packets(&clip("vp9_8.webm"))?;
+    let make = |track: &demux::Track| {
+        let mut spec = mkv::TrackSpec::new(mkv::TrackKind::Video, track.codec_name.clone());
+        spec.video_size = Some((track.width, track.height));
+        spec.default_duration_ns = Some(41_666_667);
+        spec
+    };
+    let mut first = make(&one);
+    first.name = Some("A".into());
+    let mut writer = mkv::MkvWriter::new(std::fs::File::create(&source)?, vec![first, make(&two)], Default::default())?;
+    for (one, two) in a.iter().zip(&b) {
+        for (index, packet) in [one, two].iter().enumerate() {
+            writer.write_frame(index, (packet.pts * 1e9).round() as i64, packet.keyframe, &packet.data, None)?;
+        }
+    }
+    writer.finish()?;
+    // TrackSpec omits FlagDefault. Replace the first track's one-byte name
+    // with FlagDefault = false, keeping the length of its element.
+    let mut bytes = std::fs::read(&source)?;
+    let at = bytes.windows(4).position(|w| w == [0x53, 0x6e, 0x81, b'A']).context("track name")?;
+    bytes[at..at + 4].copy_from_slice(&[0x88, 0x40, 0x01, 0x00]);
+    std::fs::write(&source, bytes)?;
+    let preview = Player::open(&source)?;
+    assert_eq!(preview.track().codec, CodecId::Vp9);
+    let out = dir.path().join("copy.mkv");
+    media::mux::copy(&mut std::fs::File::create(&out)?, Format::Matroska, &source, media::mux::Start::Beginning, None, None, false, &|_| Ok(()))?;
+    let (copied, packets) = video_packets(&out)?;
+    assert_eq!(copied.codec, preview.track().codec);
+    assert_eq!(packets[0].data, b[0].data);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn media_stress_exact_frame_range_never_appends_an_extra_picture() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = clip("h264_main.mp4");
+    let out = dir.path().join("range.mp4");
+    let mut options = settings(0.1, 0.8, false);
+    options.fps = 30;
+    media::export(&out, &source, &mut Mixer::samples(click(0.5))?, options, |_| Ok(()))?;
+    assert_eq!(video_packets(&out)?.1.len(), 21);
+    assert!((onset(&out)? - 0.4).abs() < 0.003);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn media_stress_cancel_does_not_start_another_encoder_or_overwrite_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = clip("h264_main.mp4");
+    let out = dir.path().join("previous.mp4");
+    for copy in [true, false] {
+        std::fs::write(&out, b"previous")?;
+        let mut options = settings(0.0, 1.0, copy);
+        options.acceleration = Acceleration::Auto;
+        let cancelled = std::cell::Cell::new(false);
+        let result = media::export(&out, &source, &mut silence()?, options, |progress| {
+            if progress > 0.0 && !cancelled.replace(true) {
+                anyhow::bail!("cancelled by user");
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "cancelled by user");
+        assert_eq!(std::fs::read(&out)?, b"previous");
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn the_new_sound_stays_in_sync_with_the_copied_picture() -> Result<()> {

@@ -134,6 +134,46 @@ fn places<'a>(scene: &'a Scene, trash: &'a [Line]) -> BTreeMap<u64, (Place, &'a 
 }
 
 impl Change {
+    /// Names change outside undo. Keep both sides of a step in the same
+    /// namespace as the live document, including steps of other participants.
+    pub(super) fn rename(&mut self, from: &str, to: &str) {
+        for row in &mut self.rows {
+            for (_, line) in row.before.iter_mut().chain(&mut row.after) {
+                rename_line(line, from, to);
+            }
+        }
+        for item in &mut self.tracks {
+            for (_, track) in item.before.iter_mut().chain(&mut item.after) {
+                if track.claimed_by.as_deref() == Some(from) {
+                    track.claimed_by = Some(to.to_owned());
+                }
+            }
+        }
+        for item in &mut self.clips {
+            for (_, clip) in item.before.iter_mut().chain(&mut item.after) {
+                if clip.recorded_by == from {
+                    clip.recorded_by = to.to_owned();
+                }
+            }
+        }
+        for (name, old, new) in &mut self.fields {
+            for value in [old, new] {
+                if let Some(entries) = value.as_object_mut() {
+                    for entry in entries.values_mut() {
+                        let owner = match name.as_str() {
+                            "roleClaims" => Some(entry),
+                            "voicePresets" => entry.get_mut("createdBy"),
+                            _ => None,
+                        };
+                        if let Some(owner) = owner && owner.as_str() == Some(from) {
+                            *owner = Value::String(to.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The change from one state of the scene and trash to another.
     pub fn between(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line]) -> Result<Self> {
         let old = object(&scene_head(before))?;
@@ -211,6 +251,13 @@ impl Change {
             let lines = std::mem::take(&mut staged.lines);
             let mut map = object(&staged)?;
             for (name, before, after) in &self.fields {
+                // A claim or a voice change on one role must not prevent another
+                // participant from undoing their own edit on a different role.
+                if matches!(name.as_str(), "roleClaims" | "roleEffects" | "voicePresets" | "audioMetadata") {
+                    let current = map.get(name).ok_or(Error::Conflict)?;
+                    map.insert(name.clone(), merge::<Value>(current, before, after)?);
+                    continue;
+                }
                 ensure!(map.get(name).unwrap_or(&Value::Null) == after, Error::Conflict);
                 if before.is_null() {
                     map.remove(name);
@@ -290,6 +337,17 @@ impl Change {
             found.push(clip.asset.clone());
         }
         found
+    }
+}
+
+pub(super) fn rename_line(line: &mut Line, from: &str, to: &str) {
+    if line.claimed_by.as_deref() == Some(from) {
+        line.claimed_by = Some(to.to_owned());
+    }
+    for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+        if take.recorded_by.as_deref() == Some(from) {
+            take.recorded_by = Some(to.to_owned());
+        }
     }
 }
 

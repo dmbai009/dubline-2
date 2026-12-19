@@ -291,12 +291,7 @@ impl Studio {
                         let enter = text.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         if ui.add_enabled(valid, primary(lang.tr("save"))).clicked() || (valid && enter) {
                             let next = self.dialogs.nickname.trim().to_owned();
-                            if !self.local() && next != self.prefs.name {
-                                self.edit_room(Edit::Rename(next.clone()));
-                            }
-                            self.prefs.name = next;
-                            self.dialogs.nickname.clone_from(&self.prefs.name);
-                            self.persist_settings();
+                            self.request_rename(next);
                         }
                     });
                 });
