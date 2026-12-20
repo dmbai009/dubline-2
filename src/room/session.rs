@@ -1400,6 +1400,9 @@ mod tests {
     fn resumes_replay_the_ring_and_everything_else_gets_a_snapshot() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
+        // This test publishes synthetic revisions directly. Keep the background
+        // publisher from replacing them with the unchanged room on its next tick.
+        let _state = lock(&host.state);
         let hub = &host.hub;
         let start = lock(&hub.inner).latest.snapshot.revision;
         churn(hub, 10);
@@ -1426,6 +1429,7 @@ mod tests {
     fn a_lagging_guest_gets_one_snapshot_instead_of_its_backlog() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
+        let _state = lock(&host.state); // Only churn() publishes during this test.
         let hub = &host.hub;
         let slow = detached("slow");
         let latest = lock(&hub.inner).latest.snapshot.revision;
@@ -1433,9 +1437,7 @@ mod tests {
         churn(hub, QUEUE + 3);
         let last = lock(&hub.inner).latest.snapshot.revision;
         let Down::Snapshot { snapshot, .. } = decode(&slow.next(hub).context("snapshot")?)? else { bail!("expected a snapshot") };
-        // The room's own publisher may add a revision meanwhile; the snapshot holds at least
-        // everything published here.
-        assert!(snapshot.revision >= last, "{} < {last}", snapshot.revision);
+        assert_eq!(snapshot.revision, last);
         assert!(snapshot.chat.iter().any(|message| message.text == last.to_string()));
         // Afterwards it follows deltas again.
         churn(hub, 1);
@@ -1611,6 +1613,7 @@ mod tests {
     fn the_ring_of_recent_deltas_keeps_to_its_byte_budget() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
+        let _state = lock(&host.state); // Only the synthetic updates below may enter the ring.
         let hub = &host.hub;
         let start = lock(&hub.inner).latest.snapshot.revision;
         // Large updates: the byte budget binds long before the count of deltas does.
