@@ -492,7 +492,11 @@ impl Studio {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mine = self.recording.as_ref().and_then(|recording| recording.free.as_deref()) == Some(track.id.as_str());
             let holder_ok = track.claimed_by.as_deref().is_none_or(|holder| holder == me);
-            if mine {
+            if self.transport.arming.is_some() {
+                if ui.add(CssButton::new(Kind::Outline, lang.tr("dialog.cancel"))).clicked() {
+                    self.stop_recording();
+                }
+            } else if mine {
                 if ui.add(CssButton::new(Kind::Delete, format!("■ {}", lang.tr("inspector.stopRecording")))).clicked() {
                     self.stop_recording();
                 }

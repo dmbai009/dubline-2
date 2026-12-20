@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use snow::{Builder, StatelessTransportState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     Arc, Mutex,
@@ -267,6 +267,8 @@ enum Request {
     Download {
         token: String,
         asset: String,
+        #[serde(default)]
+        offset: u64,
     },
     Record {
         token: String,
@@ -324,6 +326,7 @@ enum Response {
         peers: BTreeMap<String, PeerStatus>,
     },
     Asset(Asset),
+    Resumed { asset: Asset, offset: u64 },
     Located {
         asset: Asset,
         peers: Vec<PeerHint>,
@@ -655,6 +658,12 @@ impl WireWriter {
     }
 }
 
+#[derive(Default)]
+struct PartialFile {
+    done: u64,
+    hash: Sha256,
+}
+
 impl WireReader {
     fn read(&mut self) -> Result<&[u8]> {
         recv_frame(&mut *self.socket, &mut self.encrypted)?;
@@ -695,24 +704,27 @@ impl WireReader {
     }
 
     fn receive_file(&mut self, target: &mut impl Write, asset: &Asset) -> Result<()> {
+        self.receive_remaining(target, asset, &mut PartialFile::default(), &|_| Ok(()))
+    }
+
+    fn receive_remaining(&mut self, target: &mut impl Write, asset: &Asset, partial: &mut PartialFile, progress: &dyn Fn(u64) -> Result<()>) -> Result<()> {
         ensure!(
-            archive::valid_asset(asset),
+            archive::valid_asset(asset) && partial.done <= asset.size,
             "Invalid room asset description"
         );
-        let mut hash = Sha256::new();
-        let mut remaining = asset.size;
-        while remaining > 0 {
+        while partial.done < asset.size {
             let chunk = self.read()?;
             ensure!(
-                !chunk.is_empty() && chunk.len() as u64 <= remaining,
+                !chunk.is_empty() && chunk.len() as u64 <= asset.size - partial.done,
                 "Invalid room asset length"
             );
-            target.write_all(chunk)?;
-            hash.update(chunk);
-            remaining -= chunk.len() as u64;
+            target.write_all(chunk).map_err(std::io::Error::other)?;
+            partial.hash.update(chunk);
+            partial.done += chunk.len() as u64;
+            progress(partial.done)?;
         }
         ensure!(
-            hex::encode(hash.finalize()) == asset.sha256,
+            hex::encode(partial.hash.clone().finalize()) == asset.sha256,
             "Media hash mismatch"
         );
         Ok(())
@@ -1405,7 +1417,7 @@ fn answer(
             };
             wire.send(&Response::Located { asset: info, peers })?;
         }
-        Request::Download { token, asset } => {
+        Request::Download { token, asset, offset } => {
             {
                 let mut state = lock(state);
                 state.authorize(&token)?;
@@ -1416,8 +1428,15 @@ fn answer(
                 );
             }
             let info = store.describe(&asset)?;
-            wire.send(&Response::Asset(info.clone()))?;
-            wire.send_file(File::open(store.path(&info.path)?)?, info.size)?;
+            ensure!(offset == 0 || offset < info.size, "Invalid media offset");
+            let mut file = File::open(store.path(&info.path)?)?;
+            if offset == 0 {
+                wire.send(&Response::Asset(info.clone()))?;
+            } else {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+                wire.send(&Response::Resumed { asset: info.clone(), offset })?;
+            }
+            wire.send_file(file, info.size - offset)?;
         }
         Request::Record {
             token,
@@ -1563,6 +1582,75 @@ fn answer(
         }
     }
     Ok(())
+}
+
+fn transient_download(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        // WinHTTP WebSockets report native codes even when FormatMessage fails.
+        matches!(e.raw_os_error(), Some(12002 | 12029 | 12030 | 12032))
+            || matches!(e.kind(), TimedOut | UnexpectedEof | ConnectionReset | ConnectionAborted
+                | ConnectionRefused | BrokenPipe | NotConnected | WouldBlock)
+    })
+}
+
+/// Resume at the last complete frame. Older hosts ignore the offset and
+/// answer with a full Asset, in which case both file and digest start over.
+fn download_media(
+    mut connect: impl FnMut() -> Result<Wire>,
+    token: &str,
+    name: &str,
+    file: &mut File,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f64),
+) -> Result<Asset> {
+    let check = || -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
+        Ok(())
+    };
+    let mut partial = PartialFile::default();
+    let mut previous: Option<Asset> = None;
+    let mut retry = 0;
+    loop {
+        check()?;
+        let result = (|| -> Result<Asset> {
+            let mut wire = connect()?;
+            wire.send(&Request::Download { token: token.into(), asset: name.into(), offset: partial.done })?;
+            let info = match wire.response()? {
+                Response::Asset(info) => {
+                    file.set_len(0).map_err(std::io::Error::other)?;
+                    file.rewind().map_err(std::io::Error::other)?;
+                    partial = PartialFile::default();
+                    info
+                }
+                Response::Resumed { asset, offset } => {
+                    ensure!(offset == partial.done && offset > 0 && previous.as_ref().is_some_and(|old|
+                        old.size == asset.size && old.sha256 == asset.sha256), "Unexpected media continuation");
+                    asset
+                }
+                _ => bail!("Unexpected media response"),
+            };
+            ensure!(info.path == name, "Unexpected asset");
+            previous = Some(info.clone());
+            check()?;
+            wire.reader.receive_remaining(file, &info, &mut partial, &|done| {
+                progress(done as f64 / info.size.max(1) as f64);
+                check()
+            })?;
+            Ok(info)
+        })();
+        check()?;
+        match result {
+            Err(error) if transient_download(&error) && retry < 3 => {
+                for _ in 0..(5 << retry) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    check()?;
+                }
+                retry += 1;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// What a guest's poll brings back.
@@ -1953,41 +2041,9 @@ impl Guest {
                 }
                 continue;
             }
-            let mut wire = self.connect()?;
-            wire.send(&Request::Download {
-                token: self.token.clone(),
-                asset: name.into(),
-            })?;
-            let Response::Asset(info) = wire.response().with_context(|| format!("Requesting {name} from the host"))? else {
-                bail!("Unexpected media response");
-            };
-            ensure!(info.path == name, "Unexpected asset");
-            {
-                struct Counting<'a> {
-                    cancel: &'a AtomicBool,
-                    inner: &'a mut tempfile::NamedTempFile,
-                    done: u64,
-                    size: u64,
-                    report: &'a dyn Fn(f64),
-                }
-                impl Write for Counting<'_> {
-                    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                        if self.cancel.load(Ordering::Relaxed) {
-                            return Err(std::io::Error::other("Join cancelled"));
-                        }
-                        let written = self.inner.write(data)?;
-                        self.done += written as u64;
-                        (self.report)(self.done as f64 / self.size.max(1) as f64);
-                        Ok(written)
-                    }
-                    fn flush(&mut self) -> std::io::Result<()> {
-                        self.inner.flush()
-                    }
-                }
-                let report = |fraction: f64| progress(((index as f64 + fraction) / f64::from(count)) as f32);
-                let mut counting = Counting { cancel, inner: &mut file, done: 0, size: info.size, report: &report };
-                wire.receive_file(&mut counting, &info).with_context(|| format!("Downloading {name} from the host"))?;
-            }
+            let info = download_media(|| self.connect(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
+                progress(((index as f64 + fraction) / f64::from(count)) as f32);
+            }).with_context(|| format!("Downloading {name} from the host"))?;
             match store.commit(name, file) {
                 Ok(()) => {}
                 Err(_)
@@ -3174,7 +3230,7 @@ mod tests {
         assert!(refused(&host, &forged)?.contains("expired"));
         // Room files outside the scene, outside the storage folder, or the host's own video.
         for asset in ["media/../../secret.wav", "..\\..\\Windows\\win.ini", "media/unlisted.wav", "C:/Windows/win.ini"] {
-            let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into() })?;
+            let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into(), offset: 0 })?;
             assert!(text.contains("unavailable"), "{asset}: {text}");
             assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into(), peers: true })?.contains("unavailable"));
         }
@@ -3274,6 +3330,68 @@ mod tests {
         let mut hostile = snapshot.clone();
         hostile.scene.roles.push(String::new());
         assert!(verify(&hostile).is_err(), "An invalid scene is refused too");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_media_resumes_after_winhttp_reset_and_verifies_the_whole_file() -> Result<()> {
+        struct Interrupt(std::io::Take<Box<dyn Read + Send>>);
+        impl Read for Interrupt {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.limit() == 0 {
+                    return Err(std::io::Error::from_raw_os_error(12030));
+                }
+                self.0.read(buf)
+            }
+        }
+        let workspace = tempfile::tempdir()?;
+        let store = Store::new(workspace.path().join("host"))?;
+        let source = workspace.path().join("background.wav");
+        let bytes: Vec<_> = (0..3 * CHUNK).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &bytes)?;
+        let name = store.add(&source, false)?;
+        let mut scene = Scene::new("Studio".into());
+        scene.media.backing = Some(name.clone());
+        let host = Host::start(0, "Alice".into(), scene, store)?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let mut file = tempfile::tempfile()?;
+        let mut connections = 0;
+        let progress = std::cell::RefCell::new(Vec::new());
+        download_media(|| {
+            let mut wire = guest.connect()?;
+            connections += 1;
+            if connections == 1 {
+                // Break midway through the second data frame, after the header.
+                wire.reader.socket = Box::new(Interrupt(wire.reader.socket.take(CHUNK as u64 + 4096)));
+            }
+            Ok(wire)
+        }, &guest.token, &name, &mut file, &AtomicBool::new(false), &|p| progress.borrow_mut().push(p))?;
+        assert_eq!(connections, 2);
+        assert_eq!(progress.into_inner(), vec![1.0 / 3.0, 2.0 / 3.0, 1.0]);
+        file.rewind()?;
+        let mut received = Vec::new();
+        file.read_to_end(&mut received)?;
+        assert_eq!(received, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_or_refused_downloads_do_not_retry() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        for cancelled in [false, true] {
+            let mut attempts = 0;
+            let cancel = AtomicBool::new(false);
+            let result = download_media(|| {
+                attempts += 1;
+                if cancelled {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err(std::io::Error::from_raw_os_error(12030).into());
+                }
+                bail!("Media hash mismatch")
+            }, "", "", &mut file, &cancel, &|_| {});
+            assert_eq!(attempts, 1);
+            assert_eq!(result.unwrap_err().to_string(), if cancelled { "Join cancelled" } else { "Media hash mismatch" });
+        }
         Ok(())
     }
 

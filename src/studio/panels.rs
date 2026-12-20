@@ -387,6 +387,12 @@ impl Studio {
         let lang = self.prefs.locale;
         let me = online && name == self.prefs.name;
         let moderator = online && self.moderators.contains(name);
+        let (ping, activity) = if me && self.guest() {
+            (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8))
+        } else {
+            self.peers.get(name).map_or((None, None), |peer| (peer.ping, peer.activity))
+        };
+        let show_ping = online && !self.local() && (ping.is_some() || !is_host);
         let live_line = if me { self.recording.as_ref().map(|recording| recording.line) } else { online.then(|| self.live.get(name).copied()).flatten() };
         // In a Free scene: the track this participant records on, and the one they hold.
         let free_scene = self.scene.free();
@@ -445,17 +451,6 @@ impl Studio {
                         ui.label(RichText::new("✓").size(13.0).color(palette.success))
                             .on_hover_text(lang.tr("studio.done"));
                     }
-                    let tags_width = 90.0;
-                    widgets::label_in(
-                        ui,
-                        [(ui.available_width() - tags_width).max(30.0), 18.0],
-                        egui::Label::new(
-                            RichText::new(name)
-                                .font(bold(13.0))
-                                .color(palette.text.gamma_multiply(opacity)),
-                        )
-                        .truncate(),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let menu = online && !me && self.session.host().is_some();
@@ -497,34 +492,42 @@ impl Studio {
                                 palette.warning_text,
                             );
                         }
+                        // Lay out the badges and moderation menu first, then fit
+                        // the name and latency into the space actually left.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let latency = show_ping.then(|| {
+                                let color = match ping {
+                                    Some(ms) if ms < 80 => if palette.light { rgb(0x166534) } else { rgb(0x6ee7b7) },
+                                    Some(ms) if ms < 150 => palette.warning_text,
+                                    Some(ms) if ms < 300 => if palette.light { rgb(0x9a3412) } else { rgb(0xfdba74) },
+                                    Some(_) => if palette.light { rgb(0x991b1b) } else { rgb(0xfca5a5) },
+                                    None => palette.secondary,
+                                };
+                                let ms = ping.map_or_else(|| "—".to_owned(), |ms| ms.to_string());
+                                let full = format!("{ms} ms");
+                                let font = FontId::proportional(10.0);
+                                let available = ui.available_width() - 32.0;
+                                let label = [format!("● {full}"), format!("{ms}ms"), ms, "●".into()].into_iter()
+                                    .map(|s| ui.painter().layout_no_wrap(s, font.clone(), color))
+                                    .find(|galley| galley.size().x <= available);
+                                (label, full, color)
+                            });
+                            let reserve = latency.as_ref().and_then(|(g, _, _)| g.as_ref()).map_or(0.0, |g| g.size().x + 12.0);
+                            let width = (ui.available_width() - reserve).max(1.0);
+                            widgets::label_in(ui, [width, 18.0], egui::Label::new(
+                                RichText::new(name).font(bold(13.0)).color(palette.text.gamma_multiply(opacity)),
+                            ).truncate()).on_hover_text(name);
+                            if let Some((Some(galley), full, color)) = latency {
+                                let (rect, response) = ui.allocate_exact_size(galley.size() + Vec2::new(8.0, 4.0), Sense::hover());
+                                ui.painter().rect_filled(rect, 5, color.gamma_multiply(0.12));
+                                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+                                response.on_hover_text(full);
+                            }
+                        });
                     });
                 });
                 if compact {
                     return;
-                }
-                // `.player-network`: ping to the host and download progress.
-                let (ping, activity) = if me && self.guest() {
-                    (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8))
-                } else {
-                    self.peers.get(name).map_or((None, None), |peer| (peer.ping, peer.activity))
-                };
-                if online && !self.local() && (ping.is_some() || !is_host) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let (text, color) = match ping {
-                            Some(ms) if ms < 80 => (format!("● {ms} ms"), if palette.light { rgb(0x166534) } else { rgb(0x6ee7b7) }),
-                            Some(ms) if ms < 150 => (format!("● {ms} ms"), palette.warning_text),
-                            Some(ms) if ms < 300 => (format!("● {ms} ms"), if palette.light { rgb(0x9a3412) } else { rgb(0xfdba74) }),
-                            Some(ms) => (format!("● {ms} ms"), if palette.light { rgb(0x991b1b) } else { rgb(0xfca5a5) }),
-                            None => ("● — ms".to_owned(), palette.secondary),
-                        };
-                        egui::Frame::new()
-                            .fill(color.gamma_multiply(0.12))
-                            .stroke(Stroke::new(1.0, color.gamma_multiply(0.2)))
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(4, 2))
-                            .show(ui, |ui| ui.label(RichText::new(text).size(10.0).color(color)));
-                    });
                 }
                 if let Some(pct) = activity {
                     tag(ui, &lang.tf("lobby.downloading", &[("pct", &pct)]), rgba(0x22d3ee, 0.14), rgb(0x67e8f9));
@@ -693,18 +696,13 @@ impl Studio {
         let enabled = !self.local();
         row.add_enabled_ui(enabled, |ui| {
             let width = (ui.available_width() - 44.0).max(50.0);
-            let input = ui.add_sized(
-                [width, 32.0],
-                egui::TextEdit::singleline(&mut self.message)
-                    .hint_text(lang.tr("chat.placeholder"))
-                    .char_limit(500)
-                    .margin(Vec2::new(10.0, 7.0)),
-            );
+            let input = self.chat_input(ui, width, messages);
             let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             let send = ui
                 .add(CssButton::new(Kind::Record, "➤").min_size(Vec2::new(38.0, 32.0)))
                 .clicked();
             if (send || enter) && !self.message.trim().is_empty() {
+                self.mentions = None;
                 let message = std::mem::take(&mut self.message);
                 self.edit_room(Edit::Chat(message));
                 input.request_focus();

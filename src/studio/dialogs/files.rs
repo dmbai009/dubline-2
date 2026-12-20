@@ -433,9 +433,9 @@ impl Studio {
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
         self.job(move || {
-            let progress = |value: f32| {
+            let progress = |stage, value| {
                 ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
-                let _ = tx.send(Event::Progress(value));
+                let _ = tx.send(Event::ImportProgress(stage, value));
                 ctx.request_repaint();
                 Ok(())
             };
@@ -965,7 +965,7 @@ fn build_scene(
     form: SceneForm,
     store: &Store,
     acceleration: media::Acceleration,
-    progress: &dyn Fn(f32) -> Result<()>,
+    progress: &dyn Fn(super::super::import::Stage, f32) -> Result<()>,
     notice: &dyn Fn(media::Unsupported),
 ) -> Result<Scene> {
     let path = form.video.context("Choose a video first")?;

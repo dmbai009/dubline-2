@@ -7,6 +7,7 @@ use egui::{Align, CornerRadius, Layout, UiBuilder};
 
 pub(super) const RATES: [f64; 6] = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const PROMPTER_MAX_LINES: usize = 4;
+const TRANSPORT_HEIGHT: f32 = 78.0;
 
 /// `0:00` clock of the transport.
 pub(super) fn short_clock(seconds: f64) -> String {
@@ -21,13 +22,24 @@ pub(super) fn short_clock(seconds: f64) -> String {
 impl Studio {
     pub(super) fn viewer(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
-        let transport_h = if self.fullscreen { 0.0 } else { 78.0 };
-        let video = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - transport_h));
+        let mut bar = rect;
+        bar.min.y = (rect.bottom() - TRANSPORT_HEIGHT).max(rect.top());
+        // Keep the controls alive when scrubbing outside the bar or picking a
+        // playback speed from the popup above it. Never resize the fullscreen image.
+        let controls = !self.fullscreen || egui::Popup::is_any_open(ui.ctx()) || ui.input(|input| {
+            let pointer = &input.pointer;
+            pointer.hover_pos().is_some_and(|p| bar.expand(12.0).contains(p))
+                || pointer.any_down() && pointer.press_origin().is_some_and(|p| bar.contains(p))
+        });
+        let mut surface = rect;
+        if controls {
+            surface.max.y = bar.top();
+        }
+        let video = if self.fullscreen { rect } else { surface };
         let mut video_ui = ui.new_child(UiBuilder::new().max_rect(video));
         video_ui.set_clip_rect(video.intersect(ui.clip_rect()));
-        self.video(&mut video_ui, video);
-        if transport_h > 0.0 {
-            let bar = Rect::from_min_max(Pos2::new(rect.left(), video.bottom()), rect.max);
+        self.video(&mut video_ui, video, surface);
+        if controls {
             let palette = self.prefs.theme.palette();
             ui.painter().rect_filled(
                 bar,
@@ -136,7 +148,7 @@ impl Studio {
                 if ui.add(small("").glyph(glyph).hint(hint)).clicked() {
                     self.pop_video(!popped);
                 }
-                if !popped
+                if !popped && !self.fullscreen
                     && ui
                         .add(small(if self.expanded { "⤡" } else { "⤢" }).hint(lang.tr(if self.expanded {
                             "video.collapse"
@@ -200,10 +212,12 @@ impl Studio {
     }
 
     pub(super) fn apply_listening_volume(&self) {
+        let volume = if self.muted { 0.0 } else { self.prefs.monitor_volume };
         if let Some(playback) = &self.transport.playback {
-            playback
-                .output
-                .set_volume(if self.muted { 0.0 } else { self.prefs.monitor_volume });
+            playback.output.set_volume(volume);
+        }
+        if let Some(output) = self.recording.as_ref().and_then(|r| r.monitor.as_ref()) {
+            output.set_volume(volume);
         }
     }
 
@@ -234,9 +248,9 @@ impl Studio {
         }
     }
 
-    pub(super) fn video(&mut self, ui: &mut Ui, rect: Rect) {
+    fn video(&mut self, ui: &mut Ui, rect: Rect, surface: Rect) {
         let palette = self.prefs.theme.palette();
-        let response = ui.interact(rect, ui.scope_id().with("video-surface"), Sense::click());
+        let response = ui.interact(surface, ui.scope_id().with("video-surface"), Sense::click());
         let p = ui.painter_at(rect);
         p.rect_filled(rect, CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, Color32::BLACK);
         let fit = |size: Vec2| Rect::from_center_size(rect.center(), size * (rect.width() / size.x).min(rect.height() / size.y));
@@ -267,8 +281,8 @@ impl Studio {
                 palette.secondary,
             );
         }
-        self.prompter(&p, rect);
-        self.record_cue(&p, rect);
+        self.prompter(&p, surface);
+        self.record_cue(&p, surface);
         self.watch_countdown(&p, rect);
         if response.clicked() && self.scene.media.video.is_none() && !self.guest() && !self.scene.free() {
             self.open_scene_dialog();

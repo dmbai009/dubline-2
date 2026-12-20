@@ -227,7 +227,7 @@ impl Studio {
             let area = if self.fullscreen { rect } else { rect.shrink(6.0) };
             if self.fullscreen {
                 let mut video = ui.new_child(egui::UiBuilder::new().max_rect(area));
-                self.video(&mut video, area);
+                self.viewer(&mut video);
             } else {
                 self.viewer(&mut panels::panel(ui, "video-window", area, Color32::BLACK));
             }

@@ -30,6 +30,13 @@ pub(super) struct VideoImport {
     pub kind: crate::model::SceneKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    Video,
+    Saving,
+    Audio,
+}
+
 /// Builds a scene from a video. Codecs are checked before anything is
 /// copied; an audio track that cannot be decoded is left out and reported
 /// through `notice`.
@@ -38,7 +45,7 @@ pub(super) fn import_video(
     path: &Path,
     form: VideoImport,
     acceleration: media::Acceleration,
-    progress: &dyn Fn(f32) -> Result<()>,
+    progress: &dyn Fn(Stage, f32) -> Result<()>,
     notice: &dyn Fn(Unsupported),
 ) -> Result<Scene> {
     let report = media::check(path)?;
@@ -86,29 +93,43 @@ pub(super) fn import_video(
     for (dir, needed) in import_space(store.root(), size, working) {
         crate::workspace::ensure_space(&dir, needed)?;
     }
+    let separate = playable.len() > 1 || (!working && playable.first().is_some_and(|stream| stream.index != 0));
+    // Reserve part of the import bar for extracting sound and saving assets.
+    let video_end = if !working { 0.0 } else if separate { 0.70 } else { 0.96 };
     if working {
         let audio = playable.first().map(AudioStream::pick);
         // Portable H.264 that Windows reads only as a stream (camcorder `.m2ts`) is copied too.
         let portable = report.portable || media::mux::inspect(path).is_ok_and(|stream| stream.portable && stream.holds(media::mux::Format::Mp4));
-        scene.media.video = Some(working_video(store, path, info, &report.video.tag, portable, audio, acceleration, progress)?);
+        let high = std::cell::Cell::new(0.0_f32);
+        scene.media.video = Some(working_video(store, path, info, &report.video.tag, portable, audio, acceleration, &|p| {
+            // A second encoding pass may be needed to meet the size limit.
+            high.set(high.get().max(p.clamp(0.0, 1.0)));
+            progress(Stage::Video, video_end * high.get())
+        })?);
+        progress(Stage::Saving, video_end)?;
         scene.media.original_video = Some(store.add(path, false)?);
         scene.media.original_video_name =
             path.file_name().map(|name| name.to_string_lossy().chars().take(200).collect());
     } else {
+        progress(Stage::Saving, video_end)?;
         scene.media.video = Some(store.add(path, false)?);
     }
     scene.media.video_has_audio = Some(!playable.is_empty());
     // A video plays its first track itself; others become separate tracks.
-    let separate = playable.len() > 1 || (!working && playable.first().is_some_and(|stream| stream.index != 0));
     if separate {
-        scene.media.audio_tracks = extract_audio_tracks(store, path, &playable, notice)?;
+        let start = video_end + 0.02;
+        scene.media.audio_tracks = extract_audio_tracks(store, path, &playable, info.duration, &|p| {
+            progress(Stage::Audio, start + (0.98 - start) * p)
+        }, notice)?;
         if scene.media.audio_tracks.is_empty() {
             scene.media.video_has_audio = Some(false);
         }
     }
+    progress(Stage::Saving, 0.99)?;
     scene.media.original = form.original.as_deref().map(|path| store.add(path, false)).transpose()?;
     scene.media.backing = form.backing.as_deref().map(|path| store.add(path, false)).transpose()?;
     scene.validate()?;
+    progress(Stage::Saving, 1.0)?;
     Ok(scene)
 }
 
@@ -118,13 +139,45 @@ fn extract_audio_tracks(
     store: &Store,
     video: &Path,
     streams: &[AudioStream],
+    duration: f64,
+    progress: &dyn Fn(f32) -> Result<()>,
     notice: &dyn Fn(Unsupported),
 ) -> Result<Vec<model::AudioTrack>> {
     let dir = tempfile::tempdir()?;
     let mut tracks = Vec::new();
-    for stream in streams {
-        let out = dir.path().join(format!("track_{}.m4a", stream.index));
-        if let Err(error) = media::extract_audio_stream(video, stream, &out) {
+    progress(0.0)?;
+    // Bound concurrent decoders. Collect results in source order even if a
+    // later track finishes first. Dropping the receiver cancels all workers.
+    let mut results = Vec::new();
+    for batch in streams.chunks(3) {
+        let done = results.len();
+        let batch_results = std::thread::scope(|scope| -> Result<Vec<_>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut jobs = Vec::new();
+            for (i, stream) in batch.iter().enumerate() {
+                let tx = tx.clone();
+                let out = dir.path().join(format!("track_{}.m4a", done + i));
+                jobs.push(scope.spawn(move || {
+                    let result = media::extract_audio_stream_progress(video, stream, &out, &|seconds| {
+                        tx.send((i, (seconds / duration.max(0.1)).min(0.99)))?;
+                        Ok(())
+                    });
+                    let _ = tx.send((i, 1.0));
+                    (out, result)
+                }));
+            }
+            drop(tx);
+            let mut fractions = vec![0.0; batch.len()];
+            for (i, fraction) in rx {
+                fractions[i] = fraction;
+                progress(((done as f64 + fractions.iter().sum::<f64>()) / streams.len() as f64) as f32)?;
+            }
+            jobs.into_iter().map(|job| job.join().map_err(|_| anyhow::anyhow!("Audio worker failed"))).collect()
+        })?;
+        results.extend(batch_results);
+    }
+    for (stream, (out, result)) in streams.iter().zip(results) {
+        if let Err(error) = result {
             let mut problem = Unsupported::find(&error).cloned().unwrap_or_else(|| Unsupported {
                 track: codecs::Track::Audio,
                 codec: codecs::audio_tag(&stream.codec),
@@ -306,6 +359,34 @@ mod tests {
         AudioStream { stream: index as u32 + 1, id: index as u32 + 2, index, language: String::new(), label: String::new(), codec: codec.into(), channels: 2 }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn multitrack_import_progress_and_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("episode.mp4");
+        media::write_test_clip(&path, 160, 90, 24, 24, &[&tone(0.2), &tone(0.5), &tone(0.6)])?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let reports = std::cell::RefCell::new(Vec::new());
+        let form = VideoImport { kind: model::SceneKind::Free, ..Default::default() };
+        let scene = import_video(&store, &path, form, media::Acceleration::Off, &|stage, p| {
+            reports.borrow_mut().push((stage, p));
+            Ok(())
+        }, &|p| panic!("{p:?}"))?;
+        let reports = reports.into_inner();
+        assert!(reports.windows(2).all(|pair| pair[0].1 <= pair[1].1 && pair[0].1 < 1.0));
+        assert!(reports.iter().any(|&(stage, p)| stage == Stage::Audio && p > 0.1 && p < 0.98));
+        assert_eq!(reports.last(), Some(&(Stage::Saving, 1.0)));
+        assert_eq!(scene.media.audio_tracks.len(), 3);
+        let report = media::check(&path)?;
+        let streams: Vec<_> = report.playable_audio().cloned().collect();
+        let cancelled = extract_audio_tracks(&store, &path, &streams, report.info.duration, &|p| {
+            ensure!(p == 0.0, "Import canceled");
+            Ok(())
+        }, &|p| panic!("{p:?}"));
+        assert_eq!(cancelled.unwrap_err().to_string(), "Import canceled");
+        Ok(())
+    }
+
     #[test]
     fn skips_an_audio_track_that_fails() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -319,7 +400,7 @@ mod tests {
         let notes = std::cell::RefCell::new(Vec::new());
         // The second track does not exist, as if its decoder failed.
         let streams = [stream(0, "pcm"), stream(5, "dts")];
-        let tracks = extract_audio_tracks(&store, &video, &streams, &|problem| notes.borrow_mut().push(problem))?;
+        let tracks = extract_audio_tracks(&store, &video, &streams, 0.1, &|_| Ok(()), &|problem| notes.borrow_mut().push(problem))?;
         assert_eq!(tracks.len(), 1);
         assert_eq!((tracks[0].index, tracks[0].codec.as_str()), (0, "pcm"));
         assert!(store.path(&tracks[0].asset)?.is_file());
@@ -355,7 +436,7 @@ mod tests {
         let store = Store::new(dir.path().join("workspace"))?;
         let notes = std::cell::RefCell::new(Vec::new());
         let import = |path: &Path, form: VideoImport| {
-            import_video(&store, path, form, media::Acceleration::Off, &|_| Ok(()), &|problem| notes.borrow_mut().push(problem))
+            import_video(&store, path, form, media::Acceleration::Off, &|_, _| Ok(()), &|problem| notes.borrow_mut().push(problem))
         };
         let clip = dir.path().join("Episode 1.mp4");
         media::write_test_clip(&clip, 160, 90, 24, 24, &[&tone(0.2), &tone(0.6)])?;
@@ -420,7 +501,7 @@ mod tests {
             let source = corpus.join(name);
             let notes = std::cell::RefCell::new(Vec::new());
             let reports = std::cell::RefCell::new(Vec::new());
-            let progress = |value: f32| {
+            let progress = |_: Stage, value: f32| {
                 reports.borrow_mut().push(value);
                 Ok(())
             };

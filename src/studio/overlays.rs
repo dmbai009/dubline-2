@@ -157,10 +157,15 @@ impl Studio {
                     let percent = (task.progress * 100.0).round();
                     operation.text = if let TaskLabel::Moving { .. } = task.description {
                         task.description.text(lang)
+                    } else if let TaskLabel::Import(stage) = task.description {
+                        let key = match stage {
+                            import::Stage::Video => "proxy.compressing",
+                            import::Stage::Audio => "proxy.audioProgress",
+                            import::Stage::Saving => "proxy.saving",
+                        };
+                        lang.tf(key, &[("percent", &percent)])
                     } else if task.progress <= 0.0 {
                         String::new()
-                    } else if task.description == TaskLabel::Key("task.importingScene".into()) {
-                        lang.tf("proxy.compressing", &[("percent", &percent)])
                     } else {
                         format!("{percent}%")
                     };

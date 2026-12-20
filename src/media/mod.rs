@@ -563,7 +563,13 @@ fn same_language(short: &str, long: &str) -> bool {
 
 /// Writes one audio stream of `path` to `out` as AAC in an M4A container.
 pub fn extract_audio_stream(path: &Path, stream: &AudioStream, out: &Path) -> Result<()> {
-    native::extract_audio_stream(path, stream.pick(), out)
+    extract_audio_stream_progress(path, stream, out, &|_| Ok(()))
+}
+
+pub(crate) fn extract_audio_stream_progress(
+    path: &Path, stream: &AudioStream, out: &Path, progress: &dyn Fn(f64) -> Result<()>,
+) -> Result<()> {
+    native::extract_audio_stream(path, stream.pick(), out, progress)
 }
 
 /// Decodes one audio stream (see [`audio_streams`]) to stereo at the project rate.
@@ -756,7 +762,7 @@ mod native {
             Ok(Outcome::Unsupported(None))
         }
     }
-    pub fn extract_audio_stream(_: &Path, _: Pick, _: &Path) -> Result<()> {
+    pub fn extract_audio_stream(_: &Path, _: Pick, _: &Path, _: &dyn Fn(f64) -> Result<()>) -> Result<()> {
         bail!("Audio codec is unavailable")
     }
     pub fn encode(
@@ -1837,10 +1843,14 @@ mod native {
         }
     }
 
-    pub fn extract_audio_stream(path: &Path, pick: Pick, out: &Path) -> Result<()> {
+    pub fn extract_audio_stream(path: &Path, pick: Pick, out: &Path, progress: &dyn Fn(f64) -> Result<()>) -> Result<()> {
         let _mf = Mf::new()?;
         let url = wide(out);
-        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, None)? };
+        let options = attrs()?;
+        let writer = unsafe {
+            options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?
+        };
         let audio = add_aac(&writer)?;
         unsafe { writer.BeginWriting()? };
         let block = RATE as usize / 10;
@@ -1856,6 +1866,9 @@ mod native {
             unsafe { writer.WriteSample(audio, &sink_sample(bytes, at, duration)?)? };
             *written += frames;
             bytes.clear();
+            if *written % u64::from(RATE) < frames {
+                progress(*written as f64 / f64::from(RATE))?;
+            }
             Ok(())
         };
         super::decode::decode(path, pick, |[left, right]| {

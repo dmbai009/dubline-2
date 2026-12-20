@@ -2084,6 +2084,25 @@ impl Output {
         destination: &str,
         speed: f64,
     ) -> Result<Self> {
+        let output = Self::open(mixer, destination, speed)?;
+        output.spawn_feed(0, from, to);
+        output._stream.play()?;
+        Ok(output)
+    }
+
+    /// Open the listening device before microphone capture. The callback plays
+    /// silence until the recorder starts its clock and supplies the first span.
+    pub(crate) fn recording_monitor(mixer: Mixer, destination: &str, volume: f32) -> Result<Option<Self>> {
+        if mixer.sources.is_empty() {
+            return Ok(None);
+        }
+        let output = Self::open(mixer, destination, 1.0)?;
+        output.set_volume(volume);
+        output._stream.play()?;
+        Ok(Some(output))
+    }
+
+    fn open(mixer: Mixer, destination: &str, speed: f64) -> Result<Self> {
         let speed = speed.clamp(0.25, 4.0);
         let device = device(false, destination)?;
         let supported = device.default_output_config()?;
@@ -2175,8 +2194,6 @@ impl Output {
             feed,
             mixer,
         };
-        output.spawn_feed(0, from, to);
-        output._stream.play()?;
         Ok(output)
     }
 

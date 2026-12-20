@@ -258,7 +258,8 @@ pub(in crate::studio) fn plan(scene: &Scene, order: &[String], gesture: &Gesture
                 .collect();
             let shift = free_shift(&moving, wanted);
             if (shift - wanted).abs() > rules.tolerance.max(EPSILON) {
-                note = note.or(Some("free.gapOnly"));
+                let at_zero = moving.iter().any(|(start, ..)| (start + shift).abs() <= EPSILON);
+                note = note.or(Some(if at_zero && wanted < shift { "free.timelineEdge" } else { "free.gapOnly" }));
             }
             let clips: Vec<Clip> = gesture
                 .clips
@@ -285,12 +286,20 @@ pub(in crate::studio) fn plan(scene: &Scene, order: &[String], gesture: &Gesture
             let (low, high) = trim_limits(clip, &spans_on(scene, &clip.track, &skip), end);
             let mut edge = if end { clip.end() } else { clip.start } + delta;
             if gesture.snap {
-                edge = snap_shift(&[edge], &rules.targets, rules.grid, 0.0, rules.tolerance);
+                edge += snap_shift(&[edge], &rules.targets, rules.grid, 0.0, rules.tolerance);
             }
             let clamped = edge.clamp(low, high.max(low));
             if (clamped - edge).abs() > rules.tolerance.max(EPSILON) {
                 let recording = if end { clip.start + clip.duration - clip.source_in } else { clip.start - clip.source_in };
-                note = Some(if (clamped - recording).abs() < EPSILON { "free.recordingEnds" } else { "free.gapOnly" });
+                note = Some(if (end && edge < low) || (!end && edge > high) {
+                    "free.shortestClip"
+                } else if (clamped - recording).abs() < EPSILON {
+                    "free.recordingEnds"
+                } else if clamped <= EPSILON || clamped >= crate::model::MAX_DURATION - EPSILON {
+                    "free.timelineEdge"
+                } else {
+                    "free.gapOnly"
+                });
             }
             let (start, stop) = if end { (clip.start, clamped) } else { (clamped, clip.end()) };
             let next = trimmed(clip, start, stop);
@@ -335,7 +344,7 @@ pub(in crate::studio) fn paste_plan(scene: &Scene, order: &[String], clips: &[Cl
     let mut copies = Vec::new();
     for clip in clips {
         let offset = order.iter().position(|row| *row == clip.track).map_or(0, |index| index - top);
-        let target = order.get(base + offset).or_else(|| order.get(base)).ok_or("free.noTrackThere")?;
+        let target = order.get(base + offset).ok_or("free.noTrackThere")?;
         if let Some(why) = placing_refused(scene, target, rules) {
             return Err(why);
         }
@@ -686,9 +695,7 @@ impl Studio {
         let cursor = audio_h + captions_h + tracks.len() as f32 * track_h;
         let add_row = self.scene.tracks.len() < free::MAX_TRACKS;
         let content_h = RULER + cursor + if add_row { ADD_ROW } else { 0.0 } + 40.0;
-        let content_w = label_w + ((seconds + TAIL) as f32 * self.prefs.zoom).max(1.0);
         let view = Rect::from_min_max(container.min, container.max - Vec2::splat(SCROLLBAR));
-        let max_x = (content_w - view.width()).max(0.0);
         let max_y = (content_h - view.height()).max(0.0);
 
         // The playhead stays in view while playing or recording.
@@ -738,9 +745,9 @@ impl Studio {
                         }
                     }
                 }
-            } else if (factor - 1.0).abs() > 0.001 {
+            } else if factor != 1.0 {
                 if let Some(pointer) = pointer {
-                    let factor = if factor > 1.0 { 1.15 } else { 1.0 / 1.15 };
+                    let factor = timeline_zoom_factor(factor);
                     self.set_zoom(container, self.prefs.zoom * factor, pointer.x - container.left(), None);
                     self.save_prefs_later();
                 }
@@ -756,6 +763,8 @@ impl Studio {
         if let Some((id, direction)) = wheel_gain {
             self.wheel_gain(&id, direction);
         }
+        let content_w = label_w + ((seconds + TAIL) as f32 * self.prefs.zoom).max(1.0);
+        let max_x = (content_w - view.width()).max(0.0);
         self.tl.scroll.x = self.tl.scroll.x.clamp(0.0, max_x);
         self.tl.scroll.y = self.tl.scroll.y.clamp(0.0, max_y);
         let zoom = self.prefs.zoom;
@@ -911,7 +920,7 @@ impl Studio {
 
         // Gestures: a press on a clip part starts its gesture, elsewhere a rubber band.
         let (pointer, down, escape, modifiers) = ui.input(|input| (input.pointer.interact_pos(), input.pointer.primary_down(), input.key_pressed(egui::Key::Escape), input.modifiers));
-        if body.drag_started()
+        if body.drag_started_by(egui::PointerButton::Primary)
             && let Some(press) = ui.input(|input| input.pointer.press_origin())
         {
             match self.free_hit(&layout, press) {
@@ -1011,21 +1020,12 @@ impl Studio {
                             actions.push(Do::Clear);
                         }
                         actions.push(Do::Focus(track));
-                        if self.can_transport() {
-                            actions.push(Do::Timeline(Action::Range(None)));
-                            actions.push(Do::Seek(layout.time(pointer.x).min(duration)));
-                        }
                     }
-                    Hit::Caption(id) => {
-                        if let Some(line) = self.scene.lines.iter().find(|line| line.id == id) {
-                            actions.push(Do::Seek(line.start));
-                        }
-                    }
-                    Hit::None => {
-                        if self.can_transport() {
-                            actions.push(Do::Seek(layout.time(pointer.x).min(duration)));
-                        }
-                    }
+                    Hit::Caption(_) | Hit::None => {}
+                }
+                if !modifiers.command && !modifiers.shift && self.can_transport() {
+                    actions.push(Do::Timeline(Action::Range(None)));
+                    actions.push(Do::Seek(layout.time(pointer.x).min(duration)));
                 }
             }
         }
@@ -2377,6 +2377,29 @@ mod tests {
     }
 
     #[test]
+    fn snapped_trim_keeps_absolute_time_for_both_edges() {
+        let scene = scene();
+        let order = ["a", "b", "c"].map(String::from);
+        let two = free::clip(&scene, "two").unwrap();
+        let mut rules = rules("Ann", false);
+        rules.targets = vec![5.5, 6.5];
+        for (grip, from, to, start, end) in [
+            (Grip::Start, 5.0, 5.47, 5.5, 7.0),
+            (Grip::Start, 5.0, 4.6, 4.6, 7.0),
+            (Grip::End, 7.0, 6.54, 5.0, 6.5),
+            (Grip::End, 7.0, 8.0, 5.0, 8.0),
+        ] {
+            let mut drag = gesture(grip, vec![two.clone()], (from, 0), (to, 0));
+            drag.snap = true;
+            let planned = plan(&scene, &order, &drag, &rules);
+            assert_eq!(planned.note, None);
+            assert!(matches!(planned.op, Some(FreeOp::TrimClip { .. })));
+            assert!(near(planned.clips[0].start, start));
+            assert!(near(planned.clips[0].end(), end));
+        }
+    }
+
+    #[test]
     fn a_drag_plans_the_edit_the_rules_allow() {
         let scene = scene();
         let order: Vec<String> = ["a", "b", "c"].map(String::from).into();
@@ -2409,6 +2432,28 @@ mod tests {
         assert_eq!(fade.op, Some(FreeOp::ClipFades { clip: "two".into(), fade_in: 0.4, fade_out: 0.0 }));
         let gain = Gesture { gain: 2.0, ..gesture(Grip::Gain, vec![two], (5.0, 0), (5.0, 0)) };
         assert_eq!(super::plan(&scene, &order, &gain, &rules("Ann", false)).op, Some(FreeOp::ClipGain { clips: vec!["two".into()], gain: 2.0 }));
+    }
+
+    #[test]
+    fn moving_against_time_zero_is_not_a_collision() {
+        let scene = scene();
+        let order = ["a", "b", "c"].map(String::from);
+        let one = free::clip(&scene, "one").unwrap().clone();
+        let drag = gesture(Grip::Body, vec![one], (1.0, 0), (0.3, 0));
+        let planned = plan(&scene, &order, &drag, &rules("Ann", false));
+        assert_eq!(planned.note, Some("free.timelineEdge"));
+        assert_eq!(planned.op, None);
+    }
+
+    #[test]
+    fn multi_track_paste_does_not_fold_overlapping_rows_onto_the_last_track() {
+        let scene = scene();
+        let order = ["a", "b", "c"].map(String::from);
+        let clips = [clip("one", "a", 0.0, 2.0), clip("three", "b", 1.0, 3.0)];
+        assert_eq!(paste_plan(&scene, &order, &clips, "c", 5.0, &rules("Host", true)), Err("free.noTrackThere"));
+        let placed = paste_plan(&scene, &order, &clips, "b", 5.0, &rules("Host", true)).unwrap();
+        assert_eq!((&*placed[0].track, &*placed[1].track), ("b", "c"));
+        assert!(near(placed[1].start - placed[0].start, 1.0));
     }
 
     #[test]

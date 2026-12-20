@@ -43,6 +43,7 @@ mod inspector;
 mod launcher;
 mod layout;
 mod live;
+mod mentions;
 mod native;
 mod notify;
 mod overlays;
@@ -203,6 +204,8 @@ enum Window {
 struct Recording {
     key: String,
     input: Capture,
+    /// The headphone signal is independent of the file written by Capture.
+    monitor: Option<Output>,
     /// The line recorded into (0 for a Free recording).
     line: u64,
     /// The Free track recorded on.
@@ -211,6 +214,11 @@ struct Recording {
     start: f64,
     stop: f64,
     clock: Instant,
+}
+
+enum RecordTarget {
+    Line(u64),
+    Free(Option<String>, f64),
 }
 
 struct Playback {
@@ -232,17 +240,22 @@ struct Transport {
     serial: u64,
     /// An output is being prepared.
     pending: bool,
+    /// A recording waits for its listening mix. No microphone is open yet.
+    arming: Option<(RecordTarget, Arc<AtomicBool>)>,
     rate: f64,
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self { position: 0.0, range: None, playback: None, prepared: None, serial: 0, pending: false, rate: 1.0 }
+        Self { position: 0.0, range: None, playback: None, prepared: None, serial: 0, pending: false, arming: None, rate: 1.0 }
     }
 }
 
 impl Transport {
     fn stop(&mut self) {
+        if let Some((_, cancel)) = self.arming.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.serial += 1;
         self.playback = None;
         self.pending = false;
@@ -255,7 +268,7 @@ impl Transport {
     /// Forgets the prepared mix after the scene changed; a start being prepared is dropped.
     fn invalidate(&mut self) {
         self.prepared = None;
-        if self.pending {
+        if self.pending || self.arming.is_some() {
             self.stop();
         }
     }
@@ -296,6 +309,7 @@ struct RenderTask {
 /// What a running task says it does.
 #[derive(Clone, Debug, PartialEq)]
 enum TaskLabel {
+    Import(import::Stage),
     /// A locale key.
     Key(String),
     /// Moving project data, in megabytes.
@@ -306,6 +320,7 @@ impl TaskLabel {
     fn text(&self, lang: Locale) -> String {
         match self {
             TaskLabel::Key(key) => lang.tr_or(key).to_owned(),
+            TaskLabel::Import(_) => lang.tr("task.importingScene").to_owned(),
             TaskLabel::Moving { done, total } => lang.tf("storage.moving", &[("done", done), ("total", total)]),
         }
     }
@@ -318,6 +333,7 @@ enum Event {
     /// A playback mix is ready: the play request it answers, the span to play and whether it
     /// drives the transport position (and so plays at the chosen rate).
     Output { serial: u64, mixer: Result<Mixer>, from: f64, until: f64, update_position: bool },
+    RecordMix(u64, Result<Mixer>),
     VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Arc<AtomicBool>, Result<(Guest, Snapshot)>),
@@ -334,6 +350,7 @@ enum Event {
     MoveProgress(u64, u64),
     Operation(Result<String>),
     Progress(f32),
+    ImportProgress(import::Stage, f32),
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
     Garbage,
@@ -384,6 +401,7 @@ pub struct Studio {
     moderators: BTreeSet<String>,
     messages: Vec<crate::room::Message>,
     message: String,
+    mentions: Option<mentions::Picker>,
     invite_address: String,
     invite_input: String,
     invite_code: String,
@@ -637,6 +655,7 @@ impl Studio {
             moderators: BTreeSet::new(),
             messages: Vec::new(),
             message: String::new(),
+            mentions: None,
             invite_address: local_address(),
             invite_input: String::new(),
             invite_code: String::new(),
@@ -1108,7 +1127,7 @@ impl Studio {
         self.selected_role = None;
         self.draft = None;
         self.draft_base = None;
-        self.clip_drag = None;
+        self.reset_timeline();
         self.invalidate_mix();
         self.reload_video();
         self.save_prefs()
@@ -1149,6 +1168,7 @@ impl Studio {
         let video_changed = scene.media.video != self.scene.media.video;
         let changed = scene != self.scene || trash != self.trash;
         if scene != self.scene {
+            self.reconcile_timeline_drag(&scene);
             self.invalidate_mix();
             self.waves.retain_scene(&scene);
         }
@@ -1231,7 +1251,11 @@ impl Studio {
             self.draft_base = None;
             self.selected.clear();
             self.selected_role = None;
-            self.clip_drag = None;
+            self.reset_timeline();
+            self.stop();
+            self.transport.range = None;
+            self.transport.position = 0.0;
+            self.preview.request(0.0);
         }
         match &mut self.session {
             Session::Hosting(session) => session.revision = snapshot.revision,
@@ -1482,9 +1506,9 @@ impl Studio {
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
         self.job(move || {
-            let progress = |value: f32| {
+            let progress = |stage, value| {
                 ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
-                let _ = tx.send(Event::Progress(value));
+                let _ = tx.send(Event::ImportProgress(stage, value));
                 ctx.request_repaint();
                 Ok(())
             };
@@ -1789,6 +1813,9 @@ impl Studio {
     }
 
     fn stop(&mut self) {
+        if self.transport.arming.is_some() && self.status == self.prefs.locale.tr("tracks.buffering") {
+            self.status.clear();
+        }
         if self.transport.playback.as_ref().is_some_and(|p| p.update_position) && !self.background.hidden {
             self.preview.request(self.transport.position);
         }
@@ -1796,6 +1823,9 @@ impl Studio {
     }
 
     fn invalidate_mix(&mut self) {
+        if self.transport.arming.is_some() {
+            self.status("record.prepareCancelled");
+        }
         self.transport.invalidate();
     }
 
@@ -1903,6 +1933,10 @@ impl Studio {
     }
 
     fn toggle_play(&mut self) {
+        if self.transport.arming.is_some() {
+            self.stop();
+            return;
+        }
         if self.watching() && self.session.host().is_none() {
             return;
         }
@@ -1918,6 +1952,9 @@ impl Studio {
     }
 
     fn select(&mut self, id: u64, multiple: bool) {
+        if self.transport.arming.is_some() {
+            self.stop();
+        }
         if !multiple {
             self.selected.clear();
         }
@@ -2057,8 +2094,71 @@ impl Studio {
         self.watch_started = Some(watch.serial);
     }
 
+    /// Use the same audible sources and mix as normal playback, except for the
+    /// take being replaced. Removing it before mixing also removes its ducking.
+    fn recording_scene(&self, target: &RecordTarget) -> Scene {
+        let mut scene = self.listening_scene();
+        if let RecordTarget::Line(id) = target {
+            scene.lines.retain(|line| line.id != *id);
+        }
+        scene
+    }
+
+    fn prepare_recording(&mut self, target: RecordTarget) {
+        self.stop();
+        let scene = self.recording_scene(&target);
+        let (store, mix, cache) = (self.store.clone(), self.monitor.clone(), self.mix_cache.clone());
+        let serial = self.transport.serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.transport.arming = Some((target, cancel.clone()));
+        self.error = false;
+        self.status = self.prefs.locale.tr("tracks.buffering").to_owned();
+        self.job_or(
+            move || Event::RecordMix(serial, Mixer::prepare_cancellable(&scene, &store, mix.as_ref(), None, &cache, &cancel)),
+            move |error| Event::RecordMix(serial, Err(error)),
+        );
+    }
+
+    fn recording_ready(&mut self, mixer: Result<Mixer>) {
+        let Some((target, _)) = self.transport.arming.take() else { return };
+        if self.recording.is_some() || self.background.hidden || self.task.is_some() || self.watching() && self.session.host().is_none() {
+            self.status("record.prepareCancelled");
+            return;
+        }
+        let volume = if self.muted { 0.0 } else { self.prefs.monitor_volume };
+        let monitor = mixer.and_then(|mix| Output::recording_monitor(mix, &self.prefs.output, volume));
+        let monitor = match monitor {
+            Ok(output) => output,
+            // A missing speaker or broken source must not disable microphone capture.
+            Err(error) => {
+                self.overlays.toast(format!("{} {error}", self.prefs.locale.tr("record.monitorFailed")));
+                None
+            }
+        };
+        match target {
+            RecordTarget::Line(id) => {
+                let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() else { return };
+                if self.draft.as_ref().map(|draft| draft.id) != Some(id)
+                    || self.scene.editor_mode != EditorMode::Dub
+                    || self.guest() && !crate::permissions::owns(&self.scene, &line, &self.prefs.name)
+                {
+                    self.status("record.prepareCancelled");
+                    return;
+                }
+                self.capture_line(line, monitor);
+            }
+            RecordTarget::Free(track, position) => {
+                if self.scene.free() && self.transport.position == position {
+                    self.capture_free(track, monitor);
+                } else {
+                    self.status("record.prepareCancelled");
+                }
+            }
+        }
+    }
+
     fn start_recording(&mut self) {
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.transport.arming.is_some() {
             self.stop_recording();
             return;
         }
@@ -2093,7 +2193,10 @@ impl Studio {
             self.status("takeHistory.full");
             return;
         }
-        self.stop();
+        self.prepare_recording(RecordTarget::Line(line.id));
+    }
+
+    fn capture_line(&mut self, line: Line, monitor: Option<Output>) {
         match Capture::start(&self.store, &self.prefs.input, self.prefs.mic_gain) {
             Ok((key, input)) => {
                 let preroll = if self.prefs.adr_cues {
@@ -2102,7 +2205,11 @@ impl Studio {
                     self.prefs.preroll
                 };
                 let start = (line.start - preroll).max(0.0);
+                let stop = (line.end + 0.25).min(self.duration());
                 let clock = Instant::now();
+                if let Some(output) = &monitor {
+                    output.seek(start, stop);
+                }
                 self.transport.position = start;
                 if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
                 {
@@ -2133,11 +2240,12 @@ impl Studio {
                 self.recording = Some(Recording {
                     key,
                     input,
+                    monitor,
                     free: None,
                     line: line.id,
                     previous: line.take.id,
                     start,
-                    stop: (line.end + 0.25).min(self.duration()),
+                    stop,
                     clock,
                 });
                 self.status("status.recording");
@@ -2170,9 +2278,13 @@ impl Studio {
     }
 
     fn stop_recording(&mut self) {
+        if self.transport.arming.is_some() {
+            self.stop();
+        }
         let Some(recording) = self.recording.take() else {
             return;
         };
+        drop(recording.monitor);
         self.preview.request(self.transport.position);
         match recording.input.finish(
             recording.key.clone(),
@@ -2226,6 +2338,14 @@ impl Studio {
         if self.recording.is_some() {
             return;
         }
+        if self.transport.arming.is_some() {
+            self.stop();
+            return;
+        }
+        self.prepare_recording(RecordTarget::Free(track, self.transport.position));
+    }
+
+    fn capture_free(&mut self, track: Option<String>, monitor: Option<Output>) {
         let name = self.prefs.name.clone();
         let track = match track.or_else(|| free::recording_track(&self.scene, &name)) {
             Some(track) => track,
@@ -2265,15 +2385,20 @@ impl Studio {
                 }
                 let stop = if known { free::recording_limit(&self.scene, &track, position, &name) } else { position + free::MAX_RECORDING };
                 self.transport.position = position;
+                let clock = Instant::now();
+                if let Some(output) = &monitor {
+                    output.seek(position, stop);
+                }
                 self.recording = Some(Recording {
                     key,
                     input,
+                    monitor,
                     line: 0,
                     free: Some(track),
                     previous: None,
                     start: position,
                     stop,
-                    clock: Instant::now(),
+                    clock,
                 });
                 self.status("status.recording");
             }
@@ -2680,6 +2805,7 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
+                Event::RecordMix(serial, mixer) if serial == self.transport.serial => self.recording_ready(mixer),
                 Event::Output { serial, mixer, from, until, update_position } if serial == self.transport.serial => {
                     self.transport.pending = false;
                     let output = mixer.and_then(|mixer| {
@@ -2721,6 +2847,7 @@ impl Studio {
                     Ok((guest, snapshot)) => {
                         self.task = None;
                         self.launching = false;
+                        self.reset_timeline();
                         self.session = Session::Joined(Box::new(GuestSession::new(guest)));
                         self.joined_sharing();
                         self.guest_generation += 1;
@@ -3045,6 +3172,12 @@ impl Studio {
                             Err(_) => waves::WaveState::Failed,
                         },
                     );
+                }
+                Event::ImportProgress(stage, progress) => {
+                    if let Some(task) = &mut self.task {
+                        task.description = TaskLabel::Import(stage);
+                        task.progress = progress.min(0.99);
+                    }
                 }
                 Event::Progress(progress) => {
                     if let Some(task) = &mut self.task {
@@ -3398,6 +3531,10 @@ impl eframe::App for Studio {
             }
         }
         if let Some(recording) = &mut self.recording {
+            if let Some(error) = recording.monitor.as_ref().and_then(Output::error) {
+                recording.monitor = None;
+                self.overlays.toast(format!("{} {error}", self.prefs.locale.tr("record.monitorFailed")));
+            }
             self.transport.position =
                 (recording.start + recording.clock.elapsed().as_secs_f64()).min(recording.stop);
             self.preview.request_playing(self.transport.position);
@@ -3454,8 +3591,7 @@ impl Studio {
             self.guarded_hotkeys(&ctx);
         }
         if self.fullscreen && !self.native.popped {
-            let rect = ui.max_rect();
-            self.video(ui, rect);
+            self.viewer(ui);
             return;
         }
         if self.workspace_moving {
@@ -4284,6 +4420,7 @@ impl Studio {
         self.library = library;
         self.storage_problem = None;
         self.waves = waves::Waves::default();
+        self.reset_timeline();
         self.scene = scene;
         self.trash = trash;
         self.local_video = None;
@@ -5000,8 +5137,10 @@ impl Studio {
                         Vec::new(),
                     )
                 });
+            self.reset_timeline();
             self.reload_video();
             self.selected.clear();
+            self.selected_role = None;
             self.draft = None;
             self.draft_base = None;
             self.monitor = None;
@@ -5082,6 +5221,100 @@ mod reliability_tests {
     fn captured(app: &Studio, start: f64, seconds: f64) -> Result<Take> {
         let asset = recording(&app.store)?;
         Ok(Take { asset: Some(asset), duration: Some(seconds), audio_start: Some(start), upload_id: Some(Uuid::new_v4().to_string()), ..Take::default() })
+    }
+
+    #[test]
+    fn recording_monitor_plays_background_at_its_offset_without_the_previous_take() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let mut episode = scene();
+        episode.media.backing = Some(recording(&app.store)?);
+        episode.media.original = Some(recording(&app.store)?);
+        episode.lines[0].take = captured(&app, 1.0, 0.1)?;
+        episode.lines[0].take.id = Some("previous".into());
+        episode.mix.backing.muted = true;
+        app.adopt(episode.clone(), Vec::new());
+        app.select(1, false);
+        let mut personal = episode.mix.clone();
+        personal.original.muted = true;
+        personal.backing.muted = false;
+        personal.backing.offset = 1.0;
+        personal.backing.volume = 0.5;
+        app.monitor = Some(personal);
+        app.start_recording();
+        assert!(app.recording.is_none(), "prepare before opening the microphone");
+        let mut mix = prepared_monitor(&app)?;
+        let mut samples = [[0.0; 2]; 96];
+        mix.render(0, &mut samples)?;
+        assert!(samples.iter().flatten().all(|v| *v == 0.0));
+        mix.render(u64::from(audio::RATE), &mut samples)?;
+        let mut expected = episode.clone();
+        expected.lines.clear();
+        let mut backing_only = Mixer::prepare(&expected, &app.store, app.monitor.as_ref(), None)?;
+        let mut reference = [[0.0; 2]; 96];
+        backing_only.render(u64::from(audio::RATE), &mut reference)?;
+        assert!(reference.iter().flatten().any(|v| v.abs() > 0.0001));
+        assert_eq!(samples, reference, "the old take must neither play nor duck the background");
+        assert_eq!(app.scene, episode, "record monitoring must leave the project mix and takes alone");
+        Ok(())
+    }
+
+    /// Intercept the real worker result before the physical audio devices are opened.
+    fn prepared_monitor(app: &Studio) -> Result<Mixer> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Event::RecordMix(serial, result) = app.queue.recv_deadline(deadline)? {
+                assert_eq!(serial, app.transport.serial);
+                return result;
+            }
+        }
+    }
+
+    #[test]
+    fn recording_monitor_respects_blind_mode_and_retains_audible_partners() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let mut episode = scene();
+        episode.blind_mode = true;
+        episode.lines[1].take = captured(&app, 1.0, 0.1)?;
+        episode.lines[1].take.id = Some("other".into());
+        episode.lines[1].take.recorded_by = Some("Alice".into());
+        let host = Host::start(0, "Bob".into(), episode.clone(), app.store.clone())?;
+        app.session = Session::Hosting(Box::new(HostSession::new(host)));
+        app.adopt(episode, Vec::new());
+        app.select(1, false);
+        for revealed in [false, true] {
+            app.scene.lines[1].take.blind_revealed = revealed;
+            app.start_recording();
+            let mut mix = prepared_monitor(&app)?;
+            let mut samples = [[0.0; 2]; 2048];
+            mix.render(u64::from(audio::RATE), &mut samples)?;
+            assert_eq!(samples.iter().flatten().any(|v| *v != 0.0), revealed);
+            app.stop_recording();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recording_monitor_free_plays_existing_clips_and_ignores_late_preparation_after_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.new_scene(SceneKind::Free)?;
+        let track = free::held_track(&app.scene, "Bob").context("track")?.id.clone();
+        app.scene.clips.push(free::recorded_clip(&track, recording(&app.store)?, 0.1, 0.0, "Bob", None, None));
+        app.start_free_recording(None);
+        let serial = app.transport.serial;
+        let mut mix = prepared_monitor(&app)?;
+        let mut samples = [[0.0; 2]; 2048];
+        mix.render(0, &mut samples)?;
+        assert!(samples.iter().flatten().any(|v| *v != 0.0));
+        app.start_recording();
+        assert!(app.transport.arming.is_none());
+        assert_ne!(serial, app.transport.serial);
+        app.events.send(Event::RecordMix(serial, Ok(mix)))?;
+        app.process_events();
+        assert!(app.recording.is_none());
+        Ok(())
     }
 
     #[test]
@@ -6042,7 +6275,7 @@ mod workflow_tests {
     use crate::room::Host;
 
     /// A single-player studio, past the launcher, in a window of its own.
-    fn studio(dir: &Path) -> Result<(Studio, Context)> {
+    pub(super) fn studio(dir: &Path) -> Result<(Studio, Context)> {
         fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Ann"}"#)?;
         let ctx = Context::default();
         let mut app = Studio::new_at(ctx.clone(), "test".into(), None, dir.to_path_buf())?;
@@ -6087,6 +6320,187 @@ mod workflow_tests {
 
     fn key(app: &mut Studio, ctx: &Context, key: egui::Key) {
         press(app, ctx, &[(key, egui::Modifiers::NONE)]);
+    }
+
+    fn ui_frame(app: &mut Studio, ctx: &Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| app.interface(ui));
+        frame.textures_delta.clear();
+        frame
+    }
+
+    fn text_rect(frame: &egui::FullOutput, target: &str) -> Option<Rect> {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(label) if label.galley.text() == target => Some(Rect::from_min_size(label.pos, label.galley.size())),
+            _ => None,
+        })
+    }
+
+    fn room_ui(dir: &Path) -> Result<(Studio, Context)> {
+        let (mut app, ctx) = studio(dir)?;
+        let host = Host::start(0, "Ann".into(), Scene::new("Test".into()), app.store.clone())?;
+        app.session = Session::Hosting(Box::new(HostSession::new(host)));
+        app.participants = vec!["Ann".into(), "Аня".into(), "Анна Ли".into(), "Innvar".into()];
+        app.prefs.layout.chat = true;
+        ui_frame(&mut app, &ctx, vec![]);
+        Ok((app, ctx))
+    }
+
+    #[test]
+    fn studio_ui_mentions_tab_cycles_then_enter_sends_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = room_ui(dir.path())?;
+        let id = egui::Id::unique("room-chat-input");
+        ctx.memory_mut(|m| m.request_focus(id));
+        ui_frame(&mut app, &ctx, vec![]);
+        let output = ui_frame(&mut app, &ctx, vec![egui::Event::Text("Привет, @аН".into())]);
+        assert!(text_rect(&output, "@Анна Ли").is_some());
+        assert!(text_rect(&output, "@Аня").is_some());
+        key(&mut app, &ctx, egui::Key::Tab);
+        assert_eq!(app.message, "Привет, @Анна Ли ");
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        key(&mut app, &ctx, egui::Key::Tab);
+        assert_eq!(app.message, "Привет, @Аня ");
+        press(&mut app, &ctx, &[(egui::Key::Tab, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.message, "Привет, @Анна Ли ");
+        key(&mut app, &ctx, egui::Key::Enter);
+        assert!(app.message.is_empty());
+        assert_eq!(app.messages.iter().filter(|m| m.text.trim() == "Привет, @Анна Ли").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn studio_ui_mentions_click_inserts_and_escape_keeps_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = room_ui(dir.path())?;
+        let id = egui::Id::unique("room-chat-input");
+        ctx.memory_mut(|m| m.request_focus(id));
+        ui_frame(&mut app, &ctx, vec![]);
+        let frame = ui_frame(&mut app, &ctx, vec![egui::Event::Text("@".into())]);
+        assert!(text_rect(&frame, "@Ann").is_none());
+        let pos = text_rect(&frame, "@Innvar").context("participant suggestion")?.center();
+        ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            ui_frame(&mut app, &ctx, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(app.message, "@Innvar ");
+        assert!(ctx.memory(|m| m.has_focus(id)), "clicking a name should keep the editor focused");
+        ui_frame(&mut app, &ctx, vec![]);
+        ui_frame(&mut app, &ctx, vec![egui::Event::Text("и @а".into())]);
+        key(&mut app, &ctx, egui::Key::Escape);
+        let frame = ui_frame(&mut app, &ctx, vec![]);
+        assert!(text_rect(&frame, "@Аня").is_none());
+        assert_eq!(app.message, "@Innvar и @а");
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        Ok(())
+    }
+
+    #[test]
+    fn studio_ui_timeline_click_and_one_wheel_notch_on_a_long_scene() -> Result<()> {
+        use crate::model::{EditorMode, FreeTrack, SceneKind};
+        for (kind, editor) in [(SceneKind::Free, EditorMode::Dub), (SceneKind::Dub, EditorMode::Dub), (SceneKind::Dub, EditorMode::Edit)] {
+            let dir = tempfile::tempdir()?;
+            let (mut app, ctx) = studio(dir.path())?;
+            app.scene = Scene::with_kind("Timeline".into(), kind);
+            app.scene.editor_mode = editor;
+            if kind == SceneKind::Free {
+                app.scene.tracks = vec![FreeTrack::new("a".into(), "A".into())];
+                app.scene.clips = vec![crate::free::recorded_clip("a", "recordings/test.wav".into(), 1.0, 3.0, "Ann", None, None)];
+            } else {
+                app.scene.roles = vec!["A".into()];
+                app.scene.lines = vec![line(1, "A", 3.0)];
+            }
+            app.info = Some(media::VideoInfo { duration: 1440.0, ..Default::default() });
+            app.prefs.zoom = 60.0;
+            app.tl.fit = false;
+            app.tl.audio_open = false;
+            let label = app.prefs.layout.role_column(1600.0);
+            let pos = Pos2::new(label + 210.0, if editor == EditorMode::Edit { 154.0 } else { 130.0 });
+            let frame = |app: &mut Studio, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 500.0))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| app.timeline(ui)).textures_delta.clear();
+            };
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(&mut app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert!((app.transport.position - 3.5).abs() < 0.01, "{kind:?}/{editor:?}: {}", app.transport.position);
+            assert!(if kind == SceneKind::Free { !app.free_view.clips.is_empty() } else { app.selected.contains(&1) });
+            app.tl.scroll.x = 6000.0;
+            frame(&mut app, vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown, phase: egui::TouchPhase::Move,
+                unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            }]);
+            for _ in 0..30 {
+                frame(&mut app, vec![]);
+            }
+            assert!((52.0..60.0).contains(&app.prefs.zoom), "{kind:?}: {}", app.prefs.zoom);
+            let at = (app.tl.scroll.x + pos.x - label) / app.prefs.zoom;
+            assert!((at - 103.5).abs() < 0.001, "{kind:?}: {at}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn studio_ui_fullscreen_reveals_controls_at_bottom_and_accepts_clicks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.fullscreen = true;
+        let centre = egui::Event::PointerMoved(Pos2::new(800.0, 450.0));
+        assert!(text_rect(&ui_frame(&mut app, &ctx, vec![centre.clone()]), "CC").is_none());
+        let frame = ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(810.0, 899.0))]);
+        let pos = text_rect(&frame, "CC").context("fullscreen controls")?.center();
+        let captions = app.prefs.captions;
+        ui_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            ui_frame(&mut app, &ctx, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_ne!(app.prefs.captions, captions);
+        assert!(app.fullscreen);
+        assert!(text_rect(&ui_frame(&mut app, &ctx, vec![centre]), "CC").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn studio_ui_ping_fits_beside_name_even_with_moderator_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = room_ui(dir.path())?;
+        app.moderators.insert("Innvar".into());
+        app.peers.insert("Innvar".into(), crate::room::PeerStatus { ping: Some(50), activity: None });
+        app.prefs.layout = serde_json::from_str(r#"{"lobby":310,"chat":true}"#)?;
+        let frame = ui_frame(&mut app, &ctx, vec![]);
+        let name = text_rect(&frame, "Innvar").context("name")?;
+        let ping = text_rect(&frame, "● 50 ms").context("ping")?;
+        assert!((name.center().y - ping.center().y).abs() < 3.0, "{name:?} {ping:?}");
+        assert!(ping.left() > name.right() && ping.left() < name.right() + 20.0, "{name:?} {ping:?}");
+        assert!(ping.right() < 310.0);
+        let long = "Innvar with an exceptionally long name";
+        app.participants = vec!["Ann".into(), long.into()];
+        app.moderators.insert(long.into());
+        app.peers.insert(long.into(), crate::room::PeerStatus { ping: Some(305), activity: None });
+        app.prefs.layout = serde_json::from_str(r#"{"lobby":190,"chat":true}"#)?;
+        let frame = ui_frame(&mut app, &ctx, vec![]);
+        let name = text_rect(&frame, long).context("truncated name")?;
+        let ping = ["● 305 ms", "305ms", "305", "●"].iter()
+            .find_map(|s| text_rect(&frame, s)).context("compact ping")?;
+        let shield = text_rect(&frame, "🛡").context("moderator badge")?;
+        assert!(name.right() <= ping.left() && ping.right() < shield.left(), "{name:?} {ping:?} {shield:?}");
+        Ok(())
     }
 
     fn selected(app: &Studio) -> Option<u64> {

@@ -5,6 +5,8 @@ use super::*;
 use egui::{Align, Align2, CornerRadius, CursorIcon, Layout, Shape, StrokeKind, UiBuilder};
 
 pub(super) mod free;
+#[cfg(test)]
+mod gesture_tests;
 
 const RULER: f32 = 26.;
 const AUDIO_HEADER: f32 = 34.;
@@ -17,6 +19,13 @@ pub(super) const ZOOM_DEFAULT: f32 = 60.;
 const ZOOM_MAX: f32 = 120.;
 const SCROLLBAR: f32 = 10.;
 const FOOTER: f32 = 40.;
+
+// egui distributes a single wheel notch over multiple frames. Preserve
+// the size of each delta instead of applying a full step on every frame.
+fn timeline_zoom_factor(delta: f32) -> f32 {
+    delta.powf(0.35).clamp(1.0 / 1.12, 1.12)
+}
+
 /// Default and compact heights of one subtitle lane.
 pub(super) const LANE_DEFAULT: f32 = 48.;
 const LANE_COMPACT: f32 = 28.;
@@ -995,8 +1004,10 @@ impl Studio {
                 CursorIcon::Grab
             });
         }
-        if response.drag_started() || response.clicked() {
-            if let Some(pointer) = response.interact_pointer_pos() {
+        let primary = egui::PointerButton::Primary;
+        if response.drag_started_by(primary) || response.clicked() {
+            let press = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+            if let Some(pointer) = press {
                 let edge = near_edge(pointer.x);
                 let time = f64::from((pointer.x - rect.left()) / rect.width()) * total;
                 let within = time >= left_time && time <= right_time;
@@ -1004,7 +1015,7 @@ impl Studio {
                     let span = right_time - left_time;
                     self.tl.scroll.x = (((time - span / 2.0) * f64::from(zoom)) as f32).max(0.0);
                 }
-                self.tl.map_drag = Some(MapDrag {
+                self.tl.map_drag = response.drag_started().then_some(MapDrag {
                     edge,
                     origin_x: pointer.x,
                     scroll: self.tl.scroll.x,
@@ -1014,8 +1025,8 @@ impl Studio {
                 });
             }
         }
-        if response.dragged()
-            && let (Some(drag), Some(pointer)) = (self.tl.map_drag, response.interact_pointer_pos())
+        if (response.dragged_by(primary) || response.drag_stopped_by(primary))
+            && let (Some(drag), Some(pointer)) = (self.tl.map_drag, ui.input(|i| i.pointer.interact_pos()))
         {
             let delta = f64::from((pointer.x - drag.origin_x) / rect.width()) * total;
             match drag.edge {
@@ -1029,7 +1040,7 @@ impl Studio {
                     if right {
                         self.set_zoom(container, next, label, Some(anchor));
                     } else {
-                        self.set_zoom(container, next, container.width(), Some(anchor));
+                        self.set_zoom(container, next, label + available, Some(anchor));
                     }
                 }
                 None => {
@@ -1037,7 +1048,7 @@ impl Studio {
                 }
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped_by(primary) {
             self.tl.map_drag = None;
             let _ = self.save_prefs();
         }
@@ -1150,6 +1161,33 @@ impl Drag {
 
 
 impl Studio {
+    /// Different scenes may reuse the same line, track and recording ids.
+    pub(super) fn reset_timeline(&mut self) {
+        self.clip_drag = None;
+        self.free_view = free::FreeView::default();
+        self.free_leases.clear();
+        self.tl = TimelineView { audio_open: self.tl.audio_open, fit: self.tl.fit, ..Default::default() };
+    }
+
+    /// A room update can arrive between pressing and releasing a handle.
+    /// Never apply the old gesture to a replacement take or a moved clip.
+    pub(super) fn reconcile_timeline_drag(&mut self, scene: &Scene) {
+        if let Some(drag) = self.tl.take_drag {
+            let old = self.scene.lines.iter().find(|line| line.id == drag.line);
+            let new = scene.lines.iter().find(|line| line.id == drag.line);
+            let same_take = old.zip(new).is_some_and(|(a, b)| a.take == b.take && a.start == b.start && a.end == b.end);
+            if !same_take || scene.editor_mode != self.scene.editor_mode {
+                self.tl.take_drag = None;
+            }
+        }
+        if self.free_view.gesture.as_ref().is_some_and(|gesture| {
+            gesture.clips.iter().any(|clip| crate::free::clip(scene, &clip.id) != Some(clip))
+                || crate::free::live_tracks(&self.scene).map(|t| &t.id).ne(crate::free::live_tracks(scene).map(|t| &t.id))
+        }) {
+            self.free_view.gesture = None;
+        }
+    }
+
     fn can_mix(&self) -> bool {
         crate::permissions::can_mix(&self.scene, self.can_moderate())
     }
@@ -1169,7 +1207,6 @@ impl Studio {
         }
         let zoom = self.prefs.zoom;
         let seconds = self.timeline_seconds();
-        let track_w = ((seconds + TAIL) as f32 * zoom).max(1.0);
         let duration = self.duration();
         let edit = self.scene.editor_mode == EditorMode::Edit;
         let can_edit = edit && self.recording.is_none();
@@ -1222,9 +1259,7 @@ impl Studio {
         }
         let add_row = self.can_add_track();
         let content_h = RULER + cursor + if add_row { ADD_ROW } else { 0.0 } + 40.0;
-        let content_w = label_w + track_w;
         let view = Rect::from_min_max(container.min, container.max - Vec2::splat(SCROLLBAR));
-        let max_x = (content_w - view.width()).max(0.0);
         let max_y = (content_h - view.height()).max(0.0);
 
         // Keep a revealed line or the moving playhead in view.
@@ -1272,9 +1307,9 @@ impl Studio {
                         let _ = self.save_prefs();
                     }
                 }
-            } else if (factor - 1.0).abs() > 0.001 {
+            } else if factor != 1.0 {
                 if let Some(pointer) = pointer {
-                    let factor = if factor > 1.0 { 1.15 } else { 1.0 / 1.15 };
+                    let factor = timeline_zoom_factor(factor);
                     self.set_zoom(container, zoom * factor, pointer.x - container.left(), None);
                     self.save_prefs_later();
                 }
@@ -1288,6 +1323,8 @@ impl Studio {
             }
         }
         let zoom = self.prefs.zoom;
+        let content_w = label_w + ((seconds + TAIL) as f32 * zoom).max(1.0);
+        let max_x = (content_w - view.width()).max(0.0);
         self.tl.scroll.x = self.tl.scroll.x.clamp(0.0, max_x);
         self.tl.scroll.y = self.tl.scroll.y.clamp(0.0, max_y);
         let scroll = self.tl.scroll;
@@ -1384,7 +1421,7 @@ impl Studio {
                     {
                         actions.push(Action::TakeTrim(line.id, end, None));
                     }
-                    if response.drag_started()
+                    if response.drag_started_by(egui::PointerButton::Primary)
                         && let Some(pointer) = response.interact_pointer_pos()
                     {
                         let shift = ui.input(|i| i.modifiers.shift);
@@ -1432,14 +1469,13 @@ impl Studio {
                 if response.clicked() {
                     let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
                     actions.push(Action::Select(line.id, command, shift));
-                    // In Dub mode a plain click also puts the playhead at the line's start, ready
-                    // to listen or record: not while playing, and not for a room watching together.
-                    if !edit && !command && !shift && !self.transport.playing() && !self.watching() && self.can_transport() {
-                        actions.push(Action::Seek(line.start));
+                    if !command && !shift && self.can_transport() && let Some(pointer) = response.interact_pointer_pos() {
+                        actions.push(Action::Range(None));
+                        actions.push(Action::Seek(time_at(pointer.x)));
                     }
                 }
                 if can_edit
-                    && response.drag_started()
+                    && response.drag_started_by(egui::PointerButton::Primary)
                     && let Some(pointer) = response.interact_pointer_pos()
                 {
                     let origin = ui.input(|input| input.pointer.press_origin()).unwrap_or(pointer);
@@ -1580,51 +1616,29 @@ impl Studio {
             self.tl.menu_at = Some((time_at(pointer.x), role));
         }
         body.context_menu(|ui| self.lane_menu(ui, can_edit && !locked, &mut actions));
-        if !clip_hit && self.clip_drag.is_none() {
+        if (!clip_hit || body.dragged() || body.drag_stopped()) && self.clip_drag.is_none() {
+            if !edit && self.can_transport() {
+                self.range_input(&body, time_at, duration, &mut actions);
+            }
             if let Some(pointer) = body.interact_pointer_pos() {
                 let row = rows.iter().find(|row| {
                     let top = row_y(row.top);
                     (top..top + row.height).contains(&pointer.y)
                 });
-                if body.double_clicked() {
-                    if edit {
-                        if let Some(row) = row
-                            && can_edit
-                            && !locked
-                        {
-                            actions.push(Action::CreateLine(row.role.clone(), time_at(pointer.x)));
-                        }
-                    } else if self.can_transport() {
-                        actions.push(Action::Range(Some((0.0, duration))));
-                        actions.push(Action::Seek(0.0));
+                if edit && body.double_clicked() {
+                    if let Some(row) = row && can_edit && !locked {
+                        actions.push(Action::CreateLine(row.role.clone(), time_at(pointer.x)));
                     }
-                } else if body.drag_started() && !edit && self.can_transport() {
-                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
-                    self.tl.selecting = Some(time_at(origin.x));
-                } else if body.dragged()
-                    && let Some(anchor) = self.tl.selecting
-                {
-                    let end = time_at(pointer.x);
-                    if (end - anchor).abs() > 0.01 {
-                        actions.push(Action::Range(Some((anchor.min(end), anchor.max(end)))));
-                    }
+                } else if body.dragged() && self.tl.selecting.is_some() {
                     if pointer.x > view.right() - 16.0 {
                         self.tl.scroll.x += 12.0;
                     } else if pointer.x < view.left() + label_w + 16.0 {
                         self.tl.scroll.x -= 12.0;
                     }
-                } else if body.clicked() && self.can_transport() {
-                    if !edit {
-                        actions.push(Action::Range(None));
-                    }
+                } else if edit && body.clicked() && self.can_transport() {
+                    actions.push(Action::Range(None));
                     actions.push(Action::Seek(time_at(pointer.x)));
                 }
-            }
-            if body.drag_stopped()
-                && let Some(anchor) = self.tl.selecting.take()
-            {
-                let start = self.transport.range.map_or(anchor, |(start, _)| start);
-                actions.push(Action::Seek(start));
             }
         }
 
@@ -3059,36 +3073,52 @@ impl Studio {
             palette.muted,
         );
         let ruler_input = ui.interact(ticks, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
-        if let Some(pointer) = ruler_input.interact_pointer_pos()
-            && self.can_transport()
-        {
+        if self.can_transport() {
             if !edit {
-                if ruler_input.drag_started() {
-                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
-                    self.tl.selecting = Some(time_at(origin.x));
-                } else if ruler_input.dragged()
-                    && let Some(anchor) = self.tl.selecting
-                {
-                    let end = time_at(pointer.x);
-                    if (end - anchor).abs() > 0.01 {
-                        actions.push(Action::Range(Some((anchor.min(end), anchor.max(end)))));
-                    }
-                } else if ruler_input.clicked() {
-                    actions.push(Action::Range(None));
-                    actions.push(Action::Seek(time_at(pointer.x)));
-                } else if ruler_input.double_clicked() {
-                    actions.push(Action::Range(Some((0.0, duration))));
-                }
-            } else if ruler_input.clicked() || ruler_input.dragged() {
+                self.range_input(&ruler_input, time_at, duration, actions);
+            } else if (ruler_input.clicked() || ruler_input.dragged_by(egui::PointerButton::Primary)
+                || ruler_input.drag_stopped_by(egui::PointerButton::Primary))
+                && let Some(pointer) = ruler_input.interact_pointer_pos()
+            {
+                actions.push(Action::Range(None));
                 actions.push(Action::Seek(time_at(pointer.x)));
             }
         }
-        if ruler_input.drag_stopped()
-            && let Some(anchor) = self.tl.selecting.take()
-        {
-            actions.push(Action::Seek(self.transport.range.map_or(anchor, |(start, _)| start)));
-        }
+    }
 
+    /// The last pointer move and release may arrive together. Use the final
+    /// position for both the selection and playback, even on a two-frame drag.
+    fn range_input(&mut self, response: &egui::Response, time_at: impl Fn(f32) -> f64, duration: f64, actions: &mut Vec<Action>) {
+        let primary = egui::PointerButton::Primary;
+        if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.tl.selecting.take().is_some() {
+                actions.push(Action::Range(None));
+            }
+            return;
+        }
+        if response.double_clicked() {
+            actions.push(Action::Range(Some((0.0, duration))));
+            actions.push(Action::Seek(0.0));
+        } else if response.clicked() && let Some(pos) = response.interact_pointer_pos() {
+            actions.push(Action::Range(None));
+            actions.push(Action::Seek(time_at(pos.x)));
+        } else if response.dragged_by(primary) || response.drag_stopped_by(primary) {
+            if response.drag_started_by(primary) {
+                self.tl.selecting = response.ctx.input(|i| i.pointer.press_origin().map(|pos| time_at(pos.x)));
+            }
+            let Some(anchor) = self.tl.selecting else { return };
+            let released = response.drag_stopped();
+            if released {
+                self.tl.selecting = None;
+            }
+            let Some(pos) = response.interact_pointer_pos().or_else(|| response.ctx.input(|i| i.pointer.interact_pos())) else { return };
+            let end = time_at(pos.x);
+            let range = ((end - anchor).abs() > 0.01).then_some((anchor.min(end), anchor.max(end)));
+            actions.push(Action::Range(range));
+            if released {
+                actions.push(Action::Seek(range.map_or(anchor, |(start, _)| start)));
+            }
+        }
     }
 
     /// The handle that resizes the role (track label) column.

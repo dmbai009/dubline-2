@@ -479,7 +479,9 @@ impl Studio {
             let available = ui.available_width();
             let width_of = |text: &str, ui: &Ui| button(Kind::Outline, text).natural_width(ui);
             if mine {
-                let label = if recording {
+                let label = if self.transport.arming.is_some() {
+                    lang.tr("dialog.cancel").to_owned()
+                } else if recording {
                     lang.tr("inspector.stopRecording").to_owned()
                 } else if recorded {
                     lang.tr("rerecord").to_owned()
