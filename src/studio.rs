@@ -334,7 +334,6 @@ enum Event {
     /// drives the transport position (and so plays at the chosen rate).
     Output { serial: u64, mixer: Result<Mixer>, from: f64, until: f64, update_position: bool },
     RecordMix(u64, Result<Mixer>),
-    VideoExported(Result<String>, bool),
     LocalVideo(Result<PathBuf>),
     Joined(Arc<AtomicBool>, Result<(Guest, Snapshot)>),
     JoinProgress(Arc<AtomicBool>, f32),
@@ -348,8 +347,8 @@ enum Event {
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
     Storage(Option<String>),
     MoveProgress(u64, u64),
-    Operation(Result<String>),
-    Progress(f32),
+    Operation(Arc<AtomicBool>, Result<String>, bool),
+    Progress(Arc<AtomicBool>, f32),
     ImportProgress(import::Stage, f32),
     Wave(String, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
@@ -832,7 +831,7 @@ impl Studio {
         self.job(move || {
             let progress = |value: f32| {
                 if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(Event::Progress(value.clamp(0.0, 1.0)));
+                    let _ = tx.send(Event::Progress(cancel.clone(), value.clamp(0.0, 1.0)));
                     ctx.request_repaint();
                 }
             };
@@ -1652,11 +1651,14 @@ impl Studio {
         };
         let scene = room.map_or_else(|| self.scene.clone(), |(snapshot, _)| snapshot.scene);
         let (store, lang) = (self.store.clone(), self.prefs.locale);
-        self.begin("task.savingProject");
+        if !self.export_destination(&path) { return; }
+        let cancel = self.begin("task.savingProject");
         self.task_output(&path);
         self.job(move || {
             Event::Operation(
-                archive::save(&path, &scene, &store).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
+                cancel.clone(),
+                archive::save_cancellable(&path, &scene, &store, &cancel).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
+                false,
             )
         });
     }
@@ -1670,10 +1672,15 @@ impl Studio {
         else {
             return;
         };
+        self.export_subtitles_to(format, &path);
+    }
+
+    fn export_subtitles_to(&mut self, format: Format, path: &Path) {
+        if !self.export_destination(path) { return; }
         let snapshot = self.session.host().map(|host| host.snapshot());
         let scene = snapshot.as_ref().map_or(&self.scene, |snapshot| &snapshot.scene);
         match subtitles::serialize(&scene.lines, format).and_then(|text| {
-            archive::atomic_write(&path, |file| Ok(file.write_all(text.as_bytes())?))
+            archive::atomic_write(path, |file| Ok(file.write_all(text.as_bytes())?))
         }) {
             Ok(()) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
@@ -1688,19 +1695,55 @@ impl Studio {
         else {
             return;
         };
+        self.export_pack_to(path);
+    }
+
+    fn export_pack_to(&mut self, path: PathBuf) {
+        if !self.export_destination(&path) { return; }
         let scene = self.session.host().map_or_else(|| self.scene.clone(), |host| host.snapshot().scene);
         let (store, lang) = (self.store.clone(), self.prefs.locale);
-        self.begin("task.exportingPack");
+        let cancel = self.begin("task.exportingPack");
         self.task_output(&path);
         self.job(move || {
             Event::Operation(
-                voxalike::export(&path, &store, &scene)
+                cancel.clone(),
+                voxalike::export_cancellable(&path, &store, &scene, &cancel)
                     .map(|()| lang.tf("status.saved", &[("path", &path.display())])),
+                false,
             )
         });
     }
 
+    // Overwriting a file in the managed store can break every project referencing it.
+    fn export_destination(&mut self, path: &Path) -> bool {
+        if path.exists() && let Ok(parent) = archive::parent(path).canonicalize()
+            && ["recordings", "media"].iter().any(|dir| {
+                self.store.root().join(dir).canonicalize().is_ok_and(|managed| parent == managed)
+            })
+        {
+            self.failure(anyhow::anyhow!("{}", self.prefs.locale.tr("files.protectedAsset")));
+            return false;
+        }
+        true
+    }
+
+    fn refresh_export_snapshot(&mut self) {
+        if let Some(snapshot) = self.session.hosting().and_then(|session| session.host.since(session.revision)) {
+            self.take_snapshot(snapshot);
+        }
+    }
+
     fn export_media(&mut self, video: Option<VideoExport>, stems: bool, selected: bool) {
+        if !self.confirm_blind_export(video, stems, selected) {
+            // A hidden take may arrive during the file picker. Including it requires
+            // the explicit choice in the Blind Mode dialog.
+            self.export_media_with(video, stems, selected, false);
+        }
+    }
+
+    /// Returns true if the export must wait for the user's choice.
+    fn confirm_blind_export(&mut self, video: Option<VideoExport>, stems: bool, selected: bool) -> bool {
+        self.refresh_export_snapshot();
         // `blind.exportConfirm`: takes hidden by Blind Mode join the export only on request.
         let hidden = self
             .scene
@@ -1718,40 +1761,42 @@ impl Studio {
             prompt.confirm_key = "blind.exportAll";
             prompt.third = Some("blind.exportAudible");
             self.ask(prompt);
-            return;
+            return true;
         }
-        // A hidden take may arrive during the file picker. Including it requires
-        // the explicit choice in the Blind Mode dialog.
-        self.export_media_with(video, stems, selected, false);
+        false
     }
 
     pub(in crate::studio) fn export_media_with(&mut self, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
-        let (ext, label, task) = if video.is_some() {
-            ("mp4", "Video", "task.exportingVideo")
-        } else if stems {
-            ("zip", "Character stems", "task.exportingStems")
-        } else {
-            ("wav", "Audio mix", "task.exportingMix")
-        };
         let dialog = match video {
             // The file type that keeps the picture as it is comes first.
             Some(video) => {
                 let types = self.video_file_types(video.quality);
-                let dialog = rfd::FileDialog::new().set_file_name(format!("{label}.{}", types[0].0.extension()));
+                let dialog = rfd::FileDialog::new().set_file_name(format!("Video.{}", types[0].0.extension()));
                 types.into_iter().fold(dialog, |dialog, (format, name)| dialog.add_filter(name, &[format.extension()]))
             }
-            None => rfd::FileDialog::new().set_file_name(format!("{label}.{ext}")).add_filter(label, &[ext]),
+            None => {
+                let (label, ext) = if stems { ("Character stems", "zip") } else { ("Audio mix", "wav") };
+                rfd::FileDialog::new().set_file_name(format!("{label}.{ext}")).add_filter(label, &[ext])
+            }
         };
         let Some(path) = dialog.save_file() else {
             return;
         };
-        if let Some(snapshot) = self.session.hosting().and_then(|session| session.host.since(session.revision)) {
-            self.take_snapshot(snapshot);
-        }
+        self.export_media_to(path, video, stems, selected, include_hidden);
+    }
+
+    fn export_media_to(&mut self, path: PathBuf, video: Option<VideoExport>, stems: bool, selected: bool, include_hidden: bool) {
+        let task = if video.is_some() { "task.exportingVideo" } else if stems { "task.exportingStems" } else { "task.exportingMix" };
+        if !self.export_destination(&path) { return; }
+        self.refresh_export_snapshot();
         // A Free scene exports up to its last sound (or the end of its video).
         let duration = if self.scene.free() { free::export_length(&self.scene, self.info.map(|video| video.duration)) } else { self.duration() };
         let (from, to) = if selected {
-            self.transport.range.unwrap_or((0.0, duration))
+            let Some(range) = self.transport.range else {
+                self.failure(anyhow::anyhow!("{}", self.prefs.locale.tr("files.rangeLost")));
+                return;
+            };
+            range
         } else {
             (0.0, duration)
         };
@@ -1770,7 +1815,7 @@ impl Studio {
         self.job(move || {
             let progress = |progress: f32| {
                 ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
-                let _ = tx.send(Event::Progress(progress));
+                let _ = tx.send(Event::Progress(cancel.clone(), progress));
                 ctx.request_repaint();
                 Ok(())
             };
@@ -1792,23 +1837,21 @@ impl Studio {
                         .context("Import scene video first")?;
                         let source = store.path(asset)?;
                         let info = media::probe(&source)?;
-                        let options = video.options(info, from, to, acceleration);
+                        ensure!(from < info.duration, "{}", lang.tf("files.videoEnd", &[("time", &clock(info.duration))]));
+                        let options = video.options(info, from, if selected { to } else { info.duration }, acceleration);
                         workspace::ensure_space(archive::parent(&path), media::video_bytes(&options, fs::metadata(&source)?.len()))?;
                         media::export(&path, &source, &mut mixer, options, progress)?;
                     } else {
                         audio::check_range(from, to)?;
                         workspace::ensure_space(archive::parent(&path), audio::wav_bytes(to - from))?;
-                        archive::atomic_write(&path, |file| {
+                        archive::atomic_write_cancellable(&path, &cancel, |file| {
                             mixer.output_wav(file, from, to, progress)
                         })?;
                     }
                 }
                 Ok(lang.tf("status.saved", &[("path", &path.display())]))
             })();
-            match video {
-                Some(options) => Event::VideoExported(result, options.signal),
-                None => Event::Operation(result),
-            }
+            Event::Operation(cancel, result, video.is_some_and(|options| options.signal))
         });
     }
 
@@ -2790,7 +2833,8 @@ impl Studio {
                         Err(error) => self.failure(error),
                     }
                 }
-                Event::VideoExported(result, signal) => {
+                Event::Operation(owner, result, signal)
+                    if self.task.as_ref().is_some_and(|task| Arc::ptr_eq(&task.cancel, &owner)) => {
                     self.task = None;
                     match result {
                         Ok(message) => {
@@ -2994,13 +3038,6 @@ impl Studio {
                         },
                     }
                 }
-                Event::Operation(result) => {
-                    self.task = None;
-                    match result {
-                        Ok(message) => self.status(message),
-                        Err(error) => self.failure(error),
-                    }
-                }
                 Event::Rejoined(generation, result) if generation == self.guest_generation => {
                     let session = self.session.joined_mut();
                     match (result, session) {
@@ -3179,8 +3216,8 @@ impl Studio {
                         task.progress = progress.min(0.99);
                     }
                 }
-                Event::Progress(progress) => {
-                    if let Some(task) = &mut self.task {
+                Event::Progress(owner, progress) => {
+                    if let Some(task) = &mut self.task && Arc::ptr_eq(&task.cancel, &owner) {
                         task.progress = progress;
                     }
                 }
@@ -3291,7 +3328,7 @@ pub(crate) fn export_stems(
     // Stems are stored uncompressed when that is smaller; each is built in a temporary file.
     workspace::ensure_space(archive::parent(path), stems_bytes(roles.len(), duration))?;
     workspace::ensure_space(&std::env::temp_dir(), audio::wav_bytes(duration))?;
-    archive::atomic_write(path, |file| {
+    archive::atomic_write_cancellable(path, cancel, |file| {
         let mut zip = zip::ZipWriter::new(file);
         for (index, role) in roles.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
@@ -3310,7 +3347,7 @@ pub(crate) fn export_stems(
             )?;
             use std::io::{Seek, SeekFrom};
             temp.seek(SeekFrom::Start(0))?;
-            std::io::copy(&mut temp, &mut zip)?;
+            std::io::copy(&mut archive::Cancellable(temp, cancel), &mut zip)?;
         }
         zip.start_file("timeline.tsv", archive::options(true, 0))?;
         writeln!(zip, "line\trole\tstart\tend\ttake_start\tcaption")?;
@@ -3352,7 +3389,7 @@ fn export_track_stems(
     ensure!(!tracks.is_empty(), "No recorded tracks to export");
     workspace::ensure_space(archive::parent(path), stems_bytes(tracks.len(), duration))?;
     workspace::ensure_space(&std::env::temp_dir(), audio::wav_bytes(duration))?;
-    archive::atomic_write(path, |file| {
+    archive::atomic_write_cancellable(path, cancel, |file| {
         let mut zip = zip::ZipWriter::new(file);
         for (index, track) in tracks.iter().enumerate() {
             let mut temp = tempfile::tempfile()?;
@@ -3361,7 +3398,7 @@ fn export_track_stems(
             zip.start_file(format!("{:02} {}.wav", index + 1, stem_name(&track.name)), archive::options(true, temp.metadata()?.len()))?;
             use std::io::{Seek, SeekFrom};
             temp.seek(SeekFrom::Start(0))?;
-            std::io::copy(&mut temp, &mut zip)?;
+            std::io::copy(&mut archive::Cancellable(temp, cancel), &mut zip)?;
         }
         zip.start_file("timeline.tsv", archive::options(true, 0))?;
         writeln!(zip, "track\tstart\tend\tsource_in\tsource_out\tgain\trecorded_by")?;
@@ -4513,7 +4550,15 @@ impl Studio {
         let Some(path) = rfd::FileDialog::new().set_file_name("Take.wav").add_filter("WAV", &["wav"]).save_file() else {
             return;
         };
-        match self.store.path(&asset).and_then(|source| Ok(fs::copy(source, &path)?)) {
+        self.export_unsent_to(&asset, &path);
+    }
+
+    fn export_unsent_to(&mut self, asset: &str, path: &Path) {
+        if !self.export_destination(path) { return; }
+        match archive::atomic_write(path, |file| {
+            std::io::copy(&mut fs::File::open(self.store.path(asset)?)?, file)?;
+            Ok(())
+        }) {
             Ok(_) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
             Err(error) => self.failure(error),
         }
@@ -7075,10 +7120,10 @@ mod tray_tests {
         app.hide_to_tray();
         let output = dir.path().join("Video.mp4");
         fs::write(&output, b"video")?;
-        app.begin("task.exportingVideo");
+        let cancel = app.begin("task.exportingVideo");
         app.task_output(&output);
         tick(&mut app, &mut frame);
-        app.events.send(Event::Operation(Ok("Saved".into())))?;
+        app.events.send(Event::Operation(cancel, Ok("Saved".into()), false))?;
         tick(&mut app, &mut frame);
         let shown = notes(&recorder);
         assert_eq!(shown.len(), 1, "{shown:?}");

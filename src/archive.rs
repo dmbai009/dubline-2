@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -120,9 +121,13 @@ impl Store {
     }
 
     pub fn describe(&self, name: &str) -> Result<Asset> {
-        let mut stream =
+        self.describe_cancellable(name, &AtomicBool::new(false))
+    }
+
+    fn describe_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Asset> {
+        let stream =
             File::open(self.path(name)?).with_context(|| format!("Missing asset {name}"))?;
-        let (size, sha256) = copy_hash(&mut stream, &mut io::sink())?;
+        let (size, sha256) = copy_hash(&mut Cancellable(stream, cancel), &mut io::sink())?;
         let asset = Asset {
             path: name.to_owned(),
             size,
@@ -185,7 +190,23 @@ pub fn simplified(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub(crate) struct Cancellable<'a, R>(pub R, pub &'a AtomicBool);
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(io::Error::other("Export canceled"));
+        }
+        self.0.read(buffer)
+    }
+}
+
 pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    atomic_write_cancellable(path, &AtomicBool::new(false), write)
+}
+
+pub(crate) fn atomic_write_cancellable(path: &Path, cancel: &AtomicBool, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
     let mut temp = NamedTempFile::new_in(parent(path))?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
@@ -193,6 +214,7 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) ->
     // cleanup, an antivirus scan). Such readers let go quickly, so try again for a while.
     let mut delay = std::time::Duration::from_millis(5);
     for attempt in 0.. {
+        ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
         match temp.persist(path) {
             Ok(_) => return Ok(()),
             Err(failed) if failed.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 12 => {
@@ -232,6 +254,10 @@ fn valid_video(scene: &Scene) -> bool {
 }
 
 pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
+    save_cancellable(path, scene, store, &AtomicBool::new(false))
+}
+
+pub(crate) fn save_cancellable(path: &Path, scene: &Scene, store: &Store, cancel: &AtomicBool) -> Result<()> {
     scene.validate()?;
     // Free scenes may be audio only.
     ensure!(
@@ -244,7 +270,7 @@ pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
     ensure!(refs.len() < ENTRY_LIMIT, "Too many project files");
     let assets = refs
         .into_iter()
-        .map(|asset| store.describe(asset))
+        .map(|asset| store.describe_cancellable(asset, cancel))
         .collect::<Result<Vec<_>>>()?;
     let mut project = scene.clone();
     for line in &mut project.lines {
@@ -265,7 +291,7 @@ pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
         data.len() as u64 <= MANIFEST_LIMIT,
         "Project metadata is too large"
     );
-    atomic_write(path, |file| {
+    atomic_write_cancellable(path, cancel, |file| {
         let mut zip = ZipWriter::new(file);
         zip.start_file("project.json", options(true, data.len() as u64))?;
         zip.write_all(&data)?;
@@ -274,8 +300,8 @@ pub fn save(path: &Path, scene: &Scene, store: &Store) -> Result<()> {
                 &asset.path,
                 options(asset.path.ends_with(".wav"), asset.size),
             )?;
-            let mut source = File::open(store.path(&asset.path)?)?;
-            let (size, hash) = copy_hash(&mut source, &mut zip)?;
+            let source = File::open(store.path(&asset.path)?)?;
+            let (size, hash) = copy_hash(&mut Cancellable(source, cancel), &mut zip)?;
             ensure!(
                 size == asset.size && hash == asset.sha256,
                 "Asset changed while saving"

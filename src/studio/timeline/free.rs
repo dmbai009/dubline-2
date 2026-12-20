@@ -2074,17 +2074,27 @@ impl Studio {
         let track = free::track(&self.scene, &clip.track).map(|track| track.name.clone()).unwrap_or_default();
         let name = format!("{} {} {:.0}s.wav", self.scene.title, track, clip.start);
         let Some(path) = rfd::FileDialog::new().set_file_name(crate::studio::stem_name(&name)).add_filter("WAV", &["wav"]).save_file() else { return };
+        self.export_clip_to(clip, path);
+    }
+
+    pub(in crate::studio) fn export_clip_to(&mut self, clip: Clip, path: PathBuf) {
+        if !self.export_destination(&path) { return; }
         let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
         let cancel = self.begin("task.exportingMix");
         let output = path.clone();
         self.job(move || {
-            Event::Operation((|| {
-                ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
-                let mut mixer = Mixer::clip_cached(&scene, &store, &clip, &cache)?;
+            let result = (|| {
+                let check = |_| {
+                    ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
+                    Ok(())
+                };
+                check(0.0)?;
+                let mut mixer = Mixer::clip_cached_cancellable(&scene, &store, &clip, &cache, &cancel)?;
                 let length = mixer.length();
-                archive::atomic_write(&output, |file| mixer.output_wav(file, 0.0, length, |_| Ok(())))?;
+                archive::atomic_write_cancellable(&output, &cancel, |file| mixer.output_wav(file, 0.0, length, check))?;
                 Ok(output.display().to_string())
-            })())
+            })();
+            Event::Operation(cancel, result, false)
         });
         self.task_output(&path);
     }

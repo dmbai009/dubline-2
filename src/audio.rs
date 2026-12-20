@@ -980,6 +980,10 @@ impl Mixer {
 
     /// One Free clip as its track plays it, from the clip's start (auditioning a clip).
     pub fn clip_cached(scene: &Scene, store: &Store, clip: &Clip, cache: &MixCache) -> Result<Self> {
+        Self::clip_cached_cancellable(scene, store, clip, cache, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn clip_cached_cancellable(scene: &Scene, store: &Store, clip: &Clip, cache: &MixCache, cancel: &AtomicBool) -> Result<Self> {
         let mut batch = cache.batch();
         let track = crate::free::track(scene, &clip.track).context("Track is unavailable")?;
         let normalize = scene.mix.normalize_voices;
@@ -988,7 +992,7 @@ impl Mixer {
         let entry = match cache.get(&key) {
             Some(entry) => entry,
             None => {
-                let (file, frames, level) = voice.process(scene, store, normalize, cache, &AtomicBool::new(false))?;
+                let (file, frames, level) = voice.process(scene, store, normalize, cache, cancel)?;
                 cache.insert(key.clone(), file, frames, level)
             }
         };

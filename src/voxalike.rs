@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zip::{ZipArchive, ZipWriter};
 
 const PACK_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
@@ -206,17 +207,27 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
 }
 
 pub fn export(path: &Path, store: &Store, scene: &Scene) -> Result<()> {
+    export_cancellable(path, store, scene, &AtomicBool::new(false))
+}
+
+pub(crate) fn export_cancellable(path: &Path, store: &Store, scene: &Scene, cancel: &AtomicBool) -> Result<()> {
+    export_with_limit(path, store, scene, cancel, PACK_LIMIT)
+}
+
+pub(crate) fn export_with_limit(path: &Path, store: &Store, scene: &Scene, cancel: &AtomicBool, mut remaining: u64) -> Result<()> {
     let video = scene.media.video.as_deref().context("Scene has no video")?;
     let ext = archive::extension(Path::new(video)).context("Video extension is missing")?;
     ensure!(
         matches!(ext.as_str(), "mp4" | "webm"),
         "Voxalike requires MP4 or WebM video"
     );
-    archive::atomic_write(path, |file| {
+    archive::atomic_write_cancellable(path, cancel, |file| {
         let mut zip = ZipWriter::new(file);
-        copy_asset(&mut zip, store, video, &format!("dub_video.{ext}"))?;
+        copy_asset(&mut zip, store, video, &format!("dub_video.{ext}"), cancel, &mut remaining)?;
         zip.start_file("_pack_info.ini", archive::options(true, 0))?;
-        writeln!(zip, "title = {}", serde_json::to_string(&scene.title)?)?;
+        let title = format!("title = {}\n", serde_json::to_string(&scene.title)?);
+        reserve(&mut remaining, title.len() as u64)?;
+        zip.write_all(title.as_bytes())?;
         if let Some(backing) = scene.backing_audio() {
             let extension =
                 archive::extension(Path::new(backing)).context("Missing backing extension")?;
@@ -225,18 +236,22 @@ pub fn export(path: &Path, store: &Store, scene: &Scene) -> Result<()> {
                 store,
                 backing,
                 &format!("_backing_track.{extension}"),
+                cancel,
+                &mut remaining,
             )?;
         }
         for line in &scene.lines {
+            ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
             zip.start_file(format!("line_{}.ini", line.id), archive::options(true, 0))?;
-            writeln!(
-                zip,
-                "caption = {}\ndub_characters = {}\ndub_timestamps = [{:.3}, {:.3}]",
+            let text = format!(
+                "caption = {}\ndub_characters = {}\ndub_timestamps = [{:.3}, {:.3}]\n",
                 serde_json::to_string(&line.caption)?,
                 serde_json::to_string(&[&line.character])?,
                 line.start,
                 line.end
-            )?;
+            );
+            reserve(&mut remaining, text.len() as u64)?;
+            zip.write_all(text.as_bytes())?;
             if let Some(reference) = &line.reference {
                 let ext = archive::extension(Path::new(reference))
                     .context("Missing reference extension")?;
@@ -245,6 +260,8 @@ pub fn export(path: &Path, store: &Store, scene: &Scene) -> Result<()> {
                     store,
                     reference,
                     &format!("line_{}.{ext}", line.id),
+                    cancel,
+                    &mut remaining,
                 )?;
             }
         }
@@ -253,14 +270,26 @@ pub fn export(path: &Path, store: &Store, scene: &Scene) -> Result<()> {
     })
 }
 
+// Match the reader's uncompressed size limit, including metadata and repeated assets.
+fn reserve(remaining: &mut u64, size: u64) -> Result<()> {
+    *remaining = remaining.checked_sub(size).context("Voxalike archive is too large")?;
+    Ok(())
+}
+
 fn copy_asset(
     zip: &mut ZipWriter<&mut File>,
     store: &Store,
     asset: &str,
     name: &str,
+    cancel: &AtomicBool,
+    remaining: &mut u64,
 ) -> Result<()> {
-    let mut file = File::open(store.path(asset)?)?;
-    zip.start_file(name, archive::options(false, file.metadata()?.len()))?;
-    io::copy(&mut file, zip)?;
+    let file = File::open(store.path(asset)?)?;
+    let size = file.metadata()?.len();
+    ensure!(size > 0, "Empty pack media: {asset}");
+    reserve(remaining, size)?;
+    zip.start_file(name, archive::options(false, size))?;
+    let written = io::copy(&mut archive::Cancellable(file.take(size + 1), cancel), zip)?;
+    ensure!(written == size, "Asset changed while exporting: {asset}");
     Ok(())
 }

@@ -1,3 +1,6 @@
+#[cfg(all(test, windows))]
+mod export_tests;
+
 use super::*;
 use std::io;
 
@@ -165,7 +168,7 @@ impl Studio {
                                 open = Some(path.clone());
                             }
                             if ui
-                                .button(lang.tr("files.saveCopy"))
+                                .add_enabled(self.task.is_none(), Button::new(lang.tr("files.saveCopy")))
                                 .clicked()
                                 && let Some(target) = rfd::FileDialog::new()
                                     .set_file_name(name.as_ref())
@@ -177,12 +180,15 @@ impl Studio {
                         });
                     });
                 }
-                if let Some((source, target)) = copy {
-                    self.begin("task.savingProject");
+                if let Some((source, target)) = copy && self.export_destination(&target) {
+                    let cancel = self.begin("task.savingProject");
+                    self.task_output(&target);
                     self.job(move || {
                         Event::Operation(
-                            copy_pack(&source, &target)
+                            cancel.clone(),
+                            copy_pack(&source, &target, &cancel)
                                 .map(|()| lang.tf("status.saved", &[("path", &target.display())])),
+                            false,
                         )
                     });
                 }
@@ -194,7 +200,7 @@ impl Studio {
     }
 
     fn import_pack(&mut self, path: PathBuf) {
-        self.begin("task.importingScene");
+        let cancel = self.begin("task.importingScene");
         let store = self.store.clone();
         self.job(move || {
             Event::NewScene((|| {
@@ -211,7 +217,7 @@ impl Studio {
                         Uuid::new_v4()
                     ));
                 }
-                copy_pack(&path, &destination)?;
+                copy_pack(&path, &destination, &cancel)?;
                 Ok(scene)
             })())
         });
@@ -468,6 +474,11 @@ impl Studio {
         let exportable = idle && source && self.duration() > 0.0;
         let free = self.scene.free();
         // The same range applies to the picture and the WAV mix. Stems are always full length.
+        let recordings = if free {
+            free::live_tracks(&self.scene).any(|track| free::clips_on(&self.scene, &track.id).next().is_some())
+        } else {
+            self.scene.lines.iter().any(|line| line.take.asset.is_some())
+        };
         self.dialogs.export_range &= self.transport.range.is_some();
         if let Some((from, to)) = self.transport.range {
             ui.horizontal_wrapped(|ui| {
@@ -488,7 +499,11 @@ impl Studio {
                     ui,
                     lang.tr("files.renderProjectMixWith"),
                 );
+                if self.scene.media.original_video.is_some() {
+                    ui.strong(lang.tr("files.workingCopy"));
+                }
                 self.export_metadata(ui);
+                let guest = self.guest();
                 let export = &mut self.dialogs.export;
                 ui.columns(3, |columns| {
                     for (ui, (quality, title, description)) in columns.iter_mut().zip([
@@ -499,8 +514,8 @@ impl Studio {
                         ),
                         (
                             VideoQuality::Original,
-                            "exportVideo.original",
-                            "files.useSavedSourceVideo",
+                            if guest { "files.roomVideo" } else { "exportVideo.original" },
+                            if guest { "files.roomVideoHelp" } else { "files.useSavedSourceVideo" },
                         ),
                         (
                             VideoQuality::Custom,
@@ -595,9 +610,18 @@ impl Studio {
                         mix.dub.volume * 100.0
                     ),
                 );
+                let range = self.transport.range.filter(|_| self.dialogs.export_range);
+                let mut can_export_video = exportable;
+                if free && let Some(info) = self.info {
+                    let (from, to) = range.unwrap_or_else(|| (0.0, free::content_end(&self.scene)));
+                    if to > info.duration {
+                        muted(ui, lang.tf("files.videoEnd", &[("time", &clock(info.duration))]));
+                    }
+                    can_export_video &= from < info.duration;
+                }
                 if ui
                     .add_enabled(
-                        exportable,
+                        can_export_video,
                         primary(lang.tr("exportVideo.title")),
                     )
                     .clicked()
@@ -615,12 +639,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            idle && (self
-                                .scene
-                                .lines
-                                .iter()
-                                .any(|line| line.take.asset.is_some())
-                                || !self.scene.clips.is_empty()),
+                            idle && recordings,
                             super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr(if free { "free.stemsZip" } else { "files.characterStemsZip" })),
                         )
                         .clicked()
@@ -629,7 +648,7 @@ impl Studio {
                     }
                     if ui
                         // An audio-only Free scene exports its mix too.
-                        .add_enabled(exportable || idle && !self.scene.clips.is_empty(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportAudioMix")))
+                        .add_enabled(exportable || idle && free && recordings, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("files.exportAudioMix")))
                         .clicked()
                     {
                         self.export_media(None, false, self.dialogs.export_range);
@@ -940,9 +959,9 @@ fn saved_packs(store: &Store) -> Vec<(PathBuf, u64)> {
     packs
 }
 
-fn copy_pack(source: &Path, destination: &Path) -> Result<()> {
-    archive::atomic_write(destination, |file| {
-        io::copy(&mut fs::File::open(source)?, file)?;
+fn copy_pack(source: &Path, destination: &Path, cancel: &AtomicBool) -> Result<()> {
+    archive::atomic_write_cancellable(destination, cancel, |file| {
+        io::copy(&mut archive::Cancellable(fs::File::open(source)?, cancel), file)?;
         Ok(())
     })
 }

@@ -2074,7 +2074,7 @@ mod native {
             }
             let b = ((i + 1) * u64::from(RATE) / u64::from(fps)).min(last_audio);
             audio.advance(&writer, b)?;
-            progress((i + 1) as f32 / count as f32)?;
+            progress(0.95 * ((i + 1) as f32 / count as f32))?;
         }
         audio.advance(&writer, last_audio)?;
         let bt709 = feed.bt709();
@@ -2084,13 +2084,27 @@ mod native {
         }
         drop(writer);
         crate::archive::atomic_write(path, |target| {
+            // Finalize and copying large encoded files can take seconds. Keep cancellation
+            // live until the replacement file is complete.
+            progress(0.95)?;
             if bt709 {
                 // Media Foundation's encoder leaves the colour out of the stream: the MP4
                 // `colr` box carries it instead.
-                super::mux::copy(target, super::mux::Format::Mp4, &temp, super::mux::Start::Beginning, None, Some(&temp), true, &|_| Ok(()))
+                super::mux::copy(target, super::mux::Format::Mp4, &temp, super::mux::Start::Beginning, None, Some(&temp), true, &|p| progress(0.95 + p * 0.05))
             } else {
-                std::io::copy(&mut std::fs::File::open(&temp)?, target)?;
-                Ok(())
+                use std::io::{Read, Write};
+                let mut source = std::fs::File::open(&temp)?;
+                let size = source.metadata()?.len().max(1);
+                let mut buffer = vec![0; 1024 * 1024];
+                let mut written = 0u64;
+                loop {
+                    let n = source.read(&mut buffer)?;
+                    if n == 0 { break; }
+                    target.write_all(&buffer[..n])?;
+                    written += n as u64;
+                    progress(0.95 + 0.05 * (written as f32 / size as f32))?;
+                }
+                progress(1.0)
             }
         })
     }
