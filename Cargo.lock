@@ -1255,7 +1255,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dubline"
-version = "2.0.0-dev.11"
+version = "2.0.0-dev.12"
 dependencies = [
  "anyhow",
  "bytemuck",
