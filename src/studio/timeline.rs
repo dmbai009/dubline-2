@@ -778,6 +778,10 @@ impl Studio {
 
     /// `DublineNextLineModel.next`: the current role first, then other owned roles.
     pub(super) fn next_line_candidate(&self) -> Option<u64> {
+        let mut unavailable: BTreeSet<u64> = self.live.values().copied().collect();
+        unavailable.extend(self.pending.items().iter()
+            .filter(|item| item.held.is_none() && self.pending_here(item))
+            .map(|item| item.line));
         let mut ordered: Vec<&Line> = self.scene.lines.iter().collect();
         ordered.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
         let current = self.draft.as_ref().map(|line| line.id);
@@ -787,6 +791,7 @@ impl Studio {
             .copied()
             .filter(|line| Some(line.id) != current && line.take.asset.is_none())
             .filter(|line| self.line_owner(line).as_deref() == Some(me.as_str()))
+            .filter(|line| !unavailable.contains(&line.id))
             .collect();
         let index = current.and_then(|id| ordered.iter().position(|line| line.id == id));
         if let Some(index) = index {
@@ -2483,7 +2488,8 @@ impl Studio {
             ClipCommand::Retake(id, mark) => {
                 let Some(line) = find(self, id) else { return };
                 if mark {
-                    let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("retake.comment").into(), prompt::PromptAction::RetakeNote(id));
+                    let action = prompt::PromptAction::RetakeNote(self.draft_scene(), Box::new(line.clone()));
+                    let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("retake.comment").into(), action);
                     prompt.text = Some(line.retake_comment.clone().unwrap_or_default());
                     prompt.max = 1000;
                     prompt.confirm_key = "menu.retake";

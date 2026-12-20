@@ -67,6 +67,9 @@ pub struct State {
     pub(super) sessions: Vec<crate::workspace::Entry>,
     pub(super) active_session: Option<String>,
     operations: VecDeque<(String, VecDeque<String>)>,
+    /// Successful guest uploads by scene, line (None for Free), and upload id.
+    /// Independent of undo, deletion, and take history pruning.
+    uploads: VecDeque<(Option<String>, Option<u64>, String)>,
     /// Guests' peer servers: info, the address they connect from, and when reported.
     pub(super) peers_info: BTreeMap<String, (PeerInfo, Option<std::net::IpAddr>, Instant)>,
     /// Sizes and hashes of room files, computed once.
@@ -115,6 +118,7 @@ impl State {
             sessions: Vec::new(),
             active_session: None,
             operations: VecDeque::new(),
+            uploads: VecDeque::new(),
             peers_info: BTreeMap::new(),
             asset_info: BTreeMap::new(),
             saver: None,
@@ -273,6 +277,7 @@ impl State {
             if let Some(old) = self.scene.lines.iter().find(|row| row.id == *id) {
                 ensure!(line(*id).is_some_and(|new| {
                     new.take.id == old.take.id && new.start == old.start && new.end == old.end
+                        && new.character == old.character
                         && next.owner(new) == self.scene.owner(old)
                 }), Error::Locked { by: name.clone() });
             }
@@ -600,10 +605,11 @@ impl State {
                     SceneOp::RestoreLines(_) => editing && moderator,
                     // `host_trash_purge`: moderators in Edit mode; the host at any time.
                     SceneOp::PurgeLines(_) => host || editing && moderator,
-                    SceneOp::SetCharacter { ids, .. } => {
+                    SceneOp::SetCharacter { ids, character } => {
                         editing
                             || moderator
-                            || ids.iter().all(|id| {
+                            || self.scene.role_claims.get(character).is_none_or(|owner| owner == author)
+                            && ids.iter().all(|id| {
                                 self.scene
                                     .lines
                                     .iter()
@@ -633,6 +639,13 @@ impl State {
                 let allowed = allowed_in(editing);
                 // Say to switch modes only when that would let the participant do it.
                 let reason = if !editing && allowed_in(true) { "Switch to Edit mode first" } else { "Only the host or a moderator can do this" };
+                if !editing && let SceneOp::SetCharacter { ids, .. } = &op {
+                    for (name, (id, at)) in &self.recording {
+                        if at.elapsed() < Duration::from_secs(900) && ids.contains(id) {
+                            bail!(Error::Locked { by: name.clone() });
+                        }
+                    }
+                }
                 match &op {
                     SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
                     _ => {}
@@ -913,11 +926,19 @@ impl State {
                 ensure!(self.scene.roles.contains(&role), "Role is unavailable");
                 let current = self.scene.role_claims.get(&role);
                 ensure!(
-                    host || current.is_none_or(|owner| owner == author),
+                    host || release && moderator || current.is_none_or(|owner| owner == author),
                     "The role is already claimed"
                 );
                 if release {
-                    self.scene.role_claims.remove(&role);
+                    if let Some(owner) = self.scene.role_claims.remove(&role) {
+                        // Random casting also marked each line. Only remove the
+                        // matching marks, keeping other individual assignments.
+                        for line in &mut self.scene.lines {
+                            if line.character == role && line.claimed_by.as_ref() == Some(&owner) {
+                                line.claimed_by = None;
+                            }
+                        }
+                    }
                 } else {
                     self.scene.role_claims.insert(role, author.into());
                 }
@@ -930,7 +951,7 @@ impl State {
                     .position(|line| line.id == id)
                     .ok_or(Error::LineUnavailable)?;
                 ensure!(
-                    permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
+                    release && moderator || permissions::can_claim_line(&self.scene, &self.scene.lines[index], author, host),
                     "The line is already claimed"
                 );
                 self.scene.lines[index].claimed_by = (!release).then(|| author.into());
@@ -1028,7 +1049,8 @@ impl State {
                         line.caption = previous.caption.clone();
                     }
                 }
-                let notice = (!previous.needs_retake && line.needs_retake).then(|| {
+                let changed_note = previous.retake_comment.as_deref().unwrap_or_default() != line.retake_comment.as_deref().unwrap_or_default();
+                let notice = (line.needs_retake && (!previous.needs_retake || changed_note)).then(|| {
                     // `sceneReview`: whoever recorded the take, otherwise the owner of the line.
                     let owner = previous
                         .take
@@ -1130,6 +1152,21 @@ impl State {
             state.revision += 1;
             Ok(())
         })
+    }
+
+    pub(super) fn accepted_upload(&self, line: Option<u64>, id: &str) -> bool {
+        self.uploads.iter().rev().any(|(scene, row, upload)| {
+            *row == line && upload == id && *scene == self.active_session
+        })
+    }
+
+    /// Only called after both the recording and the scene have been committed.
+    pub(super) fn remember_upload(&mut self, line: Option<u64>, id: Option<String>) {
+        let Some(id) = id else { return };
+        if self.uploads.len() == OPERATION_MEMORY * super::MAX_SESSIONS {
+            self.uploads.pop_front();
+        }
+        self.uploads.push_back((self.active_session.clone(), line, id));
     }
 
     /// Applies a guest's edit; an `operation` seen before is acknowledged without applying.
@@ -1359,6 +1396,61 @@ mod tests {
         assert_eq!(state.revision(), revision);
         assert!(!state.can_undo("Host"));
         state.scene.validate()
+    }
+
+    #[test]
+    fn parity_moderator_releases_cast_and_individual_lines() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.edit("Host", Edit::RandomCast, true)?;
+        state.moderators.insert("Mod".into());
+        state.scene.lines[2].claimed_by = Some("Bob".into());
+        state.edit("Mod", Edit::ClaimRole { role: "Hero".into(), release: true }, false)?;
+        assert_eq!(state.scene.owner(&line(&state, 1)), None);
+        assert_eq!(state.scene.owner(&line(&state, 3)), Some("Bob"));
+        assert!(state.edit("Mod", Edit::ClaimLine { id: 3, release: false }, false).is_err());
+        state.edit("Mod", Edit::ClaimLine { id: 3, release: true }, false)?;
+        assert_eq!(state.scene.owner(&line(&state, 3)), None);
+        state.edit("Mod", Edit::UndoCaptionEdit, false)?;
+        assert_eq!(state.scene.owner(&line(&state, 3)), Some("Bob"));
+        Ok(())
+    }
+
+    #[test]
+    fn parity_dub_recast_checks_destination_and_live_recording() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.scene.role_claims.insert("Hero".into(), "Bob".into());
+        state.scene.role_claims.insert("Friend".into(), "Ann".into());
+        let recast = || Edit::Scene(SceneOp::SetCharacter { ids: vec![1, 3], character: "Friend".into() });
+        assert!(state.edit("Bob", recast(), false).is_err());
+        state.edit("Bob", Edit::Recording(Some(3)), false)?;
+        let error = state.edit("Host", recast(), true).unwrap_err();
+        assert_eq!(Error::find(&error), Some(&Error::Locked { by: "Bob".into() }));
+        assert_eq!(line(&state, 1).character, "Hero");
+        state.edit("Bob", Edit::Recording(None), false)?;
+        state.edit("Host", recast(), true)?;
+        assert_eq!(line(&state, 3).character, "Friend");
+        state.scene.role_claims.insert("Hero".into(), "Ann".into());
+        state.edit("Ann", Edit::Recording(Some(3)), false)?;
+        assert!(state.edit("Host", Edit::UndoCaptionEdit, true).is_err());
+        state.edit("Ann", Edit::Recording(None), false)?;
+        state.edit("Host", Edit::UndoCaptionEdit, true)?;
+        assert_eq!(line(&state, 3).character, "Hero");
+        Ok(())
+    }
+
+    #[test]
+    fn parity_corrected_retake_notes_notify_recorder_once() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.scene.lines[0].take = Take { recorded_by: Some("Bob".into()), ..take("first") };
+        for comment in [Some("Louder"), Some("Softer"), Some("Softer"), None] {
+            let expected = line(&state, 1);
+            let line = Line { needs_retake: comment.is_some(), retake_comment: comment.map(str::to_owned), ..expected.clone() };
+            state.edit("Host", Edit::UpdateLine { expected, line }, true)?;
+        }
+        assert_eq!(state.signals.notices.len(), 2);
+        assert_eq!(state.signals.notices[1].to, "Bob");
+        assert_eq!(state.signals.notices[1].comment, "Softer");
+        Ok(())
     }
 
     #[test]
@@ -1620,7 +1712,7 @@ mod tests {
         let cases: Vec<(&str, Edit, &str)> = vec![
             ("claim a free role", Edit::ClaimRole { role: "Friend".into(), release: false }, "YYYY YYYY"),
             ("claim a taken role", Edit::ClaimRole { role: "Hero".into(), release: false }, "YNYN YNYN"),
-            ("release a taken role", Edit::ClaimRole { role: "Hero".into(), release: true }, "YNYN YNYN"),
+            ("release a taken role", Edit::ClaimRole { role: "Hero".into(), release: true }, "YYYN YYYN"),
             ("claim a missing role", Edit::ClaimRole { role: "Nobody".into(), release: false }, "NNNN NNNN"),
             ("claim a free line", Edit::ClaimLine { id: 2, release: false }, "YYYY YYYY"),
             ("claim a line of a taken role", Edit::ClaimLine { id: 1, release: false }, "YNYN YNYN"),

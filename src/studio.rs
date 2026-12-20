@@ -427,6 +427,8 @@ pub struct Studio {
     draft_base: Option<Line>,
     /// Unsaved inspector edits, private to this visit and scoped to a scene and line.
     line_drafts: BTreeMap<(String, u64), (Line, Line)>,
+    retake_drafts: BTreeMap<(String, u64), inspector::RetakeDraft>,
+    retake_dirty: Option<Instant>,
     filter: String,
     show_search: bool,
     focus_search: bool,
@@ -663,6 +665,8 @@ impl Studio {
             draft: None,
             draft_base: None,
             line_drafts: BTreeMap::new(),
+            retake_drafts: inspector::RetakeDraft::load(&data),
+            retake_dirty: None,
             filter: String::new(),
             show_search: false,
             focus_search: false,
@@ -1009,6 +1013,13 @@ impl Studio {
     /// Writes changes that waited for [`persist_soon`](Self::persist_soon) or
     /// [`save_prefs_later`](Self::save_prefs_later) once they are due, or now with `all`.
     fn save_pending(&mut self, all: bool) {
+        if let Some(since) = self.retake_dirty {
+            if all || since.elapsed() >= SAVE_DELAY {
+                self.save_retake_drafts();
+            } else {
+                self.ctx.request_repaint_after(SAVE_DELAY.saturating_sub(since.elapsed()));
+            }
+        }
         if let Some(since) = self.unsaved {
             if all || since.elapsed() >= SAVE_DELAY {
                 if let Err(error) = self.persist() {
@@ -1479,7 +1490,7 @@ impl Studio {
             };
             Event::NewScene((|| {
                 let mut scene = match ext.as_str() {
-                    "dubline" => archive::open(&path, &store)?,
+                    "dubline" => return archive::open_checked(&path, &store),
                     "zip" => voxalike::import(&path, &store)?,
                     ext if archive::VIDEO_EXTENSIONS.contains(&ext) => {
                         let notice = |problem| {
@@ -1564,20 +1575,38 @@ impl Studio {
 
     /// Saves the project; a host first waits for participants whose changes are in flight.
     pub(in crate::studio) fn save_project_checked(&mut self, force: bool) {
-        if !force && (self.session.host().is_some() || self.has_scene_drafts()) {
+        self.save_project_to(None, force);
+    }
+
+    // Recheck after the native picker closes. A guest can start recording or
+    // finish an edit while the UI thread is blocked in that dialog.
+    fn save_project_to(&mut self, path: Option<PathBuf>, force: bool) {
+        let room = self.session.host().map(|host| host.save_state());
+        if !force {
             let lang = self.prefs.locale;
-            let mut busy: Vec<String> = self
-                .remote_presence
-                .iter()
-                .filter_map(|(name, presence)| presence.busy.as_ref().map(|reason| format!("{name}: {}", lang.tr(&format!("snapshot.reason.{reason}")))))
-                .collect();
-            if self.has_scene_drafts() {
-                busy.push(lang.tr("editor.unsavedDrafts").to_owned());
+            let mut reasons = BTreeMap::new();
+            if let Some((snapshot, guests)) = &room {
+                for (name, presence) in guests {
+                    if let Some(reason) = presence.busy.as_deref() {
+                        reasons.insert(name.as_str(), reason);
+                    }
+                }
+                let signals = &snapshot.signals;
+                for name in signals.recording.keys().chain(signals.free_recording.keys()) {
+                    reasons.insert(name.as_str(), "recording");
+                }
             }
+            let own = self.own_presence();
+            if let Some(reason) = own.busy.as_deref() {
+                reasons.insert(self.prefs.name.as_str(), reason);
+            }
+            let busy: Vec<_> = reasons.into_iter()
+                .map(|(name, reason)| format!("{name}: {}", lang.tr(&format!("snapshot.reason.{reason}"))))
+                .collect();
             if !busy.is_empty() {
                 let mut prompt = prompt::Prompt::confirm(
                     format!("{}\n\n{}", lang.tr("snapshot.notReady"), busy.join("\n")),
-                    prompt::PromptAction::SaveAnyway,
+                    prompt::PromptAction::SaveAnyway(path),
                 );
                 prompt.confirm_key = "snapshot.force";
                 prompt.cancel_key = "snapshot.cancel";
@@ -1586,15 +1615,18 @@ impl Studio {
                 return;
             }
         }
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("Scene.dubline")
-            .add_filter("Dubline project", &["dubline"])
-            .save_file()
-        else {
+        let Some(path) = path else {
+            drop(room);
+            if let Some(chosen) = rfd::FileDialog::new()
+                .set_file_name("Scene.dubline")
+                .add_filter("Dubline project", &["dubline"])
+                .save_file()
+            {
+                self.save_project_to(Some(chosen), force);
+            }
             return;
         };
-        // The room can receive takes while the native file picker is open.
-        let scene = self.session.host().map_or_else(|| self.scene.clone(), |host| host.snapshot().scene);
+        let scene = room.map_or_else(|| self.scene.clone(), |(snapshot, _)| snapshot.scene);
         let (store, lang) = (self.store.clone(), self.prefs.locale);
         self.begin("task.savingProject");
         self.task_output(&path);
@@ -1614,7 +1646,9 @@ impl Studio {
         else {
             return;
         };
-        match subtitles::serialize(&self.scene.lines, format).and_then(|text| {
+        let snapshot = self.session.host().map(|host| host.snapshot());
+        let scene = snapshot.as_ref().map_or(&self.scene, |snapshot| &snapshot.scene);
+        match subtitles::serialize(&scene.lines, format).and_then(|text| {
             archive::atomic_write(&path, |file| Ok(file.write_all(text.as_bytes())?))
         }) {
             Ok(()) => self.status(self.prefs.locale.tf("status.saved", &[("path", &path.display())])),
@@ -2908,6 +2942,22 @@ impl Studio {
                         }
                         // The host refused it: dropping it keeps the queue moving.
                         Err(error) if answered => {
+                            match completed {
+                                Some((_, Edit::UpdateLine { expected, line })) => self.restore_rejected_draft(expected, line),
+                                Some((_, Edit::PatchLines(patches))) if patches.len() == 1 => {
+                                    let patch = &patches[0];
+                                    let as_line = |fields: &editor::Fields| Line {
+                                        id: patch.id,
+                                        character: fields.character.clone(),
+                                        caption: fields.caption.clone(),
+                                        start: fields.start,
+                                        end: fields.end,
+                                        ..Line::default()
+                                    };
+                                    self.restore_rejected_draft(as_line(&patch.expected), as_line(&patch.value));
+                                }
+                                _ => {}
+                            }
                             self.save_edit_queue();
                             if undo {
                                 self.undo_result(Err(error));
@@ -3246,13 +3296,14 @@ impl eframe::App for Studio {
                 || self.upload_in_flight.is_some()
                 || self.session.queued_edits() > 0
                 || !self.line_drafts.is_empty()
+                || self.retake_dirty.is_some()
                 || self.task.is_some()
                 || !saved;
             if busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let lang = self.prefs.locale;
                 let mut reasons = Vec::new();
-                if !self.line_drafts.is_empty() {
+                if !self.line_drafts.is_empty() || self.retake_dirty.is_some() {
                     reasons.push(lang.tr("editor.unsavedDrafts").to_owned());
                 }
                 if self.recording.is_some() || self.room_has_unsent() || self.upload_in_flight.is_some() || self.task.is_some() {
@@ -5512,6 +5563,129 @@ mod reliability_tests {
     }
 
     #[test]
+    fn parity_next_line_skips_audio_waiting_for_delivery_in_this_scene() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.switch_document(Uuid::new_v4().to_string(), scene(), Vec::new())?;
+        app.draft = None;
+        assert_eq!(app.next_line_candidate(), Some(1));
+        let _upload = queue_take(&mut app, 1)?;
+        assert_eq!(app.next_line_candidate(), Some(2));
+        app.switch_document(Uuid::new_v4().to_string(), scene(), Vec::new())?;
+        app.draft = None;
+        assert_eq!(app.next_line_candidate(), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn parity_review_draft_survives_restart_and_cannot_follow_another_take() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let id = Uuid::new_v4().to_string();
+        let mut episode = scene();
+        episode.lines[0].take.id = Some("original".into());
+        episode.lines[0].take.asset = Some(recording(&app.store)?);
+        let line = episode.lines[0].clone();
+        app.switch_document(id.clone(), episode.clone(), Vec::new())?;
+        let key = (app.draft_scene(), line.id);
+        let note = "Try again";
+        app.set_retake_draft(key.clone(), Some(inspector::RetakeDraft::new(&line, note.into())));
+        assert_eq!(app.own_presence().busy.as_deref(), Some("draft"));
+        app.save_pending(true);
+        drop(app);
+        let mut app = studio(dir.path())?;
+        app.switch_document(Uuid::new_v4().to_string(), episode.clone(), Vec::new())?;
+        assert!(!app.has_scene_drafts());
+        app.switch_document(id, episode, Vec::new())?;
+        assert!(app.has_scene_drafts());
+        let draft = &app.retake_drafts[&key];
+        assert!(draft.same_take(&line) && !draft.conflict(&line));
+        let mut other = line.clone();
+        other.take.asset = Some(recording(&app.store)?);
+        assert!(!draft.same_take(&other));
+        assert!(draft.conflict(&Studio::reviewed_line(&line, None, "Different")));
+        let next = Studio::reviewed_line(&line, None, note);
+        assert!(next.needs_retake);
+        app.inspector_command(inspector::Command::SaveNote(next), &line);
+        assert_eq!(app.scene.lines[0].retake_comment.as_deref(), Some(note));
+        assert!(!app.has_scene_drafts());
+        app.save_pending(true);
+        assert!(inspector::RetakeDraft::load(dir.path()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn parity_confirmation_never_deletes_a_replacement_recording() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let mut episode = scene();
+        episode.lines[0].take.id = Some("original".into());
+        episode.lines[0].take.asset = Some(recording(&app.store)?);
+        app.switch_document(Uuid::new_v4().to_string(), episode.clone(), Vec::new())?;
+        app.inspector_command(inspector::Command::DeleteTake, &episode.lines[0]);
+        let prompt = app.prompt.take().context("delete confirmation")?;
+        episode.lines[0].take.id = Some("replacement".into());
+        episode.lines[0].take.asset = Some(recording(&app.store)?);
+        app.adopt(episode.clone(), Vec::new());
+        app.answer(prompt, true, false);
+        assert_eq!(app.scene.lines[0].take, episode.lines[0].take);
+        Ok(())
+    }
+
+    #[test]
+    fn parity_rejected_guest_edit_restores_only_edited_fields_and_keeps_timing_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        app.invite_input = host.invite("127.0.0.1");
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        app.take_snapshot(host.snapshot());
+        let expected = app.scene.lines[0].clone();
+        let line = Line { start: 0.7, caption: "My caption".into(), ..expected.clone() };
+        // The host changes the caption between the guest's snapshot and Save.
+        host.apply(Edit::SetEditMode(true))?;
+        app.take_snapshot(host.snapshot());
+        let concurrent = Line { caption: "Host".into(), ..expected.clone() };
+        host.apply(Edit::PatchLines(vec![editor::Patch::line(&expected, &concurrent)]))?;
+        app.inspector_command(inspector::Command::SaveDraft(line.clone()), &expected);
+        assert!(matches!(joined(&mut app).edit_queue.front(), Some((_, Edit::PatchLines(_)))));
+        wait(&mut app, |app| app.session.queued_edits() == 0);
+        assert!(app.has_scene_drafts());
+        let current = Line { character: "New".into(), end: 1.7, ..expected.clone() };
+        let (base, draft) = app.line_draft(&current);
+        assert_eq!((base.end, draft.start, draft.end), (expected.end, line.start, expected.end));
+        assert_eq!(draft.caption, "My caption");
+        assert_eq!(draft.character, "New");
+        app.restore_rejected_draft(expected.clone(), Line { caption: "Late".into(), ..expected });
+        assert_eq!(app.line_draft(&current).1.caption, "My caption");
+        Ok(())
+    }
+
+    #[test]
+    fn parity_save_rechecks_room_after_picker_and_keeps_selected_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        let mut episode = scene();
+        episode.media.video = Some(app.store.add(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/h264.mov"), false)?);
+        let host = Host::start(0, "Bob".into(), episode, app.store.clone())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Alice")?;
+        guest.edit(Edit::ClaimRole { role: "Narrator".into(), release: false })?;
+        app.session = Session::Hosting(Box::new(HostSession::new(host)));
+        guest.edit(Edit::Recording(Some(1)))?;
+        assert!(app.remote_presence.is_empty());
+        let path = dir.path().join("saved.dubline");
+        app.save_project_to(Some(path.clone()), false);
+        let prompt = app.prompt.take().context("live recording warning")?;
+        assert!(!path.exists());
+        guest.edit(Edit::Recording(None))?;
+        app.answer(prompt, false, true);
+        wait(&mut app, |app| app.task.is_none());
+        assert!(path.exists(), "{}", app.status);
+        Ok(())
+    }
+
+    #[test]
     fn inspector_drafts_follow_the_scene_and_line_without_restoring_stale_audio() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut app = studio(dir.path())?;
@@ -6104,6 +6278,9 @@ mod workflow_tests {
             app.next_line_candidate()
         };
         assert_eq!(next(&mut app, Some(2)), Some(4), "The current role first, later lines first");
+        app.live.insert("Ann".into(), 4);
+        assert_eq!(next(&mut app, Some(2)), Some(1), "Skip a live recording");
+        app.live.clear();
         assert_eq!(next(&mut app, Some(4)), Some(1), "then its earlier lines");
         assert_eq!(next(&mut app, None), Some(5), "Without a selection, the earliest own line");
         let mut done = scene.clone();

@@ -508,6 +508,8 @@ impl Studio {
         self.stop();
         self.preview.load(None);
         self.session = super::super::Session::default();
+        self.retake_dirty = None;
+        self.retake_drafts.clear();
         let roots = [self.store.root().to_path_buf(), self.data_dir.clone()];
         let mut failed = None;
         for root in roots {

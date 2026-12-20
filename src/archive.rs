@@ -95,7 +95,13 @@ impl Store {
             Uuid::new_v4()
         );
         let target = self.path(&key)?;
-        Ok((key, NamedTempFile::new_in(parent(&target))?))
+        // Media Foundation uses the extension when probing a staged video.
+        let mut builder = tempfile::Builder::new();
+        let suffix = format!(".{ext}");
+        if STORED_VIDEO_EXTENSIONS.contains(&ext) {
+            builder.suffix(&suffix);
+        }
+        Ok((key, builder.tempfile_in(parent(&target))?))
     }
 
     pub fn add(&self, source: &Path, recording: bool) -> Result<String> {
@@ -218,9 +224,10 @@ pub fn copy_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(u64
 }
 
 fn valid_video(scene: &Scene) -> bool {
+    let supported = |video: &str| extension(Path::new(video)).is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str()));
     match &scene.media.video {
-        Some(video) => extension(Path::new(video)).is_some_and(|ext| STORED_VIDEO_EXTENSIONS.contains(&ext.as_str())),
-        None => scene.free(),
+        Some(video) => supported(video) && scene.media.original_video.as_deref().is_none_or(|source| source != video && supported(source)),
+        None => scene.free() && scene.media.original_video.is_none(),
     }
 }
 
@@ -306,6 +313,17 @@ fn central_records(file: &File, start: u64) -> Result<usize> {
 }
 
 pub fn open(path: &Path, store: &Store) -> Result<Scene> {
+    read_project(path, store, None)
+}
+
+/// Check video timing before publishing any of the imported files to the library.
+pub fn open_checked(path: &Path, store: &Store) -> Result<Scene> {
+    read_project(path, store, Some(crate::media::probe))
+}
+
+type Probe = fn(&Path) -> Result<crate::media::VideoInfo>;
+
+fn read_project(path: &Path, store: &Store, probe: Option<Probe>) -> Result<Scene> {
     let file = File::open(path)?;
     let mut zip = ZipArchive::new(file.try_clone()?).context("Invalid Dubline ZIP archive")?;
     ensure!(
@@ -386,6 +404,27 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
         replacements.insert(asset.path.clone(), new.clone());
         staged.push((new, temp));
     }
+    let scene = &mut manifest.project;
+    if let (Some(probe), Some(video)) = (probe, &scene.media.video) {
+        let info = |asset: &str| {
+            let key = &replacements[asset];
+            let (_, temp) = staged.iter().find(|(name, _)| name == key).context("Missing staged video")?;
+            probe(temp.path())
+        };
+        let working = info(video)?;
+        ensure!(
+            scene.lines.iter().all(|line| line.end <= working.duration + 0.25),
+            "A subtitle extends past the scene video"
+        );
+        if let Some(source) = &scene.media.original_video {
+            let original = info(source).context("Cannot inspect original video")?;
+            ensure!(
+                (working.duration - original.duration).abs() <= 0.25,
+                "Working copy and original have different timing"
+            );
+        }
+        scene.media.video_has_audio.get_or_insert(working.has_audio);
+    }
     let mut committed = Vec::new();
     for (name, temp) in staged {
         if let Err(error) = store.commit(&name, temp) {
@@ -396,7 +435,6 @@ pub fn open(path: &Path, store: &Store) -> Result<Scene> {
         }
         committed.push(store.path(&name)?);
     }
-    let scene = &mut manifest.project;
     let remap = |asset: &mut Option<String>| {
         if let Some(path) = asset {
             *path = replacements[path].clone();
@@ -440,7 +478,9 @@ fn migrate(scene: &mut Scene, version: u8) {
             line.take.id = Some(Uuid::new_v4().to_string());
         }
         if version < 8 {
-            line.take.pitch_mode = PitchMode::Override;
+            for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+                take.pitch_mode = PitchMode::Override;
+            }
         }
     }
 }
@@ -449,6 +489,35 @@ fn migrate(scene: &mut Scene, version: u8) {
 mod tests {
     use super::*;
     use crate::model::{Line, Take};
+
+    #[test]
+    fn parity_archive_checks_original_and_working_copy_with_a_quarter_second_tolerance() -> Result<()> {
+        fn probe(path: &Path) -> Result<crate::media::VideoInfo> {
+            let duration = fs::read_to_string(path)?.parse()?;
+            Ok(crate::media::VideoInfo { duration, ..Default::default() })
+        }
+        let sandbox = tempfile::tempdir()?;
+        let store = Store::new(sandbox.path().join("source"))?;
+        let target = Store::new(sandbox.path().join("target"))?;
+        let video = sandbox.path().join("clip.mp4");
+        let file = sandbox.path().join("scene.dubline");
+        let mut scene = Scene::new("Scene".into());
+        fs::write(&video, "10.0")?;
+        scene.media.video = Some(store.add(&video, false)?);
+        for duration in ["9.74", "10.26", "10.25"] {
+            fs::write(&video, duration)?;
+            scene.media.original_video = Some(store.add(&video, false)?);
+            save(&file, &scene, &store)?;
+            let result = read_project(&file, &target, Some(probe));
+            if duration == "10.25" {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("different timing"));
+                assert_eq!(fs::read_dir(target.root().join("media"))?.count(), 0);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn stores_quicktime_and_m4v_videos_as_mp4() -> Result<()> {

@@ -7,6 +7,43 @@ use egui::{Align, Layout};
 
 mod free;
 
+/// A note belongs to a particular recording. Keep only the fields needed to
+/// detect a replacement or concurrent review, never a copy of the whole line.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RetakeDraft {
+    take: Option<String>,
+    asset: Option<String>,
+    requested: bool,
+    base: Option<String>,
+    text: String,
+}
+
+impl RetakeDraft {
+    pub(super) fn load(root: &Path) -> BTreeMap<(String, u64), Self> {
+        fs::read(root.join("retake-drafts.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<((String, u64), Self)>>(&bytes).ok())
+            .unwrap_or_default().into_iter().collect()
+    }
+
+    pub(super) fn new(line: &Line, text: String) -> Self {
+        Self {
+            take: line.take.id.clone(),
+            asset: line.take.asset.clone(),
+            requested: line.needs_retake,
+            base: line.retake_comment.clone(),
+            text,
+        }
+    }
+
+    pub(super) fn same_take(&self, line: &Line) -> bool {
+        self.asset.is_some() && self.take == line.take.id && self.asset == line.take.asset
+    }
+
+    pub(super) fn conflict(&self, line: &Line) -> bool {
+        self.requested != line.needs_retake || self.base != line.retake_comment
+    }
+}
+
 /// Grouped controls of the inspector grid.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -20,6 +57,7 @@ enum Group {
 pub(super) enum Command {
     Update(Line),
     SaveDraft(Line),
+    SaveNote(Line),
     RetryTake(String),
     Claim { role: Option<String>, line: u64, release: bool },
     Record,
@@ -225,7 +263,9 @@ impl Studio {
     fn group_visible(&self, group: Group, line: &Line) -> bool {
         match group {
             Group::Mix => line.take.asset.is_some(),
-            Group::History => line.take.asset.is_some() && self.can_moderate() || line.take.quality.as_ref().is_some_and(|q| !q.warnings.is_empty()),
+            Group::History => line.take.asset.is_some() && self.can_moderate()
+                || line.take.quality.as_ref().is_some_and(|q| !q.warnings.is_empty())
+                || self.retake_drafts.contains_key(&(self.draft_scene(), line.id)),
             Group::Voice => line.take.asset.is_some() || self.scene.editor_mode != EditorMode::Edit,
             _ => true,
         }
@@ -873,39 +913,104 @@ impl Studio {
                     }
                 });
         }
-        if line.take.asset.is_none() || !self.can_moderate() {
+        let key = (self.draft_scene(), line.id);
+        let draft = self.retake_drafts.get(&key).cloned();
+        let changed = draft.as_ref().is_some_and(|draft| !draft.same_take(line));
+        let conflict = draft.as_ref().is_some_and(|draft| draft.conflict(line));
+        if changed || line.take.asset.is_none() || !self.can_moderate() {
+            if let Some(draft) = draft {
+                let warning = if changed { "retake.audioChanged" } else { "retake.moderatorOnly" };
+                ui.label(RichText::new(lang.tr(warning)).color(palette.warning_text));
+                ui.label(egui::RichText::new(&draft.text));
+                if ui.add(CssButton::new(Kind::Outline, lang.tr("retake.discardDraft"))).clicked() {
+                    self.set_retake_draft(key, None);
+                }
+            }
             return;
         }
-        let key = egui::Id::unique(("retake-comment", line.id));
-        let mut comment = ui
-            .data(|data| data.get_temp::<String>(key))
-            .unwrap_or_else(|| line.retake_comment.clone().unwrap_or_default());
+        let mut comment = draft.as_ref().map(|d| d.text.clone()).unwrap_or_else(|| line.retake_comment.clone().unwrap_or_default());
         let mut needs = line.needs_retake;
-        if widgets::toggle(ui, &mut needs, lang.tr("retake.label"), false).changed() {
-            let mut next = line.clone();
-            next.needs_retake = needs;
-            next.retake_comment = needs.then(|| comment.clone()).filter(|c| !c.is_empty());
-            commands.push(Command::Update(next));
-        }
+        let toggled = widgets::toggle(ui, &mut needs, lang.tr("retake.label"), false).changed();
         ui.label(RichText::new(lang.tr("retake.comment")).size(11.0).color(palette.text));
         let response = ui.add(
             egui::TextEdit::multiline(&mut comment)
+                .id(egui::Id::unique(("retake-comment", &key, &line.take.id, &line.take.asset)))
                 .desired_rows(2)
                 .char_limit(1000)
                 .desired_width(f32::INFINITY),
         );
         if response.changed() {
-            ui.data_mut(|data| data.insert_temp(key, comment.clone()));
+            let updated = (comment != line.retake_comment.as_deref().unwrap_or_default()).then(|| {
+                let mut updated = draft.clone().unwrap_or_else(|| RetakeDraft::new(line, String::new()));
+                updated.text.clone_from(&comment);
+                updated
+            });
+            self.set_retake_draft(key.clone(), updated);
         }
-        if ui.add(CssButton::new(Kind::Outline, lang.tr("retake.save"))).clicked() {
-            let mut next = line.clone();
-            next.retake_comment = (!comment.trim().is_empty()).then(|| comment.clone());
-            commands.push(Command::Update(next));
-            ui.data_mut(|data| data.remove::<String>(key));
+        if conflict {
+            ui.label(RichText::new(lang.tr("retake.changed")).color(palette.warning_text));
+            ui.label(line.retake_comment.as_deref().unwrap_or_default());
+        }
+        let save = ui.add_enabled(self.retake_drafts.contains_key(&key), CssButton::new(Kind::Outline, lang.tr("retake.save"))).clicked();
+        if toggled || save {
+            let next = Self::reviewed_line(line, toggled.then_some(needs), &comment);
+            if conflict {
+                let prompt = prompt::Prompt::confirm(lang.tr("retake.changed").into(),
+                    prompt::PromptAction::ReplaceNote(key.0, Box::new(line.clone()), next.retake_comment, next.needs_retake));
+                self.ask(prompt);
+            } else {
+                commands.push(Command::SaveNote(next));
+            }
+        } else if draft.is_some() && ui.add(CssButton::new(Kind::Outline, lang.tr("retake.discardDraft"))).clicked() {
+            self.set_retake_draft(key, None);
         }
     }
 
-    fn draft_scene(&self) -> String {
+    pub(super) fn reviewed_line(line: &Line, toggle: Option<bool>, text: &str) -> Line {
+        let mut next = line.clone();
+        let needs = toggle.unwrap_or(line.needs_retake || !text.trim().is_empty());
+        next.needs_retake = needs;
+        next.retake_comment = (needs && !text.trim().is_empty()).then(|| text.trim().to_owned());
+        next
+    }
+
+    pub(super) fn set_retake_draft(&mut self, key: (String, u64), draft: Option<RetakeDraft>) {
+        if let Some(draft) = draft {
+            self.retake_drafts.insert(key, draft);
+        } else if self.retake_drafts.remove(&key).is_none() {
+            return;
+        }
+        self.retake_dirty.get_or_insert_with(Instant::now);
+        self.ctx.request_repaint_after(SAVE_DELAY);
+    }
+
+    pub(super) fn save_retake_drafts(&mut self) {
+        let path = self.data_dir.join("retake-drafts.json");
+        let entries: Vec<_> = self.retake_drafts.iter().collect();
+        match archive::atomic_write(&path, |file| Ok(serde_json::to_writer(file, &entries)?)) {
+            Ok(()) => self.retake_dirty = None,
+            Err(error) => {
+                self.retake_dirty = Some(Instant::now());
+                self.failure(error);
+            }
+        }
+    }
+
+    /// A queued guest edit was refused. Recover the editable fields without
+    /// replacing a newer draft or treating a mix change as a caption edit.
+    pub(super) fn restore_rejected_draft(&mut self, expected: Line, line: Line) {
+        let key = (self.draft_scene(), expected.id);
+        if expected.take.id == line.take.id && expected.take.asset == line.take.asset
+            && expected.retake_comment != line.retake_comment && !self.retake_drafts.contains_key(&key)
+        {
+            self.set_retake_draft(key.clone(), Some(RetakeDraft::new(&expected, line.retake_comment.clone().unwrap_or_default())));
+        }
+        if expected.caption != line.caption || expected.character != line.character || expected.start != line.start || expected.end != line.end {
+            self.line_drafts.entry(key).or_insert((expected, line));
+        }
+    }
+
+    pub(super) fn draft_scene(&self) -> String {
         if self.guest() {
             format!("guest:{}", self.room_key())
         } else {
@@ -914,11 +1019,12 @@ impl Studio {
     }
 
     pub(super) fn has_scene_drafts(&self) -> bool {
-        if self.line_drafts.is_empty() {
+        if self.line_drafts.is_empty() && self.retake_drafts.is_empty() {
             return false;
         }
         let scene = self.draft_scene();
-        self.line_drafts.keys().any(|(key, _)| *key == scene)
+        self.line_drafts.keys().chain(self.retake_drafts.keys())
+            .any(|(key, id)| *key == scene && self.scene.lines.iter().any(|line| line.id == *id))
     }
 
     /// Only restore fields the actor changed. New audio, claims and changes to
@@ -935,11 +1041,9 @@ impl Studio {
                 base.character.clone_from(&original.character);
                 draft.character.clone_from(&edited.character);
             }
-            if original.start != edited.start {
+            if original.start != edited.start || original.end != edited.end {
                 base.start = original.start;
                 draft.start = edited.start;
-            }
-            if original.end != edited.end {
                 base.end = original.end;
                 draft.end = edited.end;
             }
@@ -1228,8 +1332,14 @@ impl Studio {
 
     pub(super) fn inspector_command(&mut self, command: Command, line: &Line) {
         match command {
+            Command::SaveNote(next) => {
+                match self.apply_edit(Edit::UpdateLine { expected: line.clone(), line: next }) {
+                    Ok(()) => self.set_retake_draft((self.draft_scene(), line.id), None),
+                    Err(error) => self.failure(error),
+                }
+            }
             Command::SaveDraft(next) => {
-                match self.apply_edit(Edit::UpdateLine { expected: line.clone(), line: next.clone() }) {
+                match self.submit_editor_lines(&[(line, next.clone())]) {
                     Ok(()) => {
                         self.line_drafts.remove(&(self.draft_scene(), line.id));
                         self.draft = Some(next.clone());
@@ -1250,7 +1360,7 @@ impl Studio {
             Command::PlayTake(take) => self.audition(line.clone(), take),
             Command::Reference => self.reference(line),
             Command::DeleteTake => {
-                let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("confirm.delete").into(), prompt::PromptAction::DeleteTake(line.id));
+                let mut prompt = prompt::Prompt::confirm(self.prefs.locale.tr("confirm.delete").into(), prompt::PromptAction::DeleteTake(self.draft_scene(), Box::new(line.clone())));
                 prompt.danger = true;
                 self.ask(prompt);
             }

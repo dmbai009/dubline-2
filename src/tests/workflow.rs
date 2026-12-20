@@ -48,6 +48,32 @@ fn refusal(result: Result<()>) -> String {
 }
 
 #[test]
+fn parity_editor_merges_text_and_timing_but_rejects_conflicting_bases() -> Result<()> {
+    let mut state = editing()?;
+    let text = patch(&state, 1, |v| v.caption = "New".into());
+    let move_start = patch(&state, 1, |v| v.start += 0.25);
+    let move_end = patch(&state, 1, |v| v.end += 0.25);
+    let reassign = patch(&state, 1, |v| v.character = "Friend".into());
+    state.edit("Bob", Edit::PatchLines(vec![move_start]), true)?;
+    state.edit("Ann", Edit::ProtectTimings(true), true)?;
+    state.edit("Ann", Edit::PatchLines(vec![text]), true)?;
+    assert_eq!((line(&state, 1).caption.as_str(), line(&state, 1).start), ("New", 1.25));
+    state.edit("Ann", Edit::ProtectTimings(false), true)?;
+    let unaffected = patch(&state, 2, |v| v.caption = "Should roll back".into());
+    let before = state.scene().clone();
+    for stale in [move_end, reassign] {
+        assert!(state.edit("Bob", Edit::PatchLines(vec![unaffected.clone(), stale]), true).is_err());
+        assert_eq!(state.scene(), &before);
+    }
+    let text = patch(&state, 1, |v| v.caption = "Latest".into());
+    let move_end = patch(&state, 1, |v| v.end += 0.25);
+    state.edit("Ann", Edit::PatchLines(vec![text]), true)?;
+    state.edit("Bob", Edit::PatchLines(vec![move_end]), true)?;
+    assert_eq!((line(&state, 1).caption.as_str(), line(&state, 1).end), ("Latest", 2.75));
+    Ok(())
+}
+
+#[test]
 fn timing_protection_blocks_moves_creation_and_deletion_but_not_text_or_roles() -> Result<()> {
     let mut state = editing()?;
     state.edit("Ann", Edit::ProtectTimings(true), true)?;
@@ -520,6 +546,22 @@ fn subtitles_with_unusable_cues_still_import_the_rest() -> Result<()> {
     assert!(parse(&long, Format::Srt).is_err());
     let longest = format!("1\n00:00:01,000 --> 00:00:02,000\n{}\n", "ж".repeat(2_000));
     assert_eq!(parse(&longest, Format::Srt)?[0].caption.chars().count(), 2_000);
+    Ok(())
+}
+
+#[test]
+fn parity_editor_reads_ass_fragments_and_falls_back_from_invalid_metadata() -> Result<()> {
+    use crate::subtitles::{Format, parse, serialize};
+    let fragment = "fORmat: Start, End, Name, Text\ndialogue: 0:00:01.00,0:00:02.00,Mia,Hello, there";
+    let lines = parse(fragment, Format::Ass)?;
+    assert_eq!(cues(&lines), [(1.0, 2.0, "Mia", "Hello, there")]);
+    let saved = serialize(&lines, Format::Ass)?;
+    for bad in [saved.replace("\"Mia\"", "\"\""), saved.replace("\"Hello, there\"", "\" \"")] {
+        assert_ne!(bad, saved);
+        assert_eq!(parse(&bad, Format::Ass)?, lines);
+    }
+    let srt = "1\n00:00:01,000 --> 00:00:02,000\n[A &AMP; B]: &#X41; &#0;\n";
+    assert_eq!(cues(&parse(srt, Format::Srt)?), [(1.0, 2.0, "A & B", "A &#0;")]);
     Ok(())
 }
 

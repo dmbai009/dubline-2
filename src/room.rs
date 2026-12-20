@@ -1076,6 +1076,15 @@ impl Host {
         lock(&self.state).snapshot()
     }
 
+    /// Read the document and active guests together, keeping the host's presence.
+    pub(crate) fn save_state(&self) -> (Snapshot, BTreeMap<String, Presence>) {
+        let mut state = lock(&self.state);
+        let snapshot = state.snapshot();
+        let host = state.host.clone();
+        let guests = state.presence_for(&host).into_iter().collect();
+        (snapshot, guests)
+    }
+
     /// Publishes the host's presence and returns everyone else's.
     pub fn presence(&self, own: Option<Presence>) -> Vec<(String, Presence)> {
         let mut state = lock(&self.state);
@@ -1303,6 +1312,11 @@ fn answer(
                     // What the earlier run was doing (recording, editing) ended with it.
                     for name in returning {
                         state.forget_marks(&name);
+                        // Admission ignores case, while assignments and history
+                        // use the exact spelling shown by the returning client.
+                        if name != author {
+                            state.edit(&name, Edit::Rename(author.clone()), false)?;
+                        }
                     }
                 }
                 ensure!(
@@ -1422,8 +1436,9 @@ fn answer(
             );
             // A retry can arrive while the first copy is still in transit.
             // Check again under the commit lock before creating a recording.
-            let installed = |state: &State| take.upload_id.as_ref().is_some_and(|id| {
-                state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
+            let upload = take.upload_id.clone();
+            let installed = |state: &State| upload.as_ref().is_some_and(|id| {
+                state.accepted_upload(Some(line), id) || state.scene.lines.iter().filter(|row| row.id == line).any(|row| {
                     std::iter::once(&row.take).chain(&row.take_history).any(|existing| existing.upload_id.as_ref() == Some(id))
                 })
             });
@@ -1484,6 +1499,7 @@ fn answer(
                 state.revision += 1;
                 Ok(())
             })?;
+            state.remember_upload(Some(line), upload);
             drop(state);
             wire.send(&Response::Ok)?;
         }
@@ -1495,7 +1511,10 @@ fn answer(
                     && asset.size <= crate::free::MAX_RECORDING_BYTES,
                 Error::InvalidTake
             );
-            let installed = |state: &State| clip.upload_id.as_ref().is_some_and(|id| state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id)));
+            let upload = clip.upload_id.clone();
+            let installed = |state: &State| upload.as_ref().is_some_and(|id| {
+                state.accepted_upload(None, id) || state.scene.clips.iter().any(|other| other.upload_id.as_ref() == Some(id))
+            });
             let scene = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
@@ -1538,6 +1557,7 @@ fn answer(
             }
             state.check_clip(&author, &clip)?;
             commit_upload(store, &name, temp, &mut state, |state| state.install_upload(&author, *clip))?;
+            state.remember_upload(None, upload);
             drop(state);
             wire.send(&Response::Ok)?;
         }
@@ -2418,6 +2438,9 @@ mod tests {
         assert!(others.is_empty());
         let seen = host.presence(Some(Presence { selection: vec![1], ..Presence::default() }));
         assert_eq!(seen, vec![("Bob".to_owned(), pointer)]);
+        let (snapshot, active) = host.save_state();
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(active, seen.into_iter().collect());
         assert_eq!(host.snapshot().revision, revision, "Presence does not resend the scene");
         let invalid = Presence { cursor: Some(Cursor { time: 1.0, row_type: "role".into(), row_key: "Nobody".into(), y: 0.5 }), ..Presence::default() };
         let (_, _, others) = guest.poll_presence(revision, None, None, Some(invalid))?;
@@ -2791,6 +2814,48 @@ mod tests {
         })?;
         assert_eq!(Error::find(&wire.response().unwrap_err()), Some(&Error::Expired));
         assert_eq!(host.snapshot().revision, snapshot.revision);
+        Ok(())
+    }
+
+    #[test]
+    fn parity_lost_upload_reply_does_not_resurrect_deleted_take() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let take = Take { asset: Some(wav(&local)?), upload_id: Some(Uuid::new_v4().to_string()), ..Default::default() };
+        host.set_saver(Some(Arc::new(|_, _| bail!("Disk full"))));
+        assert!(guest.upload(&local, 1, None, take.clone()).is_err());
+        host.set_saver(None);
+        guest.upload(&local, 1, None, take.clone())?;
+        let expected = host.snapshot().scene.lines[0].clone();
+        assert_eq!(expected.take.upload_id, take.upload_id);
+        let line = Line { take: Take::default(), ..expected.clone() };
+        host.apply(Edit::UpdateLine { expected, line })?;
+        let revision = host.snapshot().revision;
+        guest.upload(&local, 1, None, take)?;
+        assert_eq!(host.snapshot().revision, revision);
+        assert!(host.snapshot().scene.lines[0].take.asset.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parity_delayed_retry_after_free_undo_keeps_redo() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(workspace.path())?;
+        let mut scene = Scene::with_kind("Free".into(), crate::model::SceneKind::Free);
+        scene.tracks.push(crate::model::FreeTrack::new("a".into(), "A".into()));
+        host.replace(scene, vec![])?;
+        guest.poll(0)?;
+        let mut clip = crate::free::recorded_clip("missing", wav(&local)?, 0.1, 0.0, "Bob", Some(Uuid::new_v4().to_string()), None);
+        assert!(guest.upload_clip(&local, clip.clone()).is_err());
+        clip.track = "a".into();
+        guest.upload_clip(&local, clip.clone())?;
+        let placed = host.snapshot().scene.clips;
+        assert_eq!(placed.len(), 1);
+        guest.edit(Edit::UndoCaptionEdit)?;
+        guest.upload_clip(&local, clip)?;
+        assert!(host.snapshot().scene.clips.is_empty());
+        guest.edit(Edit::Redo)?;
+        assert_eq!(host.snapshot().scene.clips, placed);
         Ok(())
     }
 

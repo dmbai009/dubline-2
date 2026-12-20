@@ -61,13 +61,32 @@ pub fn apply(scene: &mut Scene, patches: &[Patch]) -> Result<()> {
             .iter_mut()
             .find(|line| line.id == patch.id)
             .context("The line is unavailable")?;
+        // A caption and the pair of time boundaries can be edited independently.
+        // Reassigning a character also changes claims, so require the full base.
+        let text = patch.value.caption != patch.expected.caption;
+        let timing = (patch.value.start, patch.value.end) != (patch.expected.start, patch.expected.end);
+        let reassign = patch.value.character != patch.expected.character;
         ensure!(
-            Fields::from(&*line) == patch.expected,
+            if reassign || !(text || timing) {
+                Fields::from(&*line) == patch.expected
+            } else {
+                (!text || line.caption == patch.expected.caption)
+                    && (!timing || (line.start, line.end) == (patch.expected.start, patch.expected.end))
+            },
             "The line changed in the room. Reload it before editing."
         );
+        if reassign {
+            line.character.clone_from(&patch.value.character);
+            line.claimed_by = None;
+        }
+        if text {
+            line.caption.clone_from(&patch.value.caption);
+        }
+        if !timing {
+            continue;
+        }
         ensure!(
-            !staged.protect_timings
-                || (line.start == patch.value.start && line.end == patch.value.end),
+            !staged.protect_timings,
             "Timings are protected"
         );
         let start_delta = patch.value.start - line.start;
@@ -87,11 +106,6 @@ pub fn apply(scene: &mut Scene, patches: &[Patch]) -> Result<()> {
                 }
             }
         }
-        if patch.value.character != line.character {
-            line.character.clone_from(&patch.value.character);
-            line.claimed_by = None;
-        }
-        line.caption.clone_from(&patch.value.caption);
         line.start = patch.value.start;
         line.end = patch.value.end;
     }

@@ -89,6 +89,23 @@ fn guessing_the_code_locks_out_new_devices_but_not_admitted_ones() -> Result<()>
 }
 
 #[test]
+fn parity_reconnect_with_new_capitalization_moves_roles_and_undo() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;
+    let invite = host.invite("127.0.0.1");
+    let before = Guest::join_as(&invite, &host.code, "Bob", "device-bob")?;
+    before.edit(Edit::ClaimRole { role: "Hero".into(), release: false })?;
+    host.apply(Edit::SetModerator { participant: "Bob".into(), enabled: true })?;
+    let after = Guest::join_as(&invite, &host.code, "bob", "device-bob")?;
+    let snapshot = host.snapshot();
+    assert!(snapshot.moderators.contains("bob") && !snapshot.moderators.contains("Bob"));
+    assert_eq!(snapshot.scene.role_claims["Hero"], "bob");
+    after.edit(Edit::UndoCaptionEdit)?;
+    assert!(!host.snapshot().scene.role_claims.contains_key("Hero"));
+    Ok(())
+}
+
+#[test]
 fn a_device_that_returns_takes_its_name_back_and_nobody_else_can() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let host = Host::start(0, "Alice".into(), scene(), Store::new(directory.path().join("host"))?)?;

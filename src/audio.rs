@@ -721,11 +721,12 @@ impl Mixer {
         } else {
             gain(&mix.dub)
         };
+        // Zero-gain voices need neither decoding nor a ducking interval, even in stems.
         let lines: Vec<&Line> = if dub_gain > 0.0 {
             scene
                 .lines
                 .iter()
-                .filter(|line| role.is_none_or(|role| line.character == role))
+                .filter(|line| line.take.volume > 0.0 && role.is_none_or(|role| line.character == role))
                 .collect()
         } else {
             Vec::new()
@@ -744,7 +745,7 @@ impl Mixer {
             .clips
             .iter()
             .filter_map(|clip| tracks.get(clip.track.as_str()).map(|track| (clip, *track)))
-            .filter(|(clip, track)| role.is_none_or(|role| clip.track == role) && track_gain(track) > 0.0)
+            .filter(|(clip, track)| clip.gain > 0.0 && role.is_none_or(|role| clip.track == role) && track_gain(track) > 0.0)
             .collect();
         let voices: Vec<Voice> = lines.iter().map(|line| Voice::Take(line)).chain(clips.iter().map(|(clip, track)| Voice::Clip(clip, track))).collect();
         let keys = voices
@@ -852,8 +853,11 @@ impl Mixer {
                 Voice::Take(line) => place_take(scene, line, &line.take, &entry, dub_gain),
                 Voice::Clip(clip, track) => place_clip(clip, track, &entry, track_gain(track)),
             };
-            let start = source.offset as f64 / f64::from(RATE);
-            intervals.push((start, start + source.frames as f64 / f64::from(RATE)));
+            // Latency correction can place the entire take before the first audible frame.
+            let end = source.offset + source.frames as i64;
+            if end > 0 {
+                intervals.push((source.offset.max(0) as f64 / f64::from(RATE), end as f64 / f64::from(RATE)));
+            }
             sources.push(source);
         }
         intervals.sort_by(|a, b| a.0.total_cmp(&b.0));

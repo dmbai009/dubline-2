@@ -12,7 +12,7 @@ pub(super) enum PromptAction {
     DeleteRole(String),
     AddRole,
     RemoveBacking,
-    DeleteTake(u64),
+    DeleteTake(String, Box<Line>),
     Reassign(u64, String),
     /// Delete a non-empty track: move its lines (`choices`) or trash them.
     DeleteTrack(String),
@@ -25,7 +25,7 @@ pub(super) enum PromptAction {
     ClearData,
     Fx(super::effects::FxPrompt),
     /// Save the project although some participants are not ready (third: check again).
-    SaveAnyway,
+    SaveAnyway(Option<PathBuf>),
     /// Export with (confirm) or without (cancel) the takes hidden by Blind Mode.
     ExportBlind(Option<super::dialogs::VideoExport>, bool, bool),
     /// Forget an unsent take (by upload id); its recording goes to the recycle folder.
@@ -33,7 +33,8 @@ pub(super) enum PromptAction {
     /// Work from a folder that already holds Dubline projects, without copying.
     UseWorkspace(std::path::PathBuf),
     /// Mark a line for a retake with an optional note (timeline menu).
-    RetakeNote(u64),
+    RetakeNote(String, Box<Line>),
+    ReplaceNote(String, Box<Line>, Option<String>, bool),
     /// Play a line's Original from the Background (its asset), which may hold only music.
     ReferenceBacking(u64, String),
     /// Rename a Free track (by id).
@@ -150,7 +151,7 @@ impl Studio {
                     } else {
                         prompt.confirm_key
                     };
-                    let optional = matches!(prompt.action, PromptAction::RetakeNote(_));
+                    let optional = matches!(prompt.action, PromptAction::RetakeNote(..));
                     let valid = !new_track || optional || prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
                     if ui.add_enabled(valid, CssButton::new(kind, lang.tr(key))).clicked() || submit && valid {
                         result = Some(true);
@@ -193,9 +194,9 @@ impl Studio {
             self.fx_prompt(action, choice, prompt.text.unwrap_or_default());
             return;
         }
-        if prompt.action == PromptAction::SaveAnyway {
+        if let PromptAction::SaveAnyway(path) = prompt.action {
             if accepted || third {
-                self.save_project_checked(accepted);
+                self.save_project_to(path, accepted);
             }
             return;
         }
@@ -254,14 +255,16 @@ impl Studio {
                 }
             }
             PromptAction::RemoveBacking => self.edit_room(Edit::SetBacking(None)),
-            PromptAction::DeleteTake(id) => {
-                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
-                    let mut next = line.clone();
+            PromptAction::DeleteTake(scene, expected) => {
+                if scene == self.draft_scene() && self.scene.lines.iter().any(|line| line == expected.as_ref()) {
+                    let mut next = (*expected).clone();
                     next.take = Take::default();
                     next.needs_retake = false;
                     next.retake_comment = None;
-                    self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
+                    self.edit_room(Edit::UpdateLine { expected: *expected, line: next.clone() });
                     self.draft = Some(next);
+                } else {
+                    self.failure(RoomError::Conflict.into());
                 }
             }
             PromptAction::Reassign(id, character) => {
@@ -269,12 +272,23 @@ impl Studio {
                 self.refresh_draft();
                 self.tl.follow = true;
             }
-            PromptAction::RetakeNote(id) => {
-                if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
-                    let mut next = line.clone();
-                    next.needs_retake = true;
-                    next.retake_comment = (!text.trim().is_empty()).then(|| text.trim().to_owned());
-                    self.inspector_command(super::inspector::Command::Update(next), &line);
+            PromptAction::ReplaceNote(scene, expected, comment, needs) => {
+                if scene == self.draft_scene() && self.scene.lines.iter().any(|line| line == expected.as_ref()) {
+                    let next = Self::reviewed_line(&expected, Some(needs), comment.as_deref().unwrap_or_default());
+                    self.inspector_command(super::inspector::Command::SaveNote(next), &expected);
+                } else {
+                    self.failure(RoomError::Conflict.into());
+                }
+            }
+            PromptAction::RetakeNote(scene, expected) => {
+                if scene == self.draft_scene() && self.scene.lines.iter().any(|line| line == expected.as_ref()) {
+                    let next = Self::reviewed_line(&expected, Some(true), &text);
+                    self.inspector_command(super::inspector::Command::Update(next), &expected);
+                } else {
+                    if !text.trim().is_empty() && !self.retake_drafts.contains_key(&(scene.clone(), expected.id)) {
+                        self.set_retake_draft((scene, expected.id), Some(inspector::RetakeDraft::new(&expected, text)));
+                    }
+                    self.failure(RoomError::Conflict.into());
                 }
             }
             PromptAction::ReferenceBacking(id, asset) => {
@@ -300,7 +314,7 @@ impl Studio {
                     self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &format!("{error:#}"))])));
                 }
             }
-            PromptAction::Fx(_) | PromptAction::ExportBlind(..) | PromptAction::SaveAnyway => {}
+            PromptAction::Fx(_) | PromptAction::ExportBlind(..) | PromptAction::SaveAnyway(_) => {}
             PromptAction::RenameScene(id) => {
                 let title = text.trim().to_owned();
                 if !title.is_empty() {

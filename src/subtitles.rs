@@ -70,9 +70,9 @@ fn unescape(mut text: &str) -> String {
     while let Some(start) = text.find('&') {
         output.push_str(&text[..start]);
         text = &text[start + 1..];
-        let end = text.find(';').filter(|end| *end <= 12);
+        let end = text.bytes().take(13).position(|byte| byte == b';');
         if let Some((len, value)) = end.and_then(|end| {
-            let value = match &text[..end] {
+            let value = match text[..end].to_ascii_lowercase().as_str() {
                 "amp" => Some('&'),
                 "lt" => Some('<'),
                 "gt" => Some('>'),
@@ -83,6 +83,7 @@ fn unescape(mut text: &str) -> String {
                     .strip_prefix("#x")
                     .and_then(|n| u32::from_str_radix(n, 16).ok())
                     .or_else(|| entity.strip_prefix('#')?.parse::<u32>().ok())
+                    .filter(|code| *code != 0)
                     .and_then(char::from_u32),
             };
             value.map(|value| (end + 1, value))
@@ -213,32 +214,39 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             "effect".into(),
             "text".into(),
         ];
-        let mut in_events = false;
+        // The web importer also accepts standalone ASS dialogue fragments.
+        let mut in_events = !text.lines().any(|row| row.trim_start().starts_with('['));
         for row in text.lines().map(str::trim) {
             if row.starts_with('[') {
                 in_events = row.eq_ignore_ascii_case("[Events]");
+                metadata = None;
             }
             if !in_events {
                 continue;
-            }
-            if let Some(raw) = row.strip_prefix("Format:") {
-                fields = raw
-                    .split(',')
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .collect();
             }
             if let Some(raw) = row.strip_prefix("; DubLine-Cue: ") {
                 metadata = serde_json::from_str(raw).ok();
                 continue;
             }
-            if let Some(dialogue) = row.strip_prefix("Dialogue:") {
+            let Some((kind, content)) = row.split_once(':') else { continue };
+            if kind.eq_ignore_ascii_case("Format") {
+                fields = content
+                    .split(',')
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .collect();
+            }
+            if kind.eq_ignore_ascii_case("Dialogue") {
                 let id = result.len() as u64 + 1;
                 ensure!(result.len() < MAX_LINES, "Too many subtitle cues");
-                if let Some(cue) = metadata.take().filter(|cue| cue.hash == digest(row)) {
+                if let Some(cue) = metadata.take().filter(|cue| {
+                    cue.hash == digest(row) && usable(cue.start, cue.end, &cue.caption)
+                        && !cue.character.trim().is_empty() && !cue.character.contains(['\r', '\n'])
+                        && text_len(&cue.character) <= 500 && text_len(&cue.caption) <= 2000
+                }) {
                     result.push(line(id, cue.start, cue.end, cue.character, cue.caption)?);
                     continue;
                 }
-                let values: Vec<_> = dialogue.splitn(fields.len(), ',').map(str::trim).collect();
+                let values: Vec<_> = content.splitn(fields.len(), ',').map(str::trim).collect();
                 let field = |names: &[&str]| {
                     fields
                         .iter()

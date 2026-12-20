@@ -918,6 +918,63 @@ fn ducking_anticipates_speech_bridges_short_pauses_and_releases_smoothly() -> Re
 }
 
 #[test]
+fn takes_shifted_entirely_before_zero_do_not_duck_the_opening() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let mut scene = recorded_scene(dir.path(), &store, &[("Hero", 0.0, Some(0.3))])?;
+    scene.lines[0].take.recorded_by = Some("Ann".into());
+    let original = dir.path().join("original.wav");
+    write_wav(&original, 1, RATE, RATE as usize, |_, _| 0.5)?;
+    scene.media.original = Some(store.add(&original, false)?);
+    scene.mix.auto_duck_enabled = true;
+    scene.mix.auto_duck_amount = 0.8;
+    // The 500 ms take either ends exactly at zero or overlaps the first 100 ms.
+    for (latency, expected) in [(500.0, 0.5), (400.0, 0.1)] {
+        scene.take_latency.insert("Ann".into(), latency);
+        let mut frame = [[0.0; 2]];
+        Mixer::prepare(&scene, &store, None, None)?.render(u64::from(RATE) / 5, &mut frame)?;
+        assert!((frame[0][0] - expected).abs() < 1e-3, "Latency {latency}: {frame:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_gain_takes_and_clips_neither_duck_nor_require_decoding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let mut dub = recorded_scene(dir.path(), &store, &[("Hero", 0.5, Some(0.3))])?;
+    let asset = dub.lines[0].take.asset.clone().unwrap();
+    dub.lines[0].take.volume = 0.0;
+    let mut free = Scene::with_kind("Free".into(), crate::model::SceneKind::Free);
+    free.tracks.push(crate::model::FreeTrack::new("Hero".into(), "Hero".into()));
+    let mut clip = crate::free::recorded_clip("Hero", asset.clone(), 0.5, 0.5, "Ann", None, None);
+    clip.gain = 0.0;
+    free.clips.push(clip);
+    let original = dir.path().join("original.wav");
+    write_wav(&original, 1, RATE, RATE as usize, |_, _| 0.5)?;
+    let background = store.add(&original, false)?;
+    for scene in [&mut dub, &mut free] {
+        scene.media.original = Some(background.clone());
+        scene.mix.auto_duck_enabled = true;
+        scene.mix.auto_duck_amount = 0.8;
+        let mut frame = [[0.0; 2]];
+        Mixer::prepare(scene, &store, None, None)?.render(u64::from(RATE) * 3 / 4, &mut frame)?;
+        assert!((frame[0][0] - 0.5).abs() < 1e-3, "Silent voice ducked the background: {frame:?}");
+    }
+    std::fs::remove_file(store.path(&asset)?)?;
+    for role in [None, Some("Hero")] {
+        Mixer::prepare(&dub, &store, None, role)?;
+        Mixer::prepare(&free, &store, None, role)?;
+    }
+    dub.lines[0].take.volume = 1.0;
+    free.clips[0].gain = 1.0;
+    for scene in [&dub, &free] {
+        assert!(Mixer::prepare(scene, &store, None, None).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_silent_dub_processes_no_take_and_a_missing_take_fails_the_mix() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path().join("workspace"))?;

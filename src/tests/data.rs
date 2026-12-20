@@ -162,6 +162,55 @@ fn every_supported_project_version_opens_with_its_migrations() -> Result<()> {
 }
 
 #[test]
+fn parity_archive_preserves_the_pitch_of_legacy_history() -> Result<()> {
+    for version in [6, 7, 8] {
+        let (mut manifest, mut files) = minimal(version);
+        let path = "recordings/old.wav";
+        let bytes = b"old take";
+        files.push((path.into(), bytes.to_vec()));
+        manifest["assets"].as_array_mut().context("assets")?.push(json!({
+            "path": path, "size": bytes.len(), "sha256": digest(bytes)
+        }));
+        manifest["project"]["lines"][0]["takeHistory"] = json!([{
+            "asset": path, "id": "old", "pitch": -2.5
+        }]);
+        let mut scene = Opening::new()?.open(&project(&manifest, &files)?)?;
+        scene.lines[0].restore_take(0)?;
+        let line = &scene.lines[0];
+        let old = &line.take;
+        let mode = if version < 8 { PitchMode::Override } else { PitchMode::Inherit };
+        assert_eq!((old.pitch_mode, old.pitch), (mode, -2.5));
+        assert_eq!(crate::voice::resolve(&scene, line, old).0, if version < 8 { -2.5 } else { 0.0 });
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_archive_checks_video_before_publishing_and_accepts_audio_only_free() -> Result<()> {
+    let opening = Opening::new()?;
+    let source = Store::new(opening.sandbox.path().join("source"))?;
+    let project = opening.sandbox.path().join("scene.dubline");
+    let video = Path::new("tests/media/h264_main.mp4");
+    let mut scene = Scene::new("Scene".into());
+    scene.media.video = Some(source.add(video, false)?);
+    scene.media.original_video = Some(source.add(video, false)?);
+    archive::save(&project, &scene, &source)?;
+    let loaded = archive::open_checked(&project, &opening.store)?;
+    assert_eq!(loaded.media.video_has_audio, Some(true));
+    scene.roles.push("Actor".into());
+    scene.lines.push(Line { id: 1, character: "Actor".into(), start: 1., end: 5., ..Line::default() });
+    archive::save(&project, &scene, &source)?;
+    let before = tree(opening.store.root());
+    let error = archive::open_checked(&project, &opening.store).unwrap_err();
+    assert!(error.to_string().contains("subtitle extends"), "{error}");
+    assert_eq!(tree(opening.store.root()), before);
+    let free = Scene::with_kind("Free".into(), crate::model::SceneKind::Free);
+    archive::save(&project, &free, &source)?;
+    assert!(archive::open_checked(&project, &opening.store)?.free());
+    Ok(())
+}
+
+#[test]
 fn unknown_formats_and_versions_are_refused_without_touching_the_store() -> Result<()> {
     let opening = Opening::new()?;
     let (manifest, files) = minimal(15);
