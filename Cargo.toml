@@ -1,6 +1,6 @@
 [package]
 name = "dubline"
-version = "2.0.0-dev.13"
+version = "2.0.0-dev.14"
 edition = "2024"
 description = "Native collaborative dubbing studio"
 publish = false
