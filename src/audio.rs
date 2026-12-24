@@ -207,6 +207,87 @@ pub fn recover_partials(store: &Store) -> Vec<Recovered> {
     found
 }
 
+const MAX_TAKE_SECONDS: u64 = 215;
+
+/// The monitor and playhead run up to the safety limit. Only the microphone
+/// decides whether the actor has actually finished before that limit.
+#[derive(Clone, Copy)]
+pub(crate) struct LineTiming {
+    pub start: f64,
+    pub stop: f64,
+    preroll: f64,
+    earliest_stop: f64,
+}
+
+impl LineTiming {
+    pub fn new(line: &Line, preroll: f64, video_end: f64) -> Self {
+        let start = (line.start - preroll).max(0.0);
+        let overrun = (line.end - line.start).max(4.0);
+        Self {
+            start,
+            stop: (line.end + overrun).min(video_end).min(start + MAX_TAKE_SECONDS as f64),
+            preroll: line.start - start,
+            earliest_stop: line.end - start + 0.6,
+        }
+    }
+}
+
+/// Measure contiguous 50 ms windows on the capture worker, independent of
+/// the device's callback size and the UI's reset-on-read peak meter.
+struct LineTail {
+    window: u64,
+    calibrate_until: u64,
+    earliest_stop: u64,
+    silence: u64,
+    noise: f64,
+    noise_windows: u64,
+    energy: f64,
+    frames: u64,
+    last_voice: u64,
+}
+
+impl LineTail {
+    fn new(timing: LineTiming, rate: u32) -> Self {
+        let frames = |seconds: f64| (seconds * f64::from(rate)).round() as u64;
+        Self {
+            window: frames(0.05).max(1),
+            calibrate_until: frames((timing.preroll - 0.6).max(0.0)),
+            earliest_stop: frames(timing.earliest_stop),
+            silence: frames(0.8),
+            noise: 0.0,
+            noise_windows: 0,
+            energy: 0.0,
+            frames: 0,
+            last_voice: 0,
+        }
+    }
+
+    fn observe(&mut self, mut samples: &[f32]) -> bool {
+        while !samples.is_empty() {
+            let left = (self.window - self.frames % self.window) as usize;
+            let (block, rest) = samples.split_at(left.min(samples.len()));
+            samples = rest;
+            self.energy += block.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+            self.frames += block.len() as u64;
+            if block.len() < left {
+                break;
+            }
+            let rms = (self.energy / self.window as f64).sqrt();
+            self.energy = 0.0;
+            if self.frames <= self.calibrate_until {
+                self.noise += rms;
+                self.noise_windows += 1;
+            }
+            let floor = if self.noise_windows == 0 { 0.003 } else { self.noise / self.noise_windows as f64 };
+            if rms > (floor * 2.5).max(0.004) {
+                self.last_voice = self.frames;
+            }
+        }
+        let complete = self.frames - self.frames % self.window;
+        complete >= self.earliest_stop && complete - self.last_voice >= self.silence
+    }
+}
+
 pub struct Capture {
     stream: cpal::Stream,
     path: std::path::PathBuf,
@@ -215,6 +296,7 @@ pub struct Capture {
     first: Arc<std::sync::OnceLock<Instant>>,
     error: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
+    line_finished: Arc<AtomicBool>,
 }
 
 impl Capture {
@@ -225,11 +307,23 @@ impl Capture {
 
     /// Records a take: at most 215 seconds, what a take upload carries.
     pub fn start(store: &Store, microphone: &str, gain: f32) -> Result<(String, Self)> {
-        Self::start_limited(store, microphone, gain, 215)
+        Self::start_limited(store, microphone, gain, MAX_TAKE_SECONDS)
+    }
+
+    pub(crate) fn start_line(store: &Store, microphone: &str, gain: f32, timing: LineTiming) -> Result<(String, Self)> {
+        Self::start_inner(store, microphone, gain, MAX_TAKE_SECONDS, Some(timing))
+    }
+
+    pub(crate) fn line_finished(&self) -> bool {
+        self.line_finished.load(Ordering::Relaxed)
     }
 
     /// Records at most `seconds` (Free recordings run up to [`crate::free::MAX_RECORDING`]).
     pub fn start_limited(store: &Store, microphone: &str, gain: f32, seconds: u64) -> Result<(String, Self)> {
+        Self::start_inner(store, microphone, gain, seconds, None)
+    }
+
+    fn start_inner(store: &Store, microphone: &str, gain: f32, seconds: u64, timing: Option<LineTiming>) -> Result<(String, Self)> {
         let device = device(true, microphone)?;
         let supported = device.default_input_config()?;
         let config = supported.config();
@@ -299,7 +393,10 @@ impl Capture {
         let worker_first = first.clone();
         let worker_error = error.clone();
         let worker_path = path.clone();
+        let line_finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = line_finished.clone();
         let worker = std::thread::spawn(move || {
+            let mut tail = timing.map(|timing| LineTail::new(timing, rate));
             let mut stats = Stats::default();
             let mut failed = false;
             while let Ok(data) = rx.recv() {
@@ -308,9 +405,7 @@ impl Capture {
                     failed = true;
                     break;
                 }
-                for &sample in &data {
-                    stats.add(sample);
-                }
+                worker_finished.store(stats.add_block(&data, tail.as_mut()), Ordering::Relaxed);
                 if stats.count >= u64::from(rate) * seconds {
                     break;
                 }
@@ -339,6 +434,7 @@ impl Capture {
                 first,
                 error,
                 level,
+                line_finished,
             },
         ))
     }
@@ -474,6 +570,17 @@ struct Stats {
 }
 
 impl Stats {
+    fn add_block(&mut self, samples: &[f32], tail: Option<&mut LineTail>) -> bool {
+        for &sample in samples {
+            self.add(sample);
+        }
+        let Some(tail) = tail else { return false };
+        let finished = tail.observe(samples);
+        // The peak-based trim alone can miss a quiet final syllable.
+        self.last = self.last.max(tail.last_voice.saturating_sub(1));
+        finished
+    }
+
     fn add(&mut self, sample: f32) {
         let sample = sample.abs();
         self.sum += f64::from(sample) * f64::from(sample);
@@ -2295,6 +2402,91 @@ impl Output {
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn line_recording_waits_for_a_full_pause_even_after_a_retake() {
+        let line = Line { start: 2.0, end: 3.0, take: Take { asset: Some("recordings/old.wav".into()), ..Take::default() }, ..Line::default() };
+        let timing = LineTiming::new(&line, 0.0, 20.0);
+        for rate in [44_100, 48_000, 96_000] {
+            let mut tail = LineTail::new(timing, rate);
+            let mut stats = Stats::default();
+            let mut feed = |frames, level| {
+                let samples = vec![level; frames];
+                let mut stopped = false;
+                for chunk in samples.chunks(317) {
+                    stopped |= stats.add_block(chunk, Some(&mut tail));
+                }
+                stopped
+            };
+            let window = rate as usize / 20;
+            assert!(!feed(30 * window, 0.1)); // speaking past the old cutoff
+            assert!(!feed(15 * window, 0.0)); // breath
+            assert!(!feed(7 * window, 0.01)); // quiet ending, below the peak trim threshold
+            assert!(!feed(16 * window - 1, 0.0));
+            assert!(feed(1, 0.0)); // exactly 800 ms of silence
+            assert!((stats.trim(rate).unwrap().1 - 2.68).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn line_recording_quiet_ending_is_audible_in_the_mix_past_the_subtitle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let asset = "recordings/take.wav";
+        let mut wav = PartialWriter::create(&store.path(asset)?, RATE)?;
+        let mut line = Line { id: 1, character: "Hero".into(), start: 1.0, end: 2.0, ..Line::default() };
+        let timing = LineTiming::new(&line, 1.0, 10.0);
+        let mut tail = LineTail::new(timing, RATE);
+        let mut stats = Stats::default();
+        // Silence for the countdown, normal speech, then a soft ending until 2.7 s.
+        for i in 0..35 {
+            let level = match i { 10..=19 => 0.12, 20..=26 => 0.006, _ => 0.0 };
+            let block: Vec<_> = (0..RATE / 10).map(|j| if j % 100 < 50 { level } else { -level }).collect();
+            wav.write(&block)?;
+            assert_eq!(stats.add_block(&block, Some(&mut tail)), i == 34);
+        }
+        wav.finalize()?;
+        let (from, to) = stats.trim(RATE).context("speech was detected")?;
+        line.take = Take {
+            asset: Some(asset.into()), audio_start: Some(timing.start), duration: Some(3.5),
+            trim_start: Some(from), trim_end: Some(to), ..Take::default()
+        };
+        let mut scene = Scene::new("Test".into());
+        scene.roles.push(line.character.clone());
+        scene.lines.push(line);
+        let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+        let mut frames = [[0.0; 2]; 256];
+        mixer.render(u64::from(RATE) * 26 / 10, &mut frames)?;
+        assert!(frames.iter().any(|frame| frame[0].abs() > 0.004));
+        Ok(())
+    }
+
+    #[test]
+    fn line_recording_uses_preroll_noise_and_keeps_a_minimum_tail() {
+        let line = Line { start: 1.0, end: 2.0, ..Line::default() };
+        let timing = LineTiming::new(&line, 3.0, 20.0);
+        assert_eq!(timing.start, 0.0);
+        let mut tail = LineTail::new(timing, RATE);
+        let mut stats = Stats::default();
+        let room_noise = vec![0.012; RATE as usize / 20];
+        for _ in 0..51 {
+            assert!(!stats.add_block(&room_noise, Some(&mut tail)));
+        }
+        assert!(stats.add_block(&room_noise, Some(&mut tail))); // video time 2.6
+        let mut free = Stats::default();
+        assert!(!free.add_block(&vec![0.0; 5 * RATE as usize], None));
+    }
+
+    #[test]
+    fn line_recording_limits_constant_noise_long_lines_and_the_last_frame() {
+        let mut line = Line { start: 8.0, end: 9.0, ..Line::default() };
+        assert_eq!(LineTiming::new(&line, 2.0, 30.0).stop, 13.0);
+        assert_eq!(LineTiming::new(&line, 2.0, 9.1).stop, 9.1);
+        line.end = 15.0;
+        assert_eq!(LineTiming::new(&line, 2.0, 30.0).stop, 22.0);
+        line.end = 150.0;
+        assert_eq!(LineTiming::new(&line, 2.0, 500.0).stop, 6.0 + MAX_TAKE_SECONDS as f64);
+    }
 
     #[test]
     fn a_recording_cut_off_by_a_crash_is_recovered_nearly_whole() -> Result<()> {

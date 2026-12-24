@@ -2240,15 +2240,11 @@ impl Studio {
     }
 
     fn capture_line(&mut self, line: Line, monitor: Option<Output>) {
-        match Capture::start(&self.store, &self.prefs.input, self.prefs.mic_gain) {
+        let preroll = if self.prefs.adr_cues { self.prefs.preroll.max(3.0) } else { self.prefs.preroll };
+        let timing = audio::LineTiming::new(&line, preroll, self.duration());
+        match Capture::start_line(&self.store, &self.prefs.input, self.prefs.mic_gain, timing) {
             Ok((key, input)) => {
-                let preroll = if self.prefs.adr_cues {
-                    self.prefs.preroll.max(3.0)
-                } else {
-                    self.prefs.preroll
-                };
-                let start = (line.start - preroll).max(0.0);
-                let stop = (line.end + 0.25).min(self.duration());
+                let (start, stop) = (timing.start, timing.stop);
                 let clock = Instant::now();
                 if let Some(output) = &monitor {
                     output.seek(start, stop);
@@ -3575,7 +3571,7 @@ impl eframe::App for Studio {
             self.transport.position =
                 (recording.start + recording.clock.elapsed().as_secs_f64()).min(recording.stop);
             self.preview.request_playing(self.transport.position);
-            if self.transport.position >= recording.stop {
+            if self.transport.position >= recording.stop || recording.input.line_finished() {
                 self.stop_recording();
             }
             ctx.request_repaint_after(Duration::from_millis(16));
