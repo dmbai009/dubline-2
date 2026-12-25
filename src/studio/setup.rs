@@ -312,15 +312,11 @@ impl Wizard {
         } else if self.mic.is_none() && self.mic_error.is_none() {
             match self.devices.listen(&self.input) {
                 Ok(input) => self.mic = Some(Mic { input, heard: 0 }),
-                Err(error) => self.mic_error = Some(format!("{error:#}")),
+                Err(error) => self.microphone_failed(format!("{error:#}")),
             }
         }
         if self.mic.as_ref().is_some_and(|mic| mic.input.failed()) {
-            self.mic = None;
-            self.mic_error = Some("The microphone stopped responding".into());
-            self.capture = None;
-            self.measuring = None;
-            self.suggesting = None;
+            self.microphone_failed("The microphone stopped responding".into());
         }
         if let Some(mic) = &mut self.mic {
             let rate = mic.input.rate();
@@ -375,6 +371,15 @@ impl Wizard {
             }
         }
         self.mic.is_some() || self.sound.is_some()
+    }
+
+    /// Explains the problem and ends what needed the microphone, so that the steps can go on.
+    fn microphone_failed(&mut self, error: String) {
+        self.mic = None;
+        self.mic_error = Some(error);
+        self.capture = None;
+        self.measuring = None;
+        self.suggesting = None;
     }
 
     fn finish_take(&mut self, raw: Vec<f32>, rate: u32) {
@@ -561,14 +566,17 @@ impl Studio {
         Box::new(check::System)
     }
 
-    /// The scene's noise reduction and delay correction for this person, or the setup's.
+    /// The scene's noise reduction and delay correction for this person, or the setup's. A
+    /// guest's own choices still on their way to the host count already.
     fn voice_now(&self) -> (model::NoiseSetting, f64) {
         let name = &self.prefs.name;
         let defaults = self.prefs.audio_setup.voice.clone().unwrap_or_default();
         let in_scene = !self.launching;
-        let noise = self.scene.noise_reduction.actors.get(name).filter(|_| in_scene).cloned().unwrap_or(defaults.noise);
-        let delay = self.scene.take_latency.get(name).filter(|_| in_scene).copied().or(defaults.latency).unwrap_or(0.0);
-        (noise, delay)
+        self.with_newest(|scene| {
+            let noise = scene.noise_reduction.actors.get(name).filter(|_| in_scene).cloned().unwrap_or(defaults.noise);
+            let delay = scene.take_latency.get(name).filter(|_| in_scene).copied().or(defaults.latency).unwrap_or(0.0);
+            (noise, delay)
+        })
     }
 
     /// Opens the audio setup at its first step.
@@ -643,33 +651,33 @@ impl Studio {
             Step::Noise => {
                 wizard.flow.saved.noise = true;
                 let noise = wizard.noise.clone();
-                self.prefs.audio_setup.voice.get_or_insert_with(VoiceDefaults::default).noise = noise;
-                self.apply_voice();
+                self.prefs.audio_setup.voice.get_or_insert_with(VoiceDefaults::default).noise = noise.clone();
+                self.apply_voice(Some(noise), None);
             }
             Step::Latency => {
                 wizard.flow.saved.latency = true;
                 let delay = wizard.delay;
                 self.prefs.audio_setup.voice.get_or_insert_with(VoiceDefaults::default).latency = Some(delay);
-                self.apply_voice();
+                self.apply_voice(None, Some(delay));
             }
             Step::Record | Step::Check | Step::Summary => {}
         }
         self.persist_choice();
     }
 
-    /// Gives the open scene the setup's voice settings, through the same edit as Settings.
-    fn apply_voice(&mut self) {
+    /// Gives the open scene what a step chose, through the same edit as Settings. That edit
+    /// always carries both values: the other one stays as the scene has it.
+    fn apply_voice(&mut self, noise: Option<model::NoiseSetting>, delay: Option<f64>) {
         if self.launching {
             return;
         }
-        let Some(voice) = self.prefs.audio_setup.voice.clone() else { return };
-        let delay = voice.latency.or_else(|| self.scene.take_latency.get(&self.prefs.name).copied()).unwrap_or(0.0);
+        let (scene_noise, scene_delay) = self.voice_now();
         self.setup.filled.insert(self.voice_key());
-        self.edit_room(Edit::ActorAudio { noise: voice.noise, delay });
+        self.edit_room(Edit::ActorAudio { noise: noise.unwrap_or(scene_noise), delay: delay.unwrap_or(scene_delay) });
     }
 
     /// The open scene, as the voice defaults remember it.
-    fn voice_key(&self) -> String {
+    pub(super) fn voice_key(&self) -> String {
         if self.guest() {
             format!("room {} {}", self.invite_input.trim(), self.room_sessions.1.as_deref().unwrap_or_default())
         } else {
@@ -1619,6 +1627,218 @@ mod tests {
         // Closed with the × it is offered again later; nothing is marked.
         app.audio_setup_action(Action::Close(Close::Later));
         assert!(app.prefs.audio_setup.should_offer());
+        Ok(())
+    }
+
+    /// Devices whose microphone can refuse to open, or stop while it is open.
+    #[derive(Clone, Default)]
+    struct Flaky {
+        refuses: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    struct FlakyMicrophone {
+        stopped: Arc<AtomicBool>,
+        started: Instant,
+    }
+
+    impl Devices for Flaky {
+        fn inputs(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn outputs(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn listen(&self, _: &str) -> Result<Box<dyn check::Listening>> {
+            ensure!(!self.refuses.load(Ordering::Relaxed), "The microphone is in use");
+            Ok(Box::new(FlakyMicrophone { stopped: self.stopped.clone(), started: Instant::now() }))
+        }
+
+        fn play(&self, _: &str, _: Mixer) -> Result<Box<dyn Playing>> {
+            Ok(Box::new(crate::soundcheck::fake::Finished))
+        }
+    }
+
+    impl check::Listening for FlakyMicrophone {
+        fn rate(&self) -> u32 {
+            48_000
+        }
+
+        fn drain(&mut self) -> Vec<f32> {
+            vec![0.01; 480]
+        }
+
+        fn first_frame(&self) -> Option<Instant> {
+            Some(self.started)
+        }
+
+        fn failed(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A setup at `step` whose microphone fails when told to.
+    fn flaky_setup(dir: &Path, step: Step) -> Result<(Studio, Context, Flaky)> {
+        let (mut app, ctx) = studio(dir, "Ann")?;
+        app.launching = false;
+        app.open_audio_setup();
+        let devices = Flaky::default();
+        wizard(&mut app).devices = Box::new(devices.clone());
+        wizard(&mut app).flow.step = step;
+        Ok((app, ctx, devices))
+    }
+
+    #[test]
+    fn a_microphone_that_stops_midway_ends_what_used_it_and_can_be_retried() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (step, start) in [
+            (Step::Level, Wizard::start_suggesting as fn(&mut Wizard)),
+            (Step::Record, Wizard::start_recording),
+            (Step::Latency, Wizard::measure),
+        ] {
+            let (mut app, ctx, devices) = flaky_setup(dir.path(), step)?;
+            frame(&mut app, &ctx);
+            start(wizard(&mut app));
+            frame(&mut app, &ctx);
+            assert!(wizard(&mut app).busy() && wizard(&mut app).mic.is_some(), "{step:?}");
+            devices.stopped.store(true, Ordering::Relaxed);
+            frame(&mut app, &ctx);
+            assert!(!wizard(&mut app).busy() && wizard(&mut app).mic_error.is_some(), "{step:?}");
+            // It does not reopen by itself; trying again starts from the beginning.
+            devices.stopped.store(false, Ordering::Relaxed);
+            frame(&mut app, &ctx);
+            assert!(wizard(&mut app).mic.is_none(), "{step:?}");
+            wizard(&mut app).mic_error = None;
+            frame(&mut app, &ctx);
+            start(wizard(&mut app));
+            frame(&mut app, &ctx);
+            assert!(wizard(&mut app).busy() && wizard(&mut app).mic_error.is_none(), "{step:?}");
+            // Leaving the step stops it as well.
+            app.audio_setup_action(Action::Close(Close::Later));
+            assert!(app.setup.wizard.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_open_for_the_test_recording_is_explained() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx, devices) = flaky_setup(dir.path(), Step::Record)?;
+        frame(&mut app, &ctx);
+        // Another program took the microphone after the previous step.
+        devices.refuses.store(true, Ordering::Relaxed);
+        wizard(&mut app).start_recording();
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        assert!(wizard(&mut app).mic_error.as_deref().is_some_and(|error| error.contains("in use")));
+        assert!(!wizard(&mut app).busy(), "Nothing is recorded, so nothing blocks the other steps");
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_noise_step_leaves_the_scenes_noise_reduction_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _) = studio(dir.path(), "Ann")?;
+        app.launching = false;
+        let mut scene = Scene::new("Mine".into());
+        let chosen = model::NoiseSetting { enabled: true, strength: 0.8 };
+        scene.noise_reduction.actors.insert("Ann".into(), chosen.clone());
+        app.adopt(scene, Vec::new());
+        app.open_audio_setup();
+        app.audio_setup_action(Action::Next);
+        app.audio_setup_action(Action::Next);
+        app.audio_setup_action(Action::SkipStep);
+        assert_eq!(wizard(&mut app).flow.step, Step::Latency);
+        wizard(&mut app).delay = 120.0;
+        app.audio_setup_action(Action::Next);
+        assert!(!wizard(&mut app).flow.saved.noise, "The summary says it was not changed");
+        assert_eq!(app.scene.take_latency.get("Ann"), Some(&120.0));
+        assert_eq!(app.scene.noise_reduction.actors.get("Ann"), Some(&chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_keeps_both_choices_of_two_quick_steps() -> Result<()> {
+        // The scene has a choice of hers already.
+        let mut scene = super::super::widgets::bench::dub();
+        scene.noise_reduction.actors.insert("Ann".into(), model::NoiseSetting { enabled: false, strength: 0.3 });
+        let mut bench = super::super::widgets::bench::Bench::new(scene, 20.0)?;
+        let host = bench.join()?;
+        bench.app.open_audio_setup();
+        wizard(&mut bench.app).flow.step = Step::Noise;
+        let chosen = model::NoiseSetting { enabled: true, strength: 0.8 };
+        wizard(&mut bench.app).noise = chosen.clone();
+        bench.app.audio_setup_action(Action::Next);
+        assert_eq!(wizard(&mut bench.app).flow.step, Step::Latency);
+        wizard(&mut bench.app).delay = 120.0;
+        bench.app.audio_setup_action(Action::Next);
+        bench.deliver();
+        let scene = host.snapshot().scene;
+        assert_eq!(scene.take_latency.get("Ann"), Some(&120.0));
+        assert_eq!(scene.noise_reduction.actors.get("Ann"), Some(&chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn a_skipped_delay_step_leaves_the_scenes_delay_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _) = studio(dir.path(), "Ann")?;
+        app.launching = false;
+        // An earlier setup measured 50 ms; this scene was corrected to 200 ms by hand.
+        app.prefs.audio_setup.voice = Some(VoiceDefaults { noise: model::NoiseSetting::default(), latency: Some(50.0) });
+        let mut scene = Scene::new("Mine".into());
+        scene.take_latency.insert("Ann".into(), 200.0);
+        app.adopt(scene, Vec::new());
+        app.open_audio_setup();
+        wizard(&mut app).flow.step = Step::Noise;
+        let chosen = model::NoiseSetting { enabled: true, strength: 0.5 };
+        wizard(&mut app).noise = chosen.clone();
+        app.audio_setup_action(Action::Next);
+        app.audio_setup_action(Action::SkipStep);
+        assert!(!wizard(&mut app).flow.saved.latency, "The summary says it was not changed");
+        assert_eq!(app.scene.noise_reduction.actors.get("Ann"), Some(&chosen));
+        assert_eq!(app.scene.take_latency.get("Ann"), Some(&200.0));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_choices_fill_only_scenes_without_their_own_and_once_per_visit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let voice = VoiceDefaults { noise: model::NoiseSetting { enabled: true, strength: 0.7 }, latency: Some(80.0) };
+        let own = model::NoiseSetting { enabled: false, strength: 0.3 };
+        // (noise and delay the scene has, what it has after a frame)
+        for (index, (noise, delay)) in [(None, None), (Some(own.clone()), None), (None, Some(15.0)), (Some(own.clone()), Some(15.0))].into_iter().enumerate() {
+            let (mut app, ctx) = studio(&dir.path().join(index.to_string()), "Ann")?;
+            app.prefs.audio_setup.voice = Some(voice.clone());
+            let mut scene = Scene::new("Mine".into());
+            scene.take_latency.insert("Bob".into(), 5.0);
+            scene.noise_reduction.actors.extend(noise.clone().map(|noise| ("Ann".to_owned(), noise)));
+            scene.take_latency.extend(delay.map(|delay| ("Ann".to_owned(), delay)));
+            app.adopt(scene.clone(), Vec::new());
+            // Behind the launcher no scene is open for the person yet.
+            app.launching = true;
+            frame(&mut app, &ctx);
+            assert_eq!((&app.scene.noise_reduction, &app.scene.take_latency), (&scene.noise_reduction, &scene.take_latency));
+            app.launching = false;
+            frame(&mut app, &ctx);
+            let found = (app.scene.noise_reduction.actors.get("Ann").cloned(), app.scene.take_latency.get("Ann").copied());
+            if (&noise, delay) == (&None, None) {
+                assert_eq!(found, (Some(voice.noise.clone()), Some(80.0)));
+                // The same scene without them later in the visit: they are not forced on it.
+                app.adopt(scene.clone(), Vec::new());
+                frame(&mut app, &ctx);
+                assert!(!app.scene.take_latency.contains_key("Ann") && !app.scene.noise_reduction.actors.contains_key("Ann"));
+                // Another scene gets them.
+                app.prefs.active_scene = Some(Uuid::new_v4().to_string());
+                frame(&mut app, &ctx);
+                assert_eq!(app.scene.take_latency.get("Ann"), Some(&80.0));
+            } else {
+                assert_eq!(found, (noise, delay), "The scene's own settings stay");
+            }
+            assert_eq!(app.scene.take_latency.get("Bob"), Some(&5.0), "Others are never touched");
+        }
         Ok(())
     }
 

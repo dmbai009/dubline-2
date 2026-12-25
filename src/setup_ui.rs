@@ -160,6 +160,18 @@ impl Setup {
             logo: None,
         }
     }
+
+    /// The window that only says why an installation without one failed.
+    pub fn failed(lang: Lang, dir: &Path, error: String) -> Self {
+        Self { page: Page::Failed(error), ..Self::new(lang, false, dir) }
+    }
+
+    /// Remembers the folder chosen for projects, also when it is the one in use: that calls off
+    /// a move still waiting from an earlier choice.
+    fn choose_projects(&mut self, folder: PathBuf) {
+        self.projects = Some(folder);
+        self.projects_error = None;
+    }
 }
 
 /// Starts the installed Dubline 2.
@@ -306,58 +318,63 @@ impl eframe::App for Setup {
                     }
                     ui.checkbox(&mut self.accepted, lang.t(ACCEPT));
                 }
+                // The window has a fixed size, and the warnings do not fit under all the options.
                 Page::Options => {
-                    ui.label(RichText::new(lang.t(FOLDER)).strong());
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(ui.available_width() - 100.0));
-                        if ui.add(secondary(lang.t(BROWSE))).clicked()
-                            && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                        {
-                            self.dir = folder.join("Dubline 2").display().to_string();
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        if self.running {
+                            ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(RUNNING));
+                            ui.add_space(8.0);
                         }
-                    });
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(lang.t(PROJECTS)).strong());
-                    ui.label(RichText::new(lang.t(PROJECTS_HELP)).size(12.0).color(Color32::GRAY));
-                    ui.horizontal(|ui| {
-                        let shown = match &self.projects {
-                            Some(parent) => crate::workspace::destination_for(parent),
-                            None => self.projects_current.clone(),
-                        };
-                        let mut text = shown.display().to_string();
-                        ui.add_enabled(false, egui::TextEdit::singleline(&mut text).desired_width(ui.available_width() - 100.0));
-                        if ui.add(secondary(lang.t(BROWSE))).clicked()
-                            && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                        {
-                            let changed = crate::workspace::destination_for(&folder) != self.projects_current;
-                            self.projects = changed.then_some(folder);
-                            self.projects_error = None;
+                        ui.label(RichText::new(lang.t(FOLDER)).strong());
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(ui.available_width() - 100.0)).changed() {
+                                // The confirmation was for another folder.
+                                self.occupied_confirmed = false;
+                            }
+                            if ui.add(secondary(lang.t(BROWSE))).clicked()
+                                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.dir = folder.join("Dubline 2").display().to_string();
+                                self.occupied_confirmed = false;
+                            }
+                        });
+                        if self.occupied() {
+                            ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(OCCUPIED));
+                            ui.checkbox(&mut self.occupied_confirmed, lang.t(OCCUPIED_CONFIRM));
                         }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(lang.t(PROJECTS)).strong());
+                        ui.label(RichText::new(lang.t(PROJECTS_HELP)).size(12.0).color(Color32::GRAY));
+                        ui.horizontal(|ui| {
+                            let shown = match &self.projects {
+                                Some(parent) => crate::workspace::destination_for(parent),
+                                None => self.projects_current.clone(),
+                            };
+                            let mut text = shown.display().to_string();
+                            ui.add_enabled(false, egui::TextEdit::singleline(&mut text).desired_width(ui.available_width() - 100.0));
+                            if ui.add(secondary(lang.t(BROWSE))).clicked()
+                                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.choose_projects(folder);
+                            }
+                        });
+                        if let Some(parent) = &self.projects
+                            && crate::workspace::is_workspace(&self.projects_current)
+                            && !crate::workspace::is_workspace(&crate::workspace::destination_for(parent))
+                        {
+                            ui.label(RichText::new(lang.t(PROJECTS_MOVE)).size(12.0).color(Color32::GRAY));
+                        }
+                        if let Some(error) = &self.projects_error {
+                            ui.colored_label(Color32::from_rgb(251, 113, 133), format!("{} {error}", lang.t(PROJECTS_UNUSABLE)));
+                        }
+                        ui.add_space(10.0);
+                        ui.checkbox(&mut self.desktop, lang.t(DESKTOP));
+                        ui.checkbox(&mut self.start_menu, lang.t(START_MENU));
+                        ui.checkbox(&mut self.associate, lang.t(ASSOCIATE));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(lang.t(PER_USER)).color(Color32::GRAY));
                     });
-                    if let Some(parent) = &self.projects
-                        && crate::workspace::is_workspace(&self.projects_current)
-                        && !crate::workspace::is_workspace(&crate::workspace::destination_for(parent))
-                    {
-                        ui.label(RichText::new(lang.t(PROJECTS_MOVE)).size(12.0).color(Color32::GRAY));
-                    }
-                    if let Some(error) = &self.projects_error {
-                        ui.colored_label(Color32::from_rgb(251, 113, 133), format!("{} {error}", lang.t(PROJECTS_UNUSABLE)));
-                    }
-                    ui.add_space(10.0);
-                    ui.checkbox(&mut self.desktop, lang.t(DESKTOP));
-                    ui.checkbox(&mut self.start_menu, lang.t(START_MENU));
-                    ui.checkbox(&mut self.associate, lang.t(ASSOCIATE));
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(lang.t(PER_USER)).color(Color32::GRAY));
-                    if self.occupied() {
-                        ui.add_space(8.0);
-                        ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(OCCUPIED));
-                        ui.checkbox(&mut self.occupied_confirmed, lang.t(OCCUPIED_CONFIRM));
-                    }
-                    if self.running {
-                        ui.add_space(8.0);
-                        ui.colored_label(Color32::from_rgb(251, 191, 36), lang.t(RUNNING));
-                    }
                 }
                 Page::Working => {
                     ui.add_space(30.0);
@@ -454,5 +471,272 @@ impl Setup {
                     }
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context, Result};
+    use eframe::App as _;
+    use egui::{Event, Pos2, Rect};
+    use std::fs;
+
+    /// A setup window that knows no settings of this computer.
+    fn setup(page: Page, dir: &Path, projects_current: &Path) -> Setup {
+        Setup {
+            lang: Lang::En,
+            uninstall: matches!(page, Page::ConfirmRemove),
+            page,
+            accepted: false,
+            dir: dir.display().to_string(),
+            desktop: false,
+            start_menu: false,
+            associate: false,
+            projects_current: projects_current.to_path_buf(),
+            projects: None,
+            projects_error: None,
+            run: false,
+            occupied_confirmed: false,
+            left: install::Removal::default(),
+            progress: Arc::new(Mutex::new((0.0, None))),
+            running: false,
+            logo: None,
+        }
+    }
+
+    /// The size the setup program opens its window with.
+    fn window_size() -> Vec2 {
+        let program = include_str!("bin/dubline-setup.rs");
+        let sides = program.split_once(".with_inner_size([").and_then(|(_, rest)| rest.split_once("])")).expect("the window size in dubline-setup.rs").0;
+        let sides: Vec<f32> = sides.split(',').map(|side| side.trim().parse().expect("a side of the window")).collect();
+        Vec2::new(sides[0], sides[1])
+    }
+
+    /// Draws one frame and returns its texts with where they are.
+    fn frame(app: &mut Setup, ctx: &egui::Context, events: Vec<Event>) -> Vec<(String, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window_size())),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()));
+        output.textures_delta.clear();
+        let text = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+            egui::Shape::Text(text) => Some((text.galley.text().to_owned(), Rect::from_min_size(text.pos, text.galley.size()))),
+            _ => None,
+        };
+        output.shapes.iter().filter_map(text).collect()
+    }
+
+    fn shows(app: &mut Setup, ctx: &egui::Context, wanted: &str) -> bool {
+        frame(app, ctx, vec![]).iter().any(|(text, _)| text.contains(wanted))
+    }
+
+    /// Clicks the control with this label.
+    fn click(app: &mut Setup, ctx: &egui::Context, label: &str) -> Result<()> {
+        frame(app, ctx, vec![]);
+        let at = frame(app, ctx, vec![]).into_iter().find(|(text, _)| text == label).with_context(|| format!("{label} is not shown"))?.1.center();
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(app, ctx, vec![Event::PointerMoved(at)]);
+        frame(app, ctx, vec![button(true)]);
+        frame(app, ctx, vec![button(false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_options_open_only_after_the_license_is_accepted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut app = setup(Page::License, &dir.path().join("Dubline 2"), dir.path());
+        click(&mut app, &ctx, NEXT.0)?;
+        assert!(app.page == Page::License);
+        click(&mut app, &ctx, ACCEPT.0)?;
+        click(&mut app, &ctx, NEXT.0)?;
+        assert!(app.page == Page::Options);
+        click(&mut app, &ctx, BACK.0)?;
+        assert!(app.page == Page::License && app.accepted);
+        Ok(())
+    }
+
+    #[test]
+    fn an_occupied_folder_is_explained_and_blocks_the_installation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        fs::write(dir.path().join("notes.txt"), b"mine")?;
+        let mut app = setup(Page::Options, dir.path(), &dir.path().join("Projects"));
+        assert!(app.occupied() && shows(&mut app, &ctx, OCCUPIED.0));
+        click(&mut app, &ctx, INSTALL.0)?;
+        assert!(app.page == Page::Options && !app.running, "The button must stay off");
+        // Spaces around a typed path do not hide what it holds; an empty path installs nowhere.
+        app.dir = format!("  {}  ", dir.path().display());
+        assert!(app.occupied());
+        for free in [String::new(), "   ".into(), dir.path().join("Dubline 2").display().to_string()] {
+            app.dir = free;
+            assert!(!app.occupied() && !shows(&mut app, &ctx, OCCUPIED.0));
+        }
+        app.dir = "   ".into();
+        click(&mut app, &ctx, INSTALL.0)?;
+        assert!(app.page == Page::Options);
+        Ok(())
+    }
+
+    #[test]
+    fn an_occupied_folder_can_be_confirmed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("notes.txt"), b"mine")?;
+        let mut missing = Vec::new();
+        for lang in [Lang::En, Lang::Ru, Lang::Uk] {
+            let ctx = egui::Context::default();
+            let mut app = setup(Page::Options, dir.path(), &dir.path().join("Projects"));
+            app.lang = lang;
+            // The window has a fixed size: what does not fit may only be scrolled to.
+            frame(&mut app, &ctx, vec![Event::PointerMoved(egui::pos2(310.0, 280.0))]);
+            for _ in 0..20 {
+                let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -100.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown };
+                frame(&mut app, &ctx, vec![wheel]);
+            }
+            if let Err(error) = click(&mut app, &ctx, lang.t(OCCUPIED_CONFIRM)) {
+                missing.push(error.to_string());
+            } else {
+                assert!(app.occupied_confirmed);
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_folder_that_cannot_hold_files_is_reported_before_anything_starts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let blocker = dir.path().join("file.txt");
+        fs::write(&blocker, b"not a folder")?;
+        let target = dir.path().join("Dubline 2");
+        let mut app = setup(Page::Options, &target, &dir.path().join("Projects"));
+        app.projects = Some(blocker.clone());
+        click(&mut app, &ctx, INSTALL.0)?;
+        assert!(app.page == Page::Options && !target.exists());
+        assert!(shows(&mut app, &ctx, PROJECTS_UNUSABLE.0) && shows(&mut app, &ctx, "file.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn choosing_the_folder_in_use_still_reaches_the_installation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut app = setup(Page::Options, &dir.path().join("Dubline 2"), &dir.path().join("Projects").join("Dubline"));
+        app.projects_error = Some("gone".into());
+        app.choose_projects(dir.path().join("Projects"));
+        // `install::set_projects` then calls off a move that waits.
+        assert_eq!(app.projects, Some(dir.path().join("Projects")));
+        assert!(!shows(&mut app, &ctx, PROJECTS_MOVE.0) && !shows(&mut app, &ctx, PROJECTS_UNUSABLE.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_without_a_window_is_shown_in_one() {
+        let ctx = egui::Context::default();
+        let mut app = Setup { page: Page::Failed("dubline.exe is in use".into()), ..setup(Page::Options, Path::new("x"), Path::new("y")) };
+        assert!(shows(&mut app, &ctx, FAILED.0) && shows(&mut app, &ctx, "dubline.exe is in use") && shows(&mut app, &ctx, CLOSE.0));
+    }
+
+    #[test]
+    fn existing_projects_are_said_to_move_only_when_they_will() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let scene = |root: PathBuf| -> Result<PathBuf> {
+            fs::create_dir_all(root.join("scenes"))?;
+            fs::write(root.join("scenes").join(format!("{}.json", uuid::Uuid::new_v4())), b"{}")?;
+            Ok(root)
+        };
+        let current = scene(dir.path().join("Current").join("Dubline"))?;
+        let mut app = setup(Page::Options, &dir.path().join("Dubline 2"), &current);
+        assert!(!shows(&mut app, &ctx, PROJECTS_MOVE.0));
+        app.projects = Some(dir.path().join("New"));
+        assert!(shows(&mut app, &ctx, PROJECTS_MOVE.0));
+        // A folder that already holds projects is used as it is.
+        scene(dir.path().join("Shared").join("Dubline"))?;
+        app.projects = Some(dir.path().join("Shared"));
+        assert!(!shows(&mut app, &ctx, PROJECTS_MOVE.0));
+        // Nothing to move on a first install.
+        app.projects = Some(dir.path().join("New"));
+        app.projects_current = dir.path().join("none yet");
+        assert!(!shows(&mut app, &ctx, PROJECTS_MOVE.0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_page_tells_what_happened() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let working = |uninstall: bool, result: Result<install::Removal, String>| {
+            let mut app = setup(Page::Working, dir.path(), dir.path());
+            app.uninstall = uninstall;
+            app.progress.lock().unwrap().1 = Some(result);
+            app
+        };
+        let mut app = working(false, Ok(install::Removal::default()));
+        assert!(shows(&mut app, &ctx, DONE.0) && app.page == Page::Done);
+        for uninstall in [false, true] {
+            let mut app = working(uninstall, Err("dubline.exe is in use".into()));
+            assert!(shows(&mut app, &ctx, "dubline.exe is in use") && !shows(&mut app, &ctx, DONE.0) && !shows(&mut app, &ctx, REMOVED.0));
+        }
+        let mut app = working(true, Ok(install::Removal::default()));
+        assert!(shows(&mut app, &ctx, REMOVED.0) && !shows(&mut app, &ctx, IN_USE.0) && !shows(&mut app, &ctx, KEPT.0));
+        // What stays is listed, the long tail as a number.
+        let left = install::Removal { in_use: vec!["C:/D/cloudflared.exe".into()], kept: (1..=8).map(|n| PathBuf::from(format!("C:/D/own {n}.txt"))).collect() };
+        let mut app = working(true, Ok(left));
+        for wanted in [IN_USE.0, "cloudflared.exe", KEPT.0, "own 1.txt", "own 6.txt", "+2"] {
+            assert!(shows(&mut app, &ctx, wanted), "{wanted}");
+        }
+        assert!(!shows(&mut app, &ctx, "own 7.txt"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installing_waits_for_a_running_dubline_and_reports_a_failure() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "DUBLINE_TEST_SETUP_RUNNING";
+        // A process with a data folder of its own, so that the everyday Dubline is never asked.
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let ctx = egui::Context::default();
+            let occupied = root.join("Occupied");
+            fs::create_dir_all(&occupied)?;
+            fs::write(occupied.join("notes.txt"), b"mine")?;
+            let mut app = setup(Page::Options, &occupied, &root.join("Projects"));
+            // Confirmed, the installation starts; this program carries no payload, so it fails.
+            app.occupied_confirmed = true;
+            click(&mut app, &ctx, INSTALL.0)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !shows(&mut app, &ctx, FAILED.0) {
+                assert!(std::time::Instant::now() < deadline, "No result");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(shows(&mut app, &ctx, "The setup has no payload"));
+            assert_eq!(fs::read_dir(&occupied)?.count(), 1);
+            // With Dubline running neither an installation nor a removal starts.
+            crate::desktop::listen(|| {});
+            for (page, button) in [(Page::Options, INSTALL.0), (Page::ConfirmRemove, REMOVE.0)] {
+                let mut app = setup(page.clone(), &root.join("Dubline 2"), &root.join("Projects"));
+                click(&mut app, &ctx, button)?;
+                assert!(app.page == page && app.running);
+                assert!(shows(&mut app, &ctx, RUNNING.0));
+                click(&mut app, &ctx, RETRY.0)?;
+                assert!(app.page == page && app.running, "Still running");
+            }
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "setup_ui::tests::installing_waits_for_a_running_dubline_and_reports_a_failure", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("DUBLINE_DATA_DIR", dir.path().join("data"))
+            .creation_flags(0x0800_0000)
+            .output()?;
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        Ok(())
     }
 }

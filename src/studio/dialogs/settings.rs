@@ -133,22 +133,17 @@ impl Studio {
             },
         );
         let actor = self.prefs.name.clone();
-        let mut noise = self
-            .scene
-            .noise_reduction
-            .actors
-            .get(&actor)
-            .cloned()
-            .unwrap_or_default();
-        let mut delay = self
-            .scene
-            .take_latency
-            .get(&actor)
-            .copied()
-            .unwrap_or_default();
+        // A guest's own choices still on their way to the host count already.
+        let (mut noise, mut delay) = self.with_newest(|scene| {
+            (
+                scene.noise_reduction.actors.get(&actor).cloned().unwrap_or_default(),
+                scene.take_latency.get(&actor).copied().unwrap_or_default(),
+            )
+        });
         let old_audio = (noise.clone(), delay);
-        if let Some(draft) = self.dialogs.actor_audio.take() {
-            (noise, delay) = draft;
+        let whose = (self.voice_key(), actor);
+        if let Some((_, noise_draft, delay_draft)) = self.dialogs.actor_audio.take().filter(|draft| draft.0 == whose) {
+            (noise, delay) = (noise_draft, delay_draft);
         }
         ui.columns(2, |columns| {
             let left = &mut columns[0];
@@ -206,7 +201,7 @@ impl Studio {
             if ui.add(super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("settings.applySceneVoiceSettings"))).clicked() {
                 self.edit_room(Edit::ActorAudio { noise, delay });
             } else {
-                self.dialogs.actor_audio = Some((noise, delay));
+                self.dialogs.actor_audio = Some((whose, noise, delay));
             }
         }
         let after = (
@@ -392,11 +387,11 @@ impl Studio {
 
     fn storage_settings(&mut self, ui: &mut Ui) {
         let lang = self.prefs.locale;
+        let root = std::path::absolute(self.store.root()).unwrap_or_else(|_| self.store.root().to_owned());
         ui.columns(2, |columns| {
             section(&mut columns[0], lang.tr("storage.title"), |ui| {
                 muted(ui, lang.tr("storage.help"));
                 // The whole path, selectable, with a way to open it.
-                let root = std::path::absolute(self.store.root()).unwrap_or_else(|_| self.store.root().to_owned());
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     let color = Palette::of(ui.ctx()).text;
                     ui.add(egui::Label::new(RichText::new(root.display().to_string()).size(12.0).color(color)).wrap().selectable(true));
@@ -490,7 +485,7 @@ impl Studio {
                     .add_enabled(self.local() && self.task.is_none() && self.recording.is_none(), super::super::widgets::CssButton::new(super::super::widgets::Kind::Delete, lang.tr("desktop.clearData.button")))
                     .clicked()
                 {
-                    let mut prompt = super::super::prompt::Prompt::confirm(lang.tr("desktop.clearData.confirm").into(), super::super::prompt::PromptAction::ClearData);
+                    let mut prompt = super::super::prompt::Prompt::confirm(lang.tf("desktop.clearData.confirm", &[("path", &root.display())]), super::super::prompt::PromptAction::ClearData);
                     prompt.danger = true;
                     self.ask(prompt);
                 }
@@ -502,7 +497,8 @@ impl Studio {
         self.about_card(ui);
     }
 
-    /// Deletes every scene, recording, imported file and setting, then restarts.
+    /// Deletes every scene, recording, imported file and setting, then restarts. Other files
+    /// in the projects folder stay.
     pub(in crate::studio) fn clear_all_data(&mut self) {
         let lang = self.prefs.locale;
         self.stop();
@@ -510,22 +506,15 @@ impl Studio {
         self.session = super::super::Session::default();
         self.retake_dirty = None;
         self.retake_drafts.clear();
-        let roots = [self.store.root().to_path_buf(), self.data_dir.clone()];
-        let mut failed = None;
-        for root in roots {
-            if root.exists()
-                && let Err(error) = std::fs::remove_dir_all(&root)
-            {
-                failed = Some(error);
-            }
-        }
-        if let Some(error) = failed {
+        if let Err(error) = clear::clear(self.store.root(), &self.data_dir) {
+            // Work goes on here until the person tries again.
+            let _ = Store::new(self.store.root().to_owned());
             self.failure(anyhow::anyhow!(lang.tf("desktop.clearData.error", &[("message", &error)])));
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
-        }
+        // Edits waiting for their delayed save must not bring the data back.
+        self.dialogs.cleared = true;
+        crate::shell::restart();
         self.close_confirmed = true;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }

@@ -93,10 +93,13 @@ impl Studio {
     }
 
     /// The studio hotkeys, except that Space, Enter and the arrows stay with a control
-    /// reached with Tab (a focused button presses on Space and Enter).
+    /// reached with Tab (a focused button presses on Space and Enter). An open list keeps all
+    /// keys: letters find its options.
     pub(super) fn guarded_hotkeys(&mut self, ctx: &Context) {
-        let popup = egui::Popup::is_any_open(ctx);
-        if ctx.memory(|memory| memory.focused()).is_none() && !popup {
+        if egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if ctx.memory(|memory| memory.focused()).is_none() {
             self.hotkeys(ctx);
             return;
         }
@@ -116,7 +119,7 @@ impl Studio {
                             | egui::Key::End,
                         ..
                     }
-                ) && !(popup && matches!(event, egui::Event::Key { key: egui::Key::Escape, .. }))
+                )
             });
             saved
         });
@@ -212,7 +215,7 @@ impl Studio {
                         self.native.placed = Some((now.0, now.1, Instant::now()));
                     }
                 }
-                if !self.workspace_moving && !ctx.egui_wants_keyboard_input() && self.window == Window::None {
+                if !self.workspace_moving && !ctx.text_edit_focused() && !self.dialog_open() {
                     self.shortcut_key(&ctx);
                     self.guarded_hotkeys(&ctx);
                 }
@@ -232,5 +235,126 @@ impl Studio {
                 self.viewer(&mut panels::panel(ui, "video-window", area, Color32::BLACK));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio(dir: &Path) -> Result<(Studio, Context)> {
+        fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Ann"}"#)?;
+        let ctx = Context::default();
+        let mut app = Studio::new_at(ctx.clone(), "test".into(), None, dir.to_path_buf())?;
+        app.launching = false;
+        Ok((app, ctx))
+    }
+
+    fn saved(dir: &Path, key: &str) -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("settings.json"))?)?[key].clone())
+    }
+
+    /// One pass with `keys` pressed that runs `body`.
+    fn pass(app: &mut Studio, ctx: &Context, keys: &[egui::Key], mut body: impl FnMut(&mut Studio, &Context)) {
+        let events = keys.iter().map(|key| egui::Event::Key { key: *key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }).collect();
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| body(app, &ui.ctx().clone())).textures_delta.clear();
+    }
+
+    #[test]
+    fn the_interface_zoom_is_restored_saved_and_kept_in_bounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let frame = |app: &mut Studio| pass(app, &ctx, &[], |app, ctx| app.follow_zoom(ctx));
+        // The saved size applies at the start.
+        app.prefs.ui_zoom = 1.25;
+        frame(&mut app);
+        frame(&mut app);
+        assert_eq!((ctx.zoom_factor(), app.prefs.ui_zoom), (1.25, 1.25));
+        // A keyboard zoom is remembered for the next start.
+        ctx.set_zoom_factor(1.5);
+        frame(&mut app);
+        frame(&mut app);
+        assert_eq!((ctx.zoom_factor(), app.prefs.ui_zoom), (1.5, 1.5));
+        assert_eq!(saved(dir.path(), "ui_zoom")?.as_f64(), Some(1.5));
+        // It stops at the limits instead of leaving an unusable window.
+        for (asked, kept) in [(4.0, 2.0), (0.2, 0.5)] {
+            ctx.set_zoom_factor(asked);
+            frame(&mut app);
+            frame(&mut app);
+            assert_eq!((ctx.zoom_factor(), app.prefs.ui_zoom), (kept, kept));
+        }
+        // The control in Settings changes the window.
+        app.prefs.ui_zoom = 1.1;
+        frame(&mut app);
+        frame(&mut app);
+        assert_eq!((ctx.zoom_factor(), app.prefs.ui_zoom), (1.1, 1.1));
+        Ok(())
+    }
+
+    #[test]
+    fn f1_opens_the_shortcuts_and_closes_them_but_never_covers_a_dialog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let f1 = |app: &mut Studio| pass(app, &ctx, &[egui::Key::F1], |app, ctx| app.shortcut_key(ctx));
+        f1(&mut app);
+        assert!(app.window == Window::Help && app.dialogs.help == HelpTab::Keys);
+        f1(&mut app);
+        assert!(app.window == Window::None);
+        // From the guide it turns to the shortcuts.
+        app.window = Window::Help;
+        app.dialogs.help = HelpTab::Guide;
+        f1(&mut app);
+        assert!(app.window == Window::Help && app.dialogs.help == HelpTab::Keys);
+        app.window = Window::Settings;
+        f1(&mut app);
+        assert!(app.window == Window::Settings);
+        app.window = Window::None;
+        app.launching = true;
+        f1(&mut app);
+        assert!(app.window == Window::None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_focused_control_keeps_its_keys_while_letters_still_reach_the_studio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let press = |app: &mut Studio, key: egui::Key, focused: bool| {
+            app.transport.position = 5.0;
+            let id = egui::Id::unique("a button");
+            let left = std::cell::Cell::new(false);
+            pass(app, &ctx, &[key], |app, ctx| {
+                ctx.memory_mut(|memory| if focused { memory.request_focus(id) } else { memory.surrender_focus(id) });
+                app.guarded_hotkeys(ctx);
+                left.set(ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::Key { key: pressed, .. } if *pressed == key))));
+            });
+            assert!(left.get(), "The control still sees {key:?}");
+            app.transport.position
+        };
+        assert_eq!(press(&mut app, egui::Key::ArrowRight, false), 8.0);
+        assert_eq!(press(&mut app, egui::Key::ArrowRight, true), 5.0);
+        assert_eq!(press(&mut app, egui::Key::J, true), 2.0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_video_window_opens_where_it_was_left() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _) = studio(dir.path())?;
+        app.expanded = true;
+        app.pop_video(true);
+        assert!(app.native.popped && !app.expanded);
+        assert_eq!(app.native.opened_at, Some((None, Vec2::new(960.0, 600.0))));
+        // Moved and resized, then docked.
+        app.native.placed = Some((Pos2::new(-1200.0, 40.0), Vec2::new(800.0, 450.0), Instant::now()));
+        app.pop_video(false);
+        assert!(!app.native.popped);
+        assert_eq!(saved(dir.path(), "video_window")?, serde_json::json!([-1200.0, 40.0, 800.0, 450.0]));
+        app.pop_video(true);
+        assert_eq!(app.native.opened_at, Some((Some(Pos2::new(-1200.0, 40.0)), Vec2::new(800.0, 450.0))));
+        // Closed without ever being placed, the last known place stays.
+        app.pop_video(false);
+        assert_eq!(app.prefs.video_window, Some([-1200.0, 40.0, 800.0, 450.0]));
+        Ok(())
     }
 }

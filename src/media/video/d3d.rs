@@ -107,8 +107,9 @@ impl Device {
         bail!("{} does not decode {bits}-bit {} at {width}×{height}", self.adapter, track.codec.tag())
     }
 
-    /// Copies the visible `width`×`height` of a decoded NV12 or P010 surface to memory.
-    pub(crate) fn read(&mut self, buffer: &IMFDXGIBuffer, width: usize, height: usize) -> Result<(Surface, usize, usize)> {
+    /// Copies the visible part (left, top, width, height) of a decoded NV12 or P010 surface to
+    /// memory.
+    pub(crate) fn read(&mut self, buffer: &IMFDXGIBuffer, (left, top, width, height): (usize, usize, usize, usize)) -> Result<(Surface, usize, usize)> {
         unsafe {
             let mut raw = std::ptr::null_mut();
             buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
@@ -122,7 +123,8 @@ impl Device {
                 DXGI_FORMAT_P010 => true,
                 other => bail!("The graphics card decoded to an unexpected format ({})", other.0),
             };
-            let (width, height) = (width.min(description.Width as usize), height.min(description.Height as usize));
+            let (left, top) = (left.min(description.Width as usize), top.min(description.Height as usize));
+            let (width, height) = (width.min(description.Width as usize - left), height.min(description.Height as usize - top));
             let key = (description.Width, description.Height, description.Format);
             if self.staging.as_ref().is_none_or(|(_, made)| *made != key) {
                 let staging = D3D11_TEXTURE2D_DESC {
@@ -153,7 +155,8 @@ impl Device {
                 Err(anyhow!("The decoded picture could not be read"))
             } else {
                 // The chroma plane follows the luma plane's rows.
-                let chroma = base.add(pitch * description.Height as usize);
+                let chroma = base.add(pitch * (description.Height as usize + top / 2) + left * unit);
+                let base = base.add(pitch * top + left * unit);
                 let rows = |start: *const u8, samples: usize, count: usize, out: *mut u8| {
                     for row in 0..count {
                         std::ptr::copy_nonoverlapping(start.add(row * pitch), out.add(row * samples * unit), samples * unit);

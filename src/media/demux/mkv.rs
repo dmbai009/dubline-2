@@ -2,7 +2,7 @@
 //! clusters; seeking uses the Cues, and a file without Cues or a declared duration is scanned
 //! once (block headers only).
 use super::{CodecId, Container, Demuxer, Packet, PcmFormat, Source, Track, TrackKind};
-use crate::media::video::ColorInfo;
+use crate::media::video::{ColorInfo, Turn};
 use anyhow::{Result, anyhow};
 use filmcraft_matroska as mkv;
 use std::io::Read;
@@ -109,6 +109,10 @@ fn describe(index: usize, track: &mkv::Track, scale: u64, duration: Option<f64>)
         };
         ColorInfo::from_codes(code(colour.primaries), code(colour.transfer_characteristics), code(colour.matrix_coefficients), range)
     });
+    let pixel_aspect = match &track.video {
+        Some(video) if video.display_width.is_some() => Some(video.pixel_aspect()),
+        _ => super::stream_aspect(&codec, &private),
+    };
     Track {
         index,
         id: track.number as u32,
@@ -118,6 +122,8 @@ fn describe(index: usize, track: &mkv::Track, scale: u64, duration: Option<f64>)
         codec_name: track.codec_id.clone(),
         width: size.0,
         height: size.1,
+        pixel_aspect,
+        turn: Turn::clockwise(track.video.as_ref().and_then(|video| video.display_rotation()).unwrap_or(0).into()),
         frame_rate,
         sample_rate: track.audio.as_ref().map_or(0, |audio| audio.output_sampling_frequency.unwrap_or(audio.sampling_frequency) as u32),
         channels: track.audio.as_ref().map_or(0, |audio| audio.channels.min(64) as u16),
@@ -181,7 +187,8 @@ impl Demuxer for Mkv {
             self.demuxer.rewind();
             return Ok(0.0);
         }
-        let point = self.demuxer.seek(track, (time * 1e9).floor() as i64).map_err(error)?;
+        // Rounded, not cut off: a keyframe's own time may come out a hair below its tick.
+        let point = self.demuxer.seek(track, (time * 1e9).round() as i64).map_err(error)?;
         Ok(point.pts_ns as f64 / 1e9)
     }
 

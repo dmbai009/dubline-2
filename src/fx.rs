@@ -247,12 +247,13 @@ fn compress(signal: &mut [f32], threshold: f32, knee: f32, ratio: f32, attack: f
 
 /// A `DelayNode` read with linear interpolation.
 fn delayed(signal: &[f32], index: usize, delay: f32) -> f32 {
-    let position = index as f32 - delay;
+    // f32 holds every whole sample position only up to 2^24, under six minutes at 48 kHz.
+    let position = index as f64 - f64::from(delay);
     if position < 0.0 {
         return 0.0;
     }
     let k = position.floor() as usize;
-    let f = position - k as f32;
+    let f = (position - k as f64) as f32;
     let a = signal.get(k).copied().unwrap_or(0.0);
     let b = signal.get(k + 1).copied().unwrap_or(0.0);
     a * (1.0 - f) + b * f
@@ -648,5 +649,94 @@ mod tests {
         // A take shorter than one window still gets a finite, exact correction.
         let short = [0.02, -0.03, 0.01];
         assert_eq!(correction(&short, &short.map(|x| x * 2.0), 48_000.0), 0.5);
+    }
+
+    #[test]
+    fn delays_are_sample_exact_and_interpolated() {
+        let signal: Signal = (0..2_000).map(|i| (i % 97) as f32).collect();
+        for index in 0..2_000 {
+            assert_eq!(delayed(&signal, index, 480.0), if index < 480 { 0.0 } else { signal[index - 480] });
+        }
+        // A quarter sample between two samples; nothing sounds before the start.
+        assert_eq!(delayed(&[1.0, 3.0, 5.0], 2, 0.75), 3.5);
+        assert_eq!(delayed(&[1.0, 3.0, 5.0], 0, 0.75), 0.0);
+        // An echo of 11 ms (528 samples); a Web Audio cycle repeats it one render quantum later.
+        let mut click = vec![0.0; 2_400];
+        click[0] = 1.0;
+        let echoes = feedback_delay(&click, 0.011, 0.45, 48_000.0);
+        for (at, level) in [(528, 1.0), (2 * 528 + 128, 0.45), (3 * 528 + 2 * 128, 0.2025)] {
+            assert!((echoes[at] - level).abs() < 1e-3, "{at}: {}", echoes[at]);
+        }
+        assert!(echoes[..527].iter().chain(&echoes[530..1_183]).all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn delays_stay_sample_exact_in_recordings_of_ten_minutes() {
+        // f32 holds every whole number only up to 2^24, 349.5 s at 48 kHz.
+        for start in [1usize << 24, 600 * 48_000 - 1_000] {
+            let mut signal = vec![0.0; start + 1_000];
+            for index in start - 480..start + 1_000 {
+                signal[index] = (index % 97) as f32;
+            }
+            for index in start..start + 1_000 {
+                assert_eq!(delayed(&signal, index, 480.0), signal[index - 480], "sample {index}");
+            }
+        }
+    }
+
+    /// The compressor's steady output for a constant input of `level` dBFS, in dB.
+    fn compressed(level: f32, threshold: f32, knee: f32, ratio: f32) -> f32 {
+        let mut signal = vec![10f32.powf(level / 20.0); 96_000];
+        compress(&mut signal, threshold, knee, ratio, 0.006, 0.1, 48_000.0);
+        20.0 * signal[95_999].log10()
+    }
+
+    #[test]
+    fn the_compressor_follows_its_ratio_and_makes_up_the_gain() {
+        // The settings of Telephone, Radio and Megaphone.
+        for (threshold, knee, ratio) in [(-22.0, 12.0, 3.5), (-30.0, 30.0, 8.0), (-24.0, 5.0, 7.0)] {
+            let output = |level: f32| compressed(level, threshold, knee, ratio);
+            let makeup = output(-50.0) + 50.0;
+            assert!(makeup > 0.0, "{threshold} dB: {makeup}");
+            // Below the threshold only the make-up gain applies.
+            assert!((output(threshold - 1.0) - (threshold - 1.0) - makeup).abs() < 0.05);
+            // The make-up is the reduction of full scale to the power of 0.6 (Web Audio §1.19).
+            let reduction = makeup - output(0.0);
+            assert!((makeup - 0.6 * reduction).abs() < 0.05, "{makeup} {reduction}");
+            // Past the knee, a decibel in is 1/ratio out.
+            let top = threshold + knee;
+            if top < 0.0 {
+                assert!(((output(0.0) - output(top)) - -top / ratio).abs() < 0.05, "{threshold} dB");
+            }
+        }
+        // The detector looks 6 ms ahead: the sound comes that much later.
+        let mut step = vec![0.5; 4_800];
+        compress(&mut step, -22.0, 12.0, 3.5, 0.006, 0.1, 48_000.0);
+        assert_eq!(step.iter().position(|x| *x != 0.0), Some(288));
+    }
+
+    #[test]
+    fn effects_survive_tiny_and_full_scale_recordings() {
+        let effect = |kind| {
+            let mut effect = Effect::new(kind);
+            effect.parameters.semitones = Some(12.0);
+            effect.parameters.gains = Some([12.0; 5]);
+            effect
+        };
+        // Shorter than one sample, the filter memory, a compressor block and a pitch window.
+        for length in [0usize, 1, 2, 31, 129, 1_500, 4_000] {
+            let input: Signal = (0..length).map(|i| if i / 37 % 2 == 0 { 1.0 } else { -1.0 }).collect();
+            for kind in EffectKind::ALL {
+                for pitch in [0.0, 12.0, -12.0] {
+                    let out = render_chain(&input, pitch, &[&effect(kind)], 48_000.0);
+                    let tail = f64::from(crate::voice::tail(&effect(kind))) * 48_000.0;
+                    assert!((out.len() as f64 - length as f64 - tail).abs() <= 1.0, "{kind:?} on {length} samples");
+                    assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 0.951), "{kind:?} on {length} samples at {pitch}");
+                }
+            }
+            let all = EffectKind::ALL.map(effect);
+            let out = render_chain(&input, 5.0, &all.each_ref(), 48_000.0);
+            assert!(out.len() >= length && out.iter().all(|x| x.is_finite() && x.abs() <= 0.951));
+        }
     }
 }

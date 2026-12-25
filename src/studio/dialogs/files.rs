@@ -1,5 +1,7 @@
 #[cfg(all(test, windows))]
 mod export_tests;
+#[cfg(all(test, windows))]
+mod pack_tests;
 
 use super::*;
 use std::io;
@@ -138,6 +140,11 @@ impl Studio {
             ui,
             lang.tr("files.savedPacks"),
             |ui| {
+                // Listed again when the projects folder changed.
+                if self.dialogs.packs_root != self.store.root() {
+                    self.dialogs.packs_root = self.store.root().to_owned();
+                    self.dialogs.saved_packs = None;
+                }
                 let packs = self
                     .dialogs
                     .saved_packs
@@ -241,12 +248,12 @@ impl Studio {
                 // Name the storage folder when it is the problem, not just the system error.
                 crate::workspace::check_writable(&dir)
                     .map_err(|error| anyhow::anyhow!(unwritable.replace("{message}", &format!("{error:#}"))))?;
-                let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+                let mut file = crate::archive::temp_in(&dir)?;
                 workshop::download(&pack, file.as_file_mut(), &cancel)?;
                 let scene = voxalike::import(file.path(), &store)?;
                 validate_scene_video(&scene, &store)?;
                 file.as_file().sync_all()?;
-                file.persist(dir.join(pack.filename())).map_err(|failed| failed.error)?;
+                file.persist(crate::archive::long(&dir.join(pack.filename()))).map_err(|failed| failed.error)?;
                 Ok(scene)
             })())
         });

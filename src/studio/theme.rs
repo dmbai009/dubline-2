@@ -172,3 +172,37 @@ impl Palette {
         .palette()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_saved_by_any_version_load_and_unknown_ones_fall_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let open = |theme: &str| -> Result<Studio> {
+            fs::write(&path, serde_json::json!({ "check_updates": false, "name": "Ann", "theme": theme }).to_string())?;
+            Studio::new_at(Context::default(), "test".into(), None, dir.path().to_path_buf())
+        };
+        for (saved, theme) in [
+            // The name before the themes got theirs, and the names since.
+            ("dark", Theme::Dark),
+            ("midnight", Theme::Dark),
+            ("graphite", Theme::Graphite),
+            ("light", Theme::Light),
+            ("ocean", Theme::Ocean),
+            ("forest", Theme::Forest),
+            ("sunset", Theme::Sunset),
+        ] {
+            let app = open(saved)?;
+            assert_eq!(app.prefs.theme, theme, "{saved}");
+            app.save_prefs()?;
+            let written: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(written["theme"], if saved == "dark" { "midnight" } else { saved });
+        }
+        let app = open("neon")?;
+        assert_eq!((app.prefs.theme, app.prefs.name.as_str()), (Theme::Dark, "Ann"), "Only the unknown theme is lost");
+        Ok(())
+    }
+}

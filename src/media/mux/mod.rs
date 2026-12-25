@@ -194,6 +194,11 @@ pub fn inspect(path: &Path) -> Result<Stream> {
         (CodecId::ProRes, _) => (from_mp4, false, None),
         _ => (false, false, blocked("No copy for this codec")),
     };
+    // Only the copy from MP4 to MP4 takes the turn of the picture along.
+    let matroska = matroska && track.turn.is_none();
+    if !track.turn.is_none() && !from_mp4 && blocked.is_none() {
+        blocked = Some("Turned picture".into());
+    }
     let mut portable = track.codec == CodecId::H264 && matches!(track.private.get(1), Some(66 | 77 | 100));
     if track.codec == CodecId::H264 && track.private.is_empty() && blocked.is_none() {
         // MPEG streams carry the parameter sets in band.
@@ -458,11 +463,7 @@ fn mp4v_entry(width: u16, height: u16, headers: &[u8]) -> iso::SampleEntry {
 
 fn video_params(track: &Track, colour: &Colour, native: &Native) -> iso::VideoParams {
     let pixel_aspect = match native {
-        Native::Mkv(source) => source.video.as_ref().and_then(|video| {
-            let (width, height) = (video.display_width?, video.display_height?);
-            (video.display_unit == 0 && width > 0 && height > 0 && (width, height) != (video.pixel_width, video.pixel_height))
-                .then(|| (width * video.pixel_height, height * video.pixel_width))
-        }),
+        Native::Mkv(source) => source.video.as_ref().map(|video| video.pixel_aspect()).filter(|(h, v)| h != v),
         _ => None,
     };
     iso::VideoParams {
@@ -548,7 +549,11 @@ fn matroska_track(track: &Track, native: &Native, colour: &Colour, framing: Fram
         spec.codec_private = source.codec_private.clone();
         spec.default_duration_ns = source.default_duration_ns;
         spec.video_size = Some(video.map_or((track.width, track.height), |video| (video.pixel_width, video.pixel_height)));
-        spec.display_size = video.filter(|video| video.display_unit == 0).and_then(|video| Some((video.display_width?, video.display_height?)));
+        spec.display_size = video.and_then(|video| match video.display_unit {
+            0 => Some((video.display_width?, video.display_height?)),
+            // A shape given as a ratio (unit 3) becomes a size in pixels, the only unit written.
+            _ => stretched(video.pixel_width, video.pixel_height, video.pixel_aspect()),
+        });
         spec.colour = if retag { colour.matroska() } else { video.and_then(|video| video.colour.clone()) };
         return Ok(spec);
     }
@@ -569,13 +574,16 @@ fn matroska_track(track: &Track, native: &Native, colour: &Colour, framing: Fram
     spec.codec_private = private;
     spec.default_duration_ns = frame_ns;
     spec.video_size = Some((track.width, track.height));
-    if let Native::Mp4 { entry, .. } = native
-        && let Some((h, v)) = entry.video.as_ref().and_then(|video| video.pixel_aspect).filter(|(h, v)| *h > 0 && *v > 0 && h != v)
-    {
-        spec.display_size = Some(((u64::from(track.width) * u64::from(h) / u64::from(v)) as u32, track.height));
+    if let Some(aspect) = track.pixel_aspect {
+        spec.display_size = stretched(track.width, track.height, aspect);
     }
     spec.colour = colour.matroska();
     Ok(spec)
+}
+
+/// The size a picture of pixels `h` wide and `v` high is shown at, when they are not square.
+fn stretched(width: u32, height: u32, (h, v): (u32, u32)) -> Option<(u32, u32)> {
+    (h > 0 && v > 0 && h != v).then(|| ((u64::from(width) * u64::from(h) / u64::from(v)) as u32, height))
 }
 
 /// Frame rates whose frames fall on an exact grid of 1/120 000 s, as fractions.
@@ -661,7 +669,9 @@ struct Timing {
     waiting: VecDeque<(Picture, i64)>,
     times: BinaryHeap<Reverse<i64>>,
     last: Option<i64>,
-    last_duration: i64,
+    /// The shortest time a picture stayed, for the last one when it has no duration of its own:
+    /// the one before it may have stood still for long.
+    shortest: Option<i64>,
 }
 
 /// A picture ready for the muxer, its times in ticks of the output track.
@@ -695,10 +705,13 @@ impl Timing {
         let duration = match self.times.peek() {
             Some(Reverse(next)) => (*next - dts).max(1),
             None if picture.duration > 0.0 => ((picture.duration * scale).round() as i64).max(1),
-            None => self.last_duration.max(1),
+            None => self.shortest.unwrap_or(1),
         };
         self.last = Some(dts);
-        self.last_duration = duration;
+        // One tick is what pictures at the same time get.
+        if duration > 1 {
+            self.shortest = Some(self.shortest.map_or(duration, |shortest| shortest.min(duration)));
+        }
         out.push_back(Timed { data: picture.data, pts, dts, duration, keyframe: picture.keyframe });
     }
 }
@@ -813,7 +826,13 @@ pub fn copy(out: &mut File, format: Format, source: &Path, start: Start, to: Opt
     });
     let origin = match start {
         Start::Beginning => 0.0,
-        Start::Keyframe(time) => grid.snap(demuxer.seek(track.index, time)?),
+        Start::Keyframe(time) => {
+            let found = demuxer.seek(track.index, time)?;
+            // The sound is mixed from `time` on: pictures from elsewhere would not match it.
+            let tolerance = 0.5 / track.frame_rate.unwrap_or(25.0).max(1.0);
+            ensure!((found - time).abs() <= tolerance, "The video has no keyframe at {time:.3} s");
+            grid.snap(found)
+        }
     };
     let framing = if matches!(container, Container::MpegTs | Container::MpegPs) && track.codec == CodecId::H264 { Framing::AnnexB } else { Framing::AsStored };
     let mut first = demuxer.read()?.context("The video has no pictures")?;
@@ -1085,5 +1104,73 @@ mod tests {
         let unindexed = Stream { keyframes: None, ..stream };
         assert_eq!(unindexed.start(Format::Mp4, 2.0), Err(Refusal::Unindexed));
         assert!(unindexed.reaches_end(5.95) && !unindexed.reaches_end(5.9));
+    }
+
+    const QUARTER_TURN: [i32; 9] = [0, 0x10000, 0, -0x10000, 0, 0, 180 << 16, 0, 0x4000_0000];
+
+    fn element(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        [&(data.len() as u32 + 8).to_be_bytes()[..], kind, data].concat()
+    }
+
+    /// A file with media before its header, and where the matrix of its picture track is.
+    /// `version` is that of the track header, whose times take 8 bytes in version 1.
+    fn movie(version: u8, long_media: bool) -> (Vec<u8>, usize) {
+        let times = if version == 1 { 32 } else { 20 };
+        let track_header = [&[version, 0, 0, 7][..], &vec![0xEE; times], &[0xEE; 16], &[0x5A; 36], &[0xEE; 8]].concat();
+        // The bytes of a `tkhd` in the media must not be taken for the box.
+        let media = element(b"tkhd", &[0x5A; 60]);
+        let media = if long_media {
+            [&1u32.to_be_bytes()[..], b"mdat", &(media.len() as u64 + 16).to_be_bytes(), &media].concat()
+        } else {
+            element(b"mdat", &media)
+        };
+        let track = element(b"trak", &[element(b"tref", &[1; 9]), element(b"tkhd", &track_header), element(b"mdia", &[2; 5])].concat());
+        let sound = element(b"trak", &element(b"tkhd", &track_header));
+        let file = [element(b"ftyp", b"isom\0\0\0\0"), media, element(b"moov", &[element(b"mvhd", &[3; 100]), track, sound].concat())].concat();
+        let header = file.windows(track_header.len()).position(|window| window == track_header).unwrap();
+        (file, header + 4 + times + 16)
+    }
+
+    fn rotated(bytes: &[u8], matrix: [i32; 9]) -> Result<Vec<u8>> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(bytes)?;
+        rotate(&mut file, matrix)?;
+        // What is written next goes to the end.
+        assert_eq!(file.stream_position()?, file.metadata()?.len());
+        let mut out = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn a_quarter_turn_goes_into_both_kinds_of_track_header() -> Result<()> {
+        for (version, long_media) in [(0, false), (1, false), (0, true), (1, true)] {
+            let (bytes, at) = movie(version, long_media);
+            let mut expected = bytes.clone();
+            let matrix: Vec<u8> = QUARTER_TURN.iter().flat_map(|value| value.to_be_bytes()).collect();
+            expected[at..at + 36].copy_from_slice(&matrix);
+            assert!(rotated(&bytes, QUARTER_TURN)? == expected, "version {version}, long media {long_media}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_matrix_that_is_not_a_plain_turn_is_left_out() -> Result<()> {
+        let (bytes, _) = movie(0, false);
+        const ONE: i32 = 0x10000;
+        for matrix in [
+            [ONE, 0, 0, 0, ONE, 0, 0, 0, 0x4000_0000],
+            // Scaled, slanted, in perspective and damaged.
+            [ONE * 2, 0, 0, 0, ONE, 0, 0, 0, 0x4000_0000],
+            [ONE, ONE / 2, 0, 0, ONE, 0, 0, 0, 0x4000_0000],
+            [0, ONE, 5, -ONE, 0, 0, 0, 0, 0x4000_0000],
+            [0, ONE, 0, -ONE, 0, 0, 0, 0, 0],
+        ] {
+            assert!(rotated(&bytes, matrix)? == bytes, "{matrix:?}");
+        }
+        // A file without the header says so instead of being written into.
+        assert!(rotated(&element(b"mdat", &[0; 30]), QUARTER_TURN).is_err());
+        Ok(())
     }
 }

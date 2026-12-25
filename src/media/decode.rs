@@ -7,7 +7,7 @@
 use super::AudioStream;
 use super::codecs::{self, Codec, Reason, Track, Unsupported};
 use crate::audio::{RATE, Stereo};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::path::Path;
 use std::sync::OnceLock;
 use symphonia::core::{
@@ -157,13 +157,20 @@ fn unsupported(path: &Path, codec: Option<Codec>) -> anyhow::Error {
     problem(codec).into()
 }
 
-/// Converts any source rate to [`RATE`] with a windowed-sinc filter.
+/// The sample rates sound can have. A header that claims another is damaged, and its filter
+/// or its output would not fit in memory or on the disk.
+pub(crate) const RATES: std::ops::RangeInclusive<u32> = 1_000..=768_000;
+
+/// Converts any source rate to [`RATE`] (or to a sound device's rate) with a windowed-sinc
+/// filter.
 ///
 /// Output frame `k` sits at source time `k × rate / RATE`, so the first output is the first
 /// input and nothing shifts in time. [`Resample::finish`] writes the frames held back for the
 /// filter's look-ahead, making the total exactly `inputs × RATE / rate` (rounded down): as many
 /// frames as the source lasts. A source already at [`RATE`] passes through untouched.
 pub(crate) struct Resample {
+    /// The rate of the output.
+    to: u32,
     /// Frames handed to the consumer.
     pub written: u64,
     filter: Option<Filter>,
@@ -180,6 +187,7 @@ const PHASES: u64 = 4096;
 
 struct Filter {
     rate: u32,
+    to: u32,
     /// Source frames on each side of an output frame.
     half: usize,
     /// Kernel phases: the source frame is cut in `phases` steps.
@@ -196,10 +204,10 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(rate: u32) -> Self {
-        let scale = (f64::from(RATE) / f64::from(rate)).min(1.0);
+    fn new(rate: u32, to: u32) -> Self {
+        let scale = (f64::from(to) / f64::from(rate)).min(1.0);
         let half = (HALF_WIDTH as f64 / scale).ceil() as usize;
-        let phases = (u64::from(RATE) / gcd(u64::from(rate), u64::from(RATE))).min(PHASES);
+        let phases = (u64::from(to) / gcd(u64::from(rate), u64::from(to))).min(PHASES);
         let cutoff = CUTOFF * scale;
         let taps = 2 * half;
         let peak = bessel0(BETA);
@@ -226,18 +234,18 @@ impl Filter {
                 kernels[first..].iter_mut().for_each(|weight| *weight /= sum);
             }
         }
-        Self { rate, half, phases, kernels, frames: vec![[0.0; 2]; half], start: -(half as i64), inputs: 0, outputs: 0 }
+        Self { rate, to, half, phases, kernels, frames: vec![[0.0; 2]; half], start: -(half as i64), inputs: 0, outputs: 0 }
     }
 
     /// Output frames the source makes so far.
     fn total(&self) -> u64 {
-        self.inputs * u64::from(RATE) / u64::from(self.rate)
+        self.inputs * u64::from(self.to) / u64::from(self.rate)
     }
 
     /// The source frame an output frame starts in, and its phase within it.
     fn place(&self, k: u64) -> (i64, u64) {
         let position = k * u64::from(self.rate);
-        let rate = u64::from(RATE);
+        let rate = u64::from(self.to);
         let whole = (position / rate) as i64;
         let phase = ((position % rate) * self.phases + rate / 2) / rate;
         if phase == self.phases { (whole + 1, 0) } else { (whole, phase) }
@@ -276,19 +284,24 @@ impl Filter {
 
 impl Resample {
     pub fn new() -> Self {
-        Self { written: 0, filter: None }
+        Self::to(RATE)
+    }
+
+    pub fn to(rate: u32) -> Self {
+        Self { to: rate, written: 0, filter: None }
     }
 
     pub fn push(&mut self, rate: u32, frame: Stereo, consume: &mut dyn FnMut(Stereo) -> Result<()>) -> Result<()> {
         if self.filter.as_ref().is_some_and(|filter| filter.rate != rate) {
             self.finish(consume)?;
         }
-        if rate == RATE || rate == 0 {
+        if rate == self.to || rate == 0 {
             consume(frame)?;
             self.written += 1;
             return Ok(());
         }
-        let filter = self.filter.get_or_insert_with(|| Filter::new(rate));
+        ensure!(RATES.contains(&rate), "Unsupported sample rate {rate} Hz");
+        let filter = self.filter.get_or_insert_with(|| Filter::new(rate, self.to));
         filter.frames.push(frame);
         filter.inputs += 1;
         filter.drain(consume, &mut self.written)
@@ -373,7 +386,7 @@ impl Symphonia {
 
     fn refuses(&self, params: &symphonia::core::codecs::audio::AudioCodecParameters) -> bool {
         use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
-        !self.lenient && params.codec == CODEC_ID_AAC && params.sample_rate.is_some_and(|rate| rate <= 24_000)
+        params.sample_rate.is_some_and(|rate| !RATES.contains(&rate) || !self.lenient && params.codec == CODEC_ID_AAC && rate <= 24_000)
     }
 }
 
@@ -450,7 +463,7 @@ impl AudioSource for Symphonia {
             };
             let spec = decoded.spec().clone();
             let channels = spec.channels().count();
-            if spec.rate() == 0 || channels == 0 {
+            if !RATES.contains(&spec.rate()) || channels == 0 {
                 if resample.written == 0 {
                     return Ok(Outcome::Unsupported(Some(codec)));
                 }
@@ -600,6 +613,41 @@ mod tests {
         let text = dir.path().join("notes.wav");
         std::fs::write(&text, b"not audio")?;
         assert!(supports(&text, Pick::First).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rate_change_in_the_middle_keeps_every_part_as_long_as_it_was() -> Result<()> {
+        let mut resample = Resample::new();
+        let mut out = Vec::new();
+        for (rate, inputs) in [(44_100, 4_410), (48_000, 1_000), (22_050, 2_205), (96_000, 9_600)] {
+            for _ in 0..inputs {
+                resample.push(rate, [0.5, -0.25], &mut |frame| {
+                    out.push(frame);
+                    Ok(())
+                })?;
+            }
+        }
+        resample.finish(&mut |frame| {
+            out.push(frame);
+            Ok(())
+        })?;
+        // 100 ms, 1,000 frames, 100 ms and 100 ms.
+        assert_eq!((out.len(), resample.written), (4_800 + 1_000 + 4_800 + 4_800, 15_400));
+        // Away from the joints the level is the source's.
+        for middle in [2_400, 5_300, 8_200, 13_000] {
+            assert!((out[middle][0] - 0.5).abs() < 1e-3 && (out[middle][1] + 0.25).abs() < 1e-3, "{middle}: {:?}", out[middle]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resamples_the_lowest_and_highest_real_rates() -> Result<()> {
+        for (rate, inputs) in [(4_000, 400), (384_000, 38_400), (768_000, 76_800)] {
+            let out = resampled(rate, inputs, |_| 0.5)?;
+            assert_eq!(out.len(), 4_800, "{rate} Hz");
+            assert!((out[2_400] - 0.5).abs() < 1e-3, "{rate} Hz: {}", out[2_400]);
+        }
         Ok(())
     }
 }

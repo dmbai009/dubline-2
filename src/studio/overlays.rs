@@ -299,7 +299,12 @@ impl Studio {
             }
             if abandon {
                 self.task = None;
+                if let Some(id) = self.operation.take() {
+                    self.overlays.finish(id, false, lang.tr("background.cancelled").to_owned());
+                }
                 self.workspace_moving = false;
+                self.launch_after_open = false;
+                self.dialogs.importing_form = false;
             }
             if let Some(id) = expand
                 && let Some(operation) = self.overlays.operations.iter_mut().find(|operation| operation.id == id)
@@ -545,3 +550,6 @@ impl Studio {
         }
     }
 }
+
+#[cfg(test)]
+mod notice_tests;

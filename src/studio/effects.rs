@@ -713,7 +713,7 @@ impl Studio {
         }
     }
 
-    fn fx_close(&mut self, then: Option<FxScope>) {
+    pub(super) fn fx_close(&mut self, then: Option<FxScope>) {
         self.effect_draft = None;
         if self.window == Window::Effects {
             self.window = Window::None;
@@ -890,6 +890,10 @@ impl Studio {
                 if draft.bulk() && !confirmed {
                     let title = lang.tf("fx.confirm", &[("n", &ids.len())]);
                     self.ask(Prompt::confirm(title, PromptAction::Fx(FxPrompt::Apply)));
+                    return false;
+                }
+                if !self.scene.lines.iter().any(|line| ids.contains(&line.id)) {
+                    self.fx_status("editor.failure.missing");
                     return false;
                 }
                 let mut scene = self.scene.clone();
@@ -1526,11 +1530,15 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let scene = &self.scene;
-        let sample = draft
-            .sample
-            .and_then(|id| scene.lines.iter().find(|line| line.id == id))
-            .cloned()
-            .unwrap_or_else(|| Line { character: draft.character.clone(), ..Line::default() });
+        let voiced = || Line { character: draft.character.clone(), ..Line::default() };
+        let sample = if matches!(draft.scope, FxScope::Track(_)) {
+            // The samples of a track are its clips, by place in the list.
+            let clip = draft.sample.and_then(|index| draft.clips.get(index as usize)).and_then(|id| crate::free::clip(scene, id));
+            let recorded_by = clip.map(|clip| clip.recorded_by.clone());
+            Line { take: model::Take { recorded_by, ..Default::default() }, ..voiced() }
+        } else {
+            draft.sample.and_then(|id| scene.lines.iter().find(|line| line.id == id)).cloned().unwrap_or_else(voiced)
+        };
         let probe = FxDraft { wet: true, ..clone_for_flow(draft) };
         let (test, preview_scene) = probe.preview_scene(&self.scene, &sample);
         let own = Voice::of_take(&test.take);
@@ -1959,7 +1967,9 @@ impl Studio {
             }
             let current = draft.sample.and_then(|id| draft.samples.iter().position(|sample| *sample == id)).map_or(0, |index| index + 1);
             let right = 330.0;
-            if let Some(index) = select(ui, "fx-sample", lang.tr("fx.sample"), current, &options, Some((ui.available_width() - right).max(160.0))) {
+            if let Some(index) = select(ui, "fx-sample", lang.tr("fx.sample"), current, &options, Some((ui.available_width() - right).max(160.0)))
+                && index != current
+            {
                 draft.sample = (index > 0).then(|| draft.samples[index - 1]);
                 draft.preview.output = None;
                 draft.preview.mixer = None;
@@ -2088,3 +2098,6 @@ fn vertical_range(ui: &mut Ui, value: &mut f32, height: f32, label: &str) -> egu
     painter.circle_filled(Pos2::new(track.center().x, y), 7.0, if response.hovered() || response.dragged() { palette.accent.gamma_multiply(1.2) } else { palette.accent });
     response
 }
+
+#[cfg(test)]
+mod draft_tests;

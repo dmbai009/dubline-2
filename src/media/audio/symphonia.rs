@@ -140,4 +140,29 @@ mod tests {
         assert_eq!(cookie(&[0; 30]).len(), 24);
         assert_eq!(cookie(&[0; 48]).len(), 48);
     }
+
+    #[test]
+    fn reads_the_vorbis_identification_header() {
+        // Version 0, no bitrates, both block sizes as powers of two (the short one low), framing bit.
+        let header = |channels: u8, rate: u32, blocks: u8| {
+            let mut header = b"\x01vorbis\0\0\0\0".to_vec();
+            header.push(channels);
+            header.extend(rate.to_le_bytes());
+            header.extend([0; 12]);
+            header.extend([blocks, 1]);
+            header
+        };
+        let plain = header(2, 44_100, 0xB8);
+        assert_eq!(vorbis_identification(&plain), Some((128, 2, 44_100)));
+        // Behind the lacing of a Matroska CodecPrivate, with the other headers after it.
+        let laced = [&[2, 30, 40][..], &plain, b"\x03vorbis comments"].concat();
+        assert_eq!(vorbis_identification(&laced), Some((128, 2, 44_100)));
+        for length in 0..plain.len() {
+            assert_eq!(vorbis_identification(&plain[..length]), None, "{length} bytes");
+        }
+        for absurd in [header(0, 44_100, 0xB8), header(2, 0, 0xB8), header(2, 44_100, 0xFF)] {
+            assert_eq!(vorbis_identification(&absurd), None);
+        }
+        assert_eq!(vorbis_identification(b"\x05vorbis setup header of some length"), None);
+    }
 }

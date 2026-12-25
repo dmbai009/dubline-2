@@ -111,7 +111,7 @@ mod tests {
     use std::path::Path;
 
     /// Literals that look like keys but are not.
-    const NOT_KEYS: &[&str] = &["settings.json", "timeline.tsv", "studio.rs"];
+    const NOT_KEYS: &[&str] = &["settings.json", "settings.json.bak", "crash.log", "crash.old.log", "crash.new", "timeline.tsv", "studio.rs"];
 
     /// The interface sources: `src/studio.rs` and everything under `src/studio`.
     fn sources() -> Vec<(String, String)> {
@@ -197,6 +197,99 @@ mod tests {
         assert!(missing.len() > 500, "The scan finds the keys");
         missing.retain(|(_, key)| ![en, ru, uk].iter().all(|catalog| catalog.contains_key(key)));
         assert!(missing.is_empty(), "Keys missing from the catalogs: {missing:?}");
+    }
+
+    /// The part of a source file before its first module of tests.
+    fn shipped(source: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let tests = ["#[cfg(test)]", "#[cfg(all(test, windows))]"];
+        let end = source
+            .match_indices("\n#[cfg(")
+            .map(|(at, _)| at)
+            .find(|at| {
+                let mut lines = source[at + 1..].lines();
+                lines.next().is_some_and(|line| tests.contains(&line)) && lines.next().is_some_and(|line| line.starts_with("mod ") && line.ends_with('{'))
+            })
+            .unwrap_or(source.len());
+        source[..end].to_owned()
+    }
+
+    /// The `{name}` parameters of a text.
+    fn placeholders(text: &str) -> BTreeSet<&str> {
+        text.split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}'))
+            .map(|(name, _)| name)
+            .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+            .collect()
+    }
+
+    #[test]
+    fn translations_take_the_same_parameters() {
+        let [en, ru, uk] = catalogs();
+        let mut wrong = Vec::new();
+        for (key, text) in en {
+            for (name, other) in [("ru", ru), ("uk", uk)] {
+                let translated = other.get(key).map(String::as_str).unwrap_or_default();
+                if placeholders(translated) != placeholders(text) {
+                    wrong.push(format!("{name} {key}: {translated:?} for {text:?}"));
+                }
+            }
+        }
+        assert!(en.values().filter(|text| !placeholders(text).is_empty()).count() > 100);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn every_text_gets_the_parameters_it_shows() {
+        let en = &catalogs()[0];
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for (path, source) in sources() {
+            // Tests may pass anything.
+            if path.ends_with("_tests.rs") || path.ends_with("bench.rs") {
+                continue;
+            }
+            let source = shipped(&source);
+            for (at, _) in source.match_indices(concat!(".t", "f(")) {
+                let call = &source[at + 4..];
+                let Some(list) = call.find("&[") else { continue };
+                // A call whose parameters are prepared elsewhere.
+                if call[..list].contains(';') {
+                    continue;
+                }
+                let mut depth = 0;
+                let end = call[list + 1..].find(|c| {
+                    depth += match c {
+                        '[' => 1,
+                        ']' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                });
+                let given: BTreeSet<&str> = literals(&call[list..list + 1 + end.unwrap_or(0)]).into_iter().collect();
+                for key in literals(&call[..list]) {
+                    let Some(text) = en.get(key) else { continue };
+                    checked += 1;
+                    let missing: Vec<_> = placeholders(text).into_iter().filter(|name| !given.contains(name)).collect();
+                    if !missing.is_empty() {
+                        wrong.push(format!("{path}: {key} lacks {missing:?}"));
+                    }
+                }
+            }
+            // A text shown without parameters has none, unless the file fills them in itself.
+            for (at, _) in source.match_indices(".tr(\"") {
+                let rest = &source[at + 5..];
+                let key = &rest[..rest.find('"').unwrap_or(0)];
+                for name in en.get(key).map(|text| placeholders(text)).unwrap_or_default() {
+                    if !source.contains(&format!("\"{{{name}}}\"")) {
+                        wrong.push(format!("{path}: {key} shows {{{name}}}"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

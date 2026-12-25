@@ -1054,6 +1054,7 @@ impl Nvdec {
                 pts,
                 duration,
                 color,
+                shown: None,
             };
             if frame.is_valid() {
                 self.out.push_back(frame);
@@ -1156,5 +1157,123 @@ impl Drop for Nvdec {
             self.destroy_parser();
             self.session.destroy_decoder();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Matrix, Primaries};
+    use super::*;
+
+    /// The first bytes of a VP9 frame: two bits of marker, the profile, no existing frame,
+    /// a key or inter frame, shown or hidden.
+    fn header(profile: u8, inter: bool, shown: bool) -> u8 {
+        assert!(profile < 3);
+        0x80 | (profile & 1) << 5 | (profile >> 1) << 4 | u8::from(inter) << 2 | u8::from(shown) << 1
+    }
+
+    /// A superframe of `frames` with sizes of `bytes` bytes each in its index.
+    fn superframe(frames: &[&[u8]], bytes: usize) -> Vec<u8> {
+        let marker = 0xC0 | ((bytes - 1) << 3) as u8 | (frames.len() - 1) as u8;
+        let mut data = frames.concat();
+        data.push(marker);
+        for frame in frames {
+            data.extend(&(frame.len() as u32).to_le_bytes()[..bytes]);
+        }
+        data.push(marker);
+        data
+    }
+
+    #[test]
+    fn vp9_superframes_split_into_their_frames() {
+        let (hidden, shown) = ([header(0, true, false), 1, 2, 3], [header(0, true, true), 4]);
+        for bytes in 1..=4 {
+            assert_eq!(vp9_frames(&superframe(&[&hidden, &shown], bytes)), [&hidden[..], &shown[..]], "{bytes}-byte sizes");
+        }
+        let long = vec![header(0, true, true); 700];
+        assert_eq!(vp9_frames(&superframe(&[&hidden, &long, &shown], 2)), [&hidden[..], &long[..], &shown[..]]);
+        // A packet of one frame has no index, also when its last byte looks like one.
+        assert_eq!(vp9_frames(&shown), [&shown[..]]);
+        let lookalike = [header(0, true, true), 7, 7, 7, 7, 0xC1];
+        assert_eq!(vp9_frames(&lookalike), [&lookalike[..]]);
+        assert!(vp9_frames(&[]).is_empty());
+        // Sizes past the packet end the list; an index longer than the packet is none.
+        let mut damaged = superframe(&[&hidden, &shown], 1);
+        let second = damaged.len() - 2;
+        damaged[second] = 200;
+        assert_eq!(vp9_frames(&damaged), [&hidden[..]]);
+        assert_eq!(vp9_frames(&[0xDF]), [&[0xDF][..]]);
+    }
+
+    #[test]
+    fn hidden_frames_show_no_picture() {
+        let (hidden, shown) = ([header(0, true, false), 1], [header(0, true, true), 1]);
+        assert!(shows_picture(&CodecId::Vp9, &shown) && !shows_picture(&CodecId::Vp9, &hidden));
+        assert!(shows_picture(&CodecId::Vp9, &superframe(&[&hidden, &shown], 1)));
+        assert!(!shows_picture(&CodecId::Vp9, &superframe(&[&hidden, &hidden], 1)));
+        // Profile 2 has its bits in the same place; profile 3 one bit later.
+        assert!(shows_picture(&CodecId::Vp9, &[header(2, false, true)]) && !shows_picture(&CodecId::Vp9, &[header(2, false, false)]));
+        assert!(shows_picture(&CodecId::Vp9, &[0b1011_0001]) && !shows_picture(&CodecId::Vp9, &[0b1011_0000]));
+        // Showing a frame decoded before is a picture.
+        assert!(shows_picture(&CodecId::Vp9, &[0b1000_1000]));
+        assert!(shows_picture(&CodecId::Vp8, &[0x10, 0, 0]) && !shows_picture(&CodecId::Vp8, &[0x01, 0, 0]));
+        assert!(shows_picture(&CodecId::H264, &[]));
+    }
+
+    #[test]
+    fn vp9_keyframes_say_their_colour() {
+        // Marker, profile 0, keyframe, shown, not resilient, sync code, colour space, range.
+        let keyframe = |space: u8, full: bool| [0x82, 0x49, 0x83, 0x42, space << 5 | u8::from(full) << 4, 0, 0];
+        let read = |space, full| vp9_color(&keyframe(space, full)).map(|color| (color.matrix, color.full_range));
+        assert_eq!(read(1, false), Some((Matrix::Bt601, Some(false))));
+        assert_eq!(read(2, false), Some((Matrix::Bt709, Some(false))));
+        assert_eq!(read(2, true), Some((Matrix::Bt709, Some(true))));
+        assert_eq!(read(4, false), Some((Matrix::Smpte240, Some(false))));
+        assert_eq!(read(5, false), Some((Matrix::Bt2020Ncl, Some(false))));
+        assert_eq!(read(7, false), Some((Matrix::Rgb, Some(true))), "RGB is always full range");
+        assert_eq!(read(0, false), Some((Matrix::Unspecified, Some(false))));
+        assert_eq!(vp9_color(&keyframe(2, false)).map(|color| color.primaries), Some(Primaries::Unspecified));
+        // Profile 2 has a bit depth flag before the colour space.
+        let deep = [0x92, 0x49, 0x83, 0x42, 0b0101_0000, 0];
+        assert_eq!(vp9_color(&deep).map(|color| color.matrix), Some(Matrix::Bt2020Ncl));
+        // Inter frames, a wrong sync code and cut headers say nothing.
+        assert_eq!(vp9_color(&[header(0, true, true), 0x49, 0x83, 0x42, 0x40, 0]), None);
+        assert_eq!(vp9_color(&[0x82, 0x49, 0x83, 0x43, 0x40, 0]), None);
+        for length in 0..5 {
+            assert_eq!(vp9_color(&keyframe(2, false)[..length]), None, "{length} bytes");
+        }
+    }
+
+    #[test]
+    fn configurations_say_chroma_and_depth() {
+        let of = |codec: CodecId, private: &[u8]| layout(&Track { codec, private: private.to_vec(), ..Track::default() });
+        assert_eq!(of(CodecId::Av1, &[0x81, 0, 0x0C, 0]), (1, 8));
+        assert_eq!(of(CodecId::Av1, &[0x81, 0, 0x4C, 0]), (1, 10));
+        assert_eq!(of(CodecId::Av1, &[0x81, 0x40, 0x68, 0]), (2, 12));
+        assert_eq!(of(CodecId::Av1, &[0x81, 0x20, 0x00, 0]), (3, 8));
+        assert_eq!(of(CodecId::Av1, &[0x81, 0, 0x1C, 0]), (0, 8), "Monochrome");
+        assert_eq!(of(CodecId::Vp9, &[1, 1, 2, 2, 1, 30, 3, 1, 10, 4, 1, 1]), (1, 10));
+        assert_eq!(of(CodecId::Vp9, &[3, 1, 12, 4, 1, 3]), (3, 12));
+        assert_eq!(of(CodecId::Vp9, &[4, 1, 0]), (1, 8));
+        // Nothing said, or cut off: 8-bit 4:2:0 until the stream says otherwise.
+        for (codec, private) in [(CodecId::Vp9, &[3, 200, 10][..]), (CodecId::Vp9, &[]), (CodecId::Av1, &[0x81, 0, 0x4C]), (CodecId::H264, &[1, 77, 0, 30, 255, 225, 0]), (CodecId::Hevc, &[1; 22]), (CodecId::Vp8, &[])] {
+            assert_eq!(of(codec, private), (1, 8), "{private:?}");
+        }
+    }
+
+    #[test]
+    fn pictures_take_the_earliest_waiting_time() {
+        let mut times = Times::default();
+        for pts in [0.0, 0.12, 0.04, 0.08] {
+            times.insert(pts, 0.04);
+        }
+        let order: Vec<f64> = std::iter::from_fn(|| times.take()).map(|(pts, _)| pts).collect();
+        assert_eq!(order, [0.0, 0.04, 0.08, 0.12]);
+        for index in 0..80 {
+            times.insert(f64::from(index), 1.0);
+        }
+        assert_eq!((times.waiting.len(), times.take()), (64, Some((16.0, 1.0))));
+        times.clear();
+        assert_eq!(times.take(), None);
     }
 }

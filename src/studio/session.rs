@@ -1,12 +1,13 @@
 //! Who the scene is shared with. What only a room needs lives in the variant of its
 //! mode, so it cannot outlive the room or exist while working alone.
-use super::live;
+use super::{live, pending::Ahead};
 use crate::{
     relay::Published,
     room::{Edit, Guest, Host, PeerServer, Presence, State},
     tunnel::Tunnel,
 };
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,8 +66,15 @@ pub(super) struct GuestSession {
     pub edit_queue: VecDeque<(String, Edit)>,
     pub edit_in_flight: bool,
     pub edit_retry: Option<Instant>,
+    /// Edits the host accepted that no snapshot has brought yet, each with the revision the
+    /// room has at least once it holds the edit.
+    pub confirmed: Vec<(u64, String, Edit)>,
+    /// The scene with the edits of both lists applied.
+    pub ahead: RefCell<Option<Ahead>>,
     /// Takes delivered recently: upload id, line and the take each replaced.
     pub delivered: Vec<(String, u64, Option<String>)>,
+    /// Failed media downloads the person was told of, until they work again.
+    pub media_told: BTreeSet<String>,
 }
 
 impl GuestSession {
@@ -85,7 +93,10 @@ impl GuestSession {
             edit_queue: VecDeque::new(),
             edit_in_flight: false,
             edit_retry: None,
+            confirmed: Vec::new(),
+            ahead: RefCell::default(),
             delivered: Vec::new(),
+            media_told: BTreeSet::new(),
         }
     }
 }

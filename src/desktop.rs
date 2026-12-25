@@ -2,23 +2,152 @@
 //! and release checks.
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MAGIC: &str = "DUBLINE2-OPEN";
+/// Asks for no more than an answer, which versions before the lock file do not give.
+const WHO: &str = "DUBLINE2-WHO";
 const PORT: u16 = 27_849;
+/// Held open in the data folder by the instance that runs on it. It says on which port that
+/// instance listens: ports are shared by every account and program of the computer, the data
+/// folder is not.
+const LOCK: &str = "instance.lock";
 
-static INCOMING: OnceLock<Receiver<Option<PathBuf>>> = OnceLock::new();
+static INSTANCE: OnceLock<Instance> = OnceLock::new();
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Whether Dubline 2 is running for this user.
 pub fn running() -> bool {
-    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, instance_port()).into(), Duration::from_millis(300)).is_ok()
+    static EARLIER: AtomicBool = AtomicBool::new(false);
+    crate::studio::data_dir().is_ok_and(|data| locked(&data)) || still_earlier(instance_port(), &EARLIER)
 }
 
-/// The port of the running instance. A copy started with its own data folder
+/// Whether an earlier version is on `port`. Only a launch makes it answer, and a launch brings
+/// its window forward, so `known` remembers the answer for those who wait until it closes.
+fn still_earlier(port: u16, known: &AtomicBool) -> bool {
+    let earlier = if known.load(Ordering::Relaxed) { hangs_up(port) } else { earlier_version(port, None) };
+    known.store(earlier, Ordering::Relaxed);
+    earlier
+}
+
+/// Whether `port` is open to connections but does not know the question newer versions answer.
+fn hangs_up(port: u16) -> bool {
+    ask(port, &format!("{WHO}\n")).is_some_and(|answer| answer.is_empty())
+}
+
+/// Opens the lock file of `data` as its only holder.
+fn lock(data: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create(create).truncate(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others may read the port and delete the folder, but not hold the file as well.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options.open(data.join(LOCK))
+}
+
+fn held_elsewhere(error: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
+/// Whether an instance runs on `data`.
+fn locked(data: &Path) -> bool {
+    lock(data, false).is_err_and(|error| held_elsewhere(&error))
+}
+
+/// Hands `open` to a Dubline 2 from before the lock file. It hangs up on a question it does not
+/// know; a newer one answers it, and that one belongs to another account or data folder.
+fn earlier_version(port: u16, open: Option<&Path>) -> bool {
+    hangs_up(port) && forward(port, open)
+}
+
+/// This process as the running Dubline 2 of a data folder.
+struct Instance {
+    /// Windows lets go of it when the process ends, however it ends.
+    _lock: File,
+    requests: Receiver<Option<PathBuf>>,
+}
+
+impl Instance {
+    fn start(mut lock: File, port: u16) -> Self {
+        let (tx, requests) = unbounded();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)));
+        if let Ok(listener) = listener
+            && let Ok(address) = listener.local_addr()
+            && writeln!(lock, "{}", address.port()).is_ok()
+        {
+            serve(listener, tx, || {
+                if let Some(wake) = WAKE.get() {
+                    wake();
+                }
+            });
+        }
+        Self { _lock: lock, requests }
+    }
+}
+
+/// What becomes of a launch.
+enum Launch {
+    /// It is the running instance now.
+    First(Instance),
+    /// The running instance took it over.
+    HandedOver,
+    /// The data folder could not be claimed, nor its instance reached.
+    Unclaimed,
+}
+
+/// Claims `data` for this process or hands `open` to the instance that has it, for up to
+/// `patience`: that instance may be starting or closing at this moment.
+fn launch(data: &Path, port: u16, open: Option<&Path>, patience: Duration) -> Launch {
+    let started = Instant::now();
+    loop {
+        match lock(data, true) {
+            Ok(_) if earlier_version(port, open) => return Launch::HandedOver,
+            Ok(file) => return Launch::First(Instance::start(file, port)),
+            Err(error) if !held_elsewhere(&error) => return Launch::Unclaimed,
+            Err(_) => {}
+        }
+        // The line is complete once its end is there.
+        let port = std::fs::read_to_string(data.join(LOCK)).ok().and_then(|text| text.strip_suffix('\n')?.parse().ok());
+        if port.is_some_and(|port| forward(port, open)) {
+            return Launch::HandedOver;
+        }
+        if started.elapsed() >= patience {
+            return Launch::Unclaimed;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Makes this process the running Dubline 2, or hands `open` to the one that runs already: then
+/// the answer is `false` and this process should exit. Comes before anything reads or writes the
+/// data folder, so that two quick launches never work on it together.
+pub fn claim(open: Option<&Path>) -> bool {
+    let Ok(data) = crate::studio::data_dir() else { return true };
+    let _ = std::fs::create_dir_all(&data);
+    match launch(&data, instance_port(), open, Duration::from_secs(5)) {
+        Launch::First(instance) => {
+            let _ = INSTANCE.set(instance);
+            true
+        }
+        Launch::HandedOver => false,
+        // Better a second window than a Dubline that does not start.
+        Launch::Unclaimed => true,
+    }
+}
+
+/// The port an instance listens on when it is free. A copy started with its own data folder
 /// (`DUBLINE_DATA_DIR`) is an instance of its own: launches with the same folder reach
 /// it, and it never takes launches meant for the everyday copy.
 fn instance_port() -> u16 {
@@ -59,27 +188,25 @@ fn project_file(path: &std::path::Path) -> bool {
     dubline && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
-/// Hands `open` to an already running Dubline 2. Returns `true` when another
-/// instance accepted it, so this process should exit.
-pub fn forward_to_running(open: Option<&std::path::Path>) -> bool {
-    forward(instance_port(), open)
+/// Sends `request` to `port` and reads a line of the answer, which is empty when the other side
+/// hangs up instead.
+fn ask(port: u16, request: &str) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(300)).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).ok()?;
+    Some(answer)
 }
 
-fn forward(port: u16, open: Option<&std::path::Path>) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(300)) else {
-        return false;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+/// Hands `open` to the instance on `port`. Returns `true` when it accepted.
+fn forward(port: u16, open: Option<&Path>) -> bool {
     let path = open.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
     // This launch came from the person, so the running window may come forward, also out
     // of the notification area.
     allow_foreground();
-    if writeln!(stream, "{MAGIC}\n{path}").is_err() {
-        return false;
-    }
-    let mut answer = String::new();
-    BufReader::new(stream).read_line(&mut answer).is_ok() && answer.trim() == "OK"
+    ask(port, &format!("{MAGIC}\n{path}\n")).is_some_and(|answer| answer.trim() == "OK")
 }
 
 /// Lets the running Dubline bring its window forward when this process hands it a launch.
@@ -91,16 +218,18 @@ fn allow_foreground() {
     }
 }
 
-/// Listens for later launches. `wake` repaints the window when a request arrives.
-pub fn listen(wake: impl Fn() + Send + 'static) {
-    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, instance_port())) else {
-        return;
-    };
-    let (tx, rx) = unbounded();
-    if INCOMING.set(rx).is_err() {
-        return;
+/// Calls `wake` to repaint the window when a later launch arrives from now on. Launches that
+/// came earlier wait in [`incoming`].
+pub fn listen(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
+    // The instance that was closing when this process started may be gone by now.
+    if INSTANCE.get().is_none()
+        && let Ok(data) = crate::studio::data_dir()
+        && std::fs::create_dir_all(&data).is_ok()
+        && let Ok(file) = lock(&data, true)
+    {
+        let _ = INSTANCE.set(Instance::start(file, instance_port()));
     }
-    serve(listener, tx, wake);
 }
 
 /// Answers launch requests on `listener` from a thread of its own.
@@ -111,7 +240,14 @@ fn serve(listener: TcpListener, tx: Sender<Option<PathBuf>>, wake: impl Fn() + S
             let mut reader = BufReader::new(&stream);
             let mut magic = String::new();
             let mut path = String::new();
-            if reader.read_line(&mut magic).is_err() || magic.trim() != MAGIC || reader.read_line(&mut path).is_err() {
+            if reader.read_line(&mut magic).is_err() {
+                continue;
+            }
+            if magic.trim() == WHO {
+                let _ = (&stream).write_all(b"DUBLINE2\n");
+                continue;
+            }
+            if magic.trim() != MAGIC || reader.read_line(&mut path).is_err() {
                 continue;
             }
             // Only a project file opens; anything else just brings the window forward.
@@ -125,15 +261,69 @@ fn serve(listener: TcpListener, tx: Sender<Option<PathBuf>>, wake: impl Fn() + S
 
 /// A launch request from another instance: `Some(None)` only focuses the window.
 pub fn incoming() -> Option<Option<PathBuf>> {
-    INCOMING.get()?.try_recv().ok()
+    INSTANCE.get()?.requests.try_recv().ok()
+}
+
+/// The text of a value under `HKCU`, or of the default value for an empty `name`; `None` when
+/// it is not set. What `reg query` prints will not do: it writes the console's code page, which
+/// loses letters of folder names, and words in Windows' language for a value that is not set.
+#[cfg(windows)]
+pub(crate) fn registry_text(key: &str, name: &str) -> Option<String> {
+    use windows::core::{HSTRING, PCWSTR};
+    // The `windows` crate has this call behind a feature that is off here.
+    windows::core::link!("advapi32.dll" "system" fn RegGetValueW(key: isize, subkey: PCWSTR, value: PCWSTR, flags: u32, kind: *mut u32, data: *mut u16, size: *mut u32) -> u32);
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 2;
+    let (key, name) = (HSTRING::from(key.strip_prefix("HKCU\\")?), HSTRING::from(name));
+    // More than a path or a command line can hold.
+    let mut text = vec![0u16; 33_000];
+    let mut size = (text.len() * 2) as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr(), &mut size)
+    };
+    (read == 0).then(|| String::from_utf16_lossy(text.split(|unit| *unit == 0).next().unwrap_or_default()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn registry_text(_: &str, _: &str) -> Option<String> {
+    None
+}
+
+const EXTENSION_KEY: &str = r"HKCU\Software\Classes\.dubline";
+const PROJECT_TYPE: &str = "Dubline2.Project";
+const PROJECT_KEY: &str = r"HKCU\Software\Classes\Dubline2.Project";
+const COMMAND_KEY: &str = r"HKCU\Software\Classes\Dubline2.Project\shell\open\command";
+
+/// Whether an `open` command starts `exe`.
+fn starts(command: &str, exe: &str) -> bool {
+    command.to_lowercase().contains(&format!("\"{}\"", exe.to_lowercase()))
+}
+
+/// Whether the association belongs to `exe`, by the owner it names or, from versions that did
+/// not name one, by its command.
+fn owned_by(owner: Option<&str>, command: Option<&str>, exe: &str) -> bool {
+    match owner {
+        Some(owner) => owner.to_lowercase() == exe.to_lowercase(),
+        None => command.is_none_or(|command| starts(command, exe)),
+    }
+}
+
+/// Whether projects may open with Dubline 2 by default: no other program does (`default` is the
+/// default value of the extension's key).
+fn default_is_free(default: Option<&str>) -> bool {
+    default.is_none_or(|kind| kind.trim().is_empty() || kind == PROJECT_TYPE)
 }
 
 /// Whether `.dubline` projects open with this executable.
-#[cfg(windows)]
 pub fn association_registered() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let output = reg(&["query", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve"]);
-    output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&*exe.to_string_lossy()))
+    registry_text(COMMAND_KEY, "").is_some_and(|command| starts(&command, &exe.to_string_lossy()))
+}
+
+/// Whether an installation registered the association for `exe`.
+pub fn association_owned(exe: &Path) -> bool {
+    let owner = registry_text(PROJECT_KEY, "DublineOwner");
+    owner.is_some() && owned_by(owner.as_deref(), None, &exe.to_string_lossy())
 }
 
 /// Registers or removes the per-user `.dubline` association for this executable.
@@ -158,19 +348,13 @@ pub fn register_association(exe: &std::path::Path) -> Result<()> {
         Ok(())
     };
     let exe = exe.to_string_lossy().into_owned();
-    run(&["add", r"HKCU\Software\Classes\Dubline2.Project", "/ve", "/d", "Dubline project", "/f"])?;
-    run(&["add", r"HKCU\Software\Classes\Dubline2.Project", "/v", "DublineOwner", "/d", &exe, "/f"])?;
+    run(&["add", PROJECT_KEY, "/ve", "/d", "Dubline project", "/f"])?;
+    run(&["add", PROJECT_KEY, "/v", "DublineOwner", "/d", &exe, "/f"])?;
     run(&["add", r"HKCU\Software\Classes\Dubline2.Project\DefaultIcon", "/ve", "/d", &format!("\"{exe}\",0"), "/f"])?;
-    run(&["add", r"HKCU\Software\Classes\Dubline2.Project\shell\open\command", "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
-    run(&["add", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", "Dubline2.Project", "/d", "", "/f"])?;
-    let current = reg(&["query", r"HKCU\Software\Classes\.dubline", "/ve"])?;
-    let current = String::from_utf8_lossy(&current.stdout).into_owned();
-    let owned = current.lines().any(|line| line.contains("REG_SZ") && line.split("REG_SZ").nth(1).is_some_and(|value| {
-        let value = value.trim();
-        !value.is_empty() && value != "Dubline2.Project"
-    }));
-    if !owned {
-        run(&["add", r"HKCU\Software\Classes\.dubline", "/ve", "/d", "Dubline2.Project", "/f"])?;
+    run(&["add", COMMAND_KEY, "/ve", "/d", &format!("\"{exe}\" \"%1\""), "/f"])?;
+    run(&["add", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", PROJECT_TYPE, "/d", "", "/f"])?;
+    if default_is_free(registry_text(EXTENSION_KEY, "").as_deref()) {
+        run(&["add", EXTENSION_KEY, "/ve", "/d", PROJECT_TYPE, "/f"])?;
     }
     notify_associations();
     Ok(())
@@ -179,18 +363,14 @@ pub fn register_association(exe: &std::path::Path) -> Result<()> {
 /// Removes the association when it belongs to `exe`.
 #[cfg(windows)]
 pub fn unregister_association(exe: &std::path::Path) -> Result<()> {
-    let owner = reg(&["query", r"HKCU\Software\Classes\Dubline2.Project", "/v", "DublineOwner"])?;
-    let owner = String::from_utf8_lossy(&owner.stdout).into_owned();
-    let exe = exe.to_string_lossy().into_owned();
-    let legacy = !owner.contains("DublineOwner");
-    if !legacy && !owner.to_lowercase().contains(&exe.to_lowercase()) {
+    let (owner, command) = (registry_text(PROJECT_KEY, "DublineOwner"), registry_text(COMMAND_KEY, ""));
+    if !owned_by(owner.as_deref(), command.as_deref(), &exe.to_string_lossy()) {
         return Ok(());
     }
-    let _ = reg(&["delete", r"HKCU\Software\Classes\Dubline2.Project", "/f"]);
-    let _ = reg(&["delete", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", "Dubline2.Project", "/f"]);
-    let current = reg(&["query", r"HKCU\Software\Classes\.dubline", "/ve"])?;
-    if String::from_utf8_lossy(&current.stdout).contains("Dubline2.Project") {
-        let _ = reg(&["delete", r"HKCU\Software\Classes\.dubline", "/ve", "/f"]);
+    let _ = reg(&["delete", PROJECT_KEY, "/f"]);
+    let _ = reg(&["delete", r"HKCU\Software\Classes\.dubline\OpenWithProgids", "/v", PROJECT_TYPE, "/f"]);
+    if registry_text(EXTENSION_KEY, "").as_deref() == Some(PROJECT_TYPE) {
+        let _ = reg(&["delete", EXTENSION_KEY, "/ve", "/f"]);
     }
     notify_associations();
     Ok(())
@@ -210,11 +390,6 @@ pub fn register_association(_: &std::path::Path) -> Result<()> {
 #[cfg(not(windows))]
 pub fn unregister_association(_: &std::path::Path) -> Result<()> {
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn association_registered() -> bool {
-    false
 }
 
 #[cfg(not(windows))]
@@ -244,7 +419,7 @@ fn api_release(current: &str) -> Result<Option<Release>> {
 /// The newest release from the project's Atom feed of releases, with its setup when the
 /// checksum file published beside it can be read (nothing is downloaded unchecked).
 fn feed_release(current: &str) -> Result<Option<Release>> {
-    let body = https("github.com", "/dmbai009/dubline-2/releases.atom", "application/atom+xml", 4 << 20, &|_, _| {}, &["github.com"])?;
+    let body = https("github.com", "/dmbai009/dubline-2/releases.atom", "application/atom+xml", 4 << 20, &|_, _| Ok(()), &["github.com"])?;
     let Some(tag) = newest_feed_tag(&String::from_utf8_lossy(&body), current) else { return Ok(None) };
     let version = tag.trim_start_matches('v').to_owned();
     let name = format!("Dubline-2-{version}-Setup.exe");
@@ -334,12 +509,14 @@ pub struct ReleaseAsset {
     pub sha256: Option<String>,
 }
 
-/// Downloads and checks a release setup, returning where it was saved.
-pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32)) -> Result<PathBuf> {
-    let bytes = download(&asset.url, 512 << 20, &|done, total| {
+/// Downloads and checks a release setup, returning where it was saved. The download stops
+/// when `progress` fails.
+pub fn download_setup(asset: &ReleaseAsset, progress: &dyn Fn(f32) -> Result<()>) -> Result<PathBuf> {
+    let (host, path) = download_target(&asset.url, &DOWNLOAD_HOSTS)?;
+    let bytes = https(host, &path, "application/octet-stream", 512 << 20, &|done, total| {
         let total = if total > 0 { total } else { asset.size.max(1) };
-        progress(done as f32 / total as f32);
-    })?;
+        progress(done as f32 / total as f32)
+    }, &DOWNLOAD_HOSTS)?;
     verify_setup(asset, &bytes)?;
     let dir = std::env::temp_dir().join("Dubline 2 update");
     std::fs::create_dir_all(&dir)?;
@@ -358,14 +535,21 @@ fn verify_setup(asset: &ReleaseAsset, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Compares `major.minor.patch[-pre.n]` versions.
+/// Compares `major.minor.patch[-pre.n]` versions, prereleases by their label first:
+/// `beta`, `dev`, `rc`.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    fn parts(version: &str) -> (Vec<u64>, Option<Vec<u64>>) {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Label {
+        Number(u64),
+        Text(String),
+    }
+    fn parts(version: &str) -> (Vec<u64>, Option<Vec<Label>>) {
         // Build metadata (`+build.2`) does not order versions.
         let version = version.trim().trim_start_matches('v').split('+').next().unwrap_or_default();
         let (core, pre) = version.split_once('-').map_or((version, None), |(core, pre)| (core, Some(pre)));
         let numbers = |text: &str| text.split('.').filter_map(|part| part.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<u64>>();
-        (numbers(core), pre.map(numbers))
+        let labels = |text: &str| text.split('.').map(|part| part.parse().map_or_else(|_| Label::Text(part.to_ascii_lowercase()), Label::Number)).collect();
+        (numbers(core), pre.map(labels))
     }
     let (a, a_pre) = parts(candidate);
     let (b, b_pre) = parts(current);
@@ -381,7 +565,7 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 }
 
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>> {
-    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| {}, &["api.github.com"])
+    https(host, path, "application/vnd.github+json", 4 * 1024 * 1024, &|_, _| Ok(()), &["api.github.com"])
 }
 
 /// Whether Cloudflare's public DNS already knows `host`: `Some(false)` while the name does
@@ -392,7 +576,7 @@ pub fn public_name_resolves(host: &str) -> Option<bool> {
         return Some(false);
     }
     let path = format!("/dns-query?name={host}&type=A");
-    let bytes = https("cloudflare-dns.com", &path, "application/dns-json", 64 * 1024, &|_, _| {}, &["cloudflare-dns.com"]).ok()?;
+    let bytes = https("cloudflare-dns.com", &path, "application/dns-json", 64 * 1024, &|_, _| Ok(()), &["cloudflare-dns.com"]).ok()?;
     dns_answer(&bytes)
 }
 
@@ -446,12 +630,15 @@ fn redirect_target(host: &'static str, location: &str, hosts: &[&'static str]) -
 /// GitHub's download hosts) up to `limit` bytes, reporting received and expected bytes.
 pub fn download(url: &str, limit: usize, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>> {
     let (host, path) = download_target(url, &DOWNLOAD_HOSTS)?;
-    https(host, &path, "application/octet-stream", limit, progress, &DOWNLOAD_HOSTS)
+    https(host, &path, "application/octet-stream", limit, &|done, total| {
+        progress(done, total);
+        Ok(())
+    }, &DOWNLOAD_HOSTS)
 }
 
 /// A GET request over HTTPS that follows redirects only to `hosts`.
 #[cfg(windows)]
-fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64), hosts: &[&'static str]) -> Result<Vec<u8>> {
+fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u64, u64) -> Result<()>, hosts: &[&'static str]) -> Result<Vec<u8>> {
     use std::{ffi::c_void, ptr};
     use windows::{
         Win32::Networking::WinHttp::*,
@@ -510,7 +697,7 @@ fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u
                 }
                 body.extend_from_slice(&buffer[..count as usize]);
                 ensure!(body.len() < limit, "Response is too large");
-                progress(body.len() as u64, u64::from(expected));
+                progress(body.len() as u64, u64::from(expected))?;
             }
             return Ok(body);
         }
@@ -519,7 +706,7 @@ fn https(host: &str, path: &str, accept: &str, limit: usize, progress: &dyn Fn(u
 }
 
 #[cfg(not(windows))]
-fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64), _: &[&'static str]) -> Result<Vec<u8>> {
+fn https(_: &str, _: &str, _: &str, _: usize, _: &dyn Fn(u64, u64) -> Result<()>, _: &[&'static str]) -> Result<Vec<u8>> {
     anyhow::bail!("Downloads require Windows")
 }
 
@@ -909,6 +1096,94 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn launches_at_the_same_moment_open_one_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let projects: Vec<PathBuf> = (0..6).map(|number| dir.path().join(format!("Сцена {number}.dubline"))).collect();
+        for project in &projects {
+            std::fs::write(project, b"project")?;
+        }
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data)?;
+        let patience = Duration::from_secs(20);
+        let launches: Vec<Launch> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = projects.iter().map(|project| scope.spawn(|| launch(&data, 0, Some(project), patience))).collect();
+            jobs.into_iter().map(|job| job.join().expect("a launch")).collect()
+        });
+        assert!(launches.iter().all(|launch| !matches!(launch, Launch::Unclaimed)));
+        let mut first: Vec<Instance> = launches.into_iter().filter_map(|launch| if let Launch::First(instance) = launch { Some(instance) } else { None }).collect();
+        assert_eq!(first.len(), 1, "One window for all of them");
+        let first = first.remove(0);
+        assert_eq!(first.requests.try_iter().flatten().count(), projects.len() - 1, "It got the projects of the others");
+        assert!(locked(&data));
+        // Another account has a data folder of its own, and neither sees the other.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other)?;
+        assert!(!locked(&other));
+        assert!(matches!(launch(&other, 0, None, patience), Launch::First(_)));
+        // Closed, however that happened, it leaves the folder free.
+        drop(first);
+        assert!(!locked(&data) && data.join(LOCK).exists());
+        assert!(matches!(launch(&data, 0, None, patience), Launch::First(_)));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_taken_port_is_told_apart_from_an_earlier_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = |name: &str| -> Result<PathBuf> {
+            let data = dir.path().join(name);
+            std::fs::create_dir(&data)?;
+            Ok(data)
+        };
+        // Another account listens on the port: this one gets a port of its own.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+        let Launch::First(theirs) = launch(&data("theirs")?, port, None, Duration::ZERO) else { panic!("the first launch") };
+        assert!(!earlier_version(port, None));
+        let mine = data("mine")?;
+        let Launch::First(first) = launch(&mine, port, None, Duration::ZERO) else { panic!("the first launch of this account") };
+        assert!(matches!(launch(&mine, port, None, Duration::from_secs(20)), Launch::HandedOver));
+        assert!(first.requests.try_recv().is_ok() && theirs.requests.try_recv().is_err());
+        // Versions before the lock file hang up on what they do not know and take launches.
+        let raised = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = raised.clone();
+        let old = stranger(move |mut stream| {
+            let mut request = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut request);
+            if request.trim() == MAGIC {
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(b"OK\n");
+            }
+        })?;
+        // Waiting for one to close brings its window forward once, not at every look.
+        let known = AtomicBool::new(false);
+        assert!((0..4).all(|_| still_earlier(old, &known)));
+        assert_eq!(raised.load(Ordering::Relaxed), 1);
+        assert!(!still_earlier(port, &known) && !known.load(Ordering::Relaxed));
+        assert!(matches!(launch(&data("updated")?, old, None, Duration::ZERO), Launch::HandedOver));
+        // A folder that cannot be claimed does not keep Dubline from starting.
+        assert!(matches!(launch(&dir.path().join("missing"), old, None, Duration::ZERO), Launch::Unclaimed));
+        Ok(())
+    }
+
+    #[test]
+    fn the_association_goes_only_to_and_from_its_own_program() {
+        let exe = r"C:\Users\Данил\Programs\Dubline 2\dubline.exe";
+        let command = |exe: &str| format!("\"{exe}\" \"%1\"");
+        assert!(starts(&command(exe), exe) && starts(&command(&exe.to_uppercase()), exe));
+        assert!(!starts(&command(r"D:\Portable\dubline.exe"), exe) && !starts("", exe));
+        // The named owner decides; without one, the command does.
+        assert!(owned_by(Some(exe), None, exe) && owned_by(Some(&exe.to_uppercase()), Some("other"), exe));
+        assert!(!owned_by(Some(r"D:\Portable\dubline.exe"), Some(&command(exe)), exe));
+        assert!(owned_by(None, Some(&command(exe)), exe) && !owned_by(None, Some(&command(r"D:\Portable\dubline.exe")), exe));
+        // Only another program's type keeps the default.
+        for (default, free) in [(None, true), (Some(""), true), (Some(PROJECT_TYPE), true), (Some("Other.Editor"), false)] {
+            assert_eq!(default_is_free(default), free, "{default:?}");
+        }
+    }
+
     #[test]
     fn dns_over_https_answers_are_read() {
         assert_eq!(dns_answer(br#"{"Status":0,"Answer":[{"name":"a.trycloudflare.com","type":1,"data":"104.16.1.1"}]}"#), Some(true));
@@ -917,5 +1192,70 @@ mod tests {
         assert_eq!(dns_answer(br#"{"Status":2}"#), None, "Server failure: unknown");
         assert_eq!(dns_answer(b"<html>"), None);
         assert_eq!(public_name_resolves("bad host/../"), Some(false));
+    }
+
+    #[test]
+    fn a_release_candidate_follows_every_development_build() {
+        let offered = ["2.0.0-dev.15", "2.0.0-rc.1"].map(|candidate| ["2.0.0-dev.14", "2.0.0-rc.1"].map(|current| newer(candidate, current)));
+        assert_eq!(offered, [[true, false], [true, false]], "dev.15 and rc.1, each offered to dev.14 and rc.1");
+    }
+
+    #[test]
+    fn a_tag_without_its_last_part_still_orders_by_the_others() {
+        assert!(newer("v2.1", "2.0.9") && newer("v3", "2.9.9") && newer("v2.1", "2.0.0-dev.14"));
+        assert!(!newer("v2.0", "2.0.1") && !newer("v2", "2.0.0") && !newer("v2.0", "2.1.0-dev.1"));
+    }
+
+    /// A program that listens where Dubline 2 would, handling each connection with `serve`.
+    fn stranger(serve: impl Fn(TcpStream) + Send + 'static) -> Result<u16> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        std::thread::spawn(move || listener.incoming().flatten().for_each(serve));
+        Ok(port)
+    }
+
+    #[test]
+    fn a_launch_is_not_lost_to_another_program_on_the_port() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("scene.dubline");
+        std::fs::write(&project, b"project")?;
+        for answer in ["HTTP/1.1 400 Bad Request\r\n\r\n", "", "OKAY\n", "NO\n"] {
+            let port = stranger(move |mut stream| {
+                let mut request = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut request);
+                let _ = stream.write_all(answer.as_bytes());
+            })?;
+            assert!(!forward(port, Some(&project)), "{answer:?} was taken for Dubline 2");
+        }
+        // One that never answers delays the launch, and no more.
+        let held = std::sync::Mutex::new(Vec::new());
+        let port = stranger(move |stream| held.lock().unwrap().push(stream))?;
+        let started = std::time::Instant::now();
+        assert!(!forward(port, Some(&project)));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_program_on_the_port_is_not_a_running_dubline() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "DUBLINE_TEST_FOREIGN_PORT";
+        // A process with a data folder of its own, so that the everyday port is never used.
+        if std::env::var_os(CHILD).is_some() {
+            assert_ne!(instance_port(), PORT);
+            let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, instance_port()))?;
+            assert!(!running(), "A silent listener was taken for Dubline 2");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "desktop::tests::another_program_on_the_port_is_not_a_running_dubline", "--include-ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env("DUBLINE_DATA_DIR", dir.path())
+            .creation_flags(0x0800_0000)
+            .output()?;
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        Ok(())
     }
 }

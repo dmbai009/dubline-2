@@ -114,7 +114,11 @@ pub(super) fn split_shared(text: &str) -> (Option<String>, Option<String>) {
         if let Some((label, value)) = word.split_once(':')
             && label.eq_ignore_ascii_case("pin")
         {
-            pin = (if value.is_empty() { words.next() } else { Some(value) }).map(str::to_owned);
+            // Codes are letters and digits: what surrounds one belongs to the sentence.
+            pin = (if value.is_empty() { words.next() } else { Some(value) })
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned);
             break;
         }
     }
@@ -442,7 +446,8 @@ impl Studio {
     }
 
     /// Split a complete host message before the text field paints it or stores
-    /// it in its undo history. Leave ordinary editing and partial pastes alone.
+    /// it in its undo history. A whole invitation replaces the one in the field.
+    /// Leave ordinary editing and partial pastes alone.
     fn paste_guest_details(&mut self, ui: &mut Ui) {
         let fields: &[&str] = if self.entry.direct {
             &["entry.direct.ip", "entry.direct.port", "entry.direct.access"]
@@ -463,10 +468,12 @@ impl Studio {
             } else if access_code(text).is_some() {
                 self.entry.direct = true;
                 self.entry.direct_access = text.trim().to_owned();
-            } else if let (Some(invite), Some(pin)) = split_shared(text) {
+            } else if let (Some(invite), pin) = split_shared(text) {
                 self.entry.direct = false;
                 self.invite_input = invite;
-                self.invite_code = pin;
+                if let Some(pin) = pin {
+                    self.invite_code = pin;
+                }
             } else {
                 return true;
             }
@@ -796,6 +803,60 @@ mod tests {
         assert_eq!(app.invite_code, "1234");
         assert!(app.task.is_none());
         Ok(())
+    }
+
+    /// The first text drawn as `target` in `shapes`.
+    fn drawn(output: &egui::FullOutput, target: &str) -> Option<Rect> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(label) if label.galley.text() == target => Some(Rect::from_min_size(label.pos, label.galley.size())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_paste_button_replaces_an_old_invitation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        settings(dir.path(), serde_json::json!({ "check_updates": false, "name": "Bob" }))?;
+        let (mut app, ctx) = studio(dir.path(), None)?;
+        app.enter_as(Role::Guest);
+        app.invite_input = format!("https://old-room.trycloudflare.com#{KEY}");
+        let pass = |app: &mut Studio, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| app.interface(ui));
+            output.textures_delta.clear();
+            output
+        };
+        pass(&mut app, Vec::new());
+        let output = pass(&mut app, Vec::new());
+        let at = drawn(&output, app.prefs.locale.tr("entry.paste")).context("the Paste button")?.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(&mut app, vec![egui::Event::PointerMoved(at), button(true)]);
+        let output = pass(&mut app, vec![button(false)]);
+        assert!(output.viewport_output.values().any(|view| view.commands.contains(&egui::ViewportCommand::RequestPaste)));
+        // The window answers with the text on the clipboard.
+        let new = format!("https://new-room.trycloudflare.com#{KEY}");
+        pass(&mut app, vec![egui::Event::Paste(new.clone())]);
+        pass(&mut app, Vec::new());
+        assert_eq!(app.invite_input, new);
+        Ok(())
+    }
+
+    #[test]
+    fn punctuation_after_a_shared_pin_is_no_part_of_it() {
+        let invite = format!("192.168.1.20:27850#{KEY}");
+        for text in [format!("{invite} PIN: K7QZ9A."), format!("PIN: K7QZ9A, {invite}"), format!("({invite} PIN: K7QZ9A)")] {
+            assert_eq!(split_shared(&text), (Some(invite.clone()), Some("K7QZ9A".into())), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_last_room_is_named_by_its_address_without_the_key() {
+        assert_eq!(invitation_host(&format!("192.168.1.20:27850#{KEY}")), "192.168.1.20:27850");
+        assert_eq!(invitation_host(&format!("https://quiet-sun.trycloudflare.com#{KEY}")), "https://quiet-sun.trycloudflare.com");
+        // A relay address is longer than a button: 39 characters and an ellipsis.
+        let relay = format!("relay://relay.example:27851/0f6a2e43-7b3e-4a4b-8f20-9f3f0f1f2a3b#{KEY}");
+        assert_eq!(invitation_host(&relay), "relay://relay.example:27851/0f6a2e43-7b…");
+        assert_eq!(invitation_host(""), "");
     }
 
     #[test]

@@ -227,12 +227,14 @@ enum First {
 struct Plan {
     first: First,
     own: bool,
+    /// Every Windows PC decodes it, whichever reader comes first here.
+    portable: bool,
     demuxer: Option<Box<dyn demux::Demuxer>>,
 }
 
 impl Plan {
     fn new(path: &Path) -> Self {
-        let windows = Plan { first: First::Windows, own: false, demuxer: None };
+        let windows = Plan { first: First::Windows, own: false, portable: false, demuxer: None };
         let container = std::fs::File::open(path).ok().and_then(|mut file| {
             use std::io::Read;
             let mut head = [0u8; 4096];
@@ -250,7 +252,10 @@ impl Plan {
         let first_video = demuxer.tracks().iter().find(|t| t.kind == demux::TrackKind::Video);
         let portable = first_video.is_some_and(|t| t.index == track.index)
             && track.codec == demux::CodecId::H264 && (track.private.is_empty() || portable_h264(&track.private));
-        Plan { first: if portable { First::Windows } else { First::Engine }, own, demuxer: Some(demuxer) }
+        // Windows' reader hands out a picture that is turned or has oblong pixels in one shape
+        // or another, depending on the graphics card and the output asked for.
+        let first = if portable && !track.is_shaped() { First::Windows } else { First::Engine };
+        Plan { first, own, portable, demuxer: Some(demuxer) }
     }
 
     /// The demuxer, opened again when it was used already.
@@ -293,6 +298,11 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
     Plan::new(path).run(path, || native::probe(path), Plan::probe)
 }
 
+/// The largest picture that is encoded, width and height: 4K, lying or upright.
+pub fn picture_limits(upright: bool) -> (u32, u32) {
+    if upright { (2160, 3840) } else { (3840, 2160) }
+}
+
 /// A reader of video frames: Media Foundation's source reader, or the in-app engine
 /// ([`video::Player`]: demuxers and decoders of [`demux`] and [`video`]).
 pub trait VideoSource {
@@ -313,6 +323,7 @@ pub trait VideoSource {
             pts: time,
             duration: 1.0 / fps,
             color: video::ColorInfo::from_codes(1, 13, 0, Some(true)),
+            shown: None,
         })
     }
     /// Lets a long decode stop early once `interrupt` returns true (a newer request came).
@@ -442,7 +453,7 @@ fn engine_check(plan: &mut Plan, path: &Path) -> Result<(VideoInfo, codecs::Code
         let _ = done.send(checked);
     });
     let (info, codec) = result.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| Err(anyhow::anyhow!("The video decoder stopped responding")))?;
-    Ok((info, codec, false))
+    Ok((info, codec, plan.portable))
 }
 
 /// The ISO 639-2 languages of the sound tracks of an MP4/MOV file, in file order.
@@ -521,44 +532,41 @@ fn mp4_sound_languages(path: &Path) -> Option<Vec<String>> {
 }
 
 /// Frames per second from presentation timestamps (100 ns ticks) in decode
-/// order: the mean of the steps near the median, snapped to common rates.
+/// order, by the rule of the in-app reader.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn frame_rate(stamps: &mut [i64]) -> Option<f32> {
+fn frame_rate(stamps: &[i64]) -> Option<f32> {
     if stamps.len() < 4 {
         return None;
     }
-    stamps.sort_unstable();
-    let mut steps: Vec<i64> = stamps.windows(2).map(|pair| pair[1] - pair[0]).filter(|step| *step > 0).collect();
-    steps.sort_unstable();
-    let median = *steps.get(steps.len() / 2)? as f64;
-    // Millisecond timestamps jitter (42, 41, 42 ms): average the steps close
-    // to the median, leaving out gaps and dropped frames.
-    let close: Vec<f64> = steps.iter().map(|step| *step as f64).filter(|step| (step - median).abs() <= median * 0.25).collect();
-    let step = close.iter().sum::<f64>() / close.len().max(1) as f64;
-    let mut fps = 10_000_000.0 / step;
-    let nearest = [23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 59.94, 60.0]
-        .into_iter()
-        .min_by(|a, b| (fps - a).abs().total_cmp(&(fps - b).abs()))
-        .unwrap_or(fps);
-    if (fps - nearest).abs() < nearest * 0.005 {
-        fps = nearest;
-    }
-    (1.0..=240.0).contains(&fps).then_some(fps as f32)
+    let times: Vec<f64> = stamps.iter().map(|stamp| *stamp as f64 / 10_000_000.0).collect();
+    demux::rate_from_times(&times).map(|fps| fps as f32)
 }
 
 /// Whether a BCP 47 / ISO 639-1 code and an ISO 639-2 code name the same language.
 fn same_language(short: &str, long: &str) -> bool {
-    const PAIRS: &[(&str, &str)] = &[
-        ("ja", "jpn"), ("es", "spa"), ("pt", "por"), ("pl", "pol"), ("nl", "nld"), ("nl", "dut"), ("de", "ger"), ("fr", "fre"),
-        ("zh", "chi"), ("cs", "cze"), ("el", "gre"), ("sv", "swe"), ("da", "dan"), ("fi", "fin"), ("hu", "hun"), ("he", "heb"),
-        ("ar", "ara"), ("tr", "tur"), ("vi", "vie"), ("th", "tha"), ("id", "ind"), ("ko", "kor"), ("no", "nor"), ("nb", "nob"),
+    // The codes of each language, from ISO 639-1 and both sets of 639-2. The short one often
+    // starts the long one of another language (es and est, sl and slk).
+    const LANGUAGES: &[&str] = &[
+        "aa aar", "ab abk", "ae ave", "af afr", "ak aka", "am amh", "an arg", "ar ara", "as asm", "av ava", "ay aym", "az aze", "ba bak", "be bel", "bg bul",
+        "bi bis", "bm bam", "bn ben", "bo bod tib", "br bre", "bs bos", "ca cat", "ce che", "ch cha", "co cos", "cr cre", "cs ces cze", "cu chu", "cv chv",
+        "cy cym wel", "da dan", "de deu ger", "dv div", "dz dzo", "ee ewe", "el ell gre", "en eng", "eo epo", "es spa", "et est", "eu eus baq", "fa fas per",
+        "ff ful", "fi fin", "fj fij", "fo fao", "fr fra fre", "fy fry", "ga gle", "gd gla", "gl glg", "gn grn", "gu guj", "gv glv", "ha hau", "he iw heb",
+        "hi hin", "ho hmo", "hr hrv", "ht hat", "hu hun", "hy hye arm", "hz her", "ia ina", "id in ind", "ie ile", "ig ibo", "ii iii", "ik ipk", "io ido",
+        "is isl ice", "it ita", "iu iku", "ja jpn", "jv jav", "ka kat geo", "kg kon", "ki kik", "kj kua", "kk kaz", "kl kal", "km khm", "kn kan", "ko kor",
+        "kr kau", "ks kas", "ku kur", "kv kom", "kw cor", "ky kir", "la lat", "lb ltz", "lg lug", "li lim", "ln lin", "lo lao", "lt lit", "lu lub", "lv lav",
+        "mg mlg", "mh mah", "mi mri mao", "mk mkd mac", "ml mal", "mn mon", "mr mar", "ms msa may", "mt mlt", "my mya bur", "na nau", "nb nob", "nd nde",
+        "ne nep", "ng ndo", "nl nld dut", "nn nno", "no nor", "nr nbl", "nv nav", "ny nya", "oc oci", "oj oji", "om orm", "or ori", "os oss", "pa pan",
+        "pi pli", "pl pol", "ps pus", "pt por", "qu que", "rm roh", "rn run", "ro ron rum", "ru rus", "rw kin", "sa san", "sc srd", "sd snd", "se sme",
+        "sg sag", "si sin", "sk slk slo", "sl slv", "sm smo", "sn sna", "so som", "sq sqi alb", "sr srp", "ss ssw", "st sot", "su sun", "sv swe", "sw swa",
+        "ta tam", "te tel", "tg tgk", "th tha", "ti tir", "tk tuk", "tl tgl", "tn tsn", "to ton", "tr tur", "ts tso", "tt tat", "tw twi", "ty tah", "ug uig",
+        "uk ukr", "ur urd", "uz uzb", "ve ven", "vi vie", "vo vol", "wa wln", "wo wol", "xh xho", "yi yid", "yo yor", "za zha", "zh zho chi", "zu zul",
     ];
     let short = short.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
     let long = long.to_ascii_lowercase();
     if short.is_empty() || long == "und" {
         return short.is_empty() && (long.is_empty() || long == "und");
     }
-    short == long || long.starts_with(&short) || PAIRS.iter().any(|(a, b)| *a == short && *b == long)
+    short == long || LANGUAGES.iter().any(|codes| [&short, &long].into_iter().all(|wanted| codes.split(' ').any(|code| code == wanted)))
 }
 
 /// Writes one audio stream of `path` to `out` as AAC in an M4A container.
@@ -712,13 +720,94 @@ mod tests {
         // 24 fps in milliseconds, out of order as B-frames come.
         let mut stamps: Vec<i64> = (0..48).map(|frame| (frame * 1000 / 24) * 10_000).collect();
         stamps.swap(3, 5);
-        assert_eq!(frame_rate(&mut stamps), Some(24.0));
-        let mut ntsc: Vec<i64> = (0..30).map(|frame| (frame as f64 * 10_000_000.0 * 1001.0 / 30_000.0) as i64).collect();
-        assert_eq!(frame_rate(&mut ntsc), Some(29.97));
+        assert_eq!(frame_rate(&stamps), Some(24.0));
+        let ntsc: Vec<i64> = (0..30).map(|frame| (frame as f64 * 10_000_000.0 * 1001.0 / 30_000.0) as i64).collect();
+        assert_eq!(frame_rate(&ntsc), Some(29.97));
         // A dropped frame does not skew the rate.
-        let mut gap: Vec<i64> = (0..20).filter(|frame| *frame != 7).map(|frame| frame * 400_000).collect();
-        assert_eq!(frame_rate(&mut gap), Some(25.0));
-        assert_eq!(frame_rate(&mut [0, 1, 2]), None);
+        let gap: Vec<i64> = (0..20).filter(|frame| *frame != 7).map(|frame| frame * 400_000).collect();
+        assert_eq!(frame_rate(&gap), Some(25.0));
+        assert_eq!(frame_rate(&[0, 1, 2]), None);
+    }
+
+    fn element(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        [&(data.len() as u32 + 8).to_be_bytes()[..], kind, data].concat()
+    }
+
+    /// A track of `handler` in a language of three letters, its times of 8 bytes in version 1.
+    fn track(handler: &[u8; 4], language: &str, version: u8) -> Vec<u8> {
+        let packed = language.bytes().fold(0u16, |packed, letter| packed << 5 | u16::from(letter - 0x60));
+        let header = [&[version, 0, 0, 0][..], &vec![9; if version == 1 { 28 } else { 16 }], &packed.to_be_bytes(), &[0, 0]].concat();
+        let media = [element(b"mdhd", &header), element(b"hdlr", &[&[0; 8][..], handler, &[0; 13]].concat())].concat();
+        element(b"trak", &[element(b"tkhd", &[0; 84]), element(b"mdia", &media)].concat())
+    }
+
+    fn languages(bytes: &[u8]) -> Result<Option<Vec<String>>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sound.mp4");
+        std::fs::write(&path, bytes)?;
+        Ok(mp4_sound_languages(&path))
+    }
+
+    #[test]
+    fn sound_languages_come_in_file_order_wherever_the_header_is() -> Result<()> {
+        let tracks = [element(b"mvhd", &[0; 100]), track(b"vide", "und", 0), track(b"soun", "rus", 0), track(b"text", "fra", 0), track(b"soun", "eng", 1), track(b"soun", "ukr", 0)].concat();
+        let expected = Some(vec!["rus".to_owned(), "eng".to_owned(), "ukr".to_owned()]);
+        let start = element(b"ftyp", b"isom\0\0\0\0");
+        let header = element(b"moov", &tracks);
+        let media = element(b"mdat", &[b'x'; 500]);
+        let long_media = [&1u32.to_be_bytes()[..], b"mdat", &516u64.to_be_bytes(), &[b'x'; 500]].concat();
+        let mut open_header = header.clone();
+        open_header[..4].fill(0);
+        for file in [[&start[..], &header, &media], [&start, &media, &header], [&start, &long_media, &header], [&start, &media, &open_header]] {
+            assert_eq!(languages(&file.concat())?, expected);
+        }
+        // One sound track has no order to restore.
+        assert_eq!(languages(&element(b"moov", &[track(b"vide", "und", 0), track(b"soun", "eng", 0)].concat()))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sound_languages_of_a_damaged_file_are_unknown() -> Result<()> {
+        let header = element(b"moov", &[track(b"soun", "rus", 0), track(b"soun", "eng", 0)].concat());
+        let media = element(b"mdat", &[0; 40]);
+        assert_eq!(languages(&[])?, None);
+        assert_eq!(languages(&media)?, None);
+        // Media that never ends, a header past the end, and sizes too small for a box.
+        let mut endless = media.clone();
+        endless[..4].fill(0);
+        assert_eq!(languages(&[&endless[..], &header].concat())?, None);
+        assert_eq!(languages(&[&media[..], &header[..header.len() - 1]].concat())?, None);
+        let sized = |size: u32| [&size.to_be_bytes()[..], b"free"].concat();
+        assert_eq!(languages(&[&sized(7)[..], &header].concat())?, None);
+        assert_eq!(languages(&[&sized(1)[..], &15u64.to_be_bytes(), &header].concat())?, None);
+        assert_eq!(languages(&[&sized(u32::MAX)[..], &header].concat())?, None);
+        // A second track cut inside its header leaves one: nothing to order.
+        let mut cut = header.clone();
+        let second = cut.len() - track(b"soun", "eng", 0).len();
+        cut[second..second + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(languages(&cut)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn two_letter_languages_match_their_three_letter_codes() {
+        for (short, long) in [("en", "eng"), ("en-US", "eng"), ("ru", "rus"), ("uk", "ukr"), ("ja", "jpn"), ("ja_JP", "jpn"), ("de", "deu"), ("de", "ger"), ("fr", "fra"), ("fr", "fre"), ("es-419", "spa"), ("pt-BR", "por"), ("zh-Hans", "zho"), ("zh", "chi"), ("ko", "kor"), ("PL", "pol"), ("cs", "cze"), ("fil", "fil")] {
+            assert!(same_language(short, long), "{short} and {long}");
+        }
+        for (short, long) in [("en", "rus"), ("de", "dan"), ("uk", "eng"), ("en", "und"), ("", "eng"), ("ja", "")] {
+            assert!(!same_language(short, long), "{short} and {long}");
+        }
+        assert!(same_language("", "und") && same_language("", ""));
+    }
+
+    #[test]
+    fn languages_with_similar_codes_are_told_apart() {
+        for (short, long) in [("cs", "ces"), ("sk", "slk"), ("sk", "slo"), ("bg", "bul"), ("ro", "rum")] {
+            assert!(same_language(short, long), "{short} and {long}");
+        }
+        for (short, long) in [("es", "est"), ("sl", "slk"), ("ru", "rum"), ("ru", "run"), ("ma", "mar")] {
+            assert!(!same_language(short, long), "{short} and {long}");
+        }
     }
 }
 
@@ -872,6 +961,7 @@ mod native {
 
     fn source(path: &Path, processing: bool, hardware: bool) -> Result<IMFSourceReader> {
         ensure!(path.is_file(), "Media file is unavailable");
+        super::demux::check(path)?;
         let path = wide(path);
         let options = attrs()?;
         unsafe {
@@ -890,6 +980,23 @@ mod native {
                 PCWSTR(path.as_ptr()),
                 &options,
             )?)
+        }
+    }
+
+    /// Tells Windows' video processor to leave the frames as they are: it would even out the
+    /// times of a video with stills, and drop and repeat pictures for that.
+    fn keep_every_picture(source: &IMFSourceReader) {
+        let Ok(source) = source.cast::<IMFSourceReaderEx>() else { return };
+        for index in 0.. {
+            let (mut category, mut transform) = (GUID::zeroed(), None);
+            if unsafe { source.GetTransformForStream(VIDEO, index, Some(&mut category), &mut transform) }.is_err() {
+                return;
+            }
+            if category == MFT_CATEGORY_VIDEO_PROCESSOR
+                && let Some(attributes) = transform.and_then(|transform| unsafe { transform.GetAttributes() }.ok())
+            {
+                let _ = unsafe { attributes.SetUINT32(&MF_XVP_DISABLE_FRC, 1) };
+            }
         }
     }
 
@@ -918,15 +1025,20 @@ mod native {
                 _ => break,
             }
         }
-        super::frame_rate(&mut stamps)
+        super::frame_rate(&stamps)
     }
 
     fn info(reader: &IMFSourceReader, path: &Path) -> Result<VideoInfo> {
+        use super::demux::Container;
         let matroska = crate::archive::is_matroska(path);
+        let mp4 = !matroska && matches!(super::demux::container(path), Some(Container::Mp4 | Container::QuickTime));
         let mut info = info_declared(reader, path)?;
-        if matroska
+        // Of an MP4 file Windows reports the average rate, which stills in the video lower: at
+        // that rate an export would lose pictures.
+        if (matroska || mp4)
             && let Some(measured) = measured_rate(path)
             && (measured - info.fps).abs() > measured * 0.05
+            && (matroska || measured > info.fps)
         {
             info.fps = measured;
         }
@@ -968,7 +1080,7 @@ mod native {
             let native = reader
                 .GetNativeMediaType(VIDEO, 0)
                 .context("File has no supported video track")?;
-            let (width, height) = split(native.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            let (width, height) = Stored::of(&native)?.shown();
             let (fps, den) = split(native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pair(30, 1)));
             let declared = reader
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -1085,9 +1197,48 @@ mod native {
         if padded > height && padded * pitch * 3 / 2 == available { padded } else { height }
     }
 
+    /// What the reader knows about the picture it handed out last.
+    struct Shown {
+        /// When it appears.
+        from: f64,
+        /// The one after it, read already; none at the end of the video.
+        next: Option<(f64, IMFSample)>,
+    }
+
+    /// How the pictures of a file are stored and what turns them into the picture shown.
+    #[derive(Clone, Copy)]
+    struct Stored {
+        size: (u32, u32),
+        aspect: Option<(u32, u32)>,
+        turn: video::Turn,
+    }
+
+    impl Stored {
+        fn of(native: &IMFMediaType) -> Result<Self> {
+            unsafe {
+                Ok(Self {
+                    size: split(native.GetUINT64(&MF_MT_FRAME_SIZE)?),
+                    aspect: native.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).ok().map(split),
+                    turn: video::Turn::clockwise(native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) / 90),
+                })
+            }
+        }
+
+        /// The size upright with square pixels.
+        fn shown(&self) -> (u32, u32) {
+            self.turn.size(video::square_size(self.size, self.aspect))
+        }
+
+        fn is_shaped(&self) -> bool {
+            !self.turn.is_none() || self.shown() != self.size
+        }
+    }
+
     pub struct Reader {
         source: IMFSourceReader,
         info: VideoInfo,
+        shown: Option<Shown>,
+        stored: Stored,
         last: Option<(f64, Frame)>,
         stride: i32,
         /// NV12 frames of this size, for encoding (see [`Reader::scaled`]).
@@ -1141,6 +1292,7 @@ mod native {
             let mf = Mf::new()?;
             let source = source(path, true, hardware)?;
             let info = info(&source, path)?;
+            let stored = Stored::of(&unsafe { source.GetNativeMediaType(VIDEO, 0)? })?;
             let stride = unsafe {
                 source.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                 source.SetStreamSelection(VIDEO, true)?;
@@ -1152,11 +1304,14 @@ mod native {
                 actual
                     .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                     .map(|v| v as i32)
-                    .unwrap_or(-(info.width as i32 * 4))
+                    .unwrap_or(-(stored.size.0 as i32 * 4))
             };
+            keep_every_picture(&source);
             Ok(Self {
                 source,
                 info,
+                shown: None,
+                stored,
                 last: None,
                 stride,
                 nv12: None,
@@ -1178,9 +1333,10 @@ mod native {
                 self.source.SetCurrentMediaType(VIDEO, None, &format)?;
                 let actual = self.source.GetCurrentMediaType(VIDEO)?;
                 ensure!(actual.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12, "The video decoder gives no NV12");
-                let stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(self.info.width as i32, |stride| stride as i32);
+                let stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(self.stored.size.0 as i32, |stride| stride as i32);
                 (stride, media_color(&actual))
             };
+            keep_every_picture(&self.source);
             self.stride = stride;
             self.last = None;
             self.planar = Some(color);
@@ -1191,20 +1347,15 @@ mod native {
         /// and converts it on the graphics card).
         pub fn video_frame(&mut self, time: f64) -> Result<video::VideoFrame> {
             let color = self.make_planar()?;
-            let (target, tolerance) = self.clamp(time);
+            let target = self.clamp(time);
             // Frames carry the file's times; `target` and the reader count in Media Foundation's.
             let shift = self.shift;
-            if let Some(frame) = &self.last_planes
-                && (target - (frame.pts + shift)).abs() < tolerance
-            {
-                return Ok(frame.clone());
-            }
-            let (sought, found) = self.locate(target, tolerance, self.last_planes.as_ref().map(|frame| frame.pts + shift))?;
+            let (sought, found) = self.locate(target, self.last_planes.as_ref().map(|frame| frame.pts + shift))?;
             if sought {
                 self.last_planes = None;
             }
             if let Some((position, sample)) = found {
-                let (width, height) = (self.info.width as usize, self.info.height as usize);
+                let (width, height) = (self.stored.size.0 as usize, self.stored.size.1 as usize);
                 let (chroma_width, chroma_height) = (width.div_ceil(2) * 2, height.div_ceil(2));
                 let (luma, chroma) = with_video_planes(&sample, width, height, self.stride, |bytes, top, pitch, chroma| {
                     let mut luma = Vec::with_capacity(width * height);
@@ -1222,6 +1373,7 @@ mod native {
                     Ok((luma, plane))
                 })?;
                 let fps = f64::from(self.info.fps.max(1.0));
+                let (across, down) = video::square_size(self.stored.size, self.stored.aspect);
                 let frame = video::VideoFrame {
                     width,
                     height,
@@ -1230,8 +1382,11 @@ mod native {
                     pts: (position - shift).max(0.0),
                     duration: 1.0 / fps,
                     color,
+                    shown: Some((across as usize, down as usize)).filter(|shown| *shown != (width, height)),
                 };
                 ensure!(frame.is_valid(), "Truncated video frame");
+                // The decoder's own planes come as they are stored.
+                let frame = if self.stored.turn.is_none() { frame } else { video::convert::turned(&frame, self.stored.turn) };
                 self.last_planes = Some(frame.clone());
                 return Ok(frame);
             }
@@ -1249,6 +1404,7 @@ mod native {
             let mf = Mf::new()?;
             let options = attrs()?;
             ensure!(path.is_file(), "Media file is unavailable");
+            super::demux::check(path)?;
             let url = wide(path);
             let source = unsafe {
                 options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hardware))?;
@@ -1259,6 +1415,9 @@ mod native {
                 MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), &options)?
             };
             let info = info(&source, path)?;
+            let stored = Stored::of(&unsafe { source.GetNativeMediaType(VIDEO, 0)? })?;
+            // The video processor fits such a picture between black bars.
+            ensure!(!stored.is_shaped(), "The video processor does not keep the shape of the picture");
             unsafe {
                 source.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                 source.SetStreamSelection(VIDEO, true)?;
@@ -1278,9 +1437,12 @@ mod native {
                     "Video processor ignored the export size"
                 );
             }
+            keep_every_picture(&source);
             Ok(Self {
                 source,
                 info,
+                shown: None,
+                stored,
                 last: None,
                 stride: width as i32,
                 nv12: Some((width as usize, height as usize)),
@@ -1292,66 +1454,110 @@ mod native {
             })
         }
 
-        /// The Media Foundation time of the frame shown at `time`, and how near a frame's
-        /// time must be to count.
-        fn clamp(&self, time: f64) -> (f64, f64) {
+        /// `time`, kept within the video, in Media Foundation's time.
+        fn clamp(&self, time: f64) -> f64 {
             let fps = f64::from(self.info.fps.max(1.0));
-            ((time.clamp(0.0, (self.info.duration - 1.0 / fps).max(0.0)) + self.shift).max(0.0), 0.48 / fps)
+            (time.clamp(0.0, (self.info.duration - 1.0 / fps).max(0.0)) + self.shift).max(0.0)
         }
 
-        /// Reads on to the frame shown at `target`, seeking when it lies
-        /// behind or far ahead of `last`. Returns whether it sought.
-        fn locate(&mut self, target: f64, tolerance: f64, last: Option<f64>) -> Result<(bool, Option<(f64, IMFSample)>)> {
-            let seek = last.is_none_or(|when| target < when || target - when > 0.5);
+        /// Moves the source to the keyframe at or before `time`, in Media Foundation's time.
+        fn seek(&self, time: f64) -> Result<()> {
+            let position = PROPVARIANT::from(ticks(time));
+            unsafe { self.source.SetCurrentPosition(&GUID::zeroed(), &position)? };
+            Ok(())
+        }
+
+        /// Reads on to the frame shown at `target`, seeking when it lies behind or far ahead of
+        /// `last`, the time of the frame handed out before. Returns whether it sought, and the
+        /// frame unless `last` still is the one.
+        fn locate(&mut self, target: f64, last: Option<f64>) -> Result<(bool, Option<(f64, IMFSample)>)> {
+            // Rounded times may put a frame a little late: it counts from almost half a frame
+            // before its time, but a long still stays up to its end.
+            let frame = 1.0 / f64::from(self.info.fps.max(1.0));
+            let appears = |previous: f64, next: f64| next - 0.48 * (next - previous).clamp(0.0, frame);
+            let (mut next, mut previous) = (None, None);
+            if let (Some(shown), Some(last)) = (self.shown.take(), last)
+                && target >= shown.from
+            {
+                if shown.next.as_ref().is_none_or(|(at, _)| target < appears(last, *at)) {
+                    self.shown = Some(shown);
+                    return Ok((false, None));
+                }
+                next = shown.next.filter(|(at, _)| target - at <= 0.5);
+                previous = Some(last);
+            }
+            let seek = next.is_none();
+            let mut sought = 0.0;
             if seek {
+                previous = None;
                 // With a time shift the last pictures lie past the duration Windows reports,
                 // and it refuses to seek there: seek earlier and read on.
-                let fps = f64::from(self.info.fps.max(1.0));
-                let position = PROPVARIANT::from(ticks(target.min((self.info.duration - 1.0 / fps).max(0.0))));
-                unsafe {
-                    self.source.SetCurrentPosition(&GUID::zeroed(), &position)?;
-                }
+                sought = target.min((self.info.duration - frame).max(0.0));
+                self.seek(sought)?;
             }
-            let mut previous = None;
-            while let Some((sample, stamp)) = read(&self.source, VIDEO)? {
-                let position = stamp as f64 / TICKS;
-                if position + tolerance >= target {
-                    return Ok((seek, Some((position, sample))));
+            // How far before the target to look next for a picture when there is none after it.
+            let mut back = 1.0;
+            let mut from = target;
+            let mut found: Option<(f64, IMFSample)> = None;
+            loop {
+                let read = match next.take() {
+                    Some(next) => Some(next),
+                    None => match read(&self.source, VIDEO) {
+                        Ok(read) => read.map(|(sample, stamp)| (stamp as f64 / TICKS, sample)),
+                        // Damage after the frame wanted does not hide it.
+                        Err(_) if found.as_ref().is_some_and(|(at, _)| target - at < frame) => return Ok((seek, found)),
+                        Err(error) => return Err(error),
+                    },
+                };
+                // Fragmented MP4 files give nothing after a seek past the start of their last
+                // picture: it is found from further back.
+                if read.is_none() && found.is_none() && sought > 0.0 {
+                    sought = (target - back).max(0.0);
+                    self.seek(sought)?;
+                    back *= 2.0;
+                    continue;
                 }
-                previous = Some((position, sample));
+                let start = match (&read, previous) {
+                    // Past the last picture, the last one read stays on screen.
+                    (None, _) => f64::INFINITY,
+                    (Some((at, _)), Some(previous)) => appears(previous, *at),
+                    (Some((at, _)), None) => at.min(target),
+                };
+                if start > target {
+                    self.shown = Some(Shown { from, next: read });
+                    return Ok((seek, found));
+                }
+                from = start;
+                previous = read.as_ref().map(|(at, _)| *at);
+                found = read;
             }
-            // Past the last picture, the last one read stays on screen.
-            Ok((seek, if seek { previous } else { None }))
         }
 
         /// The NV12 frame at `time` (tightly packed), for a reader made by
         /// [`Reader::scaled`].
         pub fn nv12(&mut self, time: f64) -> Result<&[u8]> {
             let (width, height) = self.nv12.context("Reader does not produce NV12")?;
-            let (target, tolerance) = self.clamp(time);
-            let cached = self.last_nv12.as_ref().is_some_and(|(when, _)| (target - when).abs() < tolerance);
-            if !cached {
-                let (sought, found) = self.locate(target, tolerance, self.last_nv12.as_ref().map(|(when, _)| *when))?;
-                if sought && found.is_none() {
-                    self.last_nv12 = None;
-                }
-                if let Some((position, sample)) = found {
-                    let mut pixels = self.last_nv12.take().map(|(_, pixels)| pixels).unwrap_or_default();
-                    pixels.resize(width * height * 3 / 2, 0);
-                    with_video_planes(&sample, width, height, self.stride, |bytes, top, pitch, chroma| {
-                        let (luma, uv) = pixels.split_at_mut(width * height);
-                        for (y, row) in luma.chunks_exact_mut(width).enumerate() {
-                            let at = top + y * pitch;
-                            row.copy_from_slice(&bytes[at..at + width]);
-                        }
-                        for (y, row) in uv.chunks_exact_mut(width).enumerate() {
-                            let at = chroma + y * pitch;
-                            row.copy_from_slice(&bytes[at..at + width]);
-                        }
-                        Ok(())
-                    })?;
-                    self.last_nv12 = Some((position, pixels));
-                }
+            let target = self.clamp(time);
+            let (sought, found) = self.locate(target, self.last_nv12.as_ref().map(|(when, _)| *when))?;
+            if sought && found.is_none() {
+                self.last_nv12 = None;
+            }
+            if let Some((position, sample)) = found {
+                let mut pixels = self.last_nv12.take().map(|(_, pixels)| pixels).unwrap_or_default();
+                pixels.resize(width * height * 3 / 2, 0);
+                with_video_planes(&sample, width, height, self.stride, |bytes, top, pitch, chroma| {
+                    let (luma, uv) = pixels.split_at_mut(width * height);
+                    for (y, row) in luma.chunks_exact_mut(width).enumerate() {
+                        let at = top + y * pitch;
+                        row.copy_from_slice(&bytes[at..at + width]);
+                    }
+                    for (y, row) in uv.chunks_exact_mut(width).enumerate() {
+                        let at = chroma + y * pitch;
+                        row.copy_from_slice(&bytes[at..at + width]);
+                    }
+                    Ok(())
+                })?;
+                self.last_nv12 = Some((position, pixels));
             }
             match &self.last_nv12 {
                 Some((_, pixels)) => Ok(pixels),
@@ -1360,9 +1566,11 @@ mod native {
         }
 
         pub fn frame(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
-            if self.planar.is_some() {
+            // Whether RGB comes out turned and squared depends on the graphics card; the
+            // decoder's planes never do.
+            if self.planar.is_some() || self.stored.is_shaped() {
                 let frame = self.video_frame(time)?;
-                let (width, height) = video::player::fit((frame.width, frame.height), limit);
+                let (width, height) = video::player::fit(frame.shown_size(), limit);
                 return Ok(Frame { width, height, rgba: video::convert::to_rgba(&frame, width, height).into() });
             }
             let source_width = self.info.width as usize;
@@ -1373,13 +1581,8 @@ mod native {
             if self.last.as_ref().is_some_and(|(_, frame)| (frame.width, frame.height) != (width, height)) {
                 self.last = None;
             }
-            let (target, tolerance) = self.clamp(time);
-            if let Some((when, frame)) = &self.last
-                && (target - when).abs() < tolerance
-            {
-                return Ok(frame.clone());
-            }
-            let (sought, found) = self.locate(target, tolerance, self.last.as_ref().map(|(when, _)| *when))?;
+            let target = self.clamp(time);
+            let (sought, found) = self.locate(target, self.last.as_ref().map(|(when, _)| *when))?;
             if sought {
                 self.last = None;
             }
@@ -1754,6 +1957,10 @@ mod native {
         };
         let Some((audio, _, native)) = streams.get(at) else { return Ok(Err(None)) };
         let audio = *audio;
+        // Windows converts even a rate no sound has.
+        if unsafe { native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.is_ok_and(|rate| rate > 0 && !super::decode::RATES.contains(&rate)) {
+            return Ok(Err(Some(audio_codec(native))));
+        }
         let pcm = media_type(MFMediaType_Audio, MFAudioFormat_PCM)?;
         set_pcm(&pcm, 2, RATE)?;
         unsafe {
@@ -1845,12 +2052,9 @@ mod native {
 
     pub fn extract_audio_stream(path: &Path, pick: Pick, out: &Path, progress: &dyn Fn(f64) -> Result<()>) -> Result<()> {
         let _mf = Mf::new()?;
-        let url = wide(out);
         let options = attrs()?;
-        let writer = unsafe {
-            options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?
-        };
+        unsafe { options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)? };
+        let writer = Sink::create(out, Some(&options))?;
         let audio = add_aac(&writer)?;
         unsafe { writer.BeginWriting()? };
         let block = RATE as usize / 10;
@@ -1881,8 +2085,7 @@ mod native {
         })?;
         flush(&mut bytes, &mut written)?;
         ensure!(written > 0, "The audio track is empty");
-        unsafe { writer.Finalize()? };
-        Ok(())
+        writer.finish()
     }
 
     fn sink_sample(bytes: &[u8], at: i64, duration: i64) -> Result<IMFSample> {
@@ -1973,14 +2176,49 @@ mod native {
         }
     }
 
+    /// A file being encoded. When the work is given up its encoder still finishes what it was
+    /// handed: the one of NVIDIA cards can take the program down when it is released at work.
+    struct Sink {
+        writer: IMFSinkWriter,
+        finished: bool,
+    }
+
+    impl Sink {
+        fn create(path: &Path, options: Option<&IMFAttributes>) -> Result<Self> {
+            let url = wide(path);
+            Ok(Self { writer: unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, options)? }, finished: false })
+        }
+
+        /// Completes the file.
+        fn finish(mut self) -> Result<()> {
+            self.finished = true;
+            Ok(unsafe { self.writer.Finalize()? })
+        }
+    }
+
+    impl std::ops::Deref for Sink {
+        type Target = IMFSinkWriter;
+
+        fn deref(&self) -> &IMFSinkWriter {
+            &self.writer
+        }
+    }
+
+    impl Drop for Sink {
+        fn drop(&mut self) {
+            if !self.finished {
+                let _ = unsafe { self.writer.Finalize() };
+            }
+        }
+    }
+
     /// Writes the mix from `from` to `to` (seconds) as AAC in the M4A file `out`.
     pub fn encode_sound(out: &Path, mixer: &mut Mixer, from: f64, to: f64, progress: impl Fn(f32) -> Result<()>) -> Result<()> {
         let _mf = Mf::new()?;
-        let url = wide(out);
         let options = attrs()?;
         let (writer, stream) = unsafe {
             options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            let writer = MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?;
+            let writer = Sink::create(out, Some(&options))?;
             let stream = add_aac(&writer)?;
             writer.BeginWriting()?;
             (writer, stream)
@@ -1994,11 +2232,29 @@ mod native {
             audio.advance(&writer, done)?;
             progress(done as f32 / frames as f32)?;
         }
-        unsafe { writer.Finalize()? };
-        Ok(())
+        writer.finish()
     }
 
     pub fn encode(
+        path: &Path,
+        source: &Path,
+        mixer: &mut Mixer,
+        settings: VideoOptions,
+        progress: impl Fn(f32) -> Result<()>,
+    ) -> Result<()> {
+        // On a busy computer Windows now and then finishes a file of a single picture before
+        // it has taken the picture in, and reports that there was none: it works the next time.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match encode_once(path, source, mixer, settings, &progress) {
+                Err(error) if tries < 5 && error.downcast_ref::<windows::core::Error>().is_some_and(|error| error.code() == MF_E_SINK_NO_SAMPLES_PROCESSED) => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn encode_once(
         path: &Path,
         source: &Path,
         mixer: &mut Mixer,
@@ -2015,9 +2271,10 @@ mod native {
             acceleration,
             ..
         } = settings;
+        let (widest, highest) = super::picture_limits(height > width);
         ensure!(
-            (2..=3840).contains(&width)
-                && (2..=2160).contains(&height)
+            (2..=widest).contains(&width)
+                && (2..=highest).contains(&height)
                 && width % 2 == 0
                 && height % 2 == 0
                 && (1..=120).contains(&fps)
@@ -2036,7 +2293,6 @@ mod native {
         );
         let dir = tempfile::tempdir_in(crate::archive::parent(path))?;
         let temp = dir.path().join("export.mp4");
-        let url = wide(&temp);
         let options = attrs()?;
         let writer = unsafe {
             options.SetUINT32(
@@ -2044,7 +2300,7 @@ mod native {
                 u32::from(hardware),
             )?;
             options.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &options)?
+            Sink::create(&temp, Some(&options))?
         };
         let h264 = video_type(MFVideoFormat_H264, settings)?;
         let nv12 = video_type(MFVideoFormat_NV12, settings)?;
@@ -2079,10 +2335,7 @@ mod native {
         audio.advance(&writer, last_audio)?;
         let bt709 = feed.bt709();
         drop(feed);
-        unsafe {
-            writer.Finalize()?;
-        }
-        drop(writer);
+        writer.finish()?;
         crate::archive::atomic_write(path, |target| {
             // Finalize and copying large encoded files can take seconds. Keep cancellation
             // live until the replacement file is complete.
@@ -2351,8 +2604,11 @@ mod native {
             send_audio(((u64::from(frame) + 1) * u64::from(RATE) / u64::from(fps)) as usize)?;
         }
         send_audio(usize::MAX)?;
-        unsafe { writer.Finalize()? };
-        Ok(())
+        match unsafe { writer.Finalize() } {
+            // Under load Windows now and then misses the picture of a clip that has only one.
+            Err(error) if error.code() == MF_E_SINK_NO_SAMPLES_PROCESSED && frames > 0 => write_test_clip(path, width, height, fps, frames, sounds),
+            result => Ok(result?),
+        }
     }
 
     /// The compressed video samples of a file, in order.
@@ -2365,6 +2621,63 @@ mod native {
             samples.push(with_sample(&sample, |bytes| Ok(bytes.to_vec()))?);
         }
         Ok(samples)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn padded_luma_planes_are_recognised_by_their_size() {
+            // 1088 lines for 1080, with a pitch of its own.
+            assert_eq!(nv12_rows(2048 * 1088 * 3 / 2, 2048, 1080), 1088);
+            assert_eq!(nv12_rows(1920 * 1080 * 3 / 2, 1920, 1080), 1080);
+            // Neither spare bytes at the end nor missing ones make padding.
+            assert_eq!(nv12_rows(1920 * 1080 * 3 / 2 + 4096, 1920, 1080), 1080);
+            assert_eq!(nv12_rows(1000, 1920, 1080), 1080);
+            assert_eq!(nv12_rows(1000, 0, 1080), 1080);
+        }
+
+        /// The rows of a picture two pixels (8 bytes) wide and four high.
+        fn rows(bytes: &[u8], pitch: i32) -> Result<Vec<u8>> {
+            let sample = sink_sample(bytes, 0, 1)?;
+            with_video_rows(&sample, 8, 4, pitch, |bytes, top, pitch| Ok((0..4).map(|row| bytes[(top + pitch * row) as usize]).collect()))
+        }
+
+        #[test]
+        fn picture_rows_are_found_in_packed_padded_and_flipped_buffers() -> Result<()> {
+            let _mf = Mf::new()?;
+            // Every byte says its row.
+            let image = |pitch: usize| -> Vec<u8> { (0..4u8).flat_map(|row| vec![row; pitch]).collect() };
+            assert_eq!(rows(&image(8), 8)?, [0, 1, 2, 3]);
+            assert_eq!(rows(&image(16), 16)?, [0, 1, 2, 3]);
+            // The buffer's own size counts where it disagrees with the declared pitch.
+            assert_eq!(rows(&image(12), 8)?, [0, 1, 2, 3]);
+            // A negative pitch stores the last row first.
+            assert_eq!(rows(&image(8), -8)?, [3, 2, 1, 0]);
+            assert_eq!(rows(&image(16), -16)?, [3, 2, 1, 0]);
+            // The padding of the last row may be missing.
+            assert_eq!(rows(&image(16)[..16 * 3 + 9], 16)?, [0, 1, 2, 3]);
+            for (bytes, pitch) in [(&image(8)[..31], 8), (&image(16)[..16 * 3 + 7], 16), (&image(8)[..4], 8), (&image(8)[..31], -8), (&[1][..], 0)] {
+                let error = rows(bytes, pitch).unwrap_err();
+                assert_eq!(error.to_string(), "Truncated video frame", "{} bytes", bytes.len());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn picture_planes_are_found_in_packed_and_padded_buffers() -> Result<()> {
+            let _mf = Mf::new()?;
+            let planes = |length: usize, height: usize, pitch: i32| with_video_planes(&sink_sample(&vec![0; length], 0, 1)?, 6, height, pitch, |_, top, pitch, chroma| Ok((top, pitch, chroma)));
+            assert_eq!(planes(6 * 15, 10, 6)?, (0, 6, 60));
+            assert_eq!(planes(8 * 15, 10, 6)?, (0, 8, 80));
+            // Twelve lines of luma for ten.
+            assert_eq!(planes(7 * 18, 10, 7)?, (0, 7, 84));
+            for length in [1, 6 * 14, 6 * 15 - 1] {
+                assert_eq!(planes(length, 10, 6).unwrap_err().to_string(), "Truncated video frame", "{length} bytes");
+            }
+            Ok(())
+        }
     }
 }
 

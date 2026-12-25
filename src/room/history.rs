@@ -120,6 +120,8 @@ pub struct Change {
     clips: Vec<Item<Clip>>,
     /// The order of tracks before and after, when the edit moved any.
     order: Option<(Vec<String>, Vec<String>)>,
+    /// Open to its author only because the room was in Edit mode.
+    pub(super) editing: bool,
 }
 
 fn places<'a>(scene: &'a Scene, trash: &'a [Line]) -> BTreeMap<u64, (Place, &'a Line)> {
@@ -174,6 +176,25 @@ impl Change {
         }
     }
 
+    /// Hides the recordings of everyone or of one participant (`whose`) that this step can
+    /// bring back into the room. The step keeps its marks of the `takes` (line and media) and
+    /// `clips` that are in the room now: it compares them with the room's own.
+    pub(super) fn hide_absent(&mut self, whose: Option<&str>, takes: &BTreeSet<(u64, String)>, clips: &BTreeSet<String>) {
+        for row in &mut self.rows {
+            let id = row.id;
+            for (_, line) in row.before.iter_mut().chain(&mut row.after) {
+                hide_line(line, whose, |asset| !takes.contains(&(id, asset.to_owned())));
+            }
+        }
+        for item in self.clips.iter_mut().filter(|item| !clips.contains(&item.key)) {
+            for (_, clip) in item.before.iter_mut().chain(&mut item.after) {
+                if whose.is_none_or(|name| clip.recorded_by == name) {
+                    clip.revealed = false;
+                }
+            }
+        }
+    }
+
     /// The change from one state of the scene and trash to another.
     pub fn between(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line]) -> Result<Self> {
         let old = object(&scene_head(before))?;
@@ -209,6 +230,7 @@ impl Change {
             tracks: items(&before.tracks, &after.tracks),
             clips: items(&before.clips, &after.clips),
             order: track_order(&before.tracks, &after.tracks),
+            editing: false,
         })
     }
 
@@ -224,6 +246,7 @@ impl Change {
             tracks: self.tracks.iter().map(Item::reversed).collect(),
             clips: self.clips.iter().map(Item::reversed).collect(),
             order: self.order.as_ref().map(|(before, after)| (after.clone(), before.clone())),
+            editing: self.editing,
         }
     }
 
@@ -313,6 +336,15 @@ impl Change {
             }
         }
         staged.validate()?;
+        // A line in the trash that links a preset which is gone now keeps its sound as its
+        // own, as when a preset is deleted. It could never be restored otherwise.
+        for line in &mut bin {
+            for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+                if !staged.valid_preset_ref(take.voice_preset_id.as_deref(), None) {
+                    crate::voice::detach(scene, take);
+                }
+            }
+        }
         if bin.len() > MAX_LINES {
             let excess = bin.len() - MAX_LINES;
             bin.drain(..excess);
@@ -337,6 +369,16 @@ impl Change {
             found.push(clip.asset.clone());
         }
         found
+    }
+}
+
+/// Takes back the reveal of a line's takes, previous ones included: of everyone's or of one
+/// participant's (`whose`), where `which` holds for their media.
+pub(super) fn hide_line(line: &mut Line, whose: Option<&str>, which: impl Fn(&str) -> bool) {
+    for take in std::iter::once(&mut line.take).chain(&mut line.take_history) {
+        if whose.is_none_or(|name| take.recorded_by.as_deref() == Some(name)) && take.asset.as_deref().is_none_or(&which) {
+            take.blind_revealed = false;
+        }
     }
 }
 

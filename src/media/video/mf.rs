@@ -93,13 +93,43 @@ fn activations(subtype: GUID) -> Result<Vec<IMFActivate>> {
 struct Transform {
     transform: IMFTransform,
     output: GUID,
-    /// Coded size and row pitch of output frames.
-    size: (u32, u32),
-    stride: usize,
+    shape: Shape,
     provides_samples: bool,
     sample_size: u32,
     _mf: Mf,
 }
+
+/// Where the picture is in the output frames.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Coded size and row pitch.
+    size: (u32, u32),
+    stride: usize,
+    /// The part to show (left, top, width, height), when the decoder says.
+    aperture: Option<(u32, u32, u32, u32)>,
+}
+
+impl Shape {
+    /// The part to show (left, top, width, height) of a track declared `width`×`height`. The
+    /// container cuts the padding off pictures whose stream leaves it in; a stream that
+    /// changed to a picture of another size counts for itself. `shown` is the part to show when
+    /// the decoder does not know it.
+    fn window(&self, shown: Option<(u32, u32, u32, u32)>, width: u32, height: u32) -> (usize, usize, usize, usize) {
+        let (coded_width, coded_height) = self.size;
+        let whole = (0, 0, coded_width, coded_height);
+        let inside = |(left, top, width, height): &(u32, u32, u32, u32)| {
+            *width > 0 && *height > 0 && left.saturating_add(*width) <= coded_width && top.saturating_add(*height) <= coded_height
+        };
+        let cropped = self.aperture.filter(|(left, top, ..)| left + top > 0);
+        let (left, top, shown_width, shown_height) = cropped.or(shown).or(self.aperture).filter(inside).unwrap_or(whole);
+        let padded = |shown: u32, declared: u32| declared > 0 && (declared..declared + PADDING).contains(&shown);
+        let (width, height) = if padded(shown_width, width) && padded(shown_height, height) { (width, height) } else { (shown_width, shown_height) };
+        (left as usize, top as usize, width as usize, height as usize)
+    }
+}
+
+/// Rows and columns codecs pad a picture with at most (the largest blocks are 64 wide).
+const PADDING: u32 = 64;
 
 pub struct MfDecoder {
     subtype: GUID,
@@ -107,6 +137,9 @@ pub struct MfDecoder {
     transform: Option<Transform>,
     /// Parameter sets (Annex B) sent before the first packet after a reset.
     parameter_sets: Vec<u8>,
+    /// The part of the picture to show, when the parameter sets given to the decoder say to
+    /// show all of it.
+    shown: Option<(u32, u32, u32, u32)>,
     configured: bool,
     /// NAL length size of length-prefixed H.264/HEVC packets.
     length_size: usize,
@@ -124,14 +157,23 @@ unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
     fn new(track: &Track, subtype: GUID, device: Option<Device>) -> Self {
-        let config = match track.codec {
+        let mut config = match track.codec {
             CodecId::H264 => nal::avcc(&track.private),
             CodecId::Hevc => nal::hvcc(&track.private),
             _ => None,
         };
         let mut parameter_sets = Vec::new();
         let mut color = track.color.unwrap_or_default();
-        if let Some(config) = &config {
+        let mut shown = None;
+        if let Some(config) = &mut config {
+            // The decoder of Windows leaves out the last columns of a picture cropped at the
+            // left: it gets the whole picture to decode, which is cropped here.
+            for unit in config.parameter_sets.iter_mut().filter(|_| track.codec == CodecId::H264) {
+                if let Some((whole, part)) = nal::h264_whole(unit) {
+                    *unit = whole;
+                    shown = Some(part);
+                }
+            }
             nal::to_annex_b(config.parameter_sets.iter().map(Vec::as_slice), &mut parameter_sets);
             let sps = config.parameter_sets.iter().find_map(|unit| if track.codec == CodecId::H264 { nal::h264_sps(unit) } else { nal::hevc_sps(unit) });
             if let Some(sps) = sps {
@@ -145,6 +187,7 @@ impl MfDecoder {
             track: track.clone(),
             transform: None,
             parameter_sets,
+            shown,
             configured: false,
             length_size: config.map_or(0, |config| config.length_size),
             times: BTreeMap::new(),
@@ -162,12 +205,11 @@ impl MfDecoder {
             let mut last = anyhow!("Windows has no decoder for this video");
             for activate in activations(self.subtype)? {
                 match unsafe { self.configure(&activate) } {
-                    Ok((transform, output, size, stride, info)) => {
+                    Ok((transform, output, shape, info)) => {
                         self.transform = Some(Transform {
                             transform,
                             output,
-                            size,
-                            stride,
+                            shape,
                             provides_samples: info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0,
                             sample_size: info.cbSize,
                             _mf: mf,
@@ -184,7 +226,7 @@ impl MfDecoder {
         self.transform.as_mut().context("Media Foundation decoder is missing")
     }
 
-    unsafe fn configure(&self, activate: &IMFActivate) -> Result<(IMFTransform, GUID, (u32, u32), usize, MFT_OUTPUT_STREAM_INFO)> {
+    unsafe fn configure(&self, activate: &IMFActivate) -> Result<(IMFTransform, GUID, Shape, MFT_OUTPUT_STREAM_INFO)> {
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
             if let Some(device) = &self.device {
@@ -204,11 +246,11 @@ impl MfDecoder {
             }
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
             transform.SetInputType(0, &input, 0)?;
-            let (output, size, stride) = choose_output(&transform)?;
+            let (output, shape) = choose_output(&transform)?;
             let info = transform.GetOutputStreamInfo(0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok((transform, output, size, stride, info))
+            Ok((transform, output, shape, info))
         }
     }
 
@@ -260,11 +302,10 @@ impl MfDecoder {
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let (output, size, stride) = choose_output(&transform.transform)?;
+                    let (output, shape) = choose_output(&transform.transform)?;
                     let info = unsafe { transform.transform.GetOutputStreamInfo(0)? };
                     transform.output = output;
-                    transform.size = size;
-                    transform.stride = stride;
+                    transform.shape = shape;
                     transform.provides_samples = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
                     transform.sample_size = info.cbSize;
                 }
@@ -278,14 +319,13 @@ impl MfDecoder {
         let transform = self.transform.as_ref().context("Media Foundation decoder is missing")?;
         let ticks = unsafe { sample.GetSampleTime() }.unwrap_or(0);
         let (pts, duration) = self.times.range(ticks - 5..=ticks + 5).next().map(|(_, times)| *times).unwrap_or((ticks as f64 / TICKS, self.nominal));
-        let (coded_width, coded_height) = (transform.size.0 as usize, transform.size.1 as usize);
-        let width = if self.track.width > 0 { (self.track.width as usize).min(coded_width) } else { coded_width };
-        let height = if self.track.height > 0 { (self.track.height as usize).min(coded_height) } else { coded_height };
+        let (coded_width, coded_height) = (transform.shape.size.0 as usize, transform.shape.size.1 as usize);
+        let window = transform.shape.window(self.shown, self.track.width, self.track.height);
         let wide = transform.output == MFVideoFormat_P010;
         if let Some(device) = &mut self.device {
             let surface = unsafe { sample.GetBufferByIndex(0) }.ok().and_then(|buffer| buffer.cast::<IMFDXGIBuffer>().ok());
             let Some(surface) = surface else { bail!("The Windows decoder decoded on the processor instead of the graphics card") };
-            let (surface, width, height) = device.read(&surface, width, height)?;
+            let (surface, width, height) = device.read(&surface, window)?;
             let (format, planes) = surface.planes(width, height);
             let frame = VideoFrame {
                 width,
@@ -295,55 +335,61 @@ impl MfDecoder {
                 pts,
                 duration,
                 color: self.color,
+                shown: None,
             };
             ensure!(frame.is_valid(), "Media Foundation decoder produced a damaged frame");
             return Ok(frame);
         }
+        let (left, top, width, height) = window;
+        let (chroma_width, chroma_height) = (width.div_ceil(2) * 2, height.div_ceil(2));
         let unit = if wide { 2 } else { 1 };
         let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
         let mut address = ptr::null_mut();
         let mut length = 0u32;
         unsafe { buffer.Lock(&mut address, None, Some(&mut length))? };
         let bytes = if address.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(address, length as usize) } };
-        let pitch = transform.stride.max(coded_width * unit);
+        let pitch = transform.shape.stride.max(coded_width.div_ceil(2) * 2 * unit);
         let rows = crate::media::native::nv12_rows(bytes.len(), pitch, coded_height);
-        let copied = (|| -> Result<(Samples, Samples, usize)> {
+        let copied = (|| -> Result<(Samples, Samples)> {
             let chroma_start = rows * pitch;
-            ensure!(chroma_start + (height / 2).saturating_sub(1) * pitch + width * unit <= bytes.len() && height * pitch <= bytes.len(), "Truncated video frame");
-            let take = |start: usize, rows: usize| -> Vec<u8> {
-                let mut plane = Vec::with_capacity(rows * width * unit);
+            let take = |start: usize, samples: usize, rows: usize| -> Result<Vec<u8>> {
+                let mut plane = Vec::with_capacity(rows * samples * unit);
                 for row in 0..rows {
-                    plane.extend_from_slice(&bytes[start + row * pitch..start + row * pitch + width * unit]);
+                    let at = start + left * unit + row * pitch;
+                    // An odd height may leave the last chroma row out of the buffer.
+                    let at = if row > 0 && at + samples * unit > bytes.len() { at - pitch } else { at };
+                    plane.extend_from_slice(bytes.get(at..at + samples * unit).context("Truncated video frame")?);
                 }
-                plane
+                Ok(plane)
             };
-            let luma = take(0, height);
-            let chroma = take(chroma_start, height.div_ceil(2));
+            let luma = take(top * pitch, width, height)?;
+            let chroma = take(chroma_start + top / 2 * pitch, chroma_width, chroma_height)?;
             Ok(if wide {
                 let words = |data: Vec<u8>| Samples::U16(Arc::new(data.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()));
-                (words(luma), words(chroma), width)
+                (words(luma), words(chroma))
             } else {
-                (Samples::U8(Arc::new(luma)), Samples::U8(Arc::new(chroma)), width)
+                (Samples::U8(Arc::new(luma)), Samples::U8(Arc::new(chroma)))
             })
         })();
         unsafe { buffer.Unlock()? };
-        let (luma, chroma, stride) = copied?;
+        let (luma, chroma) = copied?;
         let frame = VideoFrame {
             width,
             height,
             format: if wide { PixelFormat::P010 } else { PixelFormat::Nv12 },
-            planes: vec![Plane::packed(luma, stride, height), Plane::packed(chroma, stride, height.div_ceil(2))],
+            planes: vec![Plane::packed(luma, width, height), Plane::packed(chroma, chroma_width, chroma_height)],
             pts,
             duration,
             color: self.color,
+            shown: None,
         };
         ensure!(frame.is_valid(), "Media Foundation decoder produced a damaged frame");
         Ok(frame)
     }
 }
 
-/// Picks NV12 (8-bit) or P010 (deeper) output and returns it with the coded size and pitch.
-fn choose_output(transform: &IMFTransform) -> Result<(GUID, (u32, u32), usize)> {
+/// Picks NV12 (8-bit) or P010 (deeper) output and returns it with its shape.
+fn choose_output(transform: &IMFTransform) -> Result<(GUID, Shape)> {
     unsafe {
         let mut chosen = None;
         for index in 0..64 {
@@ -361,8 +407,21 @@ fn choose_output(transform: &IMFTransform) -> Result<(GUID, (u32, u32), usize)> 
         let (width, height) = split(current.GetUINT64(&MF_MT_FRAME_SIZE)?);
         let unit = if subtype == MFVideoFormat_P010 { 2 } else { 1 };
         let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(width as usize * unit, |stride| (stride as i32).unsigned_abs() as usize);
-        Ok((subtype, (width, height), stride))
+        Ok((subtype, Shape { size: (width, height), stride, aperture: aperture(&current) }))
     }
+}
+
+/// The part of the picture a video type says to show: left, top, width, height.
+fn aperture(format: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
+    [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE].iter().find_map(|key| {
+        let mut area = [0u8; size_of::<MFVideoArea>()];
+        unsafe { format.GetBlob(key, &mut area, None) }.ok()?;
+        // An MFVideoArea: two offsets of a 16-bit fraction and a 16-bit whole part, and the size.
+        let whole = |at: usize| u32::from(u16::from_le_bytes([area[at + 2], area[at + 3]]));
+        let size = |at: usize| u32::from_le_bytes([area[at], area[at + 1], area[at + 2], area[at + 3]]);
+        // Chroma samples lie on even columns and rows.
+        Some((whole(0) & !1, whole(4) & !1, size(8), size(12)))
+    })
 }
 
 fn sample(data: &[u8], ticks: i64, duration: i64, keyframe: bool) -> Result<IMFSample> {

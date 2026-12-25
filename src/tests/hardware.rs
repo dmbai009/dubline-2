@@ -93,7 +93,7 @@ fn matches_the_reference(factory: Factory) -> Result<Vec<&'static str>> {
         if factory.backend == Backend::Nvdec {
             assert_eq!(ours.color, software.color, "{name}: colour on {:?}", factory.backend);
         } else {
-            assert_eq!(ours.color.guess(180), software.color.guess(180), "{name}: colour on {:?}", factory.backend);
+            assert_eq!(ours.color.guess(320, 180), software.color.guess(320, 180), "{name}: colour on {:?}", factory.backend);
         }
         assert_eq!(ours.format.bit_depth(), software.format.bit_depth(), "{name}");
         taken.push(*name);

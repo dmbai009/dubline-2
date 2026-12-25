@@ -193,4 +193,102 @@ mod tests {
         assert_eq!(seven.layout(8), Some(vec![FrontLeft, Center, FrontRight, SideLeft, SideRight, Lfe, BackLeft, BackRight]));
         assert_eq!(seven.layout(7), None);
     }
+
+    /// Bits written most significant first; zeros up to `size` bytes after them.
+    fn frame(fields: &[(u32, usize)], size: usize) -> Vec<u8> {
+        let bits: Vec<u8> = fields.iter().flat_map(|(value, count)| (0..*count).rev().map(move |bit| (value >> bit & 1) as u8)).collect();
+        let mut bytes: Vec<u8> = bits.chunks(8).map(|byte| byte.iter().enumerate().fold(0, |sum, (at, bit)| sum | bit << (7 - at))).collect();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    /// An AC-3 syncframe of 128 bytes (A/52 §5.3): sync, CRC, 48 kHz at 32 kbps, bsid 8.
+    fn plain(acmod: u32, lfe: u32) -> Vec<u8> {
+        let mut fields = vec![(0x0B77, 16), (0, 16), (0, 2), (0, 6), (8, 5), (0, 3), (acmod, 3)];
+        // Mix levels stand before the LFE flag; ones, so that a shifted read shows.
+        if acmod & 1 != 0 && acmod != 1 {
+            fields.push((3 * (1 - lfe), 2));
+        }
+        if acmod & 4 != 0 {
+            fields.push((3 * (1 - lfe), 2));
+        }
+        if acmod == 2 {
+            fields.push((3 * (1 - lfe), 2));
+        }
+        fields.extend([(lfe, 1), (31 * (1 - lfe), 5)]);
+        frame(&fields, 128)
+    }
+
+    /// An E-AC-3 syncframe (A/52 Annex E): stream type, size, layout, optional compression
+    /// word and channel map.
+    fn enhanced(size: usize, acmod: u32, lfe: u32, compression: bool, map: Option<u32>) -> Vec<u8> {
+        let mut fields = vec![(0x0B77, 16), (u32::from(map.is_some()), 2), (0, 3), (size as u32 / 2 - 1, 11), (0, 2), (3, 2), (acmod, 3), (lfe, 1), (16, 5), (27, 5)];
+        for _ in 0..if acmod == 0 { 2 } else { 1 } {
+            fields.push((u32::from(compression), 1));
+            if compression {
+                fields.push((0xA5, 8));
+            }
+            fields.push((27, 5));
+        }
+        fields.pop();
+        if let Some(map) = map {
+            fields.extend([(u32::from(map != 0), 1), (map, 16)]);
+        }
+        frame(&fields, size)
+    }
+
+    #[test]
+    fn reads_the_channel_mode_and_the_lfe_from_the_headers() {
+        for acmod in 0..8 {
+            for lfe in 0..2 {
+                let expected = Program { acmod: acmod as u8, lfe: lfe == 1, extensions: Vec::new() };
+                assert_eq!(Program::read(&plain(acmod, lfe)), Some(expected.clone()), "AC-3 mode {acmod} LFE {lfe}");
+                for compression in [false, true] {
+                    assert_eq!(Program::read(&enhanced(64, acmod, lfe, compression, None)), Some(expected.clone()), "E-AC-3 mode {acmod} LFE {lfe}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dependent_frame_adds_the_speakers_of_its_channel_map() {
+        let seven = vec![FrontLeft, Center, FrontRight, SideLeft, SideRight, Lfe, BackLeft, BackRight];
+        for compression in [false, true] {
+            // The back pair alone, and with the side pair the first frame already has.
+            for (acmod, map) in [(2, 0x0200), (6, 0x1A00)] {
+                let packet = [enhanced(64, 7, 1, false, None), enhanced(32, acmod, 0, compression, Some(map))].concat();
+                assert_eq!(Program::read(&packet).and_then(|program| program.layout(8)), Some(seven.clone()), "map {map:04x}");
+                // An extension cut off with its packet is left out.
+                for length in 64..64 + 8 {
+                    assert_eq!(Program::read(&packet[..length]).map(|program| program.extensions), Some(Vec::new()), "{length} bytes");
+                }
+            }
+        }
+        // The next program of a packet is not an extension.
+        let two = [enhanced(64, 2, 0, false, None), enhanced(64, 7, 1, false, None)].concat();
+        assert_eq!(Program::read(&two), Some(Program { acmod: 2, lfe: false, extensions: Vec::new() }));
+    }
+
+    #[test]
+    fn truncated_headers_are_no_program() {
+        for whole in [plain(7, 1), enhanced(64, 7, 1, true, None)] {
+            assert!((0..8).all(|length| Program::read(&whole[..length]).is_none()));
+            // Whatever is cut later, reading does not panic.
+            (8..whole.len()).for_each(|length| drop(Program::read(&whole[..length])));
+        }
+        assert_eq!(Program::read(&[0; 64]), None);
+    }
+
+    #[test]
+    fn reads_the_headers_of_real_files() -> Result<()> {
+        use crate::media::demux::{self, TrackKind};
+        for (name, acmod, lfe) in [("ac3_51.mkv", 7, true), ("eac3_51.mp4", 7, true)] {
+            let mut demuxer = demux::open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media").join(name))?;
+            let track = demuxer.tracks().iter().position(|track| track.kind == TrackKind::Audio).expect("audio");
+            demuxer.select(&[track]);
+            let packet = demuxer.read()?.expect("a packet");
+            assert_eq!(Program::read(&packet.data), Some(Program { acmod, lfe, extensions: Vec::new() }), "{name}");
+        }
+        Ok(())
+    }
 }

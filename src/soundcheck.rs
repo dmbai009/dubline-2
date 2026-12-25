@@ -761,4 +761,61 @@ mod tests {
         assert_eq!(reader.len(), 24_000);
         Ok(())
     }
+
+    /// A microphone at `rate` hearing every click of [`clicks`] its `delay` seconds late, by
+    /// band-limited interpolation of the 48 kHz clicks.
+    fn heard_at(rate: u32, delays: &[f64]) -> (Vec<f32>, Vec<f64>) {
+        let clicks = clicks(1.0);
+        let template = chirp(RATE);
+        let mut samples = vec![0.0; ((clicks.length + 1.0) * f64::from(rate)) as usize];
+        for (at, delay) in clicks.at.iter().zip(delays) {
+            let first = ((at + delay) * f64::from(rate)).floor() as usize;
+            for (index, sample) in samples.iter_mut().enumerate().skip(first).take(rate as usize / 50) {
+                let position = (index as f64 / f64::from(rate) - at - delay) * f64::from(RATE);
+                let near = position.floor() as i64;
+                for tap in near - 15..=near + 16 {
+                    let Some(value) = usize::try_from(tap).ok().and_then(|tap| template.get(tap)) else { continue };
+                    let x = std::f64::consts::PI * (position - tap as f64);
+                    let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                    *sample += (f64::from(*value) * sinc * (0.5 + 0.5 * (x / 16.0).cos()) * 0.2) as f32;
+                }
+            }
+        }
+        (samples, clicks.at)
+    }
+
+    #[test]
+    fn the_latency_does_not_depend_on_the_microphones_rate() {
+        for rate in [44_100, 96_000, 16_000] {
+            let (samples, at) = heard_at(rate, &[0.0837; CLICKS]);
+            match estimate_latency(&samples, rate, &at) {
+                Latency::Measured { ms, spread_ms, hits, confidence, .. } => {
+                    assert!((ms - 83.7).abs() < 0.1, "{rate} Hz: {ms}");
+                    assert!(spread_ms < 0.1, "{rate} Hz: {spread_ms}");
+                    assert_eq!((hits, confidence), (CLICKS, Confidence::High), "{rate} Hz");
+                }
+                other => panic!("{rate} Hz: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_that_disagree_lower_the_confidence() {
+        let measured = |delays: [f64; CLICKS]| {
+            let (samples, at) = heard_at(16_000, &delays);
+            match estimate_latency(&samples, 16_000, &at) {
+                Latency::Measured { ms, hits, confidence, .. } => (ms.round(), hits, confidence),
+                other => panic!("{other:?}"),
+            }
+        };
+        // One stray click is outvoted, two cost certainty, three leave a guess.
+        assert_eq!(measured([0.1, 0.1, 0.1, 0.25, 0.1, 0.1]), (100.0, 5, Confidence::High));
+        assert_eq!(measured([0.1, 0.02, 0.1, 0.25, 0.1, 0.1]), (100.0, 4, Confidence::Medium));
+        assert_eq!(measured([0.1, 0.02, 0.1, 0.25, 0.4, 0.1]), (100.0, 3, Confidence::Low));
+        // All agree roughly: one wanders by more than two milliseconds.
+        assert_eq!(measured([0.1, 0.1, 0.1, 0.1, 0.1, 0.1026]), (100.0, 6, Confidence::Medium));
+        // No two alike.
+        let (samples, at) = heard_at(16_000, &[0.02, 0.08, 0.15, 0.22, 0.31, 0.4]);
+        assert_eq!(estimate_latency(&samples, 16_000, &at), Latency::NotDetected { hits: 1, of: CLICKS });
+    }
 }

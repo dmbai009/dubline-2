@@ -23,7 +23,8 @@ enum Ask {
 
 /// Gain in decibels for the gain slider (silence at its bottom end).
 fn gain_db(gain: f32) -> f64 {
-    if gain <= 0.0001 { -40.0 } else { f64::from(20.0 * gain.log10()).clamp(-40.0, 12.0) }
+    // Rounded to what a gain holds, so that a level typed in decibels comes back as typed.
+    if gain <= 0.0001 { -40.0 } else { ((f64::from(20.0 * gain.log10()) * 1000.0).round() / 1000.0).clamp(-40.0, 12.0) }
 }
 
 fn db_gain(db: f64) -> f32 {
@@ -239,38 +240,33 @@ impl Studio {
         let (open, _) = self.section_header(ui, "free-place", lang.tr("free.place"), None);
         if open {
             ui.add_enabled_ui(editable, |ui| {
-                let mut start = clip.start;
-                let mut length = clip.length();
+                let number = |ui: &mut Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>| {
+                    widgets::number(ui, (label, &clip.id), value, |field| field.speed(0.01).range(range).max_decimals(3).suffix(" s"))
+                };
                 let (low_start, _) = trim_limits(clip, &others, false);
                 let (_, high_end) = trim_limits(clip, &others, true);
                 let mut changed = None;
                 egui::Grid::new(("free-place-grid", &clip.id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label(RichText::new(lang.tr("free.start")).size(12.0).color(palette.text));
-                    let response = ui.add(egui::DragValue::new(&mut start).speed(0.01).range(0.0..=crate::model::MAX_DURATION).max_decimals(3).suffix(" s"));
-                    if (response.drag_stopped() || response.lost_focus()) && (start - clip.start).abs() > 1e-6 {
+                    if let Some(start) = number(ui, "start", clip.start, 0.0..=crate::model::MAX_DURATION) {
                         changed = Some(FreeOp::MoveClips(vec![free::ClipMove { clip: clip.id.clone(), track: clip.track.clone(), start }]));
                     }
                     ui.end_row();
                     ui.label(RichText::new(lang.tr("free.length")).size(12.0).color(palette.text));
-                    let response = ui.add(egui::DragValue::new(&mut length).speed(0.01).range(MIN_CLIP..=(high_end - clip.start).max(MIN_CLIP)).max_decimals(3).suffix(" s"));
-                    if (response.drag_stopped() || response.lost_focus()) && (length - clip.length()).abs() > 1e-6 {
+                    if let Some(length) = number(ui, "length", clip.length(), MIN_CLIP..=(high_end - clip.start).max(MIN_CLIP)) {
                         changed = Some(FreeOp::TrimClip { clip: clip.id.clone(), start: clip.start, end: clip.start + length });
                     }
                     ui.end_row();
                     // Trimming the start keeps the end where it is.
-                    let mut source_in = clip.source_in;
                     ui.label(RichText::new(lang.tr("free.trimIn")).size(12.0).color(palette.text));
                     let lowest = (clip.source_in - (clip.start - low_start)).max(0.0);
-                    let response = ui.add(egui::DragValue::new(&mut source_in).speed(0.01).range(lowest..=(clip.source_out - MIN_CLIP).max(lowest)).max_decimals(3).suffix(" s"));
-                    if (response.drag_stopped() || response.lost_focus()) && (source_in - clip.source_in).abs() > 1e-6 {
+                    if let Some(source_in) = number(ui, "source_in", clip.source_in, lowest..=(clip.source_out - MIN_CLIP).max(lowest)) {
                         changed = Some(FreeOp::TrimClip { clip: clip.id.clone(), start: clip.start + (source_in - clip.source_in), end: clip.end() });
                     }
                     ui.end_row();
-                    let mut source_out = clip.source_out;
                     ui.label(RichText::new(lang.tr("free.trimOut")).size(12.0).color(palette.text));
                     let highest = clip.source_out + (high_end - clip.end());
-                    let response = ui.add(egui::DragValue::new(&mut source_out).speed(0.01).range((clip.source_in + MIN_CLIP)..=highest.max(clip.source_in + MIN_CLIP)).max_decimals(3).suffix(" s"));
-                    if (response.drag_stopped() || response.lost_focus()) && (source_out - clip.source_out).abs() > 1e-6 {
+                    if let Some(source_out) = number(ui, "source_out", clip.source_out, (clip.source_in + MIN_CLIP)..=highest.max(clip.source_in + MIN_CLIP)) {
                         changed = Some(FreeOp::TrimClip { clip: clip.id.clone(), start: clip.start, end: clip.end() + (source_out - clip.source_out) });
                     }
                     ui.end_row();
@@ -289,30 +285,30 @@ impl Studio {
                 let mut db = gain_db(shown);
                 free_row(&palette, ui, lang.tr("free.gain"), "", |ui, width| {
                     ui.spacing_mut().slider_width = (width - 70.0).max(40.0);
-                    let response = widgets::slider(ui, &mut db, -40.0..=12.0, 1, " dB");
+                    let (response, editing) = widgets::slider_edit(ui, &mut db, -40.0..=12.0, 1, " dB");
                     if response.changed() {
                         self.free_view.gain_draft = Some((vec![clip.id.clone()], db_gain(db)));
                     }
-                    let done = response.drag_stopped() || response.changed() && !response.dragged() && !response.has_focus() || response.lost_focus();
-                    if done && let Some((ids, gain)) = self.free_view.gain_draft.take() {
+                    if !editing
+                        && let Some((ids, gain)) = self.free_view.gain_draft.take()
+                        && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+                    {
                         asks.push(Ask::Edit(FreeOp::ClipGain { clips: ids, gain }));
                     }
                 });
-                let mut fade_in = clip.fade_in;
-                let mut fade_out = clip.fade_out;
                 let mut fades = None;
                 egui::Grid::new(("free-fades", &clip.id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     for (out, label) in [(false, "free.fadeIn"), (true, "free.fadeOut")] {
                         ui.label(RichText::new(lang.tr(label)).size(12.0).color(palette.text));
-                        let (value, other) = if out { (&mut fade_out, clip.fade_in) } else { (&mut fade_in, clip.fade_out) };
-                        let response = ui.add(egui::DragValue::new(value).speed(0.01).range(0.0..=(clip.length() - other).max(0.0)).max_decimals(3).suffix(" s"));
-                        if response.drag_stopped() || response.lost_focus() {
-                            fades = Some(());
+                        let (value, other) = if out { (clip.fade_out, clip.fade_in) } else { (clip.fade_in, clip.fade_out) };
+                        let limit = (clip.length() - other).max(0.0);
+                        if let Some(value) = widgets::number(ui, (label, &clip.id), value, |field| field.speed(0.01).range(0.0..=limit).max_decimals(3).suffix(" s")) {
+                            fades = Some(if out { (other, value) } else { (value, other) });
                         }
                         ui.end_row();
                     }
                 });
-                if fades.is_some() && ((fade_in - clip.fade_in).abs() > 1e-6 || (fade_out - clip.fade_out).abs() > 1e-6) {
+                if let Some((fade_in, fade_out)) = fades {
                     asks.push(Ask::Edit(FreeOp::ClipFades { clip: clip.id.clone(), fade_in, fade_out }));
                 }
                 self.envelope_preview(ui, clip, shown);
@@ -426,12 +422,14 @@ impl Studio {
             let value = if common.is_some() || self.free_view.gain_draft.is_some() { decibels(shown) } else { lang.tr("free.mixed").to_owned() };
             free_row(&palette, ui, lang.tr("free.gain"), if common.is_some() || self.free_view.gain_draft.is_some() { "" } else { &value }, |ui, width| {
                 ui.spacing_mut().slider_width = (width - 70.0).max(40.0);
-                let response = widgets::slider(ui, &mut db, -40.0..=12.0, 1, " dB");
+                let (response, editing) = widgets::slider_edit(ui, &mut db, -40.0..=12.0, 1, " dB");
                 if response.changed() {
                     self.free_view.gain_draft = Some((ids.clone(), db_gain(db)));
                 }
-                let done = response.drag_stopped() || response.changed() && !response.dragged() && !response.has_focus() || response.lost_focus();
-                if done && let Some((ids, gain)) = self.free_view.gain_draft.take() {
+                if !editing
+                    && let Some((ids, gain)) = self.free_view.gain_draft.take()
+                    && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+                {
                     asks.push(Ask::Edit(FreeOp::ClipGain { clips: ids, gain }));
                 }
             });
@@ -471,6 +469,8 @@ impl Studio {
     }
 
     fn track_inspector(&mut self, ui: &mut Ui, track: &FreeTrack, asks: &mut Vec<Ask>) {
+        let newest = self.newest_track(&track.id);
+        let track = newest.as_ref().unwrap_or(track);
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let me = self.prefs.name.clone();
@@ -531,7 +531,6 @@ impl Studio {
             ui.add_enabled_ui(can, |ui| {
                 let draft = self.free_view.mix_draft.clone().filter(|(id, ..)| *id == track.id);
                 let (volume, pan) = draft.as_ref().map_or((track.volume, track.pan), |(_, volume, pan)| (*volume, *pan));
-                let mut commit = false;
                 for field in 0..2 {
                     let (label, value, span, reset) = if field == 0 {
                         (lang.tr("free.volume"), f64::from(volume), 0.0..=f64::from(free::MAX_TRACK_VOLUME), 1.0)
@@ -549,10 +548,11 @@ impl Studio {
                             let rounded = ((next * 100.0).round() / 100.0) as f32;
                             self.free_view.mix_draft = Some(if field == 0 { (track.id.clone(), rounded, pan) } else { (track.id.clone(), volume, rounded) });
                         }
-                        commit |= response.drag_stopped() || response.clicked() || response.double_clicked();
                     });
                 }
-                if commit && let Some((_, volume, pan)) = self.free_view.mix_draft.take() {
+                if !widgets::holding(ui)
+                    && let Some((_, volume, pan)) = self.free_view.mix_draft.take_if(|(id, ..)| *id == track.id)
+                {
                     asks.push(Ask::Edit(FreeOp::TrackMix { track: track.id.clone(), volume, pan, muted: track.muted, solo: track.solo }));
                 }
                 ui.horizontal(|ui| {
@@ -615,3 +615,6 @@ impl Studio {
         });
     }
 }
+
+#[cfg(test)]
+mod clip_tests;

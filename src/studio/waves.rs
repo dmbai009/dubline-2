@@ -21,6 +21,8 @@ pub(super) enum WaveState {
 #[derive(Default)]
 pub(super) struct Waves {
     pub states: HashMap<String, WaveState>,
+    /// The pass each finished waveform was last asked for in.
+    used: std::cell::RefCell<HashMap<String, u64>>,
     queue: Option<Arc<Queue>>,
 }
 
@@ -49,9 +51,45 @@ impl Waves {
         if self.states.is_empty() { return; }
         let assets = scene.asset_refs();
         self.states.retain(|key, _| assets.contains(key.as_str()));
+        self.used.get_mut().retain(|key, _| assets.contains(key.as_str()));
         if let Some(queue) = &self.queue {
             queue.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(key, _)| assets.contains(key.as_str()));
+        }
+    }
+}
+
+/// Waveforms kept before those not used for longest are forgotten.
+const KEPT: usize = 600;
+
+impl Waves {
+    fn touch(&self, asset: &str, pass: u64) {
+        let mut used = self.used.borrow_mut();
+        match used.get_mut(asset) {
+            Some(last) => *last = pass,
+            None => {
+                used.insert(asset.to_owned(), pass);
+            }
+        }
+    }
+
+    /// Makes room for new waveforms: forgets finished ones that are off screen, the least
+    /// recently used first. Waiting and failed entries stay, since they are not asked for again.
+    fn trim(&mut self, pass: u64) {
+        let used = self.used.get_mut();
+        let mut old: Vec<(Option<u64>, String)> = self
+            .states
+            .iter()
+            .filter(|(_, state)| matches!(state, WaveState::Ready(_)))
+            .map(|(key, _)| (used.get(key).copied(), key.clone()))
+            .filter(|(last, _)| last.is_none_or(|last| last + 1 < pass))
+            .collect();
+        old.sort();
+        // A few more than needed, so that this does not run for every new waveform.
+        old.truncate((self.states.len() + KEPT / 10).saturating_sub(KEPT));
+        for (_, key) in old {
+            self.states.remove(&key);
+            used.remove(&key);
         }
     }
 }
@@ -158,16 +196,13 @@ fn compute_until(path: &Path, closed: &AtomicBool) -> Result<Wave> {
 impl Studio {
     /// Returns the peaks of an asset, starting a background decode when needed.
     pub(super) fn wave(&mut self, asset: &str) -> Option<Arc<Wave>> {
-        match self.waves.states.get(asset) {
+        match self.wave_state(asset) {
             Some(WaveState::Ready(wave)) => return Some(wave.clone()),
             Some(_) => return None,
             None => {}
         }
-        if self.waves.states.len() > 600 {
-            // Forget finished peaks only: waiting and failed entries are not requested again.
-            self.waves
-                .states
-                .retain(|_, state| !matches!(state, WaveState::Ready(_)));
+        if self.waves.states.len() > KEPT {
+            self.waves.trim(self.ctx.cumulative_pass_nr());
         }
         let path = match self.store.path(asset) {
             Ok(path) => path,
@@ -186,7 +221,11 @@ impl Studio {
     }
 
     pub(super) fn wave_state(&self, asset: &str) -> Option<&WaveState> {
-        self.waves.states.get(asset)
+        let state = self.waves.states.get(asset);
+        if matches!(state, Some(WaveState::Ready(_))) {
+            self.waves.touch(asset, self.ctx.cumulative_pass_nr());
+        }
+        state
     }
 }
 
@@ -250,7 +289,7 @@ mod tests {
     fn changing_scenes_frees_peaks_and_closing_stops_idle_workers() {
         let (send, events) = crossbeam_channel::unbounded();
         let queue = Queue::start(send, Context::default());
-        let mut waves = Waves { queue: Some(queue), states: HashMap::new() };
+        let mut waves = Waves { queue: Some(queue), states: HashMap::new(), used: Default::default() };
         let data = Arc::new(Wave { peaks: vec![0.1; 100_000], rms: vec![], duration: 1000.0 });
         for i in 0..1000 {
             waves.states.insert(format!("recordings/{i}.wav"), WaveState::Ready(data.clone()));
@@ -261,6 +300,61 @@ mod tests {
         assert!(waves.states.is_empty());
         drop(waves);
         assert!(matches!(events.recv_timeout(Duration::from_secs(2)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)));
+    }
+
+    /// A studio that has worked out `count` waveforms, named by number.
+    fn many(dir: &Path, count: usize) -> Result<Studio> {
+        std::fs::write(dir.join("settings.json"), r#"{"check_updates":false}"#)?;
+        let mut app = Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())?;
+        let data = Arc::new(Wave { peaks: vec![0.1; 10], rms: vec![], duration: 0.1 });
+        for i in 0..count {
+            app.waves.states.insert(format!("recordings/{i}.wav"), WaveState::Ready(data.clone()));
+        }
+        Ok(app)
+    }
+
+    #[test]
+    fn a_failed_waveform_is_not_tried_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = many(dir.path(), 700)?;
+        app.waves.states.insert("recordings/broken.wav".into(), WaveState::Failed);
+        for _ in 0..3 {
+            assert!(app.wave("recordings/broken.wav").is_none());
+            assert!(matches!(app.wave_state("recordings/broken.wav"), Some(WaveState::Failed)));
+        }
+        // Not even after many others came and went.
+        assert!(app.wave("recordings/new.wav").is_none());
+        assert!(matches!(app.wave_state("recordings/broken.wav"), Some(WaveState::Failed)));
+        assert!(app.waves.queue.is_some(), "The new one is worked out");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_waveform_keeps_those_on_screen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = many(dir.path(), 601)?;
+        assert!(app.wave("recordings/7.wav").is_some());
+        app.wave("recordings/new.wav");
+        assert!(app.wave("recordings/7.wav").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn waveforms_off_screen_make_room_for_new_ones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = many(dir.path(), 700)?;
+        let pass = |ctx: &Context| ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let ctx = app.ctx.clone();
+        assert!(app.wave("recordings/1.wav").is_some());
+        for _ in 0..3 {
+            pass(&ctx);
+        }
+        assert!(app.wave("recordings/7.wav").is_some());
+        app.wave("recordings/new.wav");
+        assert!(app.waves.states.len() <= KEPT, "{}", app.waves.states.len());
+        assert!(app.wave_state("recordings/7.wav").is_some());
+        assert!(app.wave_state("recordings/1.wav").is_some(), "Used more recently than the others");
+        Ok(())
     }
 
     fn wav(path: &Path, rate: u32, frames: usize, sample: impl Fn(usize) -> f32) -> Result<()> {

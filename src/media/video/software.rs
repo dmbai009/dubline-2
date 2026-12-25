@@ -4,7 +4,8 @@
 //! Presentation times: decoders that pass a tag through each frame get a serial keyed to the
 //! packet's times ([`Keyed`]); the others hand out frames in display order, so a frame takes
 //! the earliest time still waiting ([`Pending`]). That second way is also right for AVI, whose
-//! times count frames in decoding order. After a seek, packets presented before the keyframe
+//! times count frames in decoding order. H.264 and HEVC frames also carry their place in display
+//! order, which finds their own time when pictures before them were lost. After a seek, packets presented before the keyframe
 //! (open-GOP leading pictures) are left out: the decoder could not show them.
 // A build without some decoders leaves helpers and branches unused.
 #![cfg_attr(
@@ -59,12 +60,28 @@ pub fn open(track: &Track) -> Result<Box<dyn VideoDecoder>> {
 /// Presentation times waiting for frames that come out in display order.
 #[derive(Default)]
 struct Pending {
-    times: Vec<(f64, f64)>,
+    times: Vec<Waiting>,
+    /// Counts the restarts of the picture order.
+    sequence: u32,
+    /// The times turned out to count pictures in decoding order.
+    decode_order: bool,
+}
+
+struct Waiting {
+    pts: f64,
+    duration: f64,
+    /// The sequence and place of the picture, when its header could be read.
+    order: Option<(u32, nal::Order)>,
 }
 
 impl Pending {
     fn push(&mut self, pts: f64, duration: f64) {
-        self.times.push((pts, duration));
+        self.push_ordered(pts, duration, None);
+    }
+
+    fn push_ordered(&mut self, pts: f64, duration: f64, order: Option<nal::Order>) {
+        self.sequence += u32::from(order.is_some_and(|order| order.restarts));
+        self.times.push(Waiting { pts, duration, order: order.map(|order| (self.sequence, order)) });
         // A decoder that swallowed pictures leaves their times: keep the latest few.
         if self.times.len() > 64 {
             self.pop();
@@ -73,12 +90,36 @@ impl Pending {
 
     /// The earliest waiting time.
     fn pop(&mut self) -> Option<(f64, f64)> {
-        let earliest = (0..self.times.len()).min_by(|a, b| self.times[*a].0.total_cmp(&self.times[*b].0))?;
-        Some(self.times.swap_remove(earliest))
+        let earliest = (0..self.times.len()).min_by(|a, b| self.times[*a].pts.total_cmp(&self.times[*b].pts))?;
+        let waiting = self.times.swap_remove(earliest);
+        Some((waiting.pts, waiting.duration))
+    }
+
+    /// The time of the picture with this `PicOrderCnt`. Earlier times still waiting belong to
+    /// pictures the decoder lost, else those would have come out before.
+    fn pop_ordered(&mut self, count: i32) -> Option<(f64, f64)> {
+        let own = |waiting: &&Waiting| waiting.order.is_some_and(|(_, order)| count.rem_euclid(order.modulus as i32) as u32 == order.count);
+        let found = self.times.iter().filter(own).min_by(|a, b| a.pts.total_cmp(&b.pts)).and_then(|waiting| Some((waiting.pts, waiting.order?)));
+        let Some((pts, (sequence, order))) = found.filter(|_| !self.decode_order) else {
+            return self.pop();
+        };
+        let shown_later = |waiting: &Waiting| {
+            waiting.order.is_some_and(|(other, place)| {
+                let ahead = (place.count + order.modulus - order.count) % order.modulus;
+                other > sequence || other == sequence && ahead > 0 && ahead < order.modulus / 2
+            })
+        };
+        if self.times.iter().any(|waiting| waiting.pts < pts && shown_later(waiting)) {
+            self.decode_order = true;
+            return self.pop();
+        }
+        self.times.retain(|waiting| waiting.pts >= pts);
+        self.pop()
     }
 
     fn clear(&mut self) {
         self.times.clear();
+        self.decode_order = false;
     }
 }
 
@@ -220,6 +261,7 @@ fn planar(width: usize, height: usize, chroma: Chroma, bits: u8, planes: [(Sampl
         pts,
         duration,
         color,
+        shown: None,
     };
     frame.is_valid().then_some(frame)
 }
@@ -245,6 +287,7 @@ mod h264 {
         length_size: usize,
         parameter_sets: Vec<u8>,
         configured: bool,
+        sps: Option<nal::SpsInfo>,
         times: Pending,
         start: Start,
         out: VecDeque<VideoFrame>,
@@ -260,6 +303,7 @@ mod h264 {
             let mut parameter_sets = Vec::new();
             let mut color = ColorInfo::default();
             let mut depth = 16;
+            let mut first = None;
             if let Some(config) = &config {
                 nal::to_annex_b(config.parameter_sets.iter().map(Vec::as_slice), &mut parameter_sets);
                 if let Some(sps) = config.parameter_sets.iter().find_map(|unit| nal::h264_sps(unit)) {
@@ -268,6 +312,7 @@ mod h264 {
                     }
                     color = sps.color;
                     depth = reorder_depth(sps);
+                    first = Some(sps);
                 }
             }
             let threads = super::super::decoder_threads(track.width, track.height);
@@ -278,6 +323,7 @@ mod h264 {
                 length_size: config.map_or(0, |config| config.length_size),
                 parameter_sets,
                 configured: false,
+                sps: first,
                 times: Pending::default(),
                 start: Start::default(),
                 out: VecDeque::new(),
@@ -290,7 +336,7 @@ mod h264 {
 
         fn take(&mut self, frames: Vec<Frame>) {
             for frame in frames {
-                let (pts, duration) = self.times.pop().unwrap_or((f64::NAN, self.nominal));
+                let (pts, duration) = self.times.pop_ordered(frame.pic_order_cnt).unwrap_or((f64::NAN, self.nominal));
                 if let Some(frame) = convert(frame, pts, duration, self.color.or(self.container)) {
                     self.out.push_back(frame);
                 }
@@ -300,10 +346,15 @@ mod h264 {
         fn feed(&mut self, units: &[NalUnit]) -> Result<()> {
             let mut failure = None;
             for unit in units {
+                // The decoder drops the finished pictures it would have returned with an error.
+                if matches!(unit.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr) && !nal::h264_slice(&unit.rbsp) {
+                    failure = Some("damaged slice header".to_owned());
+                    continue;
+                }
                 match self.decoder.decode_nal(unit) {
                     Ok(frames) => self.take(frames),
                     Err(DecodeError::Unsupported(what)) => bail!("The software H.264 decoder cannot read this video: {what}"),
-                    Err(error) => failure = Some(error),
+                    Err(error) => failure = Some(error.to_string()),
                 }
             }
             match failure {
@@ -357,15 +408,17 @@ mod h264 {
                 caught(|| self.feed(&units))??;
             }
             let units = if !nal::looks_annex_b(&packet.data, self.length_size) { parse_avcc(&packet.data, self.length_size) } else { parse_annex_b(&packet.data) };
-            if units.iter().any(|unit| matches!(unit.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr | NalUnitType::SliceDataA)) {
-                self.times.push(packet.pts, duration_or(packet.duration, self.nominal));
-            }
             for unit in units.iter().filter(|unit| unit.nal_unit_type == NalUnitType::Sps) {
                 let mut raw = vec![0x67];
                 raw.extend_from_slice(&unit.rbsp);
                 if let Some(sps) = nal::h264_sps(&raw) {
                     self.color = sps.color;
+                    self.sps = Some(sps);
                 }
+            }
+            if let Some(slice) = units.iter().find(|unit| matches!(unit.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr | NalUnitType::SliceDataA)) {
+                let order = self.sps.and_then(|sps| nal::h264_order(&sps, slice.nal_ref_idc, slice.nal_unit_type == NalUnitType::SliceIdr, &slice.rbsp));
+                self.times.push_ordered(packet.pts, duration_or(packet.duration, self.nominal), order);
             }
             caught(|| self.feed(&units))?
         }
@@ -401,6 +454,8 @@ mod hevc {
         length_size: usize,
         parameter_sets: Vec<u8>,
         configured: bool,
+        sps: Option<nal::SpsInfo>,
+        pps: Option<nal::HevcPps>,
         times: Pending,
         start: Start,
         out: VecDeque<VideoFrame>,
@@ -408,6 +463,16 @@ mod hevc {
         container: ColorInfo,
         nominal: f64,
         health: Health,
+    }
+
+    /// The unit type as far as slice headers differ by it.
+    fn kind(unit: rust_h265::NalUnitType) -> u8 {
+        match unit {
+            unit if unit.is_idr() => 19,
+            unit if unit.is_cra() => 21,
+            unit if unit.is_irap() => 16,
+            _ => 1,
+        }
     }
 
     fn fresh(threads: usize) -> Decoder {
@@ -419,11 +484,14 @@ mod hevc {
             let config = nal::hvcc(&track.private);
             let mut parameter_sets = Vec::new();
             let mut color = ColorInfo::default();
+            let (mut first, mut pps) = (None, None);
             if let Some(config) = &config {
                 nal::to_annex_b(config.parameter_sets.iter().map(Vec::as_slice), &mut parameter_sets);
                 if let Some(sps) = config.parameter_sets.iter().find_map(|unit| nal::hevc_sps(unit)) {
                     color = sps.color;
+                    first = Some(sps);
                 }
+                pps = config.parameter_sets.iter().filter(|unit| unit.len() > 2 && (unit[0] >> 1) & 0x3F == 34).find_map(|unit| nal::hevc_pps(&nal::unescape(&unit[2..])));
             }
             let threads = super::super::decoder_threads(track.width, track.height);
             Ok(Self {
@@ -432,6 +500,8 @@ mod hevc {
                 length_size: config.map_or(0, |config| config.length_size),
                 parameter_sets,
                 configured: false,
+                sps: first,
+                pps,
                 times: Pending::default(),
                 start: Start::default(),
                 out: VecDeque::new(),
@@ -449,7 +519,7 @@ mod hevc {
         }
 
         fn push(&mut self, frame: Frame) {
-            let (pts, duration) = self.times.pop().unwrap_or((f64::NAN, self.nominal));
+            let (pts, duration) = self.times.pop_ordered(frame.pic_order_cnt).unwrap_or((f64::NAN, self.nominal));
             if let Some(frame) = convert(frame, pts, duration, self.color.or(self.container)) {
                 self.out.push_back(frame);
             }
@@ -513,15 +583,23 @@ mod hevc {
                 caught(|| self.feed(&units))??;
             }
             let units = if !nal::looks_annex_b(&packet.data, self.length_size) { parse_hvcc(&packet.data, self.length_size as u8) } else { parse_annex_b(&packet.data) };
-            if units.iter().any(|unit| unit.nuh_layer_id == 0 && unit.nal_unit_type.is_vcl()) {
-                self.times.push(packet.pts, duration_or(packet.duration, self.nominal));
-            }
-            for unit in units.iter().filter(|unit| unit.nal_unit_type == rust_h265::NalUnitType::Sps) {
-                let mut raw = vec![0x42, 0x01];
-                raw.extend_from_slice(&unit.rbsp);
-                if let Some(sps) = nal::hevc_sps(&raw) {
-                    self.color = sps.color;
+            for unit in units.iter().filter(|unit| unit.nuh_layer_id == 0) {
+                match unit.nal_unit_type {
+                    rust_h265::NalUnitType::Sps => {
+                        let mut raw = vec![0x42, 0x01];
+                        raw.extend_from_slice(&unit.rbsp);
+                        if let Some(sps) = nal::hevc_sps(&raw) {
+                            self.color = sps.color;
+                            self.sps = Some(sps);
+                        }
+                    }
+                    rust_h265::NalUnitType::Pps => self.pps = nal::hevc_pps(&unit.rbsp).or(self.pps),
+                    _ => {}
                 }
+            }
+            if let Some(slice) = units.iter().find(|unit| unit.nuh_layer_id == 0 && unit.nal_unit_type.is_vcl()) {
+                let order = self.sps.zip(self.pps).and_then(|(sps, pps)| nal::hevc_order(&sps, pps, kind(slice.nal_unit_type), &slice.rbsp));
+                self.times.push_ordered(packet.pts, duration_or(packet.duration, self.nominal), order);
             }
             caught(|| self.feed(&units))?
         }
@@ -1173,6 +1251,7 @@ mod mjpeg {
                         pts: packet.pts,
                         duration: duration_or(packet.duration, self.nominal),
                         color: ColorInfo::from_codes(1, 13, 0, Some(true)),
+                        shown: None,
                     };
                     if frame.is_valid() {
                         self.out.push_back(frame);
@@ -1195,5 +1274,94 @@ mod mjpeg {
         fn reset_for_seek(&mut self) {
             self.out.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(pts: f64) -> Packet {
+        Packet { track: 0, pts, dts: None, duration: 0.0, keyframe: false, data: Arc::from(Vec::new()) }
+    }
+
+    #[test]
+    fn leading_pictures_after_a_seek_are_left_out() {
+        // Presentation times: an open GOP opens with its keyframe and the pictures before it.
+        let mut start = Start::default();
+        let admitted: Vec<Admit> = [1.0, 0.92, 0.96, 1.12, 1.04, 0.99].into_iter().map(|pts| start.admit(&packet(pts), false, || panic!("the times say it"))).collect();
+        assert_eq!(admitted, [Admit::Feed, Admit::Skip, Admit::Skip, Admit::Feed, Admit::Feed, Admit::Skip]);
+        // Another seek, further back: its own keyframe counts.
+        start.reset();
+        assert_eq!(start.admit(&packet(0.5), false, || false), Admit::Feed);
+        assert_eq!(start.admit(&packet(0.6), false, || false), Admit::Feed);
+        assert_eq!(start.admit(&packet(0.4), false, || false), Admit::Skip);
+    }
+
+    #[test]
+    fn leading_pictures_of_an_avi_give_their_time_slot_away() {
+        // Decoding-order times only grow: the B-pictures right after the keyframe lead.
+        let run = |start: &mut Start, kinds: &[bool]| -> Vec<Admit> { kinds.iter().enumerate().map(|(index, b)| start.admit(&packet(index as f64), true, || *b)).collect() };
+        let mut start = Start::default();
+        let kinds = [false, true, true, false, true, true, false];
+        let expected = [Admit::Feed, Admit::SkipSlot, Admit::SkipSlot, Admit::Feed, Admit::Feed, Admit::Feed, Admit::Feed];
+        assert_eq!(run(&mut start, &kinds), expected);
+        start.reset();
+        assert_eq!(run(&mut start, &kinds), expected, "The same after another seek");
+        // A keyframe followed by a P-picture has no leading ones.
+        start.reset();
+        assert_eq!(run(&mut start, &[false, false, true]), [Admit::Feed; 3]);
+    }
+
+    #[test]
+    fn waiting_times_come_out_in_display_order() {
+        let mut pending = Pending::default();
+        for pts in [0.0, 0.16, 0.08, 0.04, 0.12] {
+            pending.push(pts, 0.04);
+        }
+        let order: Vec<f64> = std::iter::from_fn(|| pending.pop()).map(|(pts, _)| pts).collect();
+        assert_eq!(order, [0.0, 0.04, 0.08, 0.12, 0.16]);
+        // Times nothing ever takes do not pile up: the latest 64 stay.
+        for index in 0..100 {
+            pending.push(f64::from(index), 1.0);
+        }
+        assert_eq!((pending.times.len(), pending.pop()), (64, Some((36.0, 1.0))));
+        pending.clear();
+        assert_eq!(pending.pop(), None);
+    }
+
+    #[test]
+    fn keyed_times_belong_to_their_packet_whatever_was_lost() {
+        let mut keyed = Keyed::default();
+        let keys: Vec<i64> = (0..4).map(|index| keyed.insert(f64::from(index), 0.5)).collect();
+        // The picture of the second packet never came out.
+        assert_eq!(keyed.take(keys[2]), Some((2.0, 0.5)));
+        assert_eq!(keyed.take(keys[0]), Some((0.0, 0.5)));
+        assert_eq!(keyed.take(keys[3]), Some((3.0, 0.5)));
+        assert_eq!(keyed.take(keys[3]), None, "A time is given once");
+        keyed.clear();
+        assert_eq!(keyed.take(keys[1]), None);
+        // After a seek old serials are not used again.
+        assert!(!keys.contains(&keyed.insert(9.0, 0.5)));
+        for index in 0..300 {
+            keyed.insert(f64::from(index), 0.5);
+        }
+        assert_eq!(keyed.times.len(), 256);
+    }
+
+    #[test]
+    fn only_failures_in_a_row_give_a_decoder_up() {
+        let mut health = Health::default();
+        for _ in 0..3 {
+            for failure in 1..FAILURES {
+                assert!(health.fail("test", "bad packet").is_ok(), "failure {failure}");
+            }
+            health.ok();
+        }
+        for _ in 1..FAILURES {
+            assert!(health.fail("test", "bad packet").is_ok());
+        }
+        let error = health.fail("test", "bad packet").unwrap_err().to_string();
+        assert_eq!(error, "The test decoder fails on this video: bad packet");
     }
 }

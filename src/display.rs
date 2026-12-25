@@ -10,7 +10,7 @@
 //!
 //! [`Display`] is what the studio holds; [`Offscreen`] converts frames without a window
 //! (tests, tools).
-use crate::media::video::{PixelFormat, Samples, VideoFrame, color, color::Decoding};
+use crate::media::video::{ColorInfo, PixelFormat, Plane, Samples, VideoFrame, color, color::Decoding, convert, player};
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
 use std::collections::HashMap;
@@ -209,8 +209,8 @@ fn convert_params(frame: &VideoFrame, decoding: &Decoding, width: u32, height: u
         float(m3),
         float(decoding.siting.0 as f32),
         float(decoding.siting.1 as f32),
-        0,
-        0,
+        float(decoding.cross[0]),
+        float(decoding.cross[1]),
     ]
 }
 
@@ -222,8 +222,9 @@ fn wants_dither(frame: &VideoFrame, decoding: &Decoding) -> bool {
 /// One frame on the GPU and its picture at one size.
 struct Converted {
     planes: Vec<PlaneTexture>,
-    /// Format, sample width and texture sizes of `planes`.
-    layout: Option<(PixelFormat, bool, Vec<(u32, u32)>)>,
+    /// Format, sample width, whether the planes hold RGB (their order differs) and texture
+    /// sizes of `planes`.
+    layout: Option<(PixelFormat, bool, bool, Vec<(u32, u32)>)>,
     uniform: wgpu::Buffer,
     group: Option<wgpu::BindGroup>,
     picture: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -265,7 +266,8 @@ impl Converted {
         }
         let sizes: Vec<(u32, u32)> = frame.planes.iter().zip(components).map(|(plane, &count)| ((plane.width / count).max(1) as u32, plane.height.max(1) as u32)).collect();
         let wide = matches!(frame.planes[0].samples, Samples::U16(_));
-        let layout = Some((frame.format, wide, sizes.clone()));
+        let decoding = Decoding::new(frame.format, frame.color.guess(frame.width, frame.height));
+        let layout = Some((frame.format, wide, decoding.rgb, sizes.clone()));
         if self.layout != layout {
             self.planes = sizes
                 .iter()
@@ -288,7 +290,6 @@ impl Converted {
                 })
                 .collect();
             self.layout = layout;
-            let decoding = Decoding::new(frame.format, frame.color.guess(frame.height));
             let [y, u, v] = slots(frame.format, decoding.rgb).map(|(plane, _)| &self.planes[plane].view);
             self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("video_convert"),
@@ -344,7 +345,7 @@ impl Converted {
             self.picture = Some((texture, view));
             self.picture_version += 1;
         }
-        let decoding = Decoding::new(frame.format, frame.color.guess(frame.height));
+        let decoding = Decoding::new(frame.format, frame.color.guess(frame.width, frame.height));
         let dither = dither.unwrap_or_else(|| wants_dither(frame, &decoding));
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&convert_params(frame, &decoding, size[0], size[1], dither)));
         let (_, view) = self.picture.as_ref().expect("made above");
@@ -490,6 +491,26 @@ impl egui_wgpu::CallbackTrait for Callback {
     }
 }
 
+/// A smaller RGBA copy of a frame with more columns or rows than the card's textures take
+/// (panoramas, video walls). Half the limit is sharp enough for a 4K screen.
+fn shrunk(frame: &VideoFrame, limit: u32) -> Option<VideoFrame> {
+    let limit = limit as usize;
+    if frame.width <= limit && frame.height <= limit || !frame.is_valid() {
+        return None;
+    }
+    let (width, height) = player::fit((frame.width, frame.height), Some((limit / 2, limit / 2)));
+    let rgba = convert::to_rgba(frame, width, height);
+    Some(VideoFrame {
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        planes: vec![Plane::packed(Samples::U8(Arc::new(rgba)), width * 4, height)],
+        color: ColorInfo::default(),
+        shown: Some(frame.shown_size()),
+        ..frame.clone()
+    })
+}
+
 /// Whether two frames are the same picture (the decoder handed the same one out again).
 fn same_picture(a: &VideoFrame, b: &VideoFrame) -> bool {
     let same_samples = |a: &Samples, b: &Samples| match (a, b) {
@@ -498,7 +519,7 @@ fn same_picture(a: &VideoFrame, b: &VideoFrame) -> bool {
         _ => false,
     };
     a.pts == b.pts
-        && (a.width, a.height, a.format, a.color) == (b.width, b.height, b.format, b.color)
+        && (a.width, a.height, a.format, a.color, a.shown) == (b.width, b.height, b.format, b.color, b.shown)
         && a.planes.len() == b.planes.len()
         && a.planes.iter().zip(&b.planes).all(|(a, b)| same_samples(&a.samples, &b.samples) && (a.offset, a.stride, a.width, a.height) == (b.offset, b.stride, b.width, b.height))
 }
@@ -508,6 +529,8 @@ pub struct Display {
     render_state: egui_wgpu::RenderState,
     key: egui::Id,
     frame: Option<Arc<VideoFrame>>,
+    /// The frame handed in, when `frame` is a smaller copy of it.
+    original: Option<VideoFrame>,
     generation: u64,
 }
 
@@ -526,23 +549,30 @@ impl Display {
             renderer.callback_resources.insert(resources);
         }
         drop(renderer);
-        Some(Self { render_state: render_state.clone(), key, frame: None, generation: 0 })
+        Some(Self { render_state: render_state.clone(), key, frame: None, original: None, generation: 0 })
     }
 
     /// Shows `frame` from the next paint on. False when it is the frame shown already (it
     /// is not sent up again).
     pub fn show(&mut self, frame: VideoFrame) -> bool {
-        if self.frame.as_deref().is_some_and(|shown| same_picture(shown, &frame)) {
+        if self.original.as_ref().or(self.frame.as_deref()).is_some_and(|shown| same_picture(shown, &frame)) {
             return false;
         }
-        self.frame = Some(Arc::new(frame));
+        let copy = shrunk(&frame, self.render_state.device.limits().max_texture_dimension_2d);
+        (self.frame, self.original) = match copy {
+            Some(copy) => (Some(Arc::new(copy)), Some(frame)),
+            None => (Some(Arc::new(frame)), None),
+        };
         self.generation += 1;
         true
     }
 
-    /// The size of the frame shown, in pixels.
+    /// The size the frame is meant to be shown at, in pixels.
     pub fn size(&self) -> Option<egui::Vec2> {
-        self.frame.as_ref().map(|frame| egui::vec2(frame.width as f32, frame.height as f32))
+        self.frame.as_ref().map(|frame| {
+            let (width, height) = frame.shown_size();
+            egui::vec2(width as f32, height as f32)
+        })
     }
 
     /// Draws the frame into `rect`.
@@ -555,6 +585,7 @@ impl Display {
     /// Lets the frame and its textures go.
     pub fn clear(&mut self) {
         self.frame = None;
+        self.original = None;
         if let Some(resources) = self.render_state.renderer.write().callback_resources.get_mut::<Resources>() {
             resources.shown.retain(|(key, _), _| *key != self.key);
         }
@@ -604,6 +635,8 @@ impl Offscreen {
 
     /// Uploads `frame` and queues its conversion at `width`×`height`, without waiting.
     pub fn submit(&mut self, frame: &VideoFrame, width: u32, height: u32) -> Option<wgpu::SubmissionIndex> {
+        let copy = shrunk(frame, self.device.limits().max_texture_dimension_2d);
+        let frame = copy.as_ref().unwrap_or(frame);
         self.generation += 1;
         self.converted.upload(&self.device, &self.queue, &self.converter, frame, self.generation);
         let mut encoder = self.device.create_command_encoder(&Default::default());

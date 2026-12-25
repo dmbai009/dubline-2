@@ -1,4 +1,4 @@
-use crate::model::{Chain, EditorMode, Effect, Line, Mix, Preset, Scene};
+use crate::model::{Chain, EditorMode, Effect, Line, MAX_LINE_ID, Mix, Preset, Scene};
 use crate::voice;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -203,7 +203,7 @@ fn preset_settings(effects: &[Effect], pitch: Option<f32>) -> Result<()> {
 
 fn detach_everywhere(scene: &mut Scene, trash: &mut [Line], id: &str) {
     let reference = scene.clone();
-    for chain in scene.role_effects.values_mut() {
+    for chain in scene.role_effects.values_mut().chain(scene.tracks.iter_mut().map(|track| &mut track.voice)) {
         if chain.voice_preset_id.as_deref() == Some(id) {
             voice::detach_role(&reference, chain);
         }
@@ -263,12 +263,21 @@ fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitc
     ensure!(icon.as_deref().is_none_or(voice::valid_icon), "fx.invalid");
     let existing = voice::role_preset(staged, &role).cloned();
     let id = existing.as_ref().map_or_else(voice::new_id, |preset| preset.id.clone());
+    // Imported roles can have longer names than a preset.
+    let mut units = 0;
+    let name: String = role
+        .chars()
+        .take_while(|letter| {
+            units += letter.len_utf16();
+            units <= voice::MAX_NAME
+        })
+        .collect();
     if existing.is_none() {
         ensure!(staged.voice_presets.len() < voice::MAX_PRESETS, "preset.capacity");
     }
     let mut preset = existing.unwrap_or(Preset {
         id: id.clone(),
-        name: role.clone(),
+        name: name.clone(),
         effects: Vec::new(),
         pitch: None,
         created_by: staged.role_claims.get(&role).cloned().unwrap_or_else(|| "Dubline".into()),
@@ -276,7 +285,7 @@ fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitc
         icon: None,
         role: Some(role.clone()),
     });
-    preset.name = role.clone();
+    preset.name = name;
     preset.role = Some(role.clone());
     preset.effects = effects;
     preset.pitch = Some(pitch);
@@ -316,6 +325,24 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A role lines may go to: one the scene has, whatever its name (imported ones can be
+/// long), or a new one with a valid name.
+fn valid_role(scene: &Scene, name: &str) -> Result<()> {
+    if scene.roles.iter().any(|role| role == name) { Ok(()) } else { valid_name(name) }
+}
+
+/// Numbers for `count` new lines: above `last` and every line of the scene and its trash,
+/// or the lowest free ones once the numbers above run out.
+pub(crate) fn line_ids(scene: &Scene, trash: &[Line], last: u64, count: usize) -> Vec<u64> {
+    let used: BTreeSet<u64> = scene.lines.iter().chain(trash).map(|line| line.id).collect();
+    let last = used.last().copied().unwrap_or(0).max(last);
+    if last <= MAX_LINE_ID - count as u64 {
+        (last + 1..=last + count as u64).collect()
+    } else {
+        (1..=MAX_LINE_ID).filter(|id| !used.contains(id)).take(count).collect()
+    }
+}
+
 /// Applies `op` to the scene and the scene trash, all or nothing. Returns the ids it created.
 pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result<Option<u64>> {
     let mut staged = scene.clone();
@@ -324,17 +351,16 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
     match op {
         SceneOp::CreateLine(mut line) => {
             ensure!(!staged.protect_timings, "Timings are protected");
-            valid_name(&line.character)?;
-            let taken = |id: u64| staged.lines.iter().chain(bin.iter()).any(|line| line.id == id);
-            if line.id == 0 || taken(line.id) {
-                line.id = staged
-                    .lines
-                    .iter()
-                    .chain(bin.iter())
-                    .map(|line| line.id)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+            valid_role(&staged, &line.character)?;
+            let mut others = staged.lines.iter().chain(bin.iter());
+            if line.id == 0 || others.any(|other| other.id == line.id) {
+                line.id = line_ids(&staged, &bin, 0, 1).first().copied().context("Too many lines or roles")?;
+            }
+            // Only a voice file another line already uses, as a copied line does: any other
+            // path could not be saved, or would name a file nobody has.
+            let mut others = staged.lines.iter().chain(bin.iter());
+            if !others.any(|other| other.reference == line.reference) {
+                line.reference = None;
             }
             line.claimed_by = None;
             line.take = Default::default();
@@ -390,7 +416,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
             let lines: Vec<u64> = staged.lines.iter().filter(|line| line.character == role).map(|line| line.id).collect();
             match transfer {
                 Some(target) => {
-                    valid_name(&target)?;
+                    valid_role(&staged, &target)?;
                     ensure!(target != role, "Choose another role");
                     for line in staged.lines.iter_mut().filter(|line| line.character == role) {
                         line.character = target.clone();
@@ -415,7 +441,9 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         }
         SceneOp::RenameTrack { from, to } => {
             let to = to.trim().to_owned();
-            valid_name(&to)?;
+            valid_role(&staged, &to)?;
+            // The track may have been renamed or deleted since the author saw it.
+            ensure!(track_order(&staged).contains(&from), "Role not found");
             if from != to {
                 if track_order(&staged).contains(&to) {
                     // Merge into the existing track, keeping its settings.
@@ -439,7 +467,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
             }
         }
         SceneOp::SetCharacter { ids, character } => {
-            valid_name(&character)?;
+            valid_role(&staged, &character)?;
             let mut moved = 0;
             for line in staged.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
                 if line.character != character {

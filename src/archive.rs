@@ -102,7 +102,7 @@ impl Store {
         if STORED_VIDEO_EXTENSIONS.contains(&ext) {
             builder.suffix(&suffix);
         }
-        Ok((key, builder.tempfile_in(parent(&target))?))
+        Ok((key, builder.tempfile_in(long(parent(&target)))?))
     }
 
     pub fn add(&self, source: &Path, recording: bool) -> Result<String> {
@@ -116,7 +116,7 @@ impl Store {
 
     pub fn commit(&self, name: &str, temp: NamedTempFile) -> Result<()> {
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.path(name)?).map_err(|failed| failed.error)?;
+        temp.persist_noclobber(long(&self.path(name)?)).map_err(|failed| failed.error)?;
         Ok(())
     }
 
@@ -190,6 +190,35 @@ pub fn simplified(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// `path` in the long form (`\\?\D:\x`) when it is close to the 260 characters that the
+/// Windows call behind [`NamedTempFile::persist`] takes otherwise; shorter paths stay as they are.
+pub(crate) fn long(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if path.as_os_str().encode_wide().count() >= 240
+            && let Ok(full) = std::path::absolute(path)
+        {
+            let text = full.as_os_str().to_string_lossy();
+            let prefix = match text.strip_prefix(r"\\") {
+                Some(rest) if rest.starts_with(['?', '.']) => return path.to_path_buf(),
+                Some(rest) => return PathBuf::from(format!(r"\\?\UNC\{rest}")),
+                None => r"\\?\",
+            };
+            let mut long = std::ffi::OsString::from(prefix);
+            long.push(&full);
+            return long.into();
+        }
+    }
+    path.to_path_buf()
+}
+
+/// A temporary file in `dir` that can be persisted there however deep the folder is: the
+/// Windows call behind [`NamedTempFile::persist`] limits the path it moves from as well.
+pub(crate) fn temp_in(dir: &Path) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(long(dir))
+}
+
 pub(crate) struct Cancellable<'a, R>(pub R, pub &'a AtomicBool);
 
 impl<R: Read> Read for Cancellable<'_, R> {
@@ -207,15 +236,21 @@ pub fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) ->
 
 pub(crate) fn atomic_write_cancellable(path: &Path, cancel: &AtomicBool, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
-    let mut temp = NamedTempFile::new_in(parent(path))?;
+    let mut temp = temp_in(parent(path))?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
+    place(temp, path, cancel)
+}
+
+/// Puts a finished temporary file in the place of `path`.
+pub(crate) fn place(mut temp: NamedTempFile, path: &Path, cancel: &AtomicBool) -> Result<()> {
+    let target = long(path);
     // Windows refuses to replace a file another handle has open (a library listing, media
     // cleanup, an antivirus scan). Such readers let go quickly, so try again for a while.
     let mut delay = std::time::Duration::from_millis(5);
     for attempt in 0.. {
         ensure!(!cancel.load(Ordering::Relaxed), "Export canceled");
-        match temp.persist(path) {
+        match temp.persist(&target) {
             Ok(_) => return Ok(()),
             Err(failed) if failed.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 12 => {
                 temp = failed.file;
@@ -339,17 +374,21 @@ fn central_records(file: &File, start: u64) -> Result<usize> {
 }
 
 pub fn open(path: &Path, store: &Store) -> Result<Scene> {
-    read_project(path, store, None)
+    read_project(path, store, None, &AtomicBool::new(false))
 }
 
 /// Check video timing before publishing any of the imported files to the library.
 pub fn open_checked(path: &Path, store: &Store) -> Result<Scene> {
-    read_project(path, store, Some(crate::media::probe))
+    open_checked_cancellable(path, store, &AtomicBool::new(false))
+}
+
+pub(crate) fn open_checked_cancellable(path: &Path, store: &Store, cancel: &AtomicBool) -> Result<Scene> {
+    read_project(path, store, Some(crate::media::probe), cancel)
 }
 
 type Probe = fn(&Path) -> Result<crate::media::VideoInfo>;
 
-fn read_project(path: &Path, store: &Store, probe: Option<Probe>) -> Result<Scene> {
+fn read_project(path: &Path, store: &Store, probe: Option<Probe>, cancel: &AtomicBool) -> Result<Scene> {
     let file = File::open(path)?;
     let mut zip = ZipArchive::new(file.try_clone()?).context("Invalid Dubline ZIP archive")?;
     ensure!(
@@ -408,6 +447,9 @@ fn read_project(path: &Path, store: &Store, probe: Option<Probe>) -> Result<Scen
         "Invalid asset declarations"
     );
 
+    // A small file can declare, and unpack to, more than the drive holds.
+    let total = manifest.assets.iter().fold(0u64, |total, asset| total.saturating_add(asset.size));
+    crate::workspace::ensure_space(store.root(), total)?;
     let mut staged = Vec::new();
     let mut replacements = BTreeMap::new();
     for asset in &manifest.assets {
@@ -421,7 +463,7 @@ fn read_project(path: &Path, store: &Store, probe: Option<Probe>) -> Result<Scen
         );
         let ext = extension(Path::new(&asset.path)).context("Missing extension")?;
         let (new, mut temp) = store.allocate(&ext, asset.path.starts_with("recordings/"))?;
-        let (size, hash) = copy_hash(&mut entry.take(asset.size + 1), &mut temp)?;
+        let (size, hash) = copy_hash(&mut Cancellable(entry.take(asset.size + 1), cancel), &mut temp)?;
         ensure!(
             size == asset.size && hash == asset.sha256,
             "Damaged project asset {}",
@@ -534,7 +576,7 @@ mod tests {
             fs::write(&video, duration)?;
             scene.media.original_video = Some(store.add(&video, false)?);
             save(&file, &scene, &store)?;
-            let result = read_project(&file, &target, Some(probe));
+            let result = read_project(&file, &target, Some(probe), &AtomicBool::new(false));
             if duration == "10.25" {
                 result?;
             } else {
@@ -706,6 +748,37 @@ mod tests {
         assert!(open(&file, &store).is_err());
         assert!(!sandbox.path().join("unwanted.wav").exists());
         Ok(())
+    }
+
+    #[test]
+    fn opening_a_project_can_be_canceled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Store::new(dir.path().join("source"))?;
+        let target = Store::new(dir.path().join("target"))?;
+        let video = dir.path().join("clip.mp4");
+        fs::write(&video, b"video fixture")?;
+        let mut scene = Scene::new("Scene".into());
+        scene.media.video = Some(source.add(&video, false)?);
+        let file = dir.path().join("scene.dubline");
+        save(&file, &scene, &source)?;
+        assert!(read_project(&file, &target, None, &AtomicBool::new(true)).is_err());
+        assert_eq!(fs::read_dir(target.root().join("media"))?.count(), 0);
+        read_project(&file, &target, None, &AtomicBool::new(false))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_long_paths_take_the_long_form() {
+        let name = "a".repeat(250);
+        for (path, expected) in [
+            (r"D:\Projects/media/x.wav".to_owned(), r"D:\Projects/media/x.wav".to_owned()),
+            (format!(r"D:\Projects/{name}"), format!(r"\\?\D:\Projects\{name}")),
+            (format!(r"\\nas\share\{name}"), format!(r"\\?\UNC\nas\share\{name}")),
+            (format!(r"\\?\D:\{name}"), format!(r"\\?\D:\{name}")),
+        ] {
+            assert_eq!(long(Path::new(&path)), PathBuf::from(expected));
+        }
     }
 
     #[test]

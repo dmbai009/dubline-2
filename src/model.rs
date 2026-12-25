@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 pub const MAX_LINES: usize = 2_000;
 pub const MAX_HISTORY: usize = 3;
+/// The highest number a line can have.
+pub const MAX_LINE_ID: u64 = 9_007_199_254_740_990;
 pub const MAX_DURATION: f64 = 86_400.0;
 /// Effects a take or role keeps, enabled or not.
 pub const MAX_STORED_EFFECTS: usize = 16;
@@ -848,7 +850,7 @@ impl Scene {
         let mut take_ids = BTreeSet::new();
         for line in &self.lines {
             ensure!(
-                (1..9_007_199_254_740_991).contains(&line.id)
+                (1..=MAX_LINE_ID).contains(&line.id)
                     && line_ids.insert(line.id)
                     && roles.contains(line.character.as_str())
                     && text_len(&line.caption) <= 2_000

@@ -140,13 +140,15 @@ impl PendingTake {
 pub struct PendingTakes {
     dir: PathBuf,
     items: Vec<PendingTake>,
+    /// Takes whose recording is in a folder that is away now: the others go first.
+    away: std::collections::HashSet<String>,
 }
 
 impl PendingTakes {
     /// Loads the queue of `data_dir`, taking over the single take older versions kept.
     pub fn open(data_dir: &Path) -> Self {
         let dir = data_dir.join(PENDING_DIR);
-        let mut queue = Self { dir, items: Vec::new() };
+        let mut queue = Self { dir, items: Vec::new(), away: Default::default() };
         if let Ok(files) = fs::read_dir(&queue.dir) {
             for file in files.flatten() {
                 let path = file.path();
@@ -264,7 +266,16 @@ impl PendingTakes {
 
     /// The oldest take to send into the room open now.
     pub fn next(&self, scene: Option<&str>, invite: &str) -> Option<&PendingTake> {
-        self.items.iter().find(|item| item.held.is_none() && item.belongs_to(scene, invite))
+        let mut ready = self.items.iter().filter(|item| item.held.is_none() && item.belongs_to(scene, invite));
+        let first = ready.next()?;
+        let mut rest = std::iter::once(first).chain(ready);
+        Some(rest.find(|item| !self.away.contains(&item.upload_id)).unwrap_or(first))
+    }
+
+    /// Lets the other takes go before this one, whose recording is out of reach for now.
+    /// Whether it had its turn until now.
+    pub fn send_last(&mut self, upload_id: &str) -> bool {
+        self.away.insert(upload_id.to_owned())
     }
 
     fn file(&self, upload_id: &str) -> PathBuf {

@@ -7,6 +7,17 @@ use crate::media::{AudioStream, Unsupported, codecs};
 /// Videos above this size are imported with a working copy (`import.js`).
 pub(super) const WORKING_COPY_ABOVE: u64 = 300 * 1024 * 1024;
 
+/// The lowest bitrate the encoder takes for a picture, and the one it gives the sound.
+const LOWEST_PICTURE: f64 = 100_000.0;
+const SOUND: f64 = 192_000.0;
+
+/// How large the working copy of a video of `duration` seconds may be. What a film of more
+/// than two hours needs even at the lowest bitrate, with some room for overshoot, is more than
+/// other videos get.
+fn working_copy_limit(duration: f64) -> u64 {
+    WORKING_COPY_ABOVE.max((duration * (LOWEST_PICTURE + SOUND) / 8.0 * 1.25) as u64)
+}
+
 /// Which embedded Matroska subtitle track to import.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Embedded {
@@ -68,8 +79,10 @@ pub(super) fn import_video(
                 Embedded::Track(number) => crate::mkv::track_subtitles(path, Some(number))?,
                 Embedded::None => None,
             };
-            match embedded {
-                Some((text, format)) => subtitles::parse(&text, format)?,
+            match embedded.map(|(text, format)| subtitles::parse(&text, format)) {
+                // Nobody asked for this track, so what is wrong with it does not stop the video.
+                Some(lines) if form.embedded == Embedded::Default => fitting(lines.unwrap_or_default(), info.duration),
+                Some(lines) => lines?,
                 None => Vec::new(),
             }
         }
@@ -90,8 +103,10 @@ pub(super) fn import_video(
     // copy; exports keep the original.
     let size = fs::metadata(path)?.len();
     let working = size > WORKING_COPY_ABOVE || report.needs_working_copy() || !archive::shared_as_is(path);
+    // [`import_space`] counts on a copy within the usual limit.
+    let longer = if working { working_copy_limit(info.duration) - WORKING_COPY_ABOVE } else { 0 };
     for (dir, needed) in import_space(store.root(), size, working) {
-        crate::workspace::ensure_space(&dir, needed)?;
+        crate::workspace::ensure_space(&dir, needed + longer + longer / 2)?;
     }
     let separate = playable.len() > 1 || (!working && playable.first().is_some_and(|stream| stream.index != 0));
     // Reserve part of the import bar for extracting sound and saving assets.
@@ -131,6 +146,17 @@ pub(super) fn import_video(
     scene.validate()?;
     progress(Stage::Saving, 1.0)?;
     Ok(scene)
+}
+
+/// The lines that start within `duration`, none of them longer than it.
+fn fitting(mut lines: Vec<Line>, duration: f64) -> Vec<Line> {
+    lines.retain_mut(|line| {
+        if line.end > duration + 0.25 {
+            line.end = (duration * 1000.0).floor() / 1000.0;
+        }
+        line.end > line.start
+    });
+    lines
 }
 
 /// Separates the audio streams of a multilingual video into project tracks
@@ -220,12 +246,19 @@ pub(crate) fn import_space(storage: &Path, size: u64, working: bool) -> Vec<(std
 fn proxy_options(info: media::VideoInfo, size: u64, codec: &str, portable: bool) -> media::VideoOptions {
     let budget = (WORKING_COPY_ABOVE as f64 * 0.78 * 8.0 / info.duration.max(0.1)) - 96_000.0;
     let compress = size > WORKING_COPY_ABOVE;
-    let (fit_width, fit_height) = if compress { (1280.0, 720.0) } else { (3840.0, 2160.0) };
+    let (fit_width, fit_height) = match compress {
+        true if info.height > info.width => (720.0, 1280.0),
+        true => (1280.0, 720.0),
+        false => {
+            let (width, height) = media::picture_limits(info.height > info.width);
+            (f64::from(width), f64::from(height))
+        }
+    };
     let factor = (fit_width / f64::from(info.width)).min(fit_height / f64::from(info.height)).min(1.0);
     let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
     let height = ((f64::from(info.height) * factor) as u32).max(2) & !1;
     let bitrate = if compress {
-        budget.clamp(64_000.0, 1_200_000.0)
+        budget.clamp(LOWEST_PICTURE, 1_200_000.0)
     } else {
         // H.264 needs more bits than the newer codecs for the same picture.
         let efficiency = match codec {
@@ -250,6 +283,12 @@ fn proxy_options(info: media::VideoInfo, size: u64, codec: &str, portable: bool)
     }
 }
 
+/// The picture's bitrate for another try after a copy at `first` exceeded `limit` bytes.
+fn second_bitrate(first: u32, limit: u64, duration: f64) -> u32 {
+    let fitting = limit as f64 * 0.9 * 8.0 / duration - SOUND;
+    (f64::from(first) * 0.65).min(fitting).max(LOWEST_PICTURE) as u32
+}
+
 /// An H.264/AAC working copy (`video-proxy.createVideoProxy`) made by [`proxy_options`], with
 /// `audio` as its sound.
 #[allow(clippy::too_many_arguments)]
@@ -270,15 +309,16 @@ fn working_video(
         Some(track) => Mixer::reference_track(path, track, 0.0)?,
         None => Mixer::prepare(&Scene::new(String::new()), store, None, None)?,
     };
+    let limit = working_copy_limit(info.duration);
     let mut options = media::VideoOptions { acceleration, ..proxy_options(info, fs::metadata(path)?.len(), codec, portable) };
     for attempt in 0..2 {
         media::export(&out, path, &mut mixer, options, |value| progress(value))?;
-        if fs::metadata(&out)?.len() <= WORKING_COPY_ABOVE {
+        if fs::metadata(&out)?.len() <= limit {
             break;
         }
         ensure!(attempt == 0, "The working copy exceeds the video limit");
         options.copy_video = false;
-        options.bitrate = (f64::from(options.bitrate) * 0.65) as u32;
+        options.bitrate = second_bitrate(options.bitrate, limit, info.duration);
     }
     let copy = media::probe(&out)?;
     ensure!((copy.duration - info.duration).abs() <= 0.25, "Working copy and original have different timing");
@@ -408,6 +448,13 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!((notes[0].codec.tag.as_str(), notes[0].track), ("dts", codecs::Track::Audio));
         Ok(())
+    }
+
+    #[test]
+    fn lines_past_the_video_are_cut_or_left_out() {
+        let line = |start: f64, end: f64| Line { start, end, ..Line::default() };
+        let times: Vec<_> = fitting(vec![line(1.0, 2.0), line(9.0, 10.2), line(9.5, 12.0), line(10.0, 12.0), line(11.0, 12.0)], 10.0).iter().map(|line| (line.start, line.end)).collect();
+        assert_eq!(times, [(1.0, 2.0), (9.0, 10.2), (9.5, 10.0)]);
     }
 
     #[test]
@@ -580,6 +627,159 @@ mod tests {
         // Pictures larger than the encoder takes fit 4K.
         let huge = proxy_options(media::VideoInfo { width: 7680, height: 4320, ..hd }, 200 * MB, "hevc", false);
         assert_eq!((huge.width, huge.height), (3840, 2160));
+    }
+
+    #[test]
+    fn working_copies_of_films_up_to_two_and_a_half_hours_fit_the_video_limit() {
+        let film = |hours: f64| media::VideoInfo { duration: hours * 3_600.0, width: 1920, height: 1080, fps: 25.0, has_audio: true };
+        for hours in [0.1, 0.5, 1.0, 1.5, 2.0, 2.5] {
+            let options = proxy_options(film(hours), 4 << 30, "h264", true);
+            // The picture and 96 kbit/s of sound.
+            let size = (f64::from(options.bitrate) + 96_000.0) * hours * 3_600.0 / 8.0;
+            assert!(size <= WORKING_COPY_ABOVE as f64, "{hours} h: {size}");
+            assert!((100_000..=100_000_000).contains(&options.bitrate), "{hours} h: {}", options.bitrate);
+        }
+    }
+
+    #[test]
+    fn a_second_try_fits_the_working_copy_of_any_film() {
+        for hours in [0.5, 1.5, 1.9, 2.0, 2.2, 2.5, 3.0, 5.0, 24.0] {
+            let duration = hours * 3_600.0;
+            let limit = working_copy_limit(duration);
+            assert!(limit >= WORKING_COPY_ABOVE && (hours > 1.9 || limit == WORKING_COPY_ABOVE), "{hours} h: {limit}");
+            // Large films, and small ones in a codec that has to be converted.
+            for size in [4 << 30, 290 << 20] {
+                let first = proxy_options(media::VideoInfo { duration, width: 1920, height: 1080, fps: 25.0, has_audio: true }, size, "hevc", false).bitrate;
+                let second = second_bitrate(first, limit, duration);
+                assert!((100_000..=first).contains(&second), "{hours} h: {second} after {first}");
+                let bytes = (f64::from(second) + SOUND) * duration / 8.0;
+                assert!(bytes < limit as f64 * 0.95, "{hours} h: {bytes} of {limit}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_encoder_accepts_the_working_copy_settings_of_a_three_hour_film() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let clip = dir.path().join("start.mp4");
+        media::write_test_clip(&clip, 160, 90, 24, 12, &[])?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let short = media::probe(&clip)?;
+        for hours in [2.0, 3.0, 5.0] {
+            let film = media::VideoInfo { duration: hours * 3_600.0, ..short };
+            // The settings chosen for the whole film, used on its first half second.
+            let options = media::VideoOptions { to: short.duration, ..proxy_options(film, 2 << 30, "h264", false) };
+            let mut mixer = Mixer::prepare(&Scene::new(String::new()), &store, None, None)?;
+            media::export(&dir.path().join("copy.mp4"), &clip, &mut mixer, options, |_| Ok(()))
+                .with_context(|| format!("{hours} h at {} bit/s", options.bitrate))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn element(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes: Vec<u8> = id.to_be_bytes().into_iter().skip_while(|byte| *byte == 0).collect();
+        bytes.push(0x01);
+        bytes.extend((body.len() as u64).to_be_bytes().into_iter().skip(1));
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// A second of portable H.264 in Matroska with an English subtitle track (number 2) and a
+    /// Russian one (number 3), the default.
+    #[cfg(windows)]
+    fn subtitled_video(dir: &Path) -> Result<PathBuf> {
+        use crate::media::demux;
+        let clip = dir.join("source.mp4");
+        media::write_test_clip(&clip, 160, 90, 24, 24, &[])?;
+        let mut demuxer = demux::open(&clip)?;
+        let video = demuxer.tracks().iter().find(|track| track.kind == demux::TrackKind::Video).context("video")?.clone();
+        let mut tracks = [
+            element(0xD7, &[1]),
+            element(0x73C5, &[1]),
+            element(0x83, &[1]),
+            element(0x86, b"V_MPEG4/ISO/AVC"),
+            element(0x63A2, &video.private),
+            element(0x23E383, &41_666_667u32.to_be_bytes()),
+            element(0xE0, &[element(0xB0, &[160]), element(0xBA, &[90])].concat()),
+        ]
+        .concat();
+        tracks = element(0xAE, &tracks);
+        for (number, language, default) in [(2u8, "eng", 0u8), (3, "rus", 1)] {
+            let entry = [
+                element(0xD7, &[number]),
+                element(0x73C5, &[number]),
+                element(0x83, &[0x11]),
+                element(0x86, b"S_TEXT/UTF8"),
+                element(0x22B59C, language.as_bytes()),
+                element(0x88, &[default]),
+            ]
+            .concat();
+            tracks.extend(element(0xAE, &entry));
+        }
+        let mut cluster = element(0xE7, &[0]);
+        demuxer.select(&[video.index]);
+        while let Some(packet) = demuxer.read()? {
+            let time = ((packet.pts * 1_000.0).round() as i16).to_be_bytes();
+            let block = [&[0x81, time[0], time[1], if packet.keyframe { 0x80 } else { 0 }][..], &packet.data].concat();
+            cluster.extend(element(0xA3, &block));
+        }
+        for (number, text) in [(2u8, "Ann: Hello"), (3, "Bob: Privet")] {
+            // From 0.2 s, for half a second.
+            let block = [&[0x80 | number, 0, 200, 0][..], text.as_bytes()].concat();
+            cluster.extend(element(0xA0, &[element(0xA1, &block), element(0x9B, &500u16.to_be_bytes())].concat()));
+        }
+        let info = [element(0x2AD7B1, &1_000_000u32.to_be_bytes()), element(0x4489, &1_000.0f64.to_be_bytes())].concat();
+        let segment = [element(0x1549A966, &info), element(0x1654AE6B, &tracks), element(0x1F43B675, &cluster)].concat();
+        let file = [element(0x1A45_DFA3, &element(0x4282, b"matroska")), element(0x1853_8067, &segment)].concat();
+        let path = dir.join("Film.mkv");
+        fs::write(&path, file)?;
+        Ok(path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_chosen_embedded_subtitles_and_separate_sound_files_enter_the_scene() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let film = subtitled_video(dir.path())?;
+        let import = |form: VideoImport| import_video(&store, &film, form, media::Acceleration::Off, &|_, _| Ok(()), &|problem| panic!("{problem:?}"));
+        for (embedded, expected) in [
+            (Embedded::Default, Some(("Bob", "Privet"))),
+            (Embedded::Track(2), Some(("Ann", "Hello"))),
+            (Embedded::Track(3), Some(("Bob", "Privet"))),
+            (Embedded::None, None),
+        ] {
+            let scene = import(VideoImport { embedded, ..VideoImport::default() })?;
+            let lines: Vec<_> = scene.lines.iter().map(|line| (line.character.as_str(), line.caption.as_str())).collect();
+            assert_eq!(lines, expected.into_iter().collect::<Vec<_>>(), "{embedded:?}");
+            assert_eq!(scene.roles, [expected.map_or("Character", |(role, _)| role)], "{embedded:?}");
+            if let Some(line) = scene.lines.first() {
+                assert!((line.start - 0.2).abs() < 0.001 && (line.end - 0.7).abs() < 0.001, "{line:?}");
+            }
+        }
+        // A subtitle file replaces the embedded lines, whichever track is chosen.
+        let own = Line { character: "Eve".into(), caption: "Own".into(), start: 0.1, end: 0.4, ..Line::default() };
+        let scene = import(VideoImport { lines: Some(vec![own]), embedded: Embedded::Track(2), ..VideoImport::default() })?;
+        assert_eq!((scene.lines.len(), scene.lines[0].caption.as_str()), (1, "Own"));
+        // The original voices and the backing track stay the files they were, each in its place.
+        let (voices, music) = (dir.path().join("voices.wav"), dir.path().join("music.wav"));
+        for (path, value) in [(&voices, 1_000i16), (&music, 2_000)] {
+            let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut writer = hound::WavWriter::create(path, spec)?;
+            for _ in 0..4_800 {
+                writer.write_sample(value)?;
+            }
+            writer.finalize()?;
+        }
+        let scene = import(VideoImport { original: Some(voices.clone()), backing: Some(music.clone()), ..VideoImport::default() })?;
+        for (asset, source) in [(&scene.media.original, &voices), (&scene.media.backing, &music)] {
+            assert_eq!(fs::read(store.path(asset.as_deref().context("stored sound")?)?)?, fs::read(source)?);
+        }
+        // Sound files that are missing refuse the import instead of leaving the sound out.
+        assert!(import(VideoImport { backing: Some(dir.path().join("gone.wav")), ..VideoImport::default() }).is_err());
+        Ok(())
     }
 
     #[cfg(windows)]

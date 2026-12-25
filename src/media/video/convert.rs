@@ -3,8 +3,9 @@
 //! instead of skipping. The source matrix, range and chroma siting are honoured; HDR (PQ,
 //! HLG) is tone mapped to SDR BT.709 (see [`Decoding`] and [`Tone`], which the GPU preview
 //! follows too). Rows are split across threads.
-use super::color::{self, Decoding, Tone};
-use super::{Chroma, Matrix, PixelFormat, Samples, VideoFrame};
+use super::color::{self, ColorInfo, Decoding, Tone};
+use super::{Chroma, ChromaLocation, Matrix, PixelFormat, Plane, Samples, Turn, VideoFrame};
+use std::sync::Arc;
 
 /// Converts `frame` to `width`×`height` RGBA (opaque).
 pub fn to_rgba(frame: &VideoFrame, width: usize, height: usize) -> Vec<u8> {
@@ -69,7 +70,7 @@ pub fn to_nv12(frame: &VideoFrame, width: usize, height: usize, out: &mut [u8]) 
 
 /// Copies 8-bit BT.709 studio-range 4:2:0 of the same size as it is.
 fn copy_nv12(frame: &VideoFrame, width: usize, height: usize, out: &mut [u8]) -> bool {
-    let color = frame.color.guess(frame.height);
+    let color = frame.color.guess(frame.width, frame.height);
     if (frame.width, frame.height) != (width, height) || color.matrix != Matrix::Bt709 || color.full_range == Some(true) || color.is_hdr() {
         return false;
     }
@@ -103,6 +104,68 @@ fn copy_nv12(frame: &VideoFrame, width: usize, height: usize, out: &mut [u8]) ->
     }
 }
 
+/// The picture of `frame` turned upright.
+pub fn turned(frame: &VideoFrame, turn: Turn) -> VideoFrame {
+    // 4:2:2 has chroma for every row and every other column, so half the rows would lack it
+    // after a quarter turn: they take the chroma of the row above.
+    let doubled = turn.transpose && matches!(frame.format, PixelFormat::Yuv { chroma: Chroma::C422, .. });
+    let planes = frame
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(index, plane)| {
+            let step = match frame.format {
+                PixelFormat::Yuv { .. } => 1,
+                PixelFormat::Nv12 | PixelFormat::P010 => index + 1,
+                PixelFormat::Rgba8 => 4,
+            };
+            let repeat = if doubled && index > 0 { frame.width.div_ceil(plane.width.max(1)) } else { 1 };
+            let (width, height) = turn.size((plane.width / step, plane.height));
+            let height = if repeat > 1 { frame.width } else { height };
+            let samples = match &plane.samples {
+                Samples::U8(data) => Samples::U8(Arc::new(turned_samples(data, plane, step, repeat, turn, width, height))),
+                Samples::U16(data) => Samples::U16(Arc::new(turned_samples(data, plane, step, repeat, turn, width, height))),
+            };
+            Plane::packed(samples, width * step, height)
+        })
+        .collect();
+    let (width, height) = turn.size((frame.width, frame.height));
+    // The stored size tells the colours of an untagged video. Turned chroma no longer sits left
+    // of its luma; between the two is within a quarter of a sample of every place it may be.
+    let color = ColorInfo { chroma_location: ChromaLocation::Center, ..frame.color.guess(frame.width, frame.height) };
+    let format = match frame.format {
+        PixelFormat::Yuv { bits, .. } if doubled => PixelFormat::Yuv { chroma: Chroma::C444, bits },
+        format => format,
+    };
+    VideoFrame { width, height, format, planes, color, shown: frame.shown.map(|shown| turn.size(shown)), ..*frame }
+}
+
+/// The samples of `plane` (`step` to a pixel) turned into `width`×`height` packed pixels, each
+/// column of the source making `repeat` rows.
+fn turned_samples<T: Copy + Default + Send + Sync>(data: &[T], plane: &Plane, step: usize, repeat: usize, turn: Turn, width: usize, height: usize) -> Vec<T> {
+    // Reading down whole columns of a large picture misses the cache on every sample: a few
+    // rows are made at once instead.
+    const BLOCK: usize = 32;
+    let mut out = vec![T::default(); width * height * step];
+    let stride = width * step;
+    let (last_x, last_y) = ((plane.width / step).saturating_sub(1), plane.height.saturating_sub(1));
+    rows(height, 1, &mut out, stride, |first, band| {
+        for (block, lines) in band.chunks_mut(BLOCK * stride).enumerate() {
+            for x in 0..width {
+                let across = if turn.flip_x { width - 1 - x } else { x };
+                for (offset, line) in lines.chunks_exact_mut(stride).enumerate() {
+                    let y = first + block * BLOCK + offset;
+                    let down = if turn.flip_y { height - 1 - y } else { y };
+                    let (from_x, from_y) = if turn.transpose { (down / repeat, across) } else { (across, down) };
+                    let at = plane.offset + from_y.min(last_y) * plane.stride + from_x.min(last_x) * step;
+                    line[x * step..(x + 1) * step].copy_from_slice(&data[at..at + step]);
+                }
+            }
+        }
+    });
+    out
+}
+
 fn byte(value: f32) -> u8 {
     (value * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
@@ -115,9 +178,9 @@ fn threads(rows: usize) -> usize {
     std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(rows.max(1))
 }
 
-/// Splits `out` into bands of whole rows (`rows` rows of `stride` bytes, in groups of `unit`)
+/// Splits `out` into bands of whole rows (`rows` rows of `stride` values, in groups of `unit`)
 /// and fills them on several threads: `fill(first row, band)`.
-fn rows(rows: usize, unit: usize, out: &mut [u8], stride: usize, fill: impl Fn(usize, &mut [u8]) + Sync) {
+fn rows<T: Send>(rows: usize, unit: usize, out: &mut [T], stride: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     let threads = threads(rows / unit.max(1));
     let band = (rows.div_ceil(threads)).div_ceil(unit) * unit;
     std::thread::scope(|scope| {
@@ -198,7 +261,7 @@ impl Prepared {
         };
         let chroma_width = (frame.width + (1 << shift_x) - 1) >> shift_x;
         let chroma_height = (frame.height + (1 << shift_y) - 1) >> shift_y;
-        let decoding = Decoding::new(frame.format, frame.color.guess(frame.height));
+        let decoding = Decoding::new(frame.format, frame.color.guess(frame.width, frame.height));
         let (siting_x, siting_y) = decoding.siting;
         let columns = [Taps::new(frame.width, width, 0.0), Taps::new(chroma_width, width, siting_x)];
         let lines = [Taps::new(frame.height, height, 0.0), Taps::new(chroma_height, height, siting_y)];
@@ -337,9 +400,7 @@ impl ToneTables {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ColorInfo, Plane, Samples};
     use super::*;
-    use std::sync::Arc;
 
     fn yuv(width: usize, height: usize, bits: u8, y: u16, u: u16, v: u16, color: ColorInfo) -> VideoFrame {
         let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
@@ -355,6 +416,7 @@ mod tests {
             pts: 0.0,
             duration: 0.04,
             color,
+            shown: None,
         }
     }
 
@@ -384,6 +446,74 @@ mod tests {
         to_nv12(&deep, 8, 4, &mut small);
         assert!(small[..32].iter().all(|&y| (i32::from(y) - 100).abs() <= 1), "{:?}", &small[..32]);
         assert!(small[32..].chunks(2).all(|pair| (i32::from(pair[0]) - 90).abs() <= 1 && (i32::from(pair[1]) - 160).abs() <= 1), "{:?}", &small[32..]);
+    }
+
+    #[test]
+    fn a_turned_picture_shows_the_same_pixels_elsewhere() {
+        let (width, height) = (6, 4);
+        // Every pixel its own colour, in full chroma so that each keeps it.
+        let rgba: Vec<u8> = (0..width * height).flat_map(|index| [(index * 10) as u8, 200 - (index * 5) as u8, (index * 3) as u8, 255]).collect();
+        let upright = VideoFrame {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            planes: vec![Plane::packed(Samples::U8(Arc::new(rgba.clone())), width * 4, height)],
+            pts: 1.0,
+            duration: 0.04,
+            color: ColorInfo::default(),
+            shown: Some((12, 4)),
+        };
+        for transpose in [false, true] {
+            for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+                let turn = Turn { transpose, flip_x, flip_y };
+                let frame = turned(&upright, turn);
+                assert_eq!(((frame.width, frame.height), frame.shown), (turn.size((width, height)), Some(turn.size((12, 4)))));
+                assert!(frame.is_valid());
+                let shown = to_rgba(&frame, frame.width, frame.height);
+                for y in 0..height {
+                    for x in 0..width {
+                        let (mut to_x, mut to_y) = turn.size((x, y));
+                        if flip_x {
+                            to_x = frame.width - 1 - to_x;
+                        }
+                        if flip_y {
+                            to_y = frame.height - 1 - to_y;
+                        }
+                        let (from, to) = ((y * width + x) * 4, (to_y * frame.width + to_x) * 4);
+                        assert_eq!(shown[to..to + 4], rgba[from..from + 4], "{turn:?}: pixel {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_format_keeps_its_colours_when_turned() {
+        let bt709 = ColorInfo::from_codes(1, 1, 1, Some(false));
+        // The left half red, the right half blue, in odd sizes.
+        let (width, height) = (35usize, 21usize);
+        for (chroma, bits) in [(Chroma::C420, 8), (Chroma::C422, 8), (Chroma::C444, 8), (Chroma::C420, 10), (Chroma::C422, 10)] {
+            let (sx, sy) = chroma.shifts();
+            let plane = |left: u16, right: u16, w: usize, h: usize| {
+                let values: Vec<u16> = (0..w * h).map(|index| if index % w < w / 2 { left } else { right } << (bits - 8)).collect();
+                Plane::packed(if bits > 8 { Samples::U16(Arc::new(values)) } else { Samples::U8(Arc::new(values.iter().map(|value| *value as u8).collect())) }, w, h)
+            };
+            let (cw, ch) = (width.div_ceil(1 << sx), height.div_ceil(1 << sy));
+            let planes = vec![plane(63, 32, width, height), plane(102, 240, cw, ch), plane(240, 118, cw, ch)];
+            let frame = VideoFrame { width, height, format: PixelFormat::Yuv { chroma, bits }, planes, pts: 0.0, duration: 0.04, color: bt709, shown: None };
+            let shown = turned(&frame, Turn::clockwise(1));
+            assert_eq!((shown.width, shown.height), (height, width));
+            assert!(shown.is_valid());
+            let rgba = to_rgba(&shown, height, width);
+            let at = |x: usize, y: usize| <[u8; 3]>::try_from(&rgba[(y * height + x) * 4..][..3]).unwrap();
+            for x in [0, 10, 20] {
+                let (above, below) = (at(x, 4), at(x, 30));
+                assert!(above[0] > 245 && above[2] < 10 && below[2] > 245 && below[0] < 10, "{chroma:?} {bits} bits: {above:?} {below:?}");
+            }
+        }
+        // Untagged SD stays SD, though the turned picture is higher.
+        let tall = turned(&yuv(720, 480, 8, 100, 90, 160, ColorInfo::default()), Turn::clockwise(1));
+        assert_eq!((tall.height, tall.color.matrix), (720, Matrix::Bt601));
     }
 
     #[test]

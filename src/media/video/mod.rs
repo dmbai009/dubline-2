@@ -31,6 +31,43 @@ pub use chain::{Backend, Chain, Factory, default_factories, factories, hardware_
 pub use color::{ChromaLocation, ColorInfo, Matrix, Primaries, Transfer};
 pub use player::Player;
 
+/// How the stored picture is turned to stand upright: rows and columns swapped, then the
+/// columns or the rows in reverse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Turn {
+    pub transpose: bool,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+impl Turn {
+    /// `quarters` quarter turns clockwise.
+    pub fn clockwise(quarters: u32) -> Self {
+        let quarters = quarters % 4;
+        Self { transpose: quarters % 2 == 1, flip_x: matches!(quarters, 1 | 2), flip_y: matches!(quarters, 2 | 3) }
+    }
+
+    pub fn is_none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// The size of a turned picture.
+    pub fn size<T>(self, (width, height): (T, T)) -> (T, T) {
+        if self.transpose { (height, width) } else { (width, height) }
+    }
+}
+
+/// The size with square pixels of a picture whose pixels are `aspect` wide to high. The rows
+/// stay, so that the picture is scaled once on the way to a file, and the width is even, as
+/// encoders want it. Shapes within half a percent of square come from rounded sizes and count
+/// as square, like absurd ones.
+pub fn square_size((width, height): (u32, u32), aspect: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((across, down)) = aspect.filter(|(across, down)| *across > 0 && *down > 0) else { return (width, height) };
+    let near = across.abs_diff(down) <= down / 200;
+    let shown = (u64::from(width) * u64::from(across) + u64::from(down)) / (2 * u64::from(down)) * 2;
+    if near || !(2..=16_384).contains(&shown) { (width, height) } else { (shown as u32, height) }
+}
+
 /// Chroma subsampling of planar YUV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Chroma {
@@ -141,9 +178,17 @@ pub struct VideoFrame {
     /// How long it is shown, in seconds (the packet's duration, else one nominal frame).
     pub duration: f64,
     pub color: ColorInfo,
+    /// The size with square pixels the picture is meant to be shown at, when it is not its own
+    /// (anamorphic video). Whoever scales the frame squares it.
+    pub shown: Option<(usize, usize)>,
 }
 
 impl VideoFrame {
+    /// The size the picture is shown at when nothing scales it.
+    pub fn shown_size(&self) -> (usize, usize) {
+        self.shown.unwrap_or((self.width, self.height))
+    }
+
     /// Whether the planes hold the frame the format and size describe.
     pub fn is_valid(&self) -> bool {
         let planes = match self.format {
@@ -253,4 +298,30 @@ pub fn hardware_decoders() -> Vec<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_are_shown_with_square_pixels() {
+        assert_eq!(square_size((320, 180), None), (320, 180));
+        assert_eq!(square_size((720, 576), Some((64, 45))), (1024, 576));
+        assert_eq!(square_size((720, 480), Some((32, 27))), (854, 480));
+        assert_eq!(square_size((1440, 1080), Some((4, 3))), (1920, 1080));
+        // Rounding, nonsense and overflow leave the picture as it is.
+        for aspect in [(1, 1), (1001, 1000), (0, 1), (1, 0), (u32::MAX, 1), (1, u32::MAX)] {
+            assert_eq!(square_size((1920, 1080), Some(aspect)), (1920, 1080), "{aspect:?}");
+        }
+    }
+
+    #[test]
+    fn four_quarter_turns_make_a_whole_one() {
+        assert!(Turn::clockwise(0).is_none() && Turn::clockwise(4).is_none());
+        assert_eq!(Turn::clockwise(1), Turn { transpose: true, flip_x: true, flip_y: false });
+        assert_eq!(Turn::clockwise(2), Turn { transpose: false, flip_x: true, flip_y: true });
+        assert_eq!(Turn::clockwise(3), Turn { transpose: true, flip_x: false, flip_y: true });
+        assert_eq!((Turn::clockwise(1).size((16, 9)), Turn::clockwise(2).size((16, 9))), ((9, 16), (16, 9)));
+    }
 }

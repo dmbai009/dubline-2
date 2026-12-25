@@ -6,9 +6,11 @@ use eframe::egui::{Vec2, ViewportBuilder};
 fn main() -> eframe::Result {
     // Only an existing `.dubline` project opens; flags and other arguments are ignored.
     let cwd = std::env::current_dir().unwrap_or_default();
-    let open = dubline::desktop::project_from_args(std::env::args_os().skip(1), &cwd);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let open = dubline::desktop::project_from_args(args.iter().cloned(), &cwd);
+    dubline::shell::finish_restart(&args);
     // A second launch hands its file to the running window and exits.
-    if dubline::desktop::forward_to_running(open.as_deref()) {
+    if !dubline::desktop::claim(open.as_deref()) {
         return Ok(());
     }
     if let Ok(data) = studio::data_dir()

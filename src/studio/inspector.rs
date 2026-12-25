@@ -44,6 +44,15 @@ impl RetakeDraft {
     }
 }
 
+/// The volume or pan of a take while its slider is held.
+#[derive(Clone)]
+struct MixDraft {
+    /// The id and recording of the take the gesture began on.
+    take: (Option<String>, Option<String>),
+    volume: Option<f32>,
+    pan: Option<f32>,
+}
+
 /// Grouped controls of the inspector grid.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
@@ -56,6 +65,8 @@ enum Group {
 
 pub(super) enum Command {
     Update(Line),
+    /// Replaces a line, as it was expected to be, with another version.
+    Change(Box<Line>, Line),
     SaveDraft(Line),
     SaveNote(Line),
     RetryTake(String),
@@ -73,6 +84,8 @@ pub(super) enum Command {
     DeleteSelected,
     ReleaseSelected,
     Bulk(Vec<Line>),
+    /// The volume (0) or the pan (1) of the takes of these lines.
+    BulkMix(Vec<u64>, u8, f32),
     AssignSelected(String),
 }
 
@@ -645,16 +658,21 @@ impl Studio {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 ui.label(RichText::new(lang.tr("inspector.mic")).size(10.0).color(palette.secondary))
                     .on_hover_text(lang.tr("micLevel"));
-                let mut gain = f64::from(self.prefs.mic_gain);
+                let before = f64::from(self.prefs.mic_gain);
+                let mut gain = before;
                 let response = range(ui, &mut gain, 0.3..=3.0, (ui.available_width() - 44.0).max(35.0), lang.tr("micLevel"));
                 ui.allocate_space(Vec2::ZERO);
                 if response.double_clicked() {
                     gain = 1.0;
+                } else if response.changed() && !response.dragged() && !response.clicked() {
+                    // The level has steps of a tenth, wider than those of the arrow keys.
+                    gain = (before + (gain - before).signum() * 0.1).clamp(0.3, 3.0);
                 }
                 if response.changed() || response.double_clicked() {
                     self.prefs.mic_gain = ((gain * 10.0).round() / 10.0) as f32;
                 }
-                if response.drag_stopped() || response.double_clicked() || response.clicked() {
+                let keyed = response.has_focus() && ui.input(|input| input.key_released(egui::Key::ArrowLeft) || input.key_released(egui::Key::ArrowRight));
+                if response.drag_stopped() || response.double_clicked() || response.clicked() || keyed {
                     let _ = self.save_prefs();
                 }
                 ui.label(RichText::new(format!("{}%", (self.prefs.mic_gain * 100.0).round())).size(11.0).color(palette.muted));
@@ -736,7 +754,7 @@ impl Studio {
     fn voice_group(&mut self, ui: &mut Ui, line: &Line, commands: &mut Vec<Command>) {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
-        let editable = self.can_edit_take(line);
+        let editable = line.take.asset.is_some() && self.can_edit_voice(line);
         // Line preset: detach (own chain) or link one of the scene presets.
         ui.label(RichText::new(lang.tr("preset.quick.title")).size(11.0).color(palette.secondary));
         let mut presets: Vec<&Preset> = self.scene.voice_presets.values().filter(|preset| preset.role.is_none()).collect();
@@ -806,9 +824,20 @@ impl Studio {
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let editable = self.can_edit_take(line);
+        // Only what a gesture changes waits for its end: others may edit the same take meanwhile.
+        let newest = self.newest_line(line.id);
+        let line = newest.as_ref().unwrap_or(line);
         let key = egui::Id::unique(("insp-mix", line.id));
-        let mut take = ui.data(|data| data.get_temp::<Option<Take>>(key)).flatten().unwrap_or_else(|| line.take.clone());
-        let mut commit = false;
+        let of = (line.take.id.clone(), line.take.asset.clone());
+        let mut draft = ui.data(|data| data.get_temp::<MixDraft>(key));
+        // A gesture begun on another take changes nothing.
+        let replaced = draft.as_ref().is_some_and(|draft| draft.take != of);
+        let mut take = line.take.clone();
+        if let Some(draft) = draft.as_ref().filter(|_| !replaced) {
+            take.volume = draft.volume.unwrap_or(take.volume);
+            take.pan = draft.pan.unwrap_or(take.pan);
+        }
+        let mut editing = false;
         ui.add_enabled_ui(editable, |ui| {
             for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
                 // Name, slider and value on one row.
@@ -822,19 +851,21 @@ impl Studio {
                     let mut next = value;
                     let width = (ui.available_width() - MIX_VALUE - 8.0).max(40.0);
                     let response = range(ui, &mut next, span, width, lang.tr(label));
-                    let response = response;
                     if response.double_clicked() {
                         next = reset;
                     }
-                    if response.changed() || response.double_clicked() {
-                        let rounded = (next * 100.0).round() / 100.0;
+                    if (response.changed() || response.double_clicked()) && !replaced {
+                        let rounded = ((next * 100.0).round() / 100.0) as f32;
+                        let draft = draft.get_or_insert_with(|| MixDraft { take: of.clone(), volume: None, pan: None });
                         if field == 0 {
-                            take.volume = rounded as f32;
+                            take.volume = rounded;
+                            draft.volume = Some(rounded);
                         } else {
-                            take.pan = rounded as f32;
+                            take.pan = rounded;
+                            draft.pan = Some(rounded);
                         }
                     }
-                    commit |= response.drag_stopped() || response.clicked() || response.double_clicked();
+                    editing |= widgets::held(ui, &response);
                     let text = mix_value(lang, field, if field == 0 { take.volume } else { take.pan });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(text).size(11.0).color(palette.text));
@@ -853,7 +884,6 @@ impl Studio {
                     };
                     if response.on_hover_text(hint).changed() {
                         take.trim_enabled = enabled;
-                        commit = true;
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -865,17 +895,14 @@ impl Studio {
                         .clicked()
                     {
                         take.audio_start = Some(base);
-                        commit = true;
                     }
                     if ui.add(CssButton::new(Kind::Icon, "▶").padding(7.0, 2.0).size(11.0).hint(lang.tr("later"))).clicked() {
                         take.audio_start = Some(take.audio_start.unwrap_or(base) + 0.05);
-                        commit = true;
                     }
                     ui.label(RichText::new(format!("{}s", signed(shift, 2))).font(bold(11.0)).color(palette.text))
                         .on_hover_text(lang.tr("shift"));
                     if ui.add(CssButton::new(Kind::Icon, "◀").padding(7.0, 2.0).size(11.0).hint(lang.tr("earlier"))).clicked() {
                         take.audio_start = Some(take.audio_start.unwrap_or(base) - 0.05);
-                        commit = true;
                     }
                 });
             });
@@ -883,15 +910,17 @@ impl Studio {
         if !editable {
             ui.label(RichText::new(lang.tr("clip.readOnly")).size(10.0).color(palette.muted));
         }
-        if commit {
-            ui.data_mut(|data| data.remove::<Option<Take>>(key));
-            if take != line.take {
-                let mut next = line.clone();
-                next.take = take;
-                commands.push(Command::Update(next));
+        if editing {
+            if let Some(draft) = draft {
+                ui.data_mut(|data| data.insert_temp(key, draft));
             }
-        } else if take != line.take {
-            ui.data_mut(|data| data.insert_temp(key, Some(take)));
+            return;
+        }
+        if draft.is_some() {
+            ui.data_mut(|data| data.remove::<MixDraft>(key));
+        }
+        if take != line.take {
+            commands.push(Command::Change(Box::new(line.clone()), Line { take, ..line.clone() }));
         }
     }
 
@@ -1107,9 +1136,10 @@ impl Studio {
                     for (column, (key, value)) in [("editor.start", &mut draft.start), ("editor.end", &mut draft.end)].into_iter().enumerate() {
                         let ui = &mut columns[column];
                         ui.label(RichText::new(lang.tr(key)).size(11.0).color(palette.secondary));
+                        // A line may end after the video: looking at it does not cut it.
                         ui.add_enabled(
                             !timing,
-                            egui::DragValue::new(value).speed(0.01).range(0.0..=self.duration().max(0.0)).max_decimals(3),
+                            egui::DragValue::new(value).speed(0.01).range(0.0..=self.duration().max(0.0)).clamp_existing_to_range(false).max_decimals(3),
                         );
                     }
                 });
@@ -1237,47 +1267,50 @@ impl Studio {
             return;
         }
         let editable: Vec<&Line> = recorded.iter().copied().filter(|line| self.can_edit_take(line)).collect();
+        let ids: Vec<u64> = editable.iter().map(|line| line.id).collect();
+        // The volume and pan a guest's quick changes add up to before the host has answered.
+        let wanted: BTreeSet<u64> = ids.iter().copied().collect();
+        let mixes: BTreeMap<u64, [f32; 2]> =
+            self.with_newest(|scene| scene.lines.iter().filter(|line| wanted.contains(&line.id)).map(|line| (line.id, [line.take.volume, line.take.pan])).collect());
         Self::section(&palette, ui, Some(lang.tr("clip.title")), |ui| {
             ui.add(egui::Label::new(RichText::new(lang.tf("clip.bulk", &[("n", &editable.len()), ("total", &recorded.len())])).size(10.0).color(palette.muted)).wrap());
             ui.add_enabled_ui(!editable.is_empty(), |ui| {
                 for (field, label) in [(0, "clip.volume"), (1, "clip.pan")] {
-                    let value = |line: &Line| if field == 0 { line.take.volume } else { line.take.pan };
-                    let first = editable.first().copied().map(value).unwrap_or(if field == 0 { 1.0 } else { 0.0 });
-                    let mixed = editable.iter().any(|line| (value(line) - first).abs() > 0.001);
+                    let mut values = ids.iter().filter_map(|id| mixes.get(id)).map(|mix| mix[usize::from(field)]);
+                    let first = values.next().unwrap_or(if field == 0 { 1.0 } else { 0.0 });
+                    let mixed = values.any(|value| (value - first).abs() > 0.001);
                     let key = egui::Id::unique(("bulk-mix", field));
-                    let mut current = ui.data(|data| data.get_temp::<f64>(key)).unwrap_or(f64::from(first));
+                    // The value being changed, for these lines only.
+                    let draft = ui.data(|data| data.get_temp::<(Vec<u64>, f64)>(key)).filter(|(of, _)| *of == ids).map(|(_, value)| value);
+                    let mut current = draft.unwrap_or(f64::from(first));
                     ui.horizontal(|ui| {
                         label_in(ui, [MIX_LABEL, 18.0], egui::Label::new(RichText::new(lang.tr(label)).size(12.0).color(palette.text)).truncate());
                         let span = if field == 0 { 0.0..=3.0 } else { -1.0..=1.0 };
                         let response = range(ui, &mut current, span, (ui.available_width() - MIX_VALUE - 8.0).max(40.0), lang.tr(label));
-                        if response.changed() {
-                            ui.data_mut(|data| data.insert_temp(key, current));
+                        let changed = draft.is_some() || response.changed() || response.clicked();
+                        let held = widgets::held(ui, &response);
+                        if changed && held {
+                            ui.data_mut(|data| data.insert_temp(key, (ids.clone(), current)));
                         }
                         // The same units as a single clip: percent and Left/Center/Right.
-                        let text = if mixed && !response.dragged() { lang.tr("clip.mixed").to_owned() } else { mix_value(lang, field, current as f32) };
+                        let text = if mixed && !changed { lang.tr("clip.mixed").to_owned() } else { mix_value(lang, field, current as f32) };
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(text).size(11.0).color(palette.text));
                         });
-                        if response.drag_stopped() || response.clicked() {
-                            ui.data_mut(|data| data.remove::<f64>(key));
+                        if changed && !held {
+                            ui.data_mut(|data| data.remove::<(Vec<u64>, f64)>(key));
                             let rounded = ((current * 100.0).round() / 100.0) as f32;
-                            let next: Vec<Line> = editable
-                                .iter()
-                                .map(|line| (*line).clone())
-                                .map(|mut line| {
-                                    if field == 0 { line.take.volume = rounded } else { line.take.pan = rounded }
-                                    line
-                                })
-                                .collect();
-                            commands.push(Command::Bulk(next));
+                            commands.push(Command::BulkMix(ids.clone(), field, rounded));
                         }
                     });
                 }
-                // One preset for every editable selected clip.
+                // The voice of a take belongs to whoever recorded it, not to the owner of the line.
+                let voiced: Vec<&Line> = recorded.iter().copied().filter(|line| self.can_edit_voice(line)).collect();
+                // One preset for every selected clip whose voice may change.
                 let mut presets: Vec<&Preset> = self.scene.voice_presets.values().filter(|preset| preset.role.is_none()).collect();
                 presets.sort_by_key(|preset| preset.name.to_lowercase());
                 if !presets.is_empty() {
-                    ui.label(RichText::new(lang.tf("preset.bulk.title", &[("n", &editable.len()), ("total", &lines.len())])).size(11.0).color(palette.secondary));
+                    ui.label(RichText::new(lang.tf("preset.bulk.title", &[("n", &voiced.len()), ("total", &lines.len())])).size(11.0).color(palette.secondary));
                     let mut options = vec![lang.tr("preset.quick.detach").to_owned()];
                     options.extend(presets.iter().map(|preset| preset.name.clone()));
                     let key = egui::Id::unique("bulk-preset");
@@ -1288,9 +1321,9 @@ impl Studio {
                             chosen = index;
                             ui.data_mut(|data| data.insert_temp(key, index));
                         }
-                        if ui.add(CssButton::new(Kind::Outline, lang.tr("char.apply")).min_size(Vec2::new(0.0, 32.0))).clicked() {
+                        if ui.add_enabled(!voiced.is_empty(), CssButton::new(Kind::Outline, lang.tr("char.apply")).min_size(Vec2::new(0.0, 32.0))).clicked() {
                             let preset = (chosen > 0).then(|| presets[chosen - 1].id.clone());
-                            let next: Vec<Line> = editable
+                            let next: Vec<Line> = voiced
                                 .iter()
                                 .map(|line| (*line).clone())
                                 .map(|mut line| {
@@ -1309,12 +1342,12 @@ impl Studio {
                 }
                 // One effects workspace for every editable selected clip.
                 ui.label(RichText::new(lang.tr("fx.take")).font(bold(11.0)).color(palette.secondary));
-                let chains: Vec<String> = editable
+                let chains: Vec<String> = voiced
                     .iter()
                     .map(|line| format!("{:?}", crate::voice::Voice::of_take(&line.take)))
                     .collect();
                 let summary = if chains.windows(2).all(|pair| pair[0] == pair[1]) {
-                    editable
+                    voiced
                         .first()
                         .map(|line| chain_label(lang, &crate::voice::own_effects(&self.scene, &crate::voice::Voice::of_take(&line.take))))
                         .unwrap_or_default()
@@ -1323,7 +1356,7 @@ impl Studio {
                 };
                 ui.add(egui::Label::new(RichText::new(summary).size(11.0).color(palette.muted)).wrap());
                 if ui
-                    .add_enabled(!editable.is_empty(), CssButton::new(Kind::Outline, lang.tf("fx.configureBulk", &[("n", &editable.len())])).padding(12.0, 6.0).size(12.0).min_size(Vec2::new(0.0, 30.0)))
+                    .add_enabled(!voiced.is_empty(), CssButton::new(Kind::Outline, lang.tf("fx.configureBulk", &[("n", &voiced.len())])).padding(12.0, 6.0).size(12.0).min_size(Vec2::new(0.0, 30.0)))
                     .clicked()
                 {
                     commands.push(Command::BulkEffects);
@@ -1350,8 +1383,9 @@ impl Studio {
                     Err(error) => self.failure(error),
                 }
             }
-            Command::Update(next) => {
-                self.edit_room(Edit::UpdateLine { expected: line.clone(), line: next.clone() });
+            Command::Update(next) => self.inspector_command(Command::Change(Box::new(line.clone()), next), line),
+            Command::Change(expected, next) => {
+                self.edit_room(Edit::UpdateLine { expected: *expected, line: next.clone() });
                 self.draft = Some(next.clone());
                 self.draft_base = Some(next);
             }
@@ -1385,21 +1419,27 @@ impl Studio {
                 self.ask(prompt);
             }
             Command::ReleaseSelected => {
-                let ids: Vec<u64> = self.selected.iter().copied().collect();
-                for id in ids {
-                    if self.scene.lines.iter().any(|line| line.id == id && line.claimed_by.is_some()) {
-                        self.edit_room(Edit::ClaimLine { id, release: true });
+                let claimed: Vec<Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id) && line.claimed_by.is_some()).cloned().collect();
+                if self.guest() {
+                    // Blind Mode may hide takes from a moderator, whose copy of the line is then
+                    // not the one the host has: a release names only the line.
+                    for line in claimed {
+                        self.edit_room(Edit::ClaimLine { id: line.id, release: true });
                     }
+                } else {
+                    self.change_lines(claimed.into_iter().map(|line| Line { claimed_by: None, ..line }).collect());
                 }
             }
-            Command::Bulk(next) => {
-                for line in next {
-                    if let Some(expected) = self.scene.lines.iter().find(|row| row.id == line.id).cloned()
-                        && expected != line
-                    {
-                        self.edit_room(Edit::UpdateLine { expected, line });
-                    }
-                }
+            Command::Bulk(next) => self.change_lines(next),
+            Command::BulkMix(ids, field, value) => {
+                let ids: BTreeSet<u64> = ids.into_iter().collect();
+                let lines: Vec<Line> = self.with_newest(|scene| scene.lines.iter().filter(|line| ids.contains(&line.id)).cloned().collect());
+                let changes = lines.into_iter().map(|line| {
+                    let mut next = line.clone();
+                    if field == 0 { next.take.volume = value } else { next.take.pan = value }
+                    (line, next)
+                });
+                self.replace_lines(changes.collect());
             }
             Command::Clear => {
                 self.selected.clear();
@@ -1410,10 +1450,33 @@ impl Studio {
                 self.delete_lines(ids);
             }
             Command::AssignSelected(name) => {
-                let ids = self.selected.clone();
-                self.scene_op(editor::SceneOp::SetCharacter { ids: ids.iter().copied().collect(), character: name.clone() });
-                self.overlays.toast(self.prefs.locale.tf("multi.done", &[("moved", &ids.len()), ("name", &name)]));
+                let ids: Vec<u64> = self.selected.iter().copied().collect();
+                let moved = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id) && line.character != name).count();
+                match self.apply_edit(Edit::Scene(editor::SceneOp::SetCharacter { ids, character: name.clone() })) {
+                    Ok(()) => {
+                        self.refresh_draft();
+                        self.overlays.toast(self.prefs.locale.tf("multi.done", &[("moved", &moved), ("name", &name)]));
+                    }
+                    Err(error) => self.failure(error),
+                }
             }
+        }
+    }
+
+    /// Replaces several lines with new versions, as one edit.
+    fn change_lines(&mut self, next: Vec<Line>) {
+        let mut next: BTreeMap<u64, Line> = next.into_iter().map(|line| (line.id, line)).collect();
+        let changes = self.scene.lines.iter().filter_map(|expected| Some((expected.clone(), next.remove(&expected.id)?))).collect();
+        self.replace_lines(changes);
+    }
+
+    /// The same for lines and their new versions.
+    fn replace_lines(&mut self, mut changes: Vec<(Line, Line)>) {
+        changes.retain(|(expected, line)| expected != line);
+        match <[_; 1]>::try_from(changes) {
+            Ok([(expected, line)]) => self.edit_room(Edit::UpdateLine { expected, line }),
+            Err(changes) if changes.is_empty() => {}
+            Err(changes) => self.edit_room(Edit::UpdateLines(changes)),
         }
     }
 }
@@ -1463,3 +1526,6 @@ fn caption_box(ui: &mut Ui, text: &str, palette: &Palette) {
         palette.accent,
     );
 }
+
+#[cfg(test)]
+mod inspector_tests;

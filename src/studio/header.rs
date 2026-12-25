@@ -409,3 +409,21 @@ pub(super) fn truncate_chars(text: &str, limit: usize) -> String {
         short
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_titles_are_cut_between_characters_and_end_with_an_ellipsis() {
+        assert_eq!(truncate_chars("Серия", 5), "Серия", "A title that just fits stays whole");
+        assert_eq!(truncate_chars("Серия 1", 5), "Сери…");
+        assert_eq!(truncate_chars("🎬🎤🎧🎵", 3), "🎬🎤…");
+        assert_eq!(truncate_chars("", 0), "");
+        for limit in 1..12 {
+            let short = truncate_chars("Ночь 🎬 in Tokyo 東京", limit);
+            assert_eq!(short.chars().count(), limit);
+            assert!(short.ends_with('…'));
+        }
+    }
+}

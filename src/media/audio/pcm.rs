@@ -1,5 +1,6 @@
 //! Uncompressed audio: integer samples of 8 to 32 bits and floats, either byte order.
 use super::{AudioDecoder, Block, layout};
+use crate::media::decode::RATES;
 use crate::media::demux::{PcmFormat, Track};
 use anyhow::{Context, Result, ensure};
 
@@ -14,7 +15,7 @@ pub struct Pcm {
 pub fn open(track: &Track) -> Result<Box<dyn AudioDecoder>> {
     let format = track.pcm.context("The PCM format is unknown")?;
     ensure!(matches!((format.float, format.bits), (false, 8 | 16 | 24 | 32) | (true, 32 | 64)), "Unsupported PCM sample format");
-    ensure!(track.sample_rate > 0 && (1..=32).contains(&track.channels), "Unsupported PCM layout");
+    ensure!(RATES.contains(&track.sample_rate) && (1..=32).contains(&track.channels), "Unsupported PCM layout");
     Ok(Box::new(Pcm { format, rate: track.sample_rate, layout: layout::wave(usize::from(track.channels)), rest: Vec::new() }))
 }
 
@@ -85,5 +86,34 @@ mod tests {
         let mut split = decoder(24, false, false, true);
         assert!(decode(&mut *split, &[0x00, 0x00]).is_empty());
         assert_eq!(decode(&mut *split, &[0x40]), [0.5]);
+    }
+
+    #[test]
+    fn refuses_layouts_and_sample_formats_it_cannot_read() {
+        let track = |bits, float, channels, sample_rate| Track { sample_rate, channels, pcm: Some(PcmFormat { bits, float, big_endian: false, signed: true }), ..Track::default() };
+        for (bits, float) in [(0, false), (12, false), (20, false), (64, false), (16, true), (24, true)] {
+            assert!(open(&track(bits, float, 2, 48_000)).is_err(), "{bits} bits, float {float}");
+        }
+        for (channels, rate, accepted) in [(0, 48_000, false), (33, 48_000, false), (2, 0, false), (2, 10, false), (2, u32::MAX, false), (1, 8_000, true), (32, 192_000, true)] {
+            assert_eq!(open(&track(16, false, channels, rate)).is_ok(), accepted, "{channels} channels at {rate} Hz");
+        }
+        assert!(open(&Track { pcm: None, ..track(16, false, 2, 48_000) }).is_err());
+    }
+
+    #[test]
+    fn a_surround_frame_cut_by_packets_keeps_its_channels() {
+        let track = Track { sample_rate: 48_000, channels: 6, pcm: Some(PcmFormat { bits: 16, float: false, big_endian: false, signed: true }), ..Track::default() };
+        // Channel c of frame f holds f * 6 + c.
+        let bytes: Vec<u8> = (0..5 * 6i16).flat_map(|value| value.to_le_bytes()).collect();
+        for size in [1, 5, 7, 13, 59] {
+            let mut decoder = open(&track).unwrap();
+            let mut out = Vec::new();
+            for packet in bytes.chunks(size) {
+                decoder.decode(packet, &mut out).unwrap();
+            }
+            assert!(out.iter().all(|block| block.layout == layout::wave(6) && block.samples.len() % 6 == 0));
+            let samples: Vec<f32> = out.into_iter().flat_map(|block| block.samples).collect();
+            assert_eq!(samples, (0..30).map(|value| value as f32 / 32_768.0).collect::<Vec<_>>(), "packets of {size} bytes");
+        }
     }
 }

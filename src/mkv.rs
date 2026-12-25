@@ -38,6 +38,8 @@ const BLOCK_DURATION: u64 = 0x9B;
 const UNKNOWN: u64 = u64::MAX;
 /// Subtitle documents above this size are refused, as in the original.
 const MAX_TEXT: usize = 20 * 1024 * 1024;
+/// More frames than any real track has, typesetting included.
+const MAX_EVENTS: usize = 200_000;
 
 struct Reader {
     file: BufReader<File>,
@@ -425,7 +427,12 @@ pub fn track_subtitles(path: &Path, number: Option<u64>) -> Result<Option<(Strin
                 let mut data = peek;
                 data.extend(reader.bytes(size - data.len() as u64)?);
                 let (relative, frames) = block(&data, track.info.number).context("Invalid subtitle block")?;
-                for frame in frames {
+                for (index, frame) in frames.into_iter().enumerate() {
+                    // An empty frame can end the cue before it; more of them say nothing.
+                    if index > 0 && frame.is_empty() {
+                        continue;
+                    }
+                    ensure!(events.len() + pending.len() < MAX_EVENTS, "Too many subtitle cues");
                     let payload = decode(&track.encodings, frame).context("Invalid compressed subtitle")?;
                     size_total += payload.len();
                     ensure!(size_total <= MAX_TEXT, "Embedded subtitles are too large");
@@ -460,24 +467,34 @@ pub fn track_subtitles(path: &Path, number: Option<u64>) -> Result<Option<(Strin
     let scale = scale as f64;
     let ass = track.format == Format::Ass;
     let mut text = String::new();
+    let mut after = "";
     if ass {
-        text.push_str(track.header.trim_end());
+        let header = track.header.trim_end();
+        let (before, rest) = header.split_at(events_start(header).unwrap_or(header.len()));
+        text.push_str(before.trim_end());
         text.push('\n');
-        if !track.header.contains("[Events]") {
+        if events_start(header).is_none() {
             text.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
         }
+        after = rest;
+    }
+    // The next start after each event; laced frames share a time.
+    let mut following = vec![None; events.len()];
+    for index in (0..events.len().saturating_sub(1)).rev() {
+        let next = events[index + 1].start;
+        following[index] = if next > events[index].start { Some(next) } else { following[index + 1] };
     }
     for (index, event) in events.iter().enumerate() {
         let start = event.start as f64 * scale;
         let end = match event.duration {
             Some(duration) => (event.start + duration) as f64 * scale,
-            // Until the next event that starts later (laced frames share a time).
-            None => events[index + 1..]
-                .iter()
-                .find(|next| next.start > event.start)
-                .map_or(start + 2e9, |next| next.start as f64 * scale),
+            // Until the next event that starts later.
+            None => following[index].map_or(start + 2e9, |next| next as f64 * scale),
         };
         let payload = String::from_utf8_lossy(&event.data);
+        if payload.trim().is_empty() {
+            continue;
+        }
         if ass {
             // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             let fields: Vec<&str> = payload.splitn(9, ',').collect();
@@ -492,10 +509,32 @@ pub fn track_subtitles(path: &Path, number: Option<u64>) -> Result<Option<(Strin
                 fields[2..].join(",")
             ));
         } else {
-            text.push_str(&format!("{}\n{} --> {}\n{}\n\n", index + 1, clock(start, false), clock(end, false), payload.trim()));
+            // An empty row or an arrow inside the cue would end it.
+            let rows: Vec<_> = payload.trim().lines().map(|row| if row.trim().is_empty() { "&#8203;".into() } else { row.replace("-->", "--&gt;") }).collect();
+            text.push_str(&format!("{}\n{} --> {}\n{}\n\n", index + 1, clock(start, false), clock(end, false), rows.join("\n")));
         }
     }
+    text.push_str(after);
     Ok(Some((text, track.format)))
+}
+
+/// Where the events of an ASS header go: after the column names of its `[Events]` section, which
+/// other sections may follow.
+fn events_start(header: &str) -> Option<usize> {
+    let mut at = 0;
+    let mut found = None;
+    for row in header.split_inclusive('\n') {
+        at += row.len();
+        let row = row.trim();
+        if found.is_none() {
+            found = row.eq_ignore_ascii_case("[Events]").then_some(at);
+        } else if row.starts_with('[') {
+            break;
+        } else if row.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("Format:")) {
+            return Some(at);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -722,6 +761,170 @@ mod tests {
         cluster.extend(frame(&vec![b'a'; MAX_TEXT + 1])?);
         std::fs::write(&path, file(&[entry], &cluster))?;
         assert!(embedded_subtitles(&path).is_err());
+        Ok(())
+    }
+
+    /// An ASS or SSA track with this header.
+    fn styled_track(codec: &str, header: &str) -> Vec<u8> {
+        let mut entry = element(TRACK_NUMBER, &[1]);
+        entry.extend(element(TRACK_TYPE, &[0x11]));
+        entry.extend(element(CODEC_ID, codec.as_bytes()));
+        entry.extend(element(CODEC_PRIVATE, header.as_bytes()));
+        entry
+    }
+
+    /// A cluster at zero with one group for each (start, duration, payload) in milliseconds.
+    fn cues(cues: &[(i16, u16, &str)]) -> Vec<u8> {
+        let mut cluster = element(CLUSTER_TIMECODE, &[0]);
+        for (start, duration, payload) in cues {
+            let mut frame = vec![0x81];
+            frame.extend(start.to_be_bytes());
+            frame.push(0);
+            frame.extend_from_slice(payload.as_bytes());
+            let mut group = element(BLOCK, &frame);
+            group.extend(element(BLOCK_DURATION, &duration.to_be_bytes()));
+            cluster.extend(element(BLOCK_GROUP, &group));
+        }
+        cluster
+    }
+
+    #[test]
+    fn ass_cues_survive_a_section_after_the_events() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("aegisub.mkv");
+        let header = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\n[Aegisub Extradata]\nData: 1,_aegi_folds,u1\n";
+        std::fs::write(&path, file(&[styled_track("S_TEXT/ASS", header)], &cues(&[(1000, 500, "0,0,Default,Hero,0,0,0,,Hello, there")])))?;
+        assert_eq!(captions(&path, None)?, ["Hello, there"]);
+        Ok(())
+    }
+
+    #[test]
+    fn events_go_after_the_column_names() {
+        for (header, before) in [
+            ("[Script Info]\r\n[EVENTS]\r\nFormat: Start, Text\r\nComment: x\r\n[Fonts]\r\n", Some("[Script Info]\r\n[EVENTS]\r\nFormat: Start, Text\r\n")),
+            ("[Events]\n[Fonts]\nFormat: none\n", Some("[Events]\n")),
+            ("[Events]", Some("[Events]")),
+            ("[V4+ Styles]\nFormat: Name\n", None),
+        ] {
+            assert_eq!(events_start(header).map(|at| &header[..at]), before);
+        }
+    }
+
+    #[test]
+    fn an_empty_cue_ends_the_one_before_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ends.mkv");
+        let mut cluster = element(CLUSTER_TIMECODE, &[0]);
+        for block in [&b"\x81\x00\x00\x80Hi --> you"[..], b"\x81\x03\xE8\x80", b"\x81\x0F\xA0\x80Later"] {
+            cluster.extend(element(SIMPLE_BLOCK, block));
+        }
+        std::fs::write(&path, file(&[srt_track(1, &[])], &cluster))?;
+        let (text, format) = embedded_subtitles(&path)?.context("subtitles")?;
+        let lines = crate::subtitles::parse(&text, format)?;
+        let read: Vec<_> = lines.iter().map(|line| (line.start, line.end, line.caption.as_str())).collect();
+        assert_eq!(read, [(0.0, 1.0, "Hi --> you"), (4.0, 6.0, "Later")]);
+        Ok(())
+    }
+
+    #[test]
+    fn ssa_cues_keep_their_times_names_and_commas() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ssa.mkv");
+        let header = "[Script Info]\nScriptType: v4.00\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text";
+        std::fs::write(&path, file(&[styled_track("S_TEXT/SSA", header)], &cues(&[(1500, 500, "0,0,Default,Hero,0,0,0,,Hello, there"), (3000, 250, "short,row")])))?;
+        let (text, format) = embedded_subtitles(&path)?.context("subtitles")?;
+        assert!(text.contains("\nDialogue: Marked=0,0:00:01.50,0:00:02.00,Default,Hero,"), "{text}");
+        let lines = crate::subtitles::parse(&text, format)?;
+        let read: Vec<_> = lines.iter().map(|line| (line.start, line.end, line.character.as_str(), line.caption.as_str())).collect();
+        assert_eq!(read, [(1.5, 2.0, "Hero", "Hello, there")], "A row without its fields is left out");
+        Ok(())
+    }
+
+    #[test]
+    fn srt_cues_keep_the_text_after_an_empty_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows.mkv");
+        std::fs::write(&path, file(&[srt_track(1, &[])], &cues(&[(0, 1000, "First\n\nSecond"), (2000, 1000, "Next")])))?;
+        let captions = captions(&path, None)?;
+        assert_eq!(captions.len(), 2, "{captions:?}");
+        assert!(captions[0].starts_with("First") && captions[0].ends_with("Second"), "{captions:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_laced_frames_are_not_subtitles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("empty.mkv");
+        let mut cluster = element(CLUSTER_TIMECODE, &[0]);
+        for start in 0..8 {
+            // Fixed lacing: 256 frames that share no bytes.
+            cluster.extend(element(SIMPLE_BLOCK, &[0x81, 0, start, 0x84, 255]));
+        }
+        std::fs::write(&path, file(&[srt_track(1, &[])], &cluster))?;
+        let cues = track_subtitles(&path, None).ok().flatten().map_or(0, |(text, _)| text.matches("-->").count());
+        assert_eq!(cues, 0, "Cues made of 8 blocks without text");
+        Ok(())
+    }
+
+    #[test]
+    fn live_recordings_without_sizes_keep_their_subtitles() -> Result<()> {
+        // A segment and clusters written before their length was known.
+        fn open_ended(id: u64, body: &[u8]) -> Vec<u8> {
+            let mut bytes: Vec<u8> = id.to_be_bytes().into_iter().skip_while(|byte| *byte == 0).collect();
+            bytes.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+            bytes.extend_from_slice(body);
+            bytes
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.mkv");
+        let mut second = element(CLUSTER_TIMECODE, &[0x0B, 0xB8]);
+        second.extend(element(SIMPLE_BLOCK, b"\x81\x00\x00\x80Second"));
+        let mut segment = element(TRACKS, &element(TRACK_ENTRY, &srt_track(1, &[])));
+        segment.extend(open_ended(CLUSTER, &cues(&[(1000, 500, "First")])));
+        segment.extend(open_ended(CLUSTER, &second));
+        let mut bytes = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+        bytes.extend(open_ended(SEGMENT, &segment));
+        std::fs::write(&path, &bytes)?;
+        assert_eq!(subtitle_tracks(&path)?.len(), 1);
+        let (text, format) = embedded_subtitles(&path)?.context("subtitles")?;
+        let lines = crate::subtitles::parse(&text, format)?;
+        let read: Vec<_> = lines.iter().map(|line| (line.start, line.end, line.caption.as_str())).collect();
+        assert_eq!(read, [(1.0, 1.5, "First"), (3.0, 5.0, "Second")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_cut_off_anywhere_fails_or_gives_whole_cues() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cut.mkv");
+        let whole = file(&[srt_track(1, &[])], &cues(&[(0, 500, "First"), (1000, 500, "Second"), (2000, 500, "Third")]));
+        let mut cues = 0;
+        for length in 0..=whole.len() {
+            std::fs::write(&path, &whole[..length])?;
+            let _ = subtitle_tracks(&path);
+            let read = track_subtitles(&path, None).ok().flatten().and_then(|(text, format)| crate::subtitles::parse(&text, format).ok()).unwrap_or_default();
+            let read: Vec<_> = read.iter().map(|line| line.caption.as_str()).collect();
+            assert!(["First", "Second", "Third"].starts_with(&read), "{length} bytes give {read:?}");
+            cues = read.len();
+        }
+        assert_eq!(cues, 3, "The whole file gives every cue");
+        Ok(())
+    }
+
+    #[test]
+    fn a_cue_at_an_impossible_time_does_not_cost_the_others() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("far.mkv");
+        let mut segment = element(TRACKS, &element(TRACK_ENTRY, &srt_track(1, &[])));
+        segment.extend(element(CLUSTER, &cues(&[(1000, 500, "Kept")])));
+        // About 35,000 years into the video.
+        let mut far = element(CLUSTER_TIMECODE, &[0x04, 0, 0, 0, 0, 0, 0]);
+        far.extend(element(SIMPLE_BLOCK, b"\x81\x00\x00\x80Far"));
+        segment.extend(element(CLUSTER, &far));
+        let mut bytes = element(0x1A45_DFA3, &element(0x4282, b"matroska"));
+        bytes.extend(element(SEGMENT, &segment));
+        std::fs::write(&path, bytes)?;
+        assert_eq!(captions(&path, None)?, ["Kept"]);
         Ok(())
     }
 }

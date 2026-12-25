@@ -22,6 +22,8 @@ pub(super) enum PromptAction {
     RenameScene(String),
     DeleteScene(String),
     CloseAnyway,
+    /// Install the downloaded update although something is unfinished.
+    InstallUpdate(PathBuf),
     ClearData,
     Fx(super::effects::FxPrompt),
     /// Save the project although some participants are not ready (third: check again).
@@ -43,6 +45,32 @@ pub(super) enum PromptAction {
     TrashFreeTrack(String),
     /// Remove a trashed Free track and its clips for good.
     PurgeFreeTrack(String),
+}
+
+impl PromptAction {
+    /// Whether the answer changes or names something of the scene the question was asked in,
+    /// without checking that it is still open.
+    pub(super) fn about_scene(&self) -> bool {
+        matches!(
+            self,
+            PromptAction::RandomCast
+                | PromptAction::ResetRoles
+                | PromptAction::RenameRole(_)
+                | PromptAction::DeleteRole(_)
+                | PromptAction::AddRole
+                | PromptAction::RemoveBacking
+                | PromptAction::Reassign(..)
+                | PromptAction::DeleteTrack(_)
+                | PromptAction::TrashTrack(_)
+                | PromptAction::PurgeTrash(_)
+                | PromptAction::Fx(_)
+                | PromptAction::ExportBlind(..)
+                | PromptAction::ReferenceBacking(..)
+                | PromptAction::RenameFreeTrack(_)
+                | PromptAction::TrashFreeTrack(_)
+                | PromptAction::PurgeFreeTrack(_)
+        )
+    }
 }
 
 pub(super) struct Prompt {
@@ -246,6 +274,10 @@ impl Studio {
                     }
                 }
             }
+            // Lines that came to the track since the question need the one about their fate.
+            PromptAction::DeleteRole(role) if self.scene.lines.iter().any(|line| line.character == role) => {
+                self.ask_role_deletion(role);
+            }
             PromptAction::DeleteRole(role) => {
                 self.scene_op(editor::SceneOp::DeleteTrack { role, transfer: None });
             }
@@ -304,6 +336,10 @@ impl Studio {
                 self.stop_recording();
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            PromptAction::InstallUpdate(setup) => {
+                self.stop_recording();
+                self.install_update(&setup);
+            }
             PromptAction::ClearData => self.clear_all_data(),
             PromptAction::DiscardTake(id) => {
                 self.pending.remove(&id);
@@ -351,3 +387,6 @@ impl Studio {
         }
     }
 }
+
+#[cfg(test)]
+mod answer_tests;

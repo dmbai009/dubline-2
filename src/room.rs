@@ -1,8 +1,10 @@
 use crate::{
     archive::{self, Asset, MANIFEST_LIMIT, Store},
+    audio::RATE,
     editor::{self, Patch, SceneOp},
     free::{FreeOp, FreeRecording},
-    model::{Clip, Line, NoiseSetting, Scene, SourceMetadata, Take, nickname, timestamp_ms},
+    media::decode::Resample,
+    model::{Clip, Line, NoiseSetting, Quality, Scene, SourceMetadata, Take, nickname, timestamp_ms},
     relay,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, TryLockError,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 pub mod delta;
@@ -45,7 +48,13 @@ const CHUNK: usize = 60 * 1024;
 const MAX_SESSIONS: usize = 24;
 /// One-shot connections at a time: polls, edits, media and take transfers.
 const MAX_BULK: usize = 24;
-const MAX_TAKE_BYTES: u64 = 20 * 1024 * 1024;
+/// The largest uploaded take: a recorder's longest (215 s) of 16-bit mono at 192 kHz.
+const MAX_TAKE_BYTES: u64 = 80 * 1024 * 1024;
+/// Hosts up to 2.0.0-dev.14 take a quarter of [`MAX_TAKE_BYTES`] and
+/// [`crate::free::MAX_RECORDING_BYTES`]: the same lengths at 48 kHz.
+const EARLIER_LIMIT: u64 = 4;
+/// Why a session ends when the scene does not fit a room message.
+pub(crate) const TOO_LARGE: &str = "Room message too large";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -202,6 +211,40 @@ impl Edit {
                 | Edit::Redo
         )
     }
+
+    /// Whether the takes and clips a guest sends along describe themselves within bounds.
+    fn modest(&self) -> bool {
+        let line = |line: &Line| std::iter::once(&line.take).chain(&line.take_history).all(modest_take);
+        match self {
+            Edit::UpdateLine { line: next, .. } => line(next),
+            Edit::UpdateLines(changes) => changes.iter().all(|(_, next)| line(next)),
+            Edit::Free(FreeOp::InstallClip(clip)) => modest_quality(clip.quality.as_ref()),
+            Edit::Free(FreeOp::PasteClips(clips)) => clips.iter().all(|clip| modest_quality(clip.quality.as_ref())),
+            _ => true,
+        }
+    }
+}
+
+/// The scene travels whole to everyone who joins: what a participant writes about a
+/// recording must not make it too large for a room message.
+fn modest_quality(quality: Option<&Quality>) -> bool {
+    quality.is_none_or(|quality| quality.warnings.len() <= 32 && quality.warnings.iter().all(|warning| warning.len() <= 64))
+}
+
+fn modest_take(take: &Take) -> bool {
+    take.upload_id.as_ref().is_none_or(|id| id.len() <= 64)
+        && take.excluded_role_effect_ids.len() <= 256
+        && take.excluded_role_effect_ids.iter().all(|id| id.len() <= 80)
+        && modest_quality(take.quality.as_ref())
+}
+
+/// Longest name a guest gives its device or an operation; the host remembers both.
+const MAX_NAME: usize = 128;
+
+/// Refuses an edit of a guest that would make the host keep more than an edit needs.
+fn check_edit(edit: &Edit, operation: Option<&str>) -> Result<()> {
+    ensure!(operation.is_none_or(|id| id.len() <= MAX_NAME) && edit.modest(), "Invalid edit");
+    Ok(())
 }
 
 /// A missing target denotes a legacy client. An explicit target with no id
@@ -355,6 +398,13 @@ impl Control {
         }
     }
 
+    /// Ends the sending direction once everything written has gone out.
+    fn finish(&self) {
+        if let Self::Tcp(socket) = self {
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
     fn set_read_timeout(&self, timeout: Duration) {
         if let Self::Tcp(socket) = self {
             let _ = socket.set_read_timeout(Some(timeout));
@@ -372,7 +422,7 @@ const MAX_PER_ADDRESS: usize = 8;
 /// [`FIRST_REQUEST_DEADLINE`] to send its first request, one remote computer holds at most
 /// `per_address` of them, and when all `limit` places are taken the oldest connection still
 /// waiting for its first request gives up its place.
-struct Gate {
+pub(crate) struct Gate {
     limit: usize,
     per_address: usize,
     state: Mutex<GateState>,
@@ -413,19 +463,19 @@ impl GateState {
 }
 
 /// A connection's place at a [`Gate`], given back when it is dropped.
-struct Ticket {
+pub(crate) struct Ticket {
     gate: Arc<Gate>,
     serial: u64,
     address: Option<std::net::IpAddr>,
 }
 
 impl Gate {
-    fn new(limit: usize, per_address: usize) -> Arc<Self> {
+    pub(crate) fn new(limit: usize, per_address: usize) -> Arc<Self> {
         Arc::new(Self { limit, per_address, state: Mutex::new(GateState::default()) })
     }
 
     /// Ends connections that did not send their first request in time.
-    fn expire(&self) {
+    pub(crate) fn expire(&self) {
         let mut state = lock(&self.state);
         while state.waiting.front().is_some_and(|(_, since, _, _)| since.elapsed() >= FIRST_REQUEST_DEADLINE) {
             state.end_oldest();
@@ -433,7 +483,7 @@ impl Gate {
     }
 
     /// Lets `socket` from `remote` in, or refuses it (`None`).
-    fn admit(self: &Arc<Self>, socket: &TcpStream, remote: std::net::IpAddr) -> Option<Ticket> {
+    pub(crate) fn admit(self: &Arc<Self>, socket: &TcpStream, remote: std::net::IpAddr) -> Option<Ticket> {
         self.expire();
         let watch = socket.try_clone().ok()?;
         let mut state = lock(&self.state);
@@ -462,7 +512,7 @@ impl Gate {
 
 impl Ticket {
     /// The first request arrived: the connection no longer idles.
-    fn started(&self) {
+    pub(crate) fn started(&self) {
         lock(&self.gate.state).waiting.retain(|(serial, ..)| *serial != self.serial);
     }
 }
@@ -474,6 +524,26 @@ impl Drop for Ticket {
         if !state.ended.remove(&self.serial) {
             state.give_back(self.address);
         }
+    }
+}
+
+/// A socket its reader, its writer and its [`Control`] use together. On Windows a clone has
+/// timeouts of its own, so a later change would not reach the reader of a cloned socket.
+struct Shared(Arc<TcpStream>);
+
+impl Read for Shared {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buffer)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
     }
 }
 
@@ -524,6 +594,9 @@ fn send_frame(socket: &mut dyn Write, bytes: &[u8]) -> Result<()> {
 const ROOM_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a guest waits for another participant to start sending a file.
 const PEER_ANSWER: Duration = Duration::from_secs(2);
+/// The least another participant has to send in this time; the host is asked instead of a
+/// slower one.
+const PEER_PACE: (Duration, u64) = (Duration::from_secs(20), 512 * 1024);
 
 /// The largest room message, a snapshot with its manifest.
 const MESSAGE_LIMIT: u64 = MANIFEST_LIMIT + 1024 * 1024;
@@ -546,9 +619,8 @@ impl Wire {
         socket
             .set_nodelay(true)
             .context("Configuring the room socket")?;
-        let reader = socket.try_clone()?;
-        let control = Control::Tcp(Arc::new(socket.try_clone()?));
-        Self::over(Box::new(reader), Box::new(socket), control, key, host)
+        let socket = Arc::new(socket);
+        Self::over(Box::new(Shared(socket.clone())), Box::new(Shared(socket.clone())), Control::Tcp(socket), key, host)
     }
 
     /// Runs the Noise handshake over any pair of byte stream halves.
@@ -622,7 +694,7 @@ impl WireWriter {
 
     /// Sends one message that is already encoded.
     fn send_bytes(&mut self, data: &[u8]) -> Result<()> {
-        ensure!(data.len() as u64 <= MESSAGE_LIMIT, "Room message too large");
+        ensure!(data.len() as u64 <= MESSAGE_LIMIT, TOO_LARGE);
         self.write(&(data.len() as u32).to_be_bytes())?;
         for chunk in data.chunks(CHUNK) {
             self.write(chunk)?;
@@ -637,16 +709,21 @@ impl WireWriter {
     fn send_file(&mut self, mut file: impl Read, size: u64) -> Result<()> {
         let mut block = vec![0; CHUNK];
         let mut remaining = size;
-        let started = Instant::now();
+        let mut limit = 0;
+        let mut started = Instant::now();
         let mut sent = 0u64;
         while remaining > 0 {
+            // `cache.uploadLimit`: keep the average rate under the chosen limit, counted from
+            // the moment it was chosen.
+            let chosen = UPLOAD_LIMIT.load(Ordering::Relaxed);
+            if chosen != limit {
+                (limit, started, sent) = (chosen, Instant::now(), 0);
+            }
             let count = remaining.min(CHUNK as u64) as usize;
             file.read_exact(&mut block[..count])?;
             self.write(&block[..count])?;
             remaining -= count as u64;
             sent += count as u64;
-            // `cache.uploadLimit`: keep the average rate under the chosen limit.
-            let limit = UPLOAD_LIMIT.load(Ordering::Relaxed);
             if limit > 0 {
                 let due = Duration::from_secs_f64(sent as f64 / limit as f64);
                 if let Some(wait) = due.checked_sub(started.elapsed()) {
@@ -862,6 +939,55 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Size, last change and creation of a file: another file, or other contents, differ in one.
+type Stamp = (u64, SystemTime, Option<SystemTime>);
+
+/// How coarse file times are at most: writes closer together can carry the same time.
+const FILE_CLOCK: Duration = Duration::from_millis(20);
+/// How long a request waits for a file another one is reading. Longer than any guest waits
+/// for the answer, so that requests nobody waits for any more do not pile up.
+const READING: Duration = Duration::from_secs(20);
+
+/// Size and hash of a stored file. Reading a video of several gigabytes takes longer than a
+/// guest waits for an answer, so each file is read once and again only after it changed;
+/// whoever asks meanwhile waits for that one reading.
+fn describe_once(store: &Store, name: &str) -> Result<Asset> {
+    type Known = Arc<Mutex<Option<(Stamp, Asset)>>>;
+    static KNOWN: Mutex<BTreeMap<PathBuf, Known>> = Mutex::new(BTreeMap::new());
+    let path = store.path(name)?;
+    let stamp = || -> Result<Stamp> {
+        let file = std::fs::metadata(&path).with_context(|| format!("Missing asset {name}"))?;
+        Ok((file.len(), file.modified()?, file.created().ok()))
+    };
+    let known = lock(&KNOWN).entry(path.clone()).or_default().clone();
+    let asked = Instant::now();
+    let mut known = loop {
+        match known.try_lock() {
+            Ok(known) => break known,
+            Err(TryLockError::Poisoned(known)) => break known.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                ensure!(asked.elapsed() < READING, "{name} is still being read");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let mut now = stamp()?;
+    if let Some((then, asset)) = &*known
+        && *then == now
+    {
+        return Ok(asset.clone());
+    }
+    let settled = |stamp: &Stamp| SystemTime::now().duration_since(stamp.1).is_ok_and(|age| age >= FILE_CLOCK);
+    if !settled(&now) {
+        std::thread::sleep(FILE_CLOCK);
+        now = stamp()?;
+    }
+    let settled = settled(&now);
+    let asset = store.describe(name)?;
+    *known = (settled && stamp()? == now).then(|| (now, asset.clone()));
+    Ok(asset)
+}
+
 /// Writes the room's scene and trash to disk; a guest's take is acknowledged only after it.
 pub type Saver = Arc<dyn Fn(&Scene, &[Line]) -> Result<()> + Send + Sync>;
 
@@ -1013,7 +1139,7 @@ impl Host {
                 }
             }
         });
-        Ok(Self {
+        let host = Self {
             state,
             store: stores,
             closed,
@@ -1022,7 +1148,31 @@ impl Host {
             identity,
             public_key,
             code,
-        })
+        };
+        host.read_media();
+        Ok(host)
+    }
+
+    /// Learns sizes and hashes of the scene's media in the background, before guests ask.
+    fn read_media(&self) {
+        let names: Vec<String> = {
+            let state = lock(&self.state);
+            let original = state.scene.media.original_video.as_deref();
+            let shared = |name: &&str| name.starts_with("media/") && Some(*name) != original;
+            state.scene.asset_refs().into_iter().filter(shared).map(str::to_owned).collect()
+        };
+        if names.is_empty() {
+            return;
+        }
+        let (store, closed) = (lock(&self.store).clone(), self.closed.clone());
+        std::thread::spawn(move || {
+            for name in names {
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = describe_once(&store, &name);
+            }
+        });
     }
 
     /// The invitation secrets, to open the same invitation after a restart.
@@ -1078,6 +1228,7 @@ impl Host {
     /// Serves room media from a new storage folder from the next request on.
     pub fn set_store(&self, store: Store) {
         *lock(&self.store) = store;
+        self.read_media();
     }
 
     pub fn invite(&self, address: &str) -> String {
@@ -1137,12 +1288,16 @@ impl Host {
 
     /// Applies the host's own edit.
     pub fn apply(&self, edit: Edit) -> Result<()> {
+        let media = matches!(edit, Edit::SetBacking(Some(_)));
         let result = {
             let mut state = lock(&self.state);
             let author = state.host.clone();
             state.edit(&author, edit, true)
         };
         self.hub.changed();
+        if media {
+            self.read_media();
+        }
         result
     }
 
@@ -1169,6 +1324,7 @@ impl Host {
     pub fn replace(&self, scene: Scene, trash: Vec<Line>) -> Result<()> {
         lock(&self.state).replace(scene, trash)?;
         self.hub.changed();
+        self.read_media();
         Ok(())
     }
 
@@ -1194,6 +1350,7 @@ impl Host {
         let revision = state.revision;
         drop(state);
         self.hub.changed();
+        self.read_media();
         Ok((revision, previous))
     }
 }
@@ -1289,6 +1446,7 @@ fn answer(
                 version >= FREE_PROTOCOL || !lock(state).scene.free(),
                 Error::Incompatible { host: env!("CARGO_PKG_VERSION").into() }
             );
+            ensure!(device.len() <= MAX_NAME, "Invalid device name");
             let token = Uuid::new_v4().simple().to_string();
             let author = author.trim().to_owned();
             let reply = {
@@ -1386,6 +1544,7 @@ fn answer(
             wire.send(&Response::Ok)?;
         }
         Request::Edit { token, target, edit, operation } => {
+            check_edit(&edit, operation.as_deref())?;
             let mut room = lock(state);
             ensure!(!shutdown.load(Ordering::Acquire), Error::Expired);
             room.guest_edit(&token, target, *edit, operation)?;
@@ -1395,7 +1554,7 @@ fn answer(
         // Sessions are served before requests reach here.
         Request::Open { .. } => bail!("Unexpected live session request"),
         Request::Locate { token, asset, peers: fetches } => {
-            let (peers, known) = {
+            let peers = {
                 let mut state = lock(state);
                 let author = state.authorize(&token)?;
                 ensure!(
@@ -1404,18 +1563,9 @@ fn answer(
                     "Asset is unavailable to guests"
                 );
                 // Guests that opted out of peer sharing download from the host only.
-                let peers = if fetches { state.peer_hints(&author, &asset, remote) } else { Vec::new() };
-                (peers, state.asset_info.get(&asset).cloned())
+                if fetches { state.peer_hints(&author, &asset, remote) } else { Vec::new() }
             };
-            let info = match known {
-                Some(info) => info,
-                None => {
-                    let info = store.describe(&asset)?;
-                    lock(state).asset_info.insert(asset.clone(), info.clone());
-                    info
-                }
-            };
-            wire.send(&Response::Located { asset: info, peers })?;
+            wire.send(&Response::Located { asset: describe_once(store, &asset)?, peers })?;
         }
         Request::Download { token, asset, offset } => {
             {
@@ -1427,7 +1577,7 @@ fn answer(
                     "Asset is unavailable to guests"
                 );
             }
-            let info = store.describe(&asset)?;
+            let info = describe_once(store, &asset)?;
             ensure!(offset == 0 || offset < info.size, "Invalid media offset");
             let mut file = File::open(store.path(&info.path)?)?;
             if offset == 0 {
@@ -1436,7 +1586,13 @@ fn answer(
                 file.seek(std::io::SeekFrom::Start(offset))?;
                 wire.send(&Response::Resumed { asset: info.clone(), offset })?;
             }
-            wire.send_file(file, info.size - offset)?;
+            // The room can close or remove this guest long before a video has gone out.
+            let file = Stoppable { inner: file, stop: || shutdown.load(Ordering::Acquire) || lock(state).removed.contains(&token) };
+            if let Err(error) = wire.send_file(file, info.size - offset) {
+                // The guest would take the text of a refusal for a part of the file.
+                wire.control.abort();
+                return Err(error);
+            }
         }
         Request::Record {
             token,
@@ -1450,7 +1606,8 @@ fn answer(
                 archive::valid_asset(&asset)
                     && asset.path.starts_with("recordings/")
                     && asset.path.ends_with(".wav")
-                    && asset.size <= MAX_TAKE_BYTES,
+                    && asset.size <= MAX_TAKE_BYTES
+                    && modest_take(&take),
                 Error::InvalidTake
             );
             // A retry can arrive while the first copy is still in transit.
@@ -1476,16 +1633,8 @@ fn answer(
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
             wire.receive_file(&mut temp, &asset)?;
-            let wav = hound::WavReader::new(temp.reopen()?)?;
-            let spec = wav.spec();
-            ensure!(
-                wav.duration() > 0
-                    && (8_000..=192_000).contains(&spec.sample_rate)
-                    && spec.channels == 1
-                    && spec.bits_per_sample == 16,
-                Error::InvalidTake
-            );
-            take.duration = Some(f64::from(wav.duration()) / f64::from(spec.sample_rate));
+            // The mix refuses takes over ten minutes.
+            take.duration = Some(recording_length(temp.reopen()?, asset.size, 600.0)?);
             take.asset = Some(name.clone());
             take.id = Some(Uuid::new_v4().to_string());
             take.pinned = false;
@@ -1527,7 +1676,8 @@ fn answer(
                 archive::valid_asset(&asset)
                     && asset.path.starts_with("recordings/")
                     && asset.path.ends_with(".wav")
-                    && asset.size <= crate::free::MAX_RECORDING_BYTES,
+                    && asset.size <= crate::free::MAX_RECORDING_BYTES
+                    && modest_quality(clip.quality.as_ref()),
                 Error::InvalidTake
             );
             let upload = clip.upload_id.clone();
@@ -1551,17 +1701,7 @@ fn answer(
             let (name, mut temp) = store.allocate("wav", true)?;
             wire.send(&Response::Ready)?;
             wire.receive_file(&mut temp, &asset)?;
-            let wav = hound::WavReader::new(temp.reopen()?)?;
-            let spec = wav.spec();
-            ensure!(
-                wav.duration() > 0
-                    && (8_000..=192_000).contains(&spec.sample_rate)
-                    && spec.channels == 1
-                    && spec.bits_per_sample == 16,
-                Error::InvalidTake
-            );
-            let duration = f64::from(wav.duration()) / f64::from(spec.sample_rate);
-            ensure!(duration <= crate::free::MAX_RECORDING + 1.0, Error::InvalidTake);
+            let duration = recording_length(temp.reopen()?, asset.size, crate::free::MAX_RECORDING + 1.0)?;
             clip.duration = duration;
             clip.source_out = clip.source_out.min(duration);
             clip.asset = name.clone();
@@ -1583,6 +1723,65 @@ fn answer(
     }
     Ok(())
 }
+
+/// Seconds of sound in an uploaded recording of `size` bytes, at most `longest`.
+fn recording_length(file: File, size: u64, longest: f64) -> Result<f64> {
+    let wav = hound::WavReader::new(file)?;
+    let spec = wav.spec();
+    let seconds = f64::from(wav.duration()) / f64::from(spec.sample_rate.max(1));
+    ensure!(
+        wav.duration() > 0
+            && (8_000..=192_000).contains(&spec.sample_rate)
+            && spec.channels == 1
+            && spec.bits_per_sample == 16
+            // The header alone says how long the sound is: the file must hold that much.
+            && u64::from(wav.duration()) * 2 <= size
+            && seconds <= longest,
+        Error::InvalidTake
+    );
+    Ok(seconds)
+}
+
+/// The recording `name` at the 48 kHz of the mix, for hosts that refuse it at a higher rate.
+fn at_mix_rate(store: &Store, name: &str) -> Result<Option<(tempfile::NamedTempFile, Asset)>> {
+    let mut wav = hound::WavReader::open(store.path(name)?)?;
+    let spec = wav.spec();
+    if spec.sample_rate <= RATE || spec.channels != 1 || spec.bits_per_sample != 16 {
+        return Ok(None);
+    }
+    let (path, mut temp) = store.allocate("wav", true)?;
+    let mut output = hound::WavWriter::new(std::io::BufWriter::new(temp.as_file_mut()), hound::WavSpec { sample_rate: RATE, ..spec })?;
+    let mut consume = |[sample, _]: [f32; 2]| Ok(output.write_sample((sample * 32_768.0).round() as i16)?);
+    let mut resample = Resample::new();
+    for sample in wav.samples::<i16>() {
+        let sample = f32::from(sample?) / 32_768.0;
+        resample.push(spec.sample_rate, [sample, sample], &mut consume)?;
+    }
+    resample.finish(&mut consume)?;
+    output.finalize()?;
+    let (size, sha256) = archive::copy_hash(&mut temp.reopen()?, &mut std::io::sink())?;
+    Ok(Some((temp, Asset { path, size, sha256 })))
+}
+
+/// Files of the scene the host does not have; everything else was downloaded.
+#[derive(Debug)]
+pub(crate) struct MissingMedia {
+    pub(crate) files: Vec<String>,
+    refusals: Vec<String>,
+}
+
+impl std::fmt::Display for MissingMedia {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 3;
+        formatter.write_str(&self.refusals[..self.refusals.len().min(SHOWN)].join("; "))?;
+        match self.refusals.len().saturating_sub(SHOWN) {
+            0 => Ok(()),
+            more => write!(formatter, " (+{more})"),
+        }
+    }
+}
+
+impl std::error::Error for MissingMedia {}
 
 fn transient_download(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
@@ -1611,6 +1810,7 @@ fn download_media(
     let mut partial = PartialFile::default();
     let mut previous: Option<Asset> = None;
     let mut retry = 0;
+    let mut furthest = 0;
     loop {
         check()?;
         let result = (|| -> Result<Asset> {
@@ -1640,6 +1840,10 @@ fn download_media(
             Ok(info)
         })();
         check()?;
+        // Only interruptions in a row count: a long download may meet many.
+        if partial.done > furthest {
+            (furthest, retry) = (partial.done, 0);
+        }
         match result {
             Err(error) if transient_download(&error) && retry < 3 => {
                 for _ in 0..(5 << retry) {
@@ -1991,7 +2195,8 @@ impl Guest {
         self.sync_media(store, &snapshot.scene, Some(snapshot.revision), cancel, progress)
     }
 
-    /// Downloads missing scene media, reporting overall progress from 0 to 1.
+    /// Downloads missing scene media, reporting overall progress from 0 to 1. Files the host
+    /// does not have are skipped and named at the end ([`MissingMedia`]).
     pub fn sync_progress(&self, store: &Store, scene: &Scene, progress: &dyn Fn(f32)) -> Result<()> {
         self.sync_media(store, scene, None, &AtomicBool::new(false), progress)
     }
@@ -2002,28 +2207,45 @@ impl Guest {
             .into_iter()
             .filter(|name| store.path(name).is_ok_and(|path| !path.is_file()))
             .collect();
+        self.sync_files(store, &missing, revision, cancel, progress)
+    }
+
+    /// [`sync_media`](Self::sync_media) for the files with these names.
+    pub(crate) fn sync_files(&self, store: &Store, missing: &[&str], revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
         // Legacy polling also passes snapshots without any new media.
         let _keep_alive = revision.filter(|_| !missing.is_empty()).map(|rev| self.keep_alive(rev, Duration::from_secs(15)));
         let count = missing.len().max(1) as f32;
         // A participant that fails once is not asked again in this batch: an unreachable
         // one would otherwise cost a timeout for every file.
         let mut failed: BTreeSet<(String, String)> = BTreeSet::new();
-        for (index, name) in missing.into_iter().enumerate() {
+        let mut lost = MissingMedia { files: Vec::new(), refusals: Vec::new() };
+        for (index, &name) in missing.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
             if store.path(name)?.is_file() {
                 continue;
             }
             let target = store.path(name)?;
-            let mut file = tempfile::NamedTempFile::new_in(archive::parent(&target))?;
+            let mut file = archive::temp_in(archive::parent(&target))?;
             // Another participant who already has the file saves the host's upload.
             let located = self.locate(name).ok();
             if let Some((info, peers)) = &located
                 && peers.iter().any(|peer| {
                     let id = (peer.address.clone(), peer.key.clone());
-                    if failed.contains(&id) {
+                    if failed.contains(&id) || cancel.load(Ordering::Relaxed) {
                         return false;
                     }
-                    let fetched = fetch_from_peer(peer, info, file.as_file_mut()).is_ok();
+                    let pace = std::cell::Cell::new((Instant::now(), 0));
+                    let fetched = fetch_from_peer(peer, info, file.as_file_mut(), &|done| {
+                        ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
+                        let (since, before) = pace.get();
+                        if since.elapsed() >= PEER_PACE.0 {
+                            ensure!(done - before >= PEER_PACE.1, "The participant sends too slowly");
+                            pace.set((Instant::now(), done));
+                        }
+                        progress(((index as f64 + done as f64 / info.size.max(1) as f64) / f64::from(count)) as f32);
+                        Ok(())
+                    })
+                    .is_ok();
                     if !fetched {
                         failed.insert(id);
                         let _ = file.as_file_mut().set_len(0);
@@ -2043,7 +2265,15 @@ impl Guest {
             }
             let info = download_media(|| self.connect(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
                 progress(((index as f64 + fraction) / f64::from(count)) as f32);
-            }).with_context(|| format!("Downloading {name} from the host"))?;
+            }).with_context(|| format!("Downloading {name} from the host"));
+            let info = match info {
+                Err(error) if matches!(Error::find(&error), Some(Error::Other(_))) => {
+                    lost.files.push(name.into());
+                    lost.refusals.push(format!("{error:#}"));
+                    continue;
+                }
+                info => info?,
+            };
             match store.commit(name, file) {
                 Ok(()) => {}
                 Err(_)
@@ -2053,7 +2283,7 @@ impl Guest {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        if lost.files.is_empty() { Ok(()) } else { Err(lost.into()) }
     }
 
     pub fn upload(
@@ -2064,28 +2294,15 @@ impl Guest {
         take: Take,
     ) -> Result<()> {
         let target = lock(&self.target).clone();
-        let asset = store.describe(take.asset.as_deref().context("Take has no recording")?)?;
-        let mut wire = self.connect()?;
-        wire.send(&Request::Record {
+        let name = take.asset.clone().context("Take has no recording")?;
+        self.send_recording(store, &name, MAX_TAKE_BYTES / EARLIER_LIMIT, |asset| Request::Record {
             token: self.token.clone(),
-            target: Some(target),
+            target: Some(target.clone()),
             line,
-            previous,
-            take: Box::new(take),
-            asset: asset.clone(),
-        })?;
-        match wire.response()? {
-            Response::Ready => {}
-            // The host already has this upload.
-            Response::Ok => return Ok(()),
-            _ => bail!("Host refused take upload"),
-        }
-        wire.send_file(File::open(store.path(&asset.path)?)?, asset.size)?;
-        ensure!(
-            matches!(wire.response()?, Response::Ok),
-            "Take upload did not complete"
-        );
-        Ok(())
+            previous: previous.clone(),
+            take: Box::new(take.clone()),
+            asset,
+        })
     }
 }
 
@@ -2095,16 +2312,40 @@ impl Guest {
     pub fn upload_clip(&self, store: &Store, clip: Clip) -> Result<()> {
         let target = lock(&self.target).clone();
         ensure!(self.protocol >= FREE_PROTOCOL, Error::Unsupported);
-        let asset = store.describe(&clip.asset)?;
+        self.send_recording(store, &clip.asset, crate::free::MAX_RECORDING_BYTES / EARLIER_LIMIT, |asset| Request::RecordClip {
+            token: self.token.clone(),
+            target: Some(target.clone()),
+            clip: Box::new(clip.clone()),
+            asset,
+        })
+    }
+
+    /// Uploads the recording `name`. An earlier host takes at most `earlier` bytes, whatever
+    /// the rate: one it refuses as larger goes out again at the rate of the mix.
+    fn send_recording(&self, store: &Store, name: &str, earlier: u64, request: impl Fn(Asset) -> Request) -> Result<()> {
+        let asset = store.describe(name)?;
+        let sent = self.send_file(request(asset.clone()), File::open(store.path(name)?)?, asset.size);
+        if asset.size > earlier
+            && let Err(error) = &sent
+            && Error::find(error) == Some(&Error::InvalidTake)
+            && let Some((file, asset)) = at_mix_rate(store, name)?
+        {
+            let size = asset.size;
+            return self.send_file(request(asset), file.reopen()?, size);
+        }
+        sent
+    }
+
+    fn send_file(&self, request: Request, file: File, size: u64) -> Result<()> {
         let mut wire = self.connect()?;
-        wire.send(&Request::RecordClip { token: self.token.clone(), target: Some(target), clip: Box::new(clip), asset: asset.clone() })?;
+        wire.send(&request)?;
         match wire.response()? {
             Response::Ready => {}
             // The host already has this upload.
             Response::Ok => return Ok(()),
             _ => bail!("Host refused the recording upload"),
         }
-        wire.send_file(File::open(store.path(&asset.path)?)?, asset.size)?;
+        wire.send_file(file, size)?;
         ensure!(matches!(wire.response()?, Response::Ok), "Recording upload did not complete");
         Ok(())
     }
@@ -2126,7 +2367,7 @@ fn verify(snapshot: &Snapshot) -> Result<()> {
 }
 
 /// Fetches a room file from another participant, verifying its size and hash.
-fn fetch_from_peer(peer: &PeerHint, info: &Asset, target: &mut File) -> Result<()> {
+fn fetch_from_peer(peer: &PeerHint, info: &Asset, target: &mut File, progress: &dyn Fn(u64) -> Result<()>) -> Result<()> {
     let address: SocketAddr = peer.address.parse()?;
     let key = hex::decode(&peer.key)?;
     ensure!(key.len() == 32, "Invalid peer key");
@@ -2139,7 +2380,7 @@ fn fetch_from_peer(peer: &PeerHint, info: &Asset, target: &mut File) -> Result<(
         _ => bail!("Unexpected peer response"),
     }
     wire.control.set_read_timeout(ROOM_TIMEOUT);
-    wire.receive_file(target, info)?;
+    wire.reader.receive_remaining(target, info, &mut PartialFile::default(), progress)?;
     target.flush()?;
     Ok(())
 }
@@ -2174,10 +2415,10 @@ impl PeerServer {
                                 let PeerRequest::Fetch { asset } = wire.receive(64 * 1024)?;
                                 ticket.started();
                                 ensure!(!closed.load(Ordering::Acquire) && lock(&allowed).contains(&asset), "Asset is unavailable");
-                                let info = store.describe(&asset)?;
+                                let info = describe_once(&store, &asset)?;
                                 wire.send(&Response::Asset(info.clone()))?;
                                 // Sharing turned off ends the transfers under way.
-                                let file = Stoppable { inner: File::open(store.path(&info.path)?)?, stop: closed.clone() };
+                                let file = Stoppable { inner: File::open(store.path(&info.path)?)?, stop: || closed.load(Ordering::Acquire) };
                                 wire.send_file(file, info.size)
                             };
                             let _ = serve();
@@ -2210,15 +2451,15 @@ impl PeerServer {
     }
 }
 
-/// A file that stops reading once `stop` is set.
-struct Stoppable {
+/// A file that stops reading once `stop` says so.
+struct Stoppable<F> {
     inner: File,
-    stop: Arc<AtomicBool>,
+    stop: F,
 }
 
-impl Read for Stoppable {
+impl<F: Fn() -> bool> Read for Stoppable<F> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.stop.load(Ordering::Acquire) {
+        if (self.stop)() {
             return Err(std::io::Error::other("Sharing stopped"));
         }
         self.inner.read(buffer)
@@ -2234,14 +2475,18 @@ pub struct PeerOffer {
 }
 
 impl PeerOffer {
-    /// Shares the `assets` this participant holds in `store` and describes the offer.
+    /// Shares the `assets` this participant holds in `store` and describes the offer. Files are
+    /// read here for their hashes: who asks for one waits [`PEER_ANSWER`] only.
     pub fn share(&self, store: &Store, assets: Vec<String>) -> PeerInfo {
         let held: BTreeSet<String> = assets
             .into_iter()
             .filter(|name| store.path(name).is_ok_and(|path| path.is_file()))
             .collect();
         let have = held.iter().cloned().collect();
-        *self.allowed.lock().unwrap() = held;
+        for name in &held {
+            let _ = describe_once(store, name);
+        }
+        *lock(&self.allowed) = held;
         PeerInfo { port: self.port, key: self.key.clone(), have }
     }
 }
@@ -2251,6 +2496,9 @@ impl Drop for PeerServer {
         self.closed.store(true, Ordering::Release);
     }
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2830,7 +3078,7 @@ mod tests {
         Ok(())
     }
 
-    fn claimed_room(workspace: &std::path::Path) -> Result<(Host, Guest, Store)> {
+    pub(super) fn claimed_room(workspace: &std::path::Path) -> Result<(Host, Guest, Store)> {
         let store = Store::new(workspace.join("host"))?;
         let mut scene = Scene::new("Studio".into());
         scene.roles.push("Narrator".into());
@@ -3191,7 +3439,7 @@ mod tests {
     }
 
     /// An encrypted connection to `host`, as any program that has the invitation opens it.
-    fn raw(host: &Host) -> Result<Wire> {
+    pub(super) fn raw(host: &Host) -> Result<Wire> {
         Wire::connect(TcpStream::connect(("127.0.0.1", host.port))?, &hex::decode(&host.public_key)?, false)
     }
 
@@ -3556,9 +3804,9 @@ mod tests {
         let hint = PeerHint { name: "Bob".into(), address: format!("127.0.0.1:{}", server.port), key: server.public_key.clone() };
         let info = bob_store.describe(&name)?;
         let mut target = tempfile::tempfile()?;
-        fetch_from_peer(&hint, &info, &mut target)?;
+        fetch_from_peer(&hint, &info, &mut target, &|_| Ok(()))?;
         drop(server);
-        assert!(fetch_from_peer(&hint, &info, &mut tempfile::tempfile()?).is_err(), "A stopped server shares nothing");
+        assert!(fetch_from_peer(&hint, &info, &mut tempfile::tempfile()?, &|_| Ok(())).is_err(), "A stopped server shares nothing");
         Ok(())
     }
 }

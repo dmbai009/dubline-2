@@ -4,7 +4,7 @@
 //! their own one-shot connections.
 use super::{
     Control, Edit, Guest, MANIFEST_LIMIT, MAX_SESSIONS, MESSAGE_LIMIT, Error, PeerInfo, PeerStatus, Presence,
-    Request, Response, Snapshot, State, Target, Wire, WireReader, WireWriter, refusal,
+    Request, Response, Snapshot, State, TOO_LARGE, Target, Wire, WireReader, WireWriter, check_edit, refusal,
     delta::{self, Delta},
     lock, verify,
 };
@@ -12,6 +12,7 @@ use crate::model::timestamp_ms;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
@@ -37,6 +38,8 @@ const RING_BYTES: usize = 4 << 20;
 const QUEUE: usize = 64;
 /// How long an edit waits for the host's answer on the session.
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a guest has to read why its session ends.
+const FAREWELL: Duration = Duration::from_secs(1);
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_LAST: Duration = Duration::from_secs(5);
 
@@ -195,7 +198,8 @@ impl Hub {
         let encoded = delta::diff(&previous.snapshot, &next).map(|delta| encode(&Down::Delta(Box::new(delta))));
         let mut inner = lock(&self.inner);
         match encoded {
-            Ok(bytes) if !bytes.is_empty() => {
+            // An update too large for a message may still fit as a whole snapshot.
+            Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= MESSAGE_LIMIT => {
                 let event = Arc::new(Encoded { from: previous.snapshot.revision, to: next.revision, bytes });
                 inner.ring_bytes += event.bytes.len();
                 inner.ring.push_back(event.clone());
@@ -499,9 +503,22 @@ pub(super) fn serve(mut wire: Wire, state: &Mutex<State>, hub: &Arc<Hub>, token:
 
 fn write(session: &Session, hub: &Hub, mut writer: WireWriter) {
     while let Some(bytes) = session.next(hub) {
+        if bytes.len() as u64 > MESSAGE_LIMIT {
+            session.fail(Error::Other(TOO_LARGE.into()));
+            continue;
+        }
         if writer.send_bytes(&bytes).is_err() {
             break;
         }
+    }
+    let outbox = lock(&session.outbox);
+    if outbox.closing {
+        // The guest may be sending just now. Ending both directions at once would reset the
+        // connection and take the reason back before it was read: the guest hangs up first.
+        session.control.finish();
+        drop(session.ready.wait_timeout_while(outbox, FAREWELL, |outbox| !outbox.closed).unwrap_or_else(PoisonError::into_inner));
+    } else {
+        drop(outbox);
     }
     session.close();
 }
@@ -524,7 +541,7 @@ fn receive(message: Up, state: &Mutex<State>, hub: &Hub, session: &Session, remo
     let mut notify = false;
     match message {
         Up::Call { id, call: Call::Edit { edit, operation, target } } => {
-            let result = room.guest_edit(&session.token, target, *edit, operation);
+            let result = check_edit(&edit, operation.as_deref()).and_then(|()| room.guest_edit(&session.token, target, *edit, operation));
             let error = result.err();
             session.send_now(&Down::Reply {
                 id,
@@ -628,6 +645,25 @@ struct LinkState {
     /// Whole snapshots received, to tell resumes from restarts in tests.
     #[cfg(test)]
     fulls: usize,
+}
+
+/// Notes when anything arrives from the host: a large room update can take longer than the
+/// host may stay silent.
+struct Heard {
+    socket: Box<dyn Read + Send>,
+    shared: Arc<Shared>,
+    connection: u64,
+}
+
+impl Read for Heard {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.socket.read(buffer)?;
+        let mut state = lock(&self.shared.state);
+        if count > 0 && state.connection == self.connection {
+            state.heard = Some(Instant::now());
+        }
+        Ok(count)
+    }
 }
 
 pub(super) struct Shared {
@@ -763,7 +799,7 @@ impl Shared {
     /// Runs one connection until it ends.
     fn session(self: &Arc<Self>, wire: Wire) -> End {
         wire.control.set_read_timeout(self.timing.silence);
-        let (reader, mut writer, control) = wire.split();
+        let (mut reader, mut writer, control) = wire.split();
         let connection = {
             let mut state = lock(&self.state);
             state.connection += 1;
@@ -779,6 +815,7 @@ impl Shared {
         };
         {
             let shared = self.clone();
+            reader.socket = Box::new(Heard { socket: reader.socket, shared: self.clone(), connection });
             std::thread::spawn(move || shared.read(reader, connection));
         }
         let mut beat: Option<Instant> = None;
@@ -843,6 +880,7 @@ impl Shared {
                 if state.connection != connection || state.stop {
                     return;
                 }
+                // Reading a large message takes a while as well.
                 state.heard = Some(Instant::now());
             }
             if let Err(end) = self.handle(message) {
@@ -980,8 +1018,12 @@ fn run(shared: &Arc<Shared>) {
         }
         match shared.open() {
             Ok(wire) => {
-                backoff = BACKOFF_FIRST;
+                let opened = Instant::now();
                 let end = shared.session(wire);
+                // A session that ends at once, time after time, is no reason to hurry.
+                if opened.elapsed() > BACKOFF_LAST {
+                    backoff = BACKOFF_FIRST;
+                }
                 if lock(&shared.state).stop {
                     return;
                 }
@@ -1638,6 +1680,181 @@ mod tests {
         hub.attach(&recent, hub.epoch, oldest);
         let Down::Delta(delta) = decode(&recent.next(hub).context("delta")?)? else { bail!("expected a delta") };
         assert_eq!(delta.from, oldest);
+        Ok(())
+    }
+
+    /// A host that admits one guest, keeps its session alive and leaves the first edit
+    /// unanswered. Returns the port, its key and the operations the edits carried.
+    fn unanswering_host() -> Result<(u16, Vec<u8>, Arc<Mutex<Vec<Option<String>>>>)> {
+        let keys = snow::Builder::new(crate::room::NOISE.parse()?).generate_keypair()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let heard: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let operations = heard.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (key, operations) = (keys.private.clone(), operations.clone());
+                std::thread::spawn(move || -> Result<()> {
+                    let mut wire = Wire::connect(socket, &key, true)?;
+                    match wire.receive::<Request>(MANIFEST_LIMIT)? {
+                        Request::Join { .. } => wire.send(&Response::JoinedScene { token: "token".into(), scene: None })?,
+                        Request::Open { .. } => {
+                            wire.send(&Response::Opened { epoch: 1 })?;
+                            loop {
+                                match wire.receive::<Up>(MANIFEST_LIMIT)? {
+                                    Up::Ping { t } => wire.send(&Down::Pong { t, host_ms: timestamp_ms() })?,
+                                    Up::Call { id, call: Call::Edit { operation, .. } } => {
+                                        let mut heard = lock(&operations);
+                                        heard.push(operation);
+                                        if heard.len() > 1 {
+                                            wire.send(&Down::Reply { id, error: None, reason: None })?;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                });
+            }
+        });
+        Ok((port, keys.public, heard))
+    }
+
+    #[test]
+    #[ignore = "waits out the 15 seconds an edit has to be answered"]
+    fn an_unanswered_edit_is_given_up_and_can_be_sent_again_on_the_same_session() -> Result<()> {
+        let (port, key, heard) = unanswering_host()?;
+        let guest = Guest::join(&format!("127.0.0.1:{port}#{}", hex::encode(key)), "code", "Bob")?;
+        let (link, events) = listen(&guest);
+        until(&events, |event| matches!(event, LinkEvent::Clock { .. }).then_some(()))?;
+        let started = Instant::now();
+        let error = guest.edit_once(Edit::Chat("hello".into()), "op-1".into()).unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
+        assert!(started.elapsed() >= CALL_TIMEOUT && started.elapsed() < CALL_TIMEOUT + Duration::from_secs(5));
+        assert!(link.online() && lock(&link.shared.state).waiting.is_empty(), "The session goes on without the edit");
+        // The host recognizes the repetition by its operation.
+        guest.edit_once(Edit::Chat("hello".into()), "op-1".into())?;
+        assert_eq!(*lock(&heard), [Some("op-1".to_owned()), Some("op-1".to_owned())]);
+        assert!(!events.try_iter().any(|event| matches!(event, LinkEvent::Lost(_))));
+        Ok(())
+    }
+
+    /// Opens a session as `guest` without the link that keeps it alive.
+    fn open(guest: &Guest) -> Result<Wire> {
+        let mut wire = guest.connect()?;
+        wire.send(&Request::Open { token: guest.token.clone(), epoch: 0, revision: 0 })?;
+        assert!(matches!(wire.response()?, Response::Opened { .. }));
+        Ok(wire)
+    }
+
+    /// Reads host messages until the connection ends.
+    fn drained(wire: &mut Wire) -> Duration {
+        let started = Instant::now();
+        while wire.receive::<Down>(MESSAGE_LIMIT).is_ok() {}
+        started.elapsed()
+    }
+
+    #[test]
+    fn a_second_session_of_the_same_guest_replaces_the_first() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let other = Guest::join(&host.invite("127.0.0.1"), &host.code, "Cid")?;
+        let (_link, events) = listen(&other);
+        snapshot_at(&events, 0)?;
+        let mut first = open(&guest)?;
+        assert!(matches!(first.receive::<Down>(MESSAGE_LIMIT)?, Down::Snapshot { .. }));
+        let mut second = open(&guest)?;
+        assert!(drained(&mut first) < Duration::from_secs(5), "The first connection ends when the second opens");
+        assert!(matches!(second.receive::<Down>(MESSAGE_LIMIT)?, Down::Snapshot { .. }));
+        assert_eq!(host.hub.sessions().len(), 2, "One session each");
+        // The guest keeps its place and hears the room on the second connection only.
+        let mut participants = host.snapshot().participants;
+        participants.sort();
+        assert_eq!(participants, ["Alice", "Bob", "Cid"]);
+        host.apply(Edit::Chat("still here".into()))?;
+        loop {
+            match second.receive::<Down>(MESSAGE_LIMIT)? {
+                Down::Delta(delta) if delta.to == host.snapshot().revision => break,
+                _ => {}
+            }
+        }
+        // Another guest's session is left alone.
+        assert!(!events.try_iter().any(|event| matches!(event, LinkEvent::Lost(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn the_host_waits_out_a_short_silence_of_a_guest() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let _wire = open(&guest)?;
+        let session = host.hub.sessions().pop().context("session")?;
+        let opened = Instant::now();
+        while opened.elapsed() < HOST_SILENCE / 2 {
+            anyhow::ensure!(!lock(&session.outbox).closed, "The host ended the session after {:?}", opened.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_that_falls_silent_is_ended_and_the_guest_can_open_another() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let keys = snow::Builder::new(crate::room::NOISE.parse()?).generate_keypair()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (state, hub, token) = (host.state.clone(), host.hub.clone(), guest.token.clone());
+        let serving = std::thread::spawn(move || -> Result<()> {
+            let (socket, remote) = listener.accept()?;
+            // Detached: the session keeps the short waiting time of this connection.
+            let wire = Wire::connect_within(socket, &keys.private, true, Duration::from_secs(2))?;
+            serve(Wire { control: Control::Detached, ..wire }, &state, &hub, &token, 0, 0, remote.ip());
+            Ok(())
+        });
+        let mut wire = Wire::connect(std::net::TcpStream::connect(("127.0.0.1", port))?, &keys.public, false)?;
+        assert!(matches!(wire.response()?, Response::Opened { .. }));
+        // Heartbeats keep it open past the waiting time.
+        let started = Instant::now();
+        let mut last = started;
+        while started.elapsed() < Duration::from_secs(3) {
+            last = Instant::now();
+            wire.send(&Up::Ping { t: 7 })?;
+            while !matches!(wire.receive::<Down>(MESSAGE_LIMIT)?, Down::Pong { t: 7, .. }) {}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(host.hub.sessions().len(), 1);
+        drained(&mut wire);
+        let quiet = last.elapsed();
+        assert!(quiet >= Duration::from_millis(1900) && quiet < Duration::from_secs(7), "{quiet:?}");
+        serving.join().expect("serve")?;
+        assert!(host.hub.sessions().is_empty());
+        let (_link, events) = listen(&guest);
+        assert!(snapshot_at(&events, 0)?.participants.contains(&"Bob".to_owned()), "The guest kept its place");
+        Ok(())
+    }
+
+    #[test]
+    fn reasons_newer_than_the_wire_format_arrive_typed_over_a_session() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let (link, _events) = listen(&guest);
+        for reason in [Error::HistoryFull, Error::SceneChanged, Error::NotOwner, Error::Other("Timings are locked".into())] {
+            let message = Down::Reply { id: 77, error: Some(reason.to_string()), reason: Some(reason.clone().for_protocol(crate::room::PROTOCOL)) };
+            let (sender, answer) = mpsc::channel();
+            lock(&link.shared.state).waiting.insert(77, sender);
+            assert!(link.shared.handle(decode(&encode(&message))?).is_ok());
+            let error = answer.recv_timeout(Duration::from_secs(1))?.unwrap_err();
+            assert_eq!(Error::find(&error), Some(&reason));
+            assert_eq!(Error::find(&error).map(Error::keeps_take), Some(!matches!(reason, Error::Other(_))));
+        }
         Ok(())
     }
 }

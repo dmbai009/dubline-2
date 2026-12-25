@@ -2,6 +2,7 @@
 //! to the code they test.
 
 mod audio;
+mod containers;
 mod data;
 mod display;
 mod engine;
@@ -11,4 +12,9 @@ mod free;
 mod hardware;
 mod media;
 mod multiplayer;
+mod pictures;
+mod rooms;
+mod rules;
+mod sound;
+mod storage;
 mod workflow;

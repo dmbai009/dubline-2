@@ -32,7 +32,11 @@ mod dialogs;
 mod effects;
 mod entry;
 #[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
 mod free_tests;
+#[cfg(test)]
+mod screening_tests;
 mod fonts;
 mod header;
 mod i18n;
@@ -48,10 +52,13 @@ mod native;
 mod notify;
 mod overlays;
 mod panels;
+mod pending;
 mod prompt;
 mod session;
 mod setup;
 mod sharing;
+#[cfg(test)]
+mod storage_tests;
 mod viewer;
 mod waves;
 mod theme;
@@ -214,6 +221,8 @@ struct Recording {
     start: f64,
     stop: f64,
     clock: Instant,
+    /// Set when the recording ends, so that the rest of its countdown stays silent.
+    cues: Arc<AtomicBool>,
 }
 
 enum RecordTarget {
@@ -275,7 +284,11 @@ impl Transport {
 
     /// Where playback starts and stops: the selected range or the playhead to the end.
     fn span(&self, duration: f64) -> (f64, f64) {
-        match self.range {
+        self.span_in(self.range, duration)
+    }
+
+    fn span_in(&self, range: Option<(f64, f64)>, duration: f64) -> (f64, f64) {
+        match range {
             Some((start, end)) => (if (start..end).contains(&self.position) { self.position } else { start }, end),
             None => (if self.position < duration { self.position } else { 0.0 }, duration),
         }
@@ -304,6 +317,8 @@ struct RenderTask {
     cancel: Arc<AtomicBool>,
     /// The file the task writes, shown in Explorer from its notification.
     output: Option<PathBuf>,
+    /// The scene that was open when it began ([`Studio::draft_scene`]).
+    scene: String,
 }
 
 /// What a running task says it does.
@@ -327,6 +342,9 @@ impl TaskLabel {
 }
 
 enum Event {
+    /// What the job of the task begun with this cancel flag brings: it counts only while the
+    /// task runs and nobody cancelled it.
+    TaskResult(Arc<AtomicBool>, Box<Event>),
     NewScene(Result<Scene>),
     /// An audio track left out of an import because it cannot be decoded.
     CodecNotice(media::Unsupported),
@@ -343,6 +361,8 @@ enum Event {
     Live(u64, crate::room::LinkEvent),
     Download(u64, Option<f32>),
     MediaFailed(u64, String),
+    /// Files the host was missing arrived after the scene that uses them.
+    MediaArrived(u64),
     WorkspaceCopied(Result<PathBuf>),
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
     Storage(Option<String>),
@@ -371,6 +391,9 @@ pub struct Studio {
     store: Store,
     library: Library,
     prefs: Preferences,
+    /// The scene opened last, when its file could not be read: it stays the one to open at
+    /// the next start until another scene is opened or made.
+    unread_scene: Option<String>,
     scene: Scene,
     library_entries: Vec<SceneEntry>,
     scene_title: String,
@@ -384,6 +407,8 @@ pub struct Studio {
     guest_generation: u64,
     /// Since when the open scene has changes not yet saved to the library.
     unsaved: Option<Instant>,
+    /// The open scene changed since the last try to save it.
+    edited: bool,
     /// Since when the preferences have changes not yet saved.
     unsaved_prefs: Option<Instant>,
     /// The preferences as last written, to skip writing them again unchanged.
@@ -449,6 +474,9 @@ pub struct Studio {
     filter: String,
     show_search: bool,
     focus_search: bool,
+    /// A text field had the focus at the end of the last pass: egui takes it away as Escape
+    /// arrives, before the shortcuts are looked at.
+    typing: bool,
     trash: Vec<Line>,
     clip_drag: Option<Drag>,
     window: Window,
@@ -456,7 +484,8 @@ pub struct Studio {
     local_video: Option<PathBuf>,
     effect_draft: Option<effects::FxDraft>,
     monitor: Option<Mix>,
-    mix_draft: Option<(bool, Mix)>,
+    /// The volume of an audio channel being changed: personal or not, the channel, the volume.
+    mix_draft: Option<(bool, String, f32)>,
     input_devices: Vec<String>,
     output_devices: Vec<String>,
     fullscreen: bool,
@@ -544,6 +573,52 @@ fn read_preferences(bytes: &[u8]) -> Option<Preferences> {
     Preferences::deserialize(&merged).ok()
 }
 
+/// The scene opened last with its trash. When it cannot be read, an empty scene under a new
+/// identifier stands in, so that nothing is written over its file, and the reason comes along
+/// unless the scene was simply never saved. A folder of scenes that is away says nothing about
+/// what was in it.
+fn last_scene(store: &Store, library: &Library, prefs: &mut Preferences) -> (Scene, Vec<Line>, Option<(String, anyhow::Error)>) {
+    let mut problem = None;
+    if let Some(id) = prefs.active_scene.take() {
+        match library.read(&id) {
+            Ok(document) => {
+                prefs.active_scene = Some(id);
+                return (document.scene, document.trash, None);
+            }
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && store.root().join("scenes").is_dir() => {}
+            Err(error) => problem = Some((id, error)),
+        }
+    }
+    prefs.active_scene = Some(Uuid::new_v4().to_string());
+    let scene = workspace::read_legacy(store).unwrap_or_else(|_| Scene::new(prefs.locale.tr("studio.untitledScene").into()));
+    (scene, Vec::new(), problem)
+}
+
+/// The recording of an unsent take is not in the project folder, though the folder is there.
+#[derive(Debug)]
+struct LostRecording;
+
+impl std::fmt::Display for LostRecording {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "The recording is not in the open project folder")
+    }
+}
+
+impl std::error::Error for LostRecording {}
+
+/// Fails with [`LostRecording`] when the project folder lost the recording. It runs in the
+/// upload job: a folder on a network share that went away can take long to answer.
+fn recording_here(store: &Store, name: Option<&str>) -> Result<()> {
+    let lost = match name {
+        Some(name) => !store.path(name)?.is_file() && store.root().is_dir(),
+        None => false,
+    };
+    ensure!(!lost, LostRecording);
+    Ok(())
+}
+
 /// Where settings, the crash log and unsent takes live.
 pub fn data_dir() -> Result<PathBuf> {
     Ok(match std::env::var_os("DUBLINE_DATA_DIR") {
@@ -594,20 +669,10 @@ impl Studio {
             None => Store::new(data.join("workspace"))?,
         };
         let library = Library::open(&store)?;
-        let record = prefs
-            .active_scene
-            .as_deref()
-            .and_then(|id| library.read(id).ok());
-        let (scene, trash) = if let Some(record) = record {
-            (record.scene, record.trash)
-        } else {
-            prefs.active_scene = Some(Uuid::new_v4().to_string());
-            (
-                workspace::read_legacy(&store)
-                    .unwrap_or_else(|_| Scene::new(prefs.locale.tr("studio.untitledScene").into())),
-                Vec::new(),
-            )
-        };
+        let chosen_scene = prefs.active_scene.clone();
+        let (scene, trash, unread) = last_scene(&store, &library, &mut prefs);
+        // The scene of a storage folder that is away now is not forgotten either.
+        let unread_scene = chosen_scene.filter(|id| storage_problem.is_some() && prefs.active_scene.as_ref() != Some(id));
         let context = ctx.clone();
         media::set_acceleration(prefs.acceleration);
         let preview = Preview::new(move || context.request_repaint());
@@ -635,6 +700,7 @@ impl Studio {
             library,
             monitor: prefs.monitor_mix.clone(),
             prefs,
+            unread_scene,
             scene,
             library_entries: Vec::new(),
             scene_title: String::new(),
@@ -644,6 +710,7 @@ impl Studio {
             session: Session::default(),
             guest_generation: 0,
             unsaved: None,
+            edited: false,
             unsaved_prefs: None,
             prefs_written: Default::default(),
             remote_presence: Vec::new(),
@@ -688,6 +755,7 @@ impl Studio {
             filter: String::new(),
             show_search: false,
             focus_search: false,
+            typing: false,
             trash,
             clip_drag: None,
             window: Window::None,
@@ -760,9 +828,11 @@ impl Studio {
             let lang = app.prefs.locale;
             app.overlays.toast(lang.tf("crash.previous", &[("path", &log.display())]));
         }
-        // A storage move chosen during a room runs now that no room is open.
+        // A storage move chosen during a room runs now that no room is open, unless a file
+        // is being opened: then it waits for the next start.
         if let Some(parent) = app.prefs.pending_workspace.clone()
             && app.storage_problem.is_none()
+            && app.task.is_none()
         {
             app.move_workspace(parent);
         } else {
@@ -771,11 +841,22 @@ impl Studio {
         if app.prefs.check_updates {
             app.job_or(|| Event::Release(crate::desktop::newer_release().ok().flatten()), |_| Event::Release(None));
         }
+        if let Some((id, error)) = unread {
+            app.scene_unread(id, &error);
+        }
         if let Some(problem) = app.storage_problem.clone() {
             let lang = app.prefs.locale;
             app.failure(anyhow::anyhow!(lang.tf("storage.error.unavailable", &[("message", &problem)])));
         }
         Ok(app)
+    }
+
+    /// Says that the scene opened last could not be read, and keeps it for the next start.
+    fn scene_unread(&mut self, id: String, error: &anyhow::Error) {
+        let path = self.store.root().join("scenes").join(format!("{id}.json"));
+        self.unread_scene = Some(id);
+        let text = self.prefs.locale.tf("error.sceneUnread", &[("path", &path.display()), ("message", &format!("{error:#}"))]);
+        self.failure(anyhow::anyhow!(text));
     }
 
     /// What others see of this participant: selection and, in Edit mode, the pointer.
@@ -830,13 +911,59 @@ impl Studio {
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job(move || {
             let progress = |value: f32| {
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(Event::Progress(cancel.clone(), value.clamp(0.0, 1.0)));
-                    ctx.request_repaint();
-                }
+                ensure!(!cancel.load(Ordering::Relaxed), "Download canceled");
+                let _ = tx.send(Event::Progress(cancel.clone(), value.clamp(0.0, 1.0)));
+                ctx.request_repaint();
+                Ok(())
             };
             Event::UpdateReady(crate::desktop::download_setup(&asset, &progress))
         });
+    }
+
+    /// Installs the downloaded update, which closes Dubline 2: like any other close it asks
+    /// first when something would be lost.
+    fn offer_update(&mut self, setup: PathBuf) {
+        if let Err(error) = self.persist() {
+            self.failure(error);
+            return;
+        }
+        let mut reasons = self.unfinished_work(true).unwrap_or_default();
+        if self.session.host().is_some() && self.participants.len() > 1 {
+            reasons.push(self.prefs.locale.tr("update.closesRoom").to_owned());
+        }
+        if reasons.is_empty() {
+            self.install_update(&setup);
+        } else {
+            self.ask_to_close(&reasons, prompt::PromptAction::InstallUpdate(setup));
+        }
+    }
+
+    /// Why closing now should ask first (`saved`: the scene is on disk). Unsent takes and
+    /// edits, and a scene the disk refused, count as unsaved work.
+    fn unfinished_work(&self, saved: bool) -> Option<Vec<String>> {
+        let drafts = !self.line_drafts.is_empty() || self.retake_dirty.is_some();
+        let takes = self.recording.is_some() || self.room_has_unsent() || self.upload_in_flight.is_some() || self.task.is_some();
+        let edits = self.session.queued_edits();
+        let lang = self.prefs.locale;
+        let reasons: Vec<String> = [
+            drafts.then(|| lang.tr("editor.unsavedDrafts").to_owned()),
+            takes.then(|| lang.tr("unload.pendingTakes").to_owned()),
+            (edits > 0).then(|| lang.tf("unload.pendingEdits", &[("n", &edits)])),
+            (!saved).then(|| lang.tr("unload.saveFailed").to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!reasons.is_empty()).then_some(reasons)
+    }
+
+    fn ask_to_close(&mut self, reasons: &[String], action: prompt::PromptAction) {
+        let question = format!("{}\n\n{}", reasons.join("\n"), self.prefs.locale.tr("unload.closeAnyway"));
+        let mut prompt = prompt::Prompt::confirm(question, action);
+        prompt.danger = true;
+        self.ask(prompt);
+        // The question needs the window, also when it comes while the studio is hidden.
+        self.restore_window();
     }
 
     /// Hands the downloaded setup to its silent update mode and closes Dubline 2.
@@ -943,8 +1070,31 @@ impl Studio {
     /// Runs `run` in the background for the task open now, if any: should it panic, that
     /// task is released.
     fn job(&self, run: impl FnOnce() -> Event + Send + 'static) {
-        let task = self.task.as_ref().map(|task| Arc::as_ptr(&task.cancel) as usize);
-        self.job_or(run, move |error| Event::Panicked(format!("{error:#}"), task));
+        let owner = self.task.as_ref().map(|task| task.cancel.clone());
+        let task = owner.as_ref().map(|cancel| Arc::as_ptr(cancel) as usize);
+        self.job_or(
+            move || match (run(), owner) {
+                (event @ (Event::NewScene(_) | Event::LocalVideo(_) | Event::UpdateReady(_)), Some(owner)) => {
+                    Event::TaskResult(owner, Box::new(event))
+                }
+                (event, _) => event,
+            },
+            move |error| Event::Panicked(format!("{error:#}"), task),
+        );
+    }
+
+    /// Whether the result of the task begun with `owner` still counts. A task that was
+    /// cancelled ends here; one given up earlier leaves its successor alone.
+    fn accept_result(&mut self, owner: &Arc<AtomicBool>) -> bool {
+        let current = self.task.as_ref().is_some_and(|task| Arc::ptr_eq(&task.cancel, owner));
+        let cancelled = owner.load(Ordering::Relaxed);
+        if current && cancelled {
+            self.task = None;
+            self.launch_after_open = false;
+            self.dialogs.importing_form = false;
+            self.status("media.transfer.state.cancelled");
+        }
+        current && !cancelled
     }
 
     /// Runs `run` in the background. A panic in it becomes `failed(error)`, so that the job's
@@ -966,8 +1116,16 @@ impl Studio {
     }
 
     fn save_prefs(&self) -> Result<()> {
+        if self.dialogs.cleared {
+            return Ok(());
+        }
         media::set_acceleration(self.prefs.acceleration);
-        let bytes = serde_json::to_vec(&self.prefs)?;
+        let mut bytes = serde_json::to_vec(&self.prefs)?;
+        if let Some(unread) = &self.unread_scene {
+            let mut prefs = serde_json::to_value(&self.prefs)?;
+            prefs["active_scene"] = unread.as_str().into();
+            bytes = serde_json::to_vec(&prefs)?;
+        }
         if *self.prefs_written.borrow() == bytes {
             return Ok(());
         }
@@ -989,8 +1147,13 @@ impl Studio {
     /// Saves the open scene now (closing, switching scenes, rooms, updates).
     fn persist(&mut self) -> Result<()> {
         self.unsaved = None;
-        if self.guest() {
+        self.edited = false;
+        if self.guest() || self.dialogs.cleared {
             return Ok(());
+        }
+        if self.unread_scene.is_some() {
+            // Nothing was made in the empty scene that stands in for the unreadable one.
+            return self.save_prefs();
         }
         let result = (|| {
             let id = self
@@ -1008,6 +1171,10 @@ impl Studio {
             self.save_prefs()
         })();
         self.save_failed.set(result.is_err());
+        if result.is_err() {
+            self.unsaved = Some(Instant::now());
+            self.ctx.request_repaint_after(SAVE_RETRY);
+        }
         result
     }
 
@@ -1022,7 +1189,8 @@ impl Studio {
         if self.guest() {
             return;
         }
-        if self.unsaved.is_none() {
+        // The first edit after a refused save does not wait for the next try of that one.
+        if !std::mem::replace(&mut self.edited, true) || self.unsaved.is_none() {
             self.unsaved = Some(Instant::now());
         }
         self.ctx.request_repaint_after(SAVE_DELAY);
@@ -1039,12 +1207,21 @@ impl Studio {
             }
         }
         if let Some(since) = self.unsaved {
-            if all || since.elapsed() >= SAVE_DELAY {
-                if let Err(error) = self.persist() {
+            // A refused save is tried again now and then; the person was told the first time.
+            // More work that does not reach the disk is worth a word again, once the last
+            // message is gone.
+            let failed = self.save_failed.get();
+            let retry = failed && !self.edited;
+            let delay = if retry { SAVE_RETRY } else { SAVE_DELAY };
+            let tell = all || !failed || !retry && self.overlays.toast.is_none();
+            if all || since.elapsed() >= delay {
+                if let Err(error) = self.persist()
+                    && tell
+                {
                     self.failure(error);
                 }
             } else {
-                self.ctx.request_repaint_after(SAVE_DELAY.saturating_sub(since.elapsed()));
+                self.ctx.request_repaint_after(delay.saturating_sub(since.elapsed()));
             }
         }
         if let Some(since) = self.unsaved_prefs {
@@ -1113,9 +1290,11 @@ impl Studio {
                 self.note_saved(entry);
             }
             self.unsaved = None;
+            self.edited = false;
         }
         self.note_saved(SceneEntry::of(&id, &scene, model::timestamp_ms()));
         self.prefs.active_scene = Some(id);
+        self.unread_scene = None;
         self.scene = scene;
         self.trash = trash;
         self.waves.retain_scene(&self.scene);
@@ -1147,7 +1326,9 @@ impl Studio {
             .media
             .video
             .as_deref()
-            .and_then(|key| self.store.path(key).ok());
+            .and_then(|key| self.store.path(key).ok())
+            // A video the host is missing was announced already and is still being asked for.
+            .filter(|path| !self.guest() || path.is_file());
         if let Some(path) = &path {
             match media::probe(path) {
                 Ok(info) => self.info = Some(info),
@@ -1184,6 +1365,9 @@ impl Studio {
             self.reload_video();
         }
         if changed {
+            if !self.guest() {
+                self.unread_scene = None;
+            }
             self.persist_soon();
         }
     }
@@ -1204,6 +1388,7 @@ impl Studio {
     /// guest's edit waits in the queue and reports later), as the host of a room of one
     /// otherwise. Every change of the scene goes through here.
     fn apply_edit(&mut self, edit: Edit) -> Result<()> {
+        let edit = self.rebased(edit);
         if let Some(session) = self.session.joined_mut() {
             // Edits wait in order while the connection is down and replay once afterwards.
             session.edit_queue.push_back((Uuid::new_v4().to_string(), edit));
@@ -1255,15 +1440,22 @@ impl Studio {
             self.transport.range = None;
             self.transport.position = 0.0;
             self.preview.request(0.0);
+            if self.close_scene_questions() {
+                self.overlays.toast(self.prefs.locale.tr("editor.cancelled"));
+            }
         }
         match &mut self.session {
             Session::Hosting(session) => session.revision = snapshot.revision,
             Session::Joined(session) => {
-                session.revision = snapshot.revision;
+                session.shows(snapshot.revision);
                 session.awaiting_snapshot = false;
             }
             Session::Local { .. } => {}
         }
+        // A restarted host counts its pauses and retake requests from the beginning again.
+        let latest = snapshot.signals.notices.last().map_or(0, |notice| notice.serial);
+        self.notice_serial = self.notice_serial.map(|seen| if seen > latest { 0 } else { seen });
+        self.pause_serial = self.pause_serial.map(|seen| seen.min(snapshot.signals.pause));
         self.notice_room(&snapshot);
         self.notice_arrivals(&snapshot);
         self.participants = snapshot.participants;
@@ -1278,6 +1470,17 @@ impl Studio {
         }
     }
 
+    /// Closes the questions and effects of the scene that goes away: they name lines and roles
+    /// the next one may have too. Returns whether there were any.
+    fn close_scene_questions(&mut self) -> bool {
+        let asked = self.prompt.take_if(|prompt| prompt.action.about_scene()).is_some();
+        let open = asked || self.effect_draft.is_some();
+        if open {
+            self.fx_close(None);
+        }
+        open
+    }
+
     /// Keep unsent work with its original scene across a switch or forced disconnect.
     fn pause_guest_work(&mut self) {
         let Some(session) = self.session.joined_mut() else { return };
@@ -1288,6 +1491,7 @@ impl Studio {
         self.stop_recording();
         if let Some(session) = self.session.joined_mut() {
             session.edit_queue.clear();
+            session.confirmed.clear();
             session.edit_in_flight = false;
             session.edit_retry = None;
             session.delivered.clear();
@@ -1483,7 +1687,10 @@ impl Studio {
     }
 
     fn open_files(&mut self, path: PathBuf, subtitles: Option<PathBuf>) {
+        // A room opens only for the scene it was asked for, never for one opened later.
+        let start_room = std::mem::take(&mut self.launch_after_open);
         if self.guest() || self.recording.is_some() || self.task.is_some() {
+            self.overlays.toast(self.prefs.locale.tr("drop.busy"));
             return;
         }
         self.launching = false;
@@ -1497,10 +1704,11 @@ impl Studio {
         if subtitles.is_none() && archive::is_matroska(&path)
             && crate::mkv::subtitle_tracks(&path).is_ok_and(|tracks| tracks.len() > 1)
         {
-            self.dialogs.open_video_form(path, std::mem::take(&mut self.launch_after_open));
+            self.dialogs.open_video_form(path, start_room);
             self.window = Window::Files;
             return;
         }
+        self.launch_after_open = start_room;
         let cancel = self.begin("task.importingScene");
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         let acceleration = self.prefs.acceleration;
@@ -1513,7 +1721,7 @@ impl Studio {
             };
             Event::NewScene((|| {
                 let mut scene = match ext.as_str() {
-                    "dubline" => return archive::open_checked(&path, &store),
+                    "dubline" => return archive::open_checked_cancellable(&path, &store, &cancel),
                     "zip" => voxalike::import(&path, &store)?,
                     ext if archive::VIDEO_EXTENSIONS.contains(&ext) => {
                         let notice = |problem| {
@@ -1560,6 +1768,10 @@ impl Studio {
     }
 
     fn import_subtitles(&mut self, path: &Path) {
+        if self.scene.protect_timings {
+            self.failure(anyhow::anyhow!(self.prefs.locale.tr("editor.timingsProtected")));
+            return;
+        }
         let result = read_subtitles(path);
         match result {
             Ok(lines) => {
@@ -1576,11 +1788,15 @@ impl Studio {
 
     fn begin(&mut self, description: &str) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
+        // How the task ends is read from here: an older message is not its outcome.
+        self.error = false;
+        self.status.clear();
         self.task = Some(RenderTask {
             description: TaskLabel::Key(description.into()),
             progress: 0.0,
             cancel: cancel.clone(),
             output: None,
+            scene: self.draft_scene(),
         });
         cancel
     }
@@ -1888,13 +2104,18 @@ impl Studio {
         );
     }
 
-    /// Where playback starts and stops: the selected range or the playhead to the end.
+    /// Where playback starts and stops: the selected range or the playhead to the end. A
+    /// screening plays the whole scene for everyone, whatever is selected here.
     fn play_span(&self) -> (f64, f64) {
-        self.transport.span(self.duration())
+        self.transport.span_in(self.transport.range.filter(|_| !self.watching()), self.duration())
     }
 
     fn play(&mut self) {
         let (from, until) = self.play_span();
+        if self.watching() {
+            // The room hears of the start before the output reports its position.
+            self.transport.position = from;
+        }
         if let Some(mixer) = self.transport.prepared.clone() {
             self.stop();
             match Output::start_at(mixer, from, until, &self.prefs.output, self.transport.rate) {
@@ -1911,7 +2132,7 @@ impl Studio {
             }
         } else {
             let (scene, store, monitor, cache) = (
-                self.listening_scene(),
+                self.playable(self.listening_scene()),
                 self.store.clone(),
                 self.monitor.clone(),
                 self.mix_cache.clone(),
@@ -1963,6 +2184,25 @@ impl Studio {
         scene
     }
 
+    /// In a room, `scene` without the files the host is missing: the rest plays without them.
+    fn playable(&self, mut scene: Scene) -> Scene {
+        if !self.guest() {
+            return scene;
+        }
+        let missing = |name: &str| self.store.path(name).is_ok_and(|path| !path.is_file());
+        if scene.original_audio().is_some_and(missing) {
+            (scene.media.original, scene.media.original_track) = (None, -1);
+        }
+        if scene.backing_audio().is_some_and(missing) {
+            (scene.media.backing, scene.media.backing_track) = (None, -1);
+        }
+        for line in &mut scene.lines {
+            line.take.asset.take_if(|name| missing(name));
+        }
+        scene.clips.retain(|clip| !missing(&clip.asset));
+        scene
+    }
+
     fn audition(&mut self, line: Line, take: Take) {
         if !self.can_hear(&line, &take) {
             self.status("status.takeHidden");
@@ -1992,6 +2232,7 @@ impl Studio {
         } else {
             self.play();
         }
+        self.watch_sync();
     }
 
     fn select(&mut self, id: u64, multiple: bool) {
@@ -2001,8 +2242,16 @@ impl Studio {
         if !multiple {
             self.selected.clear();
         }
+        let mut id = id;
         if !self.selected.insert(id) && multiple {
             self.selected.remove(&id);
+            // What acts on the selection starts from its current line, never from one left out.
+            let Some(other) = self.selected.last().copied() else {
+                self.draft = None;
+                self.draft_base = None;
+                return;
+            };
+            id = other;
         }
         if let Some(line) = self.scene.lines.iter().find(|line| line.id == id) {
             let (base, draft) = self.line_draft(line);
@@ -2012,14 +2261,26 @@ impl Studio {
         }
     }
 
-    /// Moves the playhead; playback continues from the new position, as in the original.
+    /// Moves the playhead; playback continues from the new position, as in the original. The
+    /// host of a screening takes everyone along, except during its countdown: nothing plays
+    /// yet, and telling the room so would call the screening off.
     fn seek(&mut self, time: f64) {
         if self.recording.is_some() {
             return;
         }
+        let watching = self.watching();
+        let countdown = watching && self.watch.as_ref().is_some_and(|watch| watch.playing && self.host_now() < watch.at);
+        let range = self.transport.range.take_if(|_| watching);
         // Playback of the current mix moves on the open device: no gap from reopening it.
-        if self.transport.seek_playing(time, self.duration()) {
+        let moved = self.transport.seek_playing(time, self.duration());
+        if range.is_some() {
+            self.transport.range = range;
+        }
+        if moved {
             self.preview.request(self.transport.position);
+            if !countdown {
+                self.watch_sync();
+            }
             return;
         }
         let resume = self.transport.playback.as_ref().is_some_and(|playback| playback.update_position)
@@ -2029,6 +2290,9 @@ impl Studio {
         self.preview.request(self.transport.position);
         if resume {
             self.play();
+        }
+        if !countdown {
+            self.watch_sync();
         }
     }
 
@@ -2122,17 +2386,25 @@ impl Studio {
             self.stop();
         }
         let playing = self.transport.playing();
-        if watch.playing {
+        let drifted = (self.transport.position - expected).abs() > 0.75;
+        // Past its end the screening rests on the last picture: playing there would begin again
+        // at the start. A participant a moment behind still hears the end.
+        let resting = !watch.playing || expected >= self.duration();
+        if !resting {
             if !playing {
                 self.transport.position = expected;
                 self.play();
-            } else if !self.transport.pending && (self.transport.position - expected).abs() > 0.75 {
+            } else if !self.transport.pending && drifted {
                 self.seek(expected);
             }
-        } else if playing {
-            self.stop();
-            self.transport.position = expected;
-            self.preview.request(expected);
+        } else if !playing || !watch.playing || drifted {
+            if playing {
+                self.stop();
+            }
+            if self.transport.position != expected {
+                self.transport.position = expected;
+                self.preview.request(expected);
+            }
         }
         self.watch_started = Some(watch.serial);
     }
@@ -2144,7 +2416,7 @@ impl Studio {
         if let RecordTarget::Line(id) = target {
             scene.lines.retain(|line| line.id != *id);
         }
-        scene
+        self.playable(scene)
     }
 
     fn prepare_recording(&mut self, target: RecordTarget) {
@@ -2250,15 +2522,17 @@ impl Studio {
                     output.seek(start, stop);
                 }
                 self.transport.position = start;
+                let cues = Arc::new(AtomicBool::new(false));
                 if self.prefs.adr_cues && self.prefs.adr_volume > 0.0 && line.start - start >= 0.25
                 {
                     let output = self.prefs.output.clone();
                     let cue_len = line.start - start;
                     let volume = self.prefs.adr_volume;
+                    let ended = cues.clone();
                     // Native callback playback is opened on its own thread because cpal streams
                     // are thread-local. Capture uses the independent input clock.
                     std::thread::spawn(move || {
-                        let _ = play_cues(&output, cue_len, volume);
+                        let _ = play_cues(&output, cue_len, volume, &ended);
                     });
                 }
                 // What the recording is for, so that a crash in the middle can still place it.
@@ -2286,6 +2560,7 @@ impl Studio {
                     start,
                     stop,
                     clock,
+                    cues,
                 });
                 self.status("status.recording");
             }
@@ -2324,6 +2599,7 @@ impl Studio {
             return;
         };
         drop(recording.monitor);
+        recording.cues.store(true, Ordering::Relaxed);
         self.preview.request(self.transport.position);
         match recording.input.finish(
             recording.key.clone(),
@@ -2346,6 +2622,8 @@ impl Studio {
                     let entry = self.pending_entry(line, previous, take, None);
                     if let Err(error) = self.queue_recording(entry) {
                         self.failure(error.context("The take could not be kept for sending"));
+                    } else if partial {
+                        self.status("status.takeSavedInterrupted");
                     }
                     self.send_pending(true);
                 } else {
@@ -2438,6 +2716,7 @@ impl Studio {
                     start: position,
                     stop,
                     clock,
+                    cues: Arc::default(),
                 });
                 self.status("status.recording");
             }
@@ -2458,6 +2737,8 @@ impl Studio {
             let entry = self.pending_clip_entry(clip, take, None);
             if let Err(error) = self.queue_recording(entry) {
                 self.failure(error.context("The take could not be kept for sending"));
+            } else if partial {
+                self.status("status.takeSavedInterrupted");
             }
             self.send_pending(true);
             return;
@@ -2603,6 +2884,18 @@ impl Studio {
         self.last_upload = Instant::now() - Duration::from_secs(10);
     }
 
+    /// A take whose recording is not in the project folder open now cannot be sent: it is held
+    /// for the person to decide, and the others go on.
+    fn hold_take_without_recording(&mut self, id: &str) {
+        let reason = self.prefs.locale.tr("unsent.missing");
+        if self.pending.update(id, |item| item.held = Some("unsent.missing".into())).is_ok() {
+            self.overlays.toast(self.prefs.locale.tf("unsent.kept", &[("reason", &reason)]));
+            self.notice_upload(Some(reason));
+        }
+        self.upload_failures = 0;
+        self.last_upload = Instant::now() - Duration::from_secs(10);
+    }
+
     /// Sends the oldest unsent take of this room, one at a time (`now`: without waiting for
     /// the retry interval).
     fn send_pending(&mut self, now: bool) {
@@ -2636,7 +2929,10 @@ impl Studio {
             self.last_upload = Instant::now();
             let store = self.store.clone();
             let (id, failed) = (entry.upload_id.clone(), entry.upload_id.clone());
-            self.job_or(move || Event::Uploaded(id, guest.upload_clip(&store, clip)), move |error| Event::Uploaded(failed, Err(error)));
+            self.job_or(
+                move || Event::Uploaded(id, recording_here(&store, Some(&clip.asset)).and_then(|()| guest.upload_clip(&store, clip))),
+                move |error| Event::Uploaded(failed, Err(error)),
+            );
             return;
         }
         // A take recorded over this guest's own earlier take of the line follows it once the
@@ -2657,7 +2953,10 @@ impl Studio {
         let store = self.store.clone();
         let (id, failed) = (entry.upload_id.clone(), entry.upload_id.clone());
         self.job_or(
-            move || Event::Uploaded(id, guest.upload(&store, entry.line, entry.previous, entry.take)),
+            move || {
+                let here = recording_here(&store, entry.take.asset.as_deref());
+                Event::Uploaded(id, here.and_then(|()| guest.upload(&store, entry.line, entry.previous, entry.take)))
+            },
             move |error| Event::Uploaded(failed, Err(error)),
         );
     }
@@ -2776,7 +3075,13 @@ impl Studio {
                                 };
                                 let result = guest.sync_on_join(&store, snapshot, &AtomicBool::new(false), &report);
                                 let _ = events.send(Event::Download(generation, None));
-                                result?;
+                                match result {
+                                    // The next update of the room tries these files again.
+                                    Err(error) if error.is::<crate::room::MissingMedia>() => {
+                                        let _ = events.send(Event::MediaFailed(generation, format!("{error:#}")));
+                                    }
+                                    result => result?,
+                                }
                             }
                             return Ok((answer, rtt));
                         }
@@ -2788,6 +3093,15 @@ impl Studio {
 
     fn process_events(&mut self) {
         while let Ok(event) = self.queue.try_recv() {
+            let event = match event {
+                Event::TaskResult(owner, event) => {
+                    if !self.accept_result(&owner) {
+                        continue;
+                    }
+                    *event
+                }
+                event => event,
+            };
             match event {
                 Event::NewScene(result) => {
                     self.task = None;
@@ -2823,9 +3137,14 @@ impl Studio {
                     }
                 }
                 Event::LocalVideo(result) => {
-                    self.task = None;
+                    let task = self.task.take();
                     match result {
-                        Ok(path) => self.set_local_video(Some(path)),
+                        // It belongs to a scene that is not open any more.
+                        Ok(_) if task.is_some_and(|task| task.scene != self.draft_scene()) => self.status("media.transfer.state.cancelled"),
+                        Ok(path) => {
+                            self.set_local_video(Some(path));
+                            self.status("media.transfer.state.ready");
+                        }
                         Err(error) => self.failure(error),
                     }
                 }
@@ -2837,7 +3156,7 @@ impl Studio {
                             if signal {
                                 let output = self.prefs.output.clone();
                                 std::thread::spawn(move || {
-                                    let _ = play_cues(&output, 0.4, 0.3);
+                                    let _ = play_cues(&output, 0.4, 0.3, &AtomicBool::new(false));
                                 });
                             }
                             self.status(message);
@@ -2883,7 +3202,15 @@ impl Studio {
                         self.status("media.transfer.state.cancelled");
                     }
                 }
-                Event::Joined(_, result) => match result {
+                Event::Joined(_, result) => match result.and_then(|(guest, snapshot)| {
+                    // Local work ends in the local scene, while that is still the open one.
+                    self.stop_recording();
+                    if self.unsaved.is_some() && let Err(error) = self.persist() {
+                        std::thread::spawn(move || { let _ = guest.leave(); });
+                        return Err(error);
+                    }
+                    Ok((guest, snapshot))
+                }) {
                     Ok((guest, snapshot)) => {
                         self.task = None;
                         self.launching = false;
@@ -3025,7 +3352,7 @@ impl Studio {
                                 self.status("status.workspaceMoved");
                             } else {
                                 let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
-                                self.overlays.toast(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
+                                self.status(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
                             }
                         }
                         Err(error) => match error.chain().find_map(|cause| cause.downcast_ref::<workspace::StorageError>()) {
@@ -3044,6 +3371,7 @@ impl Studio {
                             session.revision = 0;
                             session.link = None;
                             session.awaiting_snapshot = true;
+                            session.confirmed.clear();
                             session.edit_in_flight = false;
                             session.edit_retry = None;
                             session.peer_announced = Instant::now() - Duration::from_secs(60);
@@ -3063,15 +3391,29 @@ impl Studio {
                 Event::Rejoined(..) | Event::Garbage => {}
                 Event::Download(generation, fraction) if generation == self.guest_generation => self.download = fraction,
                 Event::MediaFailed(generation, message) if generation == self.guest_generation => {
+                    // Told once, however often a reconnection or a new update finds it again.
+                    if self.session.joined_mut().is_some_and(|session| !session.media_told.insert(message.clone())) {
+                        continue;
+                    }
                     let label = self.prefs.locale.tr("media.transfer.state.failed");
                     self.failure(anyhow::anyhow!("{label}: {message}"));
+                }
+                Event::MediaArrived(generation) if generation == self.guest_generation => {
+                    if let Some(session) = self.session.joined_mut() {
+                        session.media_told.clear();
+                    }
+                    self.waves.states.retain(|_, state| !matches!(state, waves::WaveState::Failed));
+                    self.invalidate_mix();
+                    if self.info.is_none() && self.scene.media.video.is_some() {
+                        self.reload_video();
+                    }
                 }
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
                 Event::UpdateReady(result) => {
                     self.task = None;
                     match result {
-                        Ok(setup) => self.install_update(&setup),
+                        Ok(setup) => self.offer_update(setup),
                         Err(error) => self.failure(error),
                     }
                 }
@@ -3090,8 +3432,10 @@ impl Studio {
                     match result {
                         Ok(()) => {
                             session.edit_retry = None;
-                            if let Some((_, Edit::Rename(name))) = completed {
-                                self.accept_rename(name);
+                            match completed {
+                                Some((_, Edit::Rename(name))) => self.accept_rename(name),
+                                Some((id, edit)) => session.confirm(id, edit),
+                                None => {}
                             }
                             self.save_edit_queue();
                             if undo {
@@ -3145,14 +3489,22 @@ impl Studio {
                     let lang = self.prefs.locale;
                     match result {
                         Ok(()) => {
+                            // A quick upload must not hide that the microphone was lost.
+                            let interrupted = lang.tr("status.takeSavedInterrupted");
                             if self.upload_failures > 0 {
                                 self.overlays.toast(lang.tr("toast.takeSent"));
-                            } else {
+                            } else if self.overlays.toast.as_ref().is_none_or(|toast| toast.text != interrupted) {
                                 self.status("status.takeUploaded");
                             }
                             self.finish_upload(&id);
                         }
+                        Err(error) if error.is::<LostRecording>() && self.storage_problem.is_none() => self.hold_take_without_recording(&id),
                         Err(error) => {
+                            // A folder that is away as a whole comes back with everything in
+                            // it: until then the other takes go first.
+                            if error.is::<LostRecording>() && self.pending.send_last(&id) {
+                                self.last_upload = Instant::now() - Duration::from_secs(10);
+                            }
                             let message = format!("{error:#}");
                             let reason = RoomError::find(&error);
                             // This guest's own earlier take of the line moved it: the take
@@ -3230,7 +3582,8 @@ fn guest_interval(edit: bool, others: &[(String, crate::room::Presence)]) -> Dur
 
 /// `dd.mm.yyyy hh:mm` in local time for a millisecond timestamp.
 pub(crate) fn local_date(stamp: u64) -> String {
-    let seconds = (stamp / 1000) as i64 + panels::local_offset();
+    let seconds = (stamp / 1000) as i64;
+    let seconds = seconds + panels::local_offset_at(seconds);
     let days = seconds.div_euclid(86_400);
     let time = seconds.rem_euclid(86_400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -3263,10 +3616,11 @@ fn read_subtitles(path: &Path) -> Result<Vec<Line>> {
         fs::metadata(path)?.len() <= 20 * 1024 * 1024,
         "Subtitle file is too large"
     );
-    subtitles::parse(&fs::read_to_string(path)?, format)
+    subtitles::parse(&subtitles::decode_text(&fs::read(path)?), format)
 }
 
-fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
+/// Plays the three beeps that end a countdown of `length` seconds, until `ended` is set.
+fn play_cues(output: &str, length: f64, gain: f32, ended: &AtomicBool) -> Result<()> {
     // The beeps are generated in memory and played directly.
     let samples = (0..(length * f64::from(audio::RATE)) as u64)
         .map(|i| {
@@ -3284,9 +3638,12 @@ fn play_cues(output: &str, length: f64, gain: f32) -> Result<()> {
             [value, value]
         })
         .collect();
+    if ended.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let playback = Output::start(Mixer::samples(samples)?, 0.0, length, output)?;
     let deadline = Instant::now() + Duration::from_secs_f64(length + 1.0);
-    while !playback.done() && Instant::now() < deadline {
+    while !playback.done() && Instant::now() < deadline && !ended.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(15));
     }
     Ok(())
@@ -3455,40 +3812,10 @@ impl eframe::App for Studio {
             self.hide_to_tray();
         } else if close {
             // Closing with a take, export or save in progress asks first.
-            // Unsent takes and edits, and a scene the disk refused, count as unsaved work.
             let saved = self.persist().is_ok();
-            let busy = self.recording.is_some()
-                || self.room_has_unsent()
-                || self.upload_in_flight.is_some()
-                || self.session.queued_edits() > 0
-                || !self.line_drafts.is_empty()
-                || self.retake_dirty.is_some()
-                || self.task.is_some()
-                || !saved;
-            if busy {
+            if let Some(reasons) = self.unfinished_work(saved) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let lang = self.prefs.locale;
-                let mut reasons = Vec::new();
-                if !self.line_drafts.is_empty() || self.retake_dirty.is_some() {
-                    reasons.push(lang.tr("editor.unsavedDrafts").to_owned());
-                }
-                if self.recording.is_some() || self.room_has_unsent() || self.upload_in_flight.is_some() || self.task.is_some() {
-                    reasons.push(lang.tr("unload.pendingTakes").to_owned());
-                }
-                if self.session.queued_edits() > 0 {
-                    reasons.push(lang.tf("unload.pendingEdits", &[("n", &self.session.queued_edits())]));
-                }
-                if !saved {
-                    reasons.push(lang.tr("unload.saveFailed").to_owned());
-                }
-                let mut prompt = prompt::Prompt::confirm(
-                    format!("{}\n\n{}", reasons.join("\n"), lang.tr("unload.closeAnyway")),
-                    prompt::PromptAction::CloseAnyway,
-                );
-                prompt.danger = true;
-                self.ask(prompt);
-                // The question needs the window, also when Quit came from the icon.
-                self.restore_window();
+                self.ask_to_close(&reasons, prompt::PromptAction::CloseAnyway);
             } else {
                 // Settings waiting for their debounce go to disk too.
                 self.save_pending(true);
@@ -3571,7 +3898,8 @@ impl eframe::App for Studio {
             self.transport.position =
                 (recording.start + recording.clock.elapsed().as_secs_f64()).min(recording.stop);
             self.preview.request_playing(self.transport.position);
-            if self.transport.position >= recording.stop || recording.input.line_finished() {
+            // Without its microphone the recording would run on while nothing is kept.
+            if self.transport.position >= recording.stop || recording.input.line_finished() || recording.input.failed() {
                 self.stop_recording();
             }
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -3604,9 +3932,11 @@ impl Studio {
     /// One frame of the whole interface, keyboard included.
     fn interface(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let typed = std::mem::take(&mut self.typing);
         if self.launching {
             self.entry_screen(ui);
             self.new_scene_dialog(&ctx);
+            self.prompt_dialog(&ctx);
             self.audio_setup_frame(&ctx);
             self.codec_help(&ctx);
             self.overlays(&ctx);
@@ -3615,13 +3945,8 @@ impl Studio {
             return;
         }
         self.shortcut_key(&ctx);
-        if !self.workspace_moving
-            && !ctx.egui_wants_keyboard_input()
-            && self.window == Window::None
-            && self.prompt.is_none()
-            && self.setup.wizard.is_none()
-        {
-            self.guarded_hotkeys(&ctx);
+        if !self.workspace_moving && !ctx.text_edit_focused() && !self.dialog_open() {
+            self.main_hotkeys(&ctx, typed);
         }
         if self.fullscreen && !self.native.popped {
             self.viewer(ui);
@@ -3646,6 +3971,38 @@ impl Studio {
             self.video_window(&ctx);
         }
         widgets::stock_focus_ring(&ctx);
+        self.typing = ctx.text_edit_focused();
+    }
+
+    /// Whether a dialog or a question lies over the studio: no key goes past it. In full
+    /// screen those that wait for the workspace are not shown.
+    fn dialog_open(&self) -> bool {
+        let covered = self.fullscreen && !self.native.popped;
+        self.window != Window::None
+            || self.prompt.is_some()
+            || self.setup.wizard.is_some()
+            || self.removed
+            || !covered && (self.consent.is_some() || self.dialogs.new_scene.is_some())
+    }
+
+    /// The shortcuts of the main window. One press of Escape does one thing: when it leaves a
+    /// text field (`typed`: one had the focus in the last pass), cancels a drag or closes the
+    /// filter picker, the selection and the range stay.
+    fn main_hotkeys(&mut self, ctx: &Context, typed: bool) {
+        let tl = &self.tl;
+        let timeline = !self.expanded
+            && (self.clip_drag.is_some() || tl.take_drag.is_some() || tl.selecting.is_some() || self.free_view.gesture.is_some() || tl.picker && !self.scene.free());
+        if self.fullscreen || !(typed || timeline) {
+            self.guarded_hotkeys(ctx);
+            return;
+        }
+        let saved = ctx.input_mut(|input| {
+            let saved = input.events.clone();
+            input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, .. }));
+            saved
+        });
+        self.guarded_hotkeys(ctx);
+        ctx.input_mut(|input| input.events = saved);
     }
 }
 
@@ -3683,6 +4040,7 @@ impl Studio {
                     .iter()
                     .filter(|line| {
                         (line.end > start && line.start < end)
+                            && self.line_visible(line)
                             && self
                                 .scene
                                 .roles
@@ -3738,6 +4096,7 @@ impl Studio {
         }
         if plain(egui::Key::K) {
             self.stop();
+            self.watch_sync();
         }
         if plain(egui::Key::L) {
             self.seek(self.transport.position + 3.0);
@@ -3766,8 +4125,9 @@ impl Studio {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.fullscreen {
                 self.toggle_fullscreen();
-            } else {
-                self.transport.range = None;
+            } else if self.transport.range.take().is_none() && self.selected.len() > 1 {
+                self.selected.clear();
+                self.draft = None;
             }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
@@ -4366,6 +4726,10 @@ impl Studio {
         let Ok(saved) = serde_json::from_value::<Vec<(String, Edit)>>(saved) else { return };
         let Some(session) = self.session.joined_mut() else { return };
         for entry in saved.into_iter().rev() {
+            // Whoever comes back is not recording what they recorded when they were cut off.
+            if matches!(entry.1, Edit::Recording(Some(_)) | Edit::Free(FreeOp::Recording(Some(_)))) {
+                continue;
+            }
             if !session.edit_queue.iter().any(|(id, _)| *id == entry.0) {
                 session.edit_queue.push_front(entry);
             }
@@ -4438,6 +4802,7 @@ impl Studio {
         let previous = self.prefs.workspace.replace(dir.clone());
         let pending = self.prefs.pending_workspace.take();
         let previous_scene = self.prefs.active_scene.clone();
+        let unread = self.unread_scene.take();
         let (id, scene, trash) = match newest {
             Some((id, document)) => (id, document.scene, document.trash),
             None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.tr("studio.untitledScene").into()), Vec::new()),
@@ -4447,6 +4812,7 @@ impl Studio {
             self.prefs.workspace = previous;
             self.prefs.pending_workspace = pending;
             self.prefs.active_scene = previous_scene;
+            self.unread_scene = unread;
             return Err(error);
         }
         self.store = store;
@@ -5037,8 +5403,12 @@ impl Studio {
                 };
                 let snapshot = guest.poll(0).and_then(|snapshot| {
                     let snapshot = snapshot.context("Room snapshot is missing")?;
-                    guest.sync_on_join(&store, &snapshot, &cancel, &report)?;
-                    Ok(snapshot)
+                    match guest.sync_on_join(&store, &snapshot, &cancel, &report) {
+                        // The room is usable without them: its live session names the files the
+                        // host is missing and keeps asking for them.
+                        Err(error) if !error.is::<crate::room::MissingMedia>() => Err(error),
+                        _ => Ok(snapshot),
+                    }
                 });
                 match snapshot {
                     Ok(snapshot) => Ok((guest, snapshot)),
@@ -5097,10 +5467,11 @@ impl Studio {
                 self.clock_offset = if self.ping.is_none() { offset } else { (self.clock_offset * 3 + offset) / 4 };
                 self.ping = Some(ping);
             }
-            LinkEvent::Lost(_) => {
+            LinkEvent::Lost(reason) => {
                 self.offline += 1;
                 if self.offline == 3 {
-                    self.overlays.toast(self.prefs.locale.tr("conn.lost"));
+                    let text = if reason == crate::room::TOO_LARGE { "conn.sceneTooLarge" } else { "conn.lost" };
+                    self.overlays.toast(self.prefs.locale.tr(text));
                     self.notice_lost();
                 }
             }
@@ -5156,28 +5527,31 @@ impl Studio {
         self.ping = None;
         self.download = None;
         self.peers.clear();
+        // Nothing the room said about itself holds outside it or in the next one.
+        if self.watching() {
+            self.stop();
+        }
+        self.watch = None;
+        self.watch_left = false;
+        self.watch_started = None;
+        self.live.clear();
+        self.free_view.recordings.clear();
+        self.sent_recording = None;
+        self.sent_free_recording = None;
+        self.pause_serial = None;
+        self.notice_serial = None;
+        self.offline = 0;
+        self.background.lost = false;
         self.guest_generation += 1;
         self.participants.clear();
         self.room_sessions = (Vec::new(), None);
         self.moderators.clear();
         self.messages.clear();
+        let mut unread = None;
         if guest {
-            let record = self
-                .prefs
-                .active_scene
-                .as_deref()
-                .and_then(|id| self.library.read(id).ok());
+            self.close_scene_questions();
             self.scene_generation += 1;
-            (self.scene, self.trash) = record
-                .map(|document| (document.scene, document.trash))
-                .unwrap_or_else(|| {
-                    (
-                        workspace::read_legacy(&self.store).unwrap_or_else(|_| {
-                            Scene::new(self.prefs.locale.tr("studio.untitledScene").into())
-                        }),
-                        Vec::new(),
-                    )
-                });
+            (self.scene, self.trash, unread) = last_scene(&self.store, &self.library, &mut self.prefs);
             self.reset_timeline();
             self.reload_video();
             self.selected.clear();
@@ -5187,6 +5561,9 @@ impl Studio {
             self.monitor = None;
         }
         self.status("status.roomClosed");
+        if let Some((id, error)) = unread {
+            self.scene_unread(id, &error);
+        }
         self.return_after_room(guest);
     }
 
@@ -5198,6 +5575,9 @@ impl Studio {
 
 /// Longest time an edit waits before the scene is saved to the library.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Time between tries to save a scene the disk refused: each may block the window for a moment
+/// while the file is locked.
+const SAVE_RETRY: Duration = Duration::from_secs(30);
 /// Preferences changed by a continuous gesture are saved once it rests this long.
 const PREFS_SETTLE: Duration = Duration::from_millis(600);
 
@@ -5206,17 +5586,17 @@ mod reliability_tests {
     use super::*;
     use crate::room::Host;
 
-    fn joined(app: &mut Studio) -> &mut GuestSession {
+    pub(super) fn joined(app: &mut Studio) -> &mut GuestSession {
         app.session.joined_mut().expect("joined a room")
     }
 
-    fn studio(dir: &Path) -> Result<Studio> {
+    pub(super) fn studio(dir: &Path) -> Result<Studio> {
         fs::create_dir_all(dir)?;
         fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Bob"}"#)?;
         Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())
     }
 
-    fn recording(store: &Store) -> Result<String> {
+    pub(super) fn recording(store: &Store) -> Result<String> {
         let (name, mut temp) = store.allocate("wav", true)?;
         {
             let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
@@ -5230,7 +5610,7 @@ mod reliability_tests {
         Ok(name)
     }
 
-    fn scene() -> Scene {
+    pub(super) fn scene() -> Scene {
         let mut scene = Scene::new("Studio".into());
         scene.roles.push("Narrator".into());
         for id in [1, 2] {
@@ -5240,7 +5620,7 @@ mod reliability_tests {
     }
 
     /// Processes events until `done` holds.
-    fn wait(app: &mut Studio, done: impl Fn(&Studio) -> bool) {
+    pub(super) fn wait(app: &mut Studio, done: impl Fn(&Studio) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(app) {
             assert!(Instant::now() < deadline, "timed out");
@@ -5249,7 +5629,7 @@ mod reliability_tests {
         }
     }
 
-    fn queue_take(app: &mut Studio, line: u64) -> Result<String> {
+    pub(super) fn queue_take(app: &mut Studio, line: u64) -> Result<String> {
         let asset = recording(&app.store)?;
         let take = Take { asset: Some(asset), upload_id: Some(Uuid::new_v4().to_string()), ..Take::default() };
         let entry = app.pending_entry(line, None, take, None);
@@ -6342,7 +6722,7 @@ mod workflow_tests {
     }
 
     /// One frame with these keys pressed (and their text typed).
-    fn press(app: &mut Studio, ctx: &Context, keys: &[(egui::Key, egui::Modifiers)]) {
+    pub(super) fn press(app: &mut Studio, ctx: &Context, keys: &[(egui::Key, egui::Modifiers)]) {
         let held = keys.first().map(|(_, modifiers)| *modifiers).unwrap_or_default();
         let mut events = vec![egui::Event::ModifiersChanged(held)];
         for (key, modifiers) in keys {
@@ -6548,7 +6928,7 @@ mod workflow_tests {
         app.draft.as_ref().map(|line| line.id)
     }
 
-    fn toast(app: &Studio) -> String {
+    pub(super) fn toast(app: &Studio) -> String {
         app.overlays.toast.as_ref().map(|toast| toast.text.clone()).unwrap_or_default()
     }
 
@@ -6581,6 +6961,26 @@ mod workflow_tests {
         app.tl.status = timeline::Status::All;
         press(&mut app, &ctx, &[(egui::Key::N, egui::Modifiers::SHIFT)]);
         assert_eq!((selected(&app), app.transport.position), (Some(5), 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn escape_in_the_search_field_keeps_the_selected_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.adopt(scene(), Vec::new());
+        app.edit_room(Edit::SetEditMode(true));
+        app.select(3, false);
+        app.select(4, true);
+        press(&mut app, &ctx, &[(egui::Key::F, egui::Modifiers::COMMAND)]);
+        press(&mut app, &ctx, &[]);
+        assert!(ctx.text_edit_focused());
+        key(&mut app, &ctx, egui::Key::Escape);
+        assert!(!app.show_search);
+        assert_eq!(app.selected.len(), 2);
+        // The next one is for the studio again.
+        key(&mut app, &ctx, egui::Key::Escape);
+        assert!(app.selected.is_empty());
         Ok(())
     }
 
@@ -6957,7 +7357,7 @@ mod tray_tests {
     use eframe::App as _;
 
     /// A studio past the launcher whose notification area icon only records.
-    fn studio(dir: &Path, name: &str) -> Result<(Studio, Recorder)> {
+    pub(super) fn studio(dir: &Path, name: &str) -> Result<(Studio, Recorder)> {
         fs::create_dir_all(dir)?;
         fs::write(dir.join("settings.json"), serde_json::json!({ "check_updates": false, "name": name }).to_string())?;
         let mut app = Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())?;
@@ -6974,12 +7374,12 @@ mod tray_tests {
         output.viewport_commands.into_values().flatten().collect()
     }
 
-    fn tick(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
+    pub(super) fn tick(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
         pass(app, frame, egui::RawInput::default())
     }
 
     /// A pass in which the window's close button was pressed.
-    fn close(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
+    pub(super) fn close(app: &mut Studio, frame: &mut eframe::Frame) -> Vec<egui::ViewportCommand> {
         let mut input = egui::RawInput::default();
         if let Some(root) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
             root.events.push(egui::ViewportEvent::Close);
@@ -7025,7 +7425,7 @@ mod tray_tests {
         app.hide_to_tray();
         assert_eq!(notes(&recorder).len(), 1);
         // A screening does not play while hidden, unless the person wants to keep listening.
-        app.watch = Some(crate::room::Watch { serial: 1, playing: true, position: 0.0, rate: 1.0, at: 0, by: "Bob".into() });
+        app.watch = Some(crate::room::Watch { serial: 1, playing: true, position: 0.0, rate: 1.0, at: model::timestamp_ms(), by: "Bob".into() });
         tick(&mut app, &mut frame);
         assert!(!app.transport.playing(), "The screening waits for the window");
         app.prefs.tray.watch_audio = true;

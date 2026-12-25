@@ -18,7 +18,7 @@ struct Convert {
     ranges: vec4<f32>,
     // R′ = Y′ + m.x Cr, G′ = Y′ − m.y Cb − m.z Cr, B′ = Y′ + m.w Cb.
     matrix: vec4<f32>,
-    // Chroma siting (x, y) in chroma samples.
+    // Chroma siting (x, y) in chroma samples, then what YCgCo adds: R′ += z Cb, B′ += w Cr.
     siting: vec4<f32>,
 };
 
@@ -176,7 +176,8 @@ fn fs_convert(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
         let cb = (c1 - ranges.z) * ranges.w;
         let cr = (c2 - ranges.z) * ranges.w;
         let m = params.matrix;
-        rgb = vec3<f32>(y + m.x * cr, y - m.y * cb - m.z * cr, y + m.w * cb);
+        let cross = params.siting.zw;
+        rgb = vec3<f32>(y + cross.x * cb + m.x * cr, y - m.y * cb - m.z * cr, y + m.w * cb + cross.y * cr);
     }
     if (flags & HDR) != 0u {
         rgb = tone(rgb, flags);

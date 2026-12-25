@@ -3,6 +3,7 @@
 //! and MP4 store one frame per packet already.
 use crate::media::demux::{CodecId, Container, Track};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 /// How the frames of a stream are found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ enum Kind {
 pub struct Frame {
     pub data: Vec<u8>,
     pub pts: Option<f64>,
+    /// Which bytes of the track it is, headers included.
+    pub bytes: Range<u64>,
 }
 
 /// Gives up looking for frames in this many bytes that never sync.
@@ -64,7 +67,9 @@ impl Framer {
     /// Adds a packet; appends the frames complete so far to `out`.
     pub fn push(&mut self, data: &[u8], pts: f64, out: &mut Vec<Frame>) {
         if self.kind == Kind::Whole {
-            out.push(Frame { data: data.to_vec(), pts: Some(pts) });
+            let from = self.offset;
+            self.offset += data.len() as u64;
+            out.push(Frame { data: data.to_vec(), pts: Some(pts), bytes: from..self.offset });
             return;
         }
         self.marks.push_back((self.offset + self.pending.len() as u64, pts));
@@ -95,7 +100,8 @@ impl Framer {
                     // A truncated last frame is handed on: the decoder may manage.
                     let data = rest.to_vec();
                     let pts = self.mark(at);
-                    out.push(Frame { data: self.payload(data), pts });
+                    let from = self.offset + at as u64;
+                    out.push(Frame { bytes: from..from + data.len() as u64, data: self.payload(data), pts });
                     at = self.pending.len();
                 }
                 break;
@@ -135,7 +141,8 @@ impl Framer {
             if self.kind == Kind::Adts && self.config.is_none() {
                 self.config = adts(&data).map(|header| header.config());
             }
-            out.push(Frame { data: self.payload(data), pts });
+            let from = self.offset + at as u64;
+            out.push(Frame { data: self.payload(data), pts, bytes: from..from + size as u64 });
             at += size;
         }
         self.pending.drain(..at);
@@ -376,5 +383,156 @@ mod tests {
         let header = adts(&[0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x9F, 0xFC]).unwrap();
         assert_eq!((header.size, header.header, header.object, header.channels), (20, 7, 2, 2));
         assert_eq!(header.config(), [0x11, 0x90]);
+    }
+
+    /// An ADTS frame (AAC-LC, 48 kHz, stereo) of `payload`, with a checksum or without.
+    fn adts_frame(payload: &[u8], checksum: bool) -> Vec<u8> {
+        let size = payload.len() + if checksum { 9 } else { 7 };
+        let mut frame = vec![0xFF, 0xF1 - u8::from(checksum), 0x4C, 0x80 | (size >> 11) as u8, (size >> 3) as u8, (size as u8 & 7) << 5 | 0x1F, 0xFC];
+        if checksum {
+            frame.extend([0xAB, 0xCD]);
+        }
+        frame.extend(payload);
+        frame
+    }
+
+    /// Cuts `stream` in packets of `size` bytes, packet n at n seconds.
+    fn cut(codec: CodecId, stream: &[u8], size: usize) -> (Vec<Frame>, Framer) {
+        let mut framer = Framer::new(&track(codec), Container::MpegTs);
+        let mut out = Vec::new();
+        for (index, packet) in stream.chunks(size).enumerate() {
+            framer.push(packet, index as f64, &mut out);
+        }
+        framer.finish(&mut out);
+        (out, framer)
+    }
+
+    fn data(frames: &[Frame]) -> Vec<&[u8]> {
+        frames.iter().map(|frame| frame.data.as_slice()).collect()
+    }
+
+    #[test]
+    fn adts_frames_lose_their_headers_and_leave_the_decoder_configuration() {
+        let payloads: Vec<Vec<u8>> = (1..=5u8).map(|value| vec![value; 100 + usize::from(value) * 13]).collect();
+        let stream: Vec<u8> = payloads.iter().enumerate().flat_map(|(index, payload)| adts_frame(payload, index % 2 == 1)).collect();
+        for size in [1, 7, 50, 188, stream.len()] {
+            let (out, framer) = cut(CodecId::Aac, &stream, size);
+            assert_eq!(data(&out), payloads.iter().map(Vec::as_slice).collect::<Vec<_>>(), "packets of {size} bytes");
+            assert_eq!(framer.config(), Some(&[0x11, 0x90][..]));
+            assert_eq!(out[0].pts, Some(0.0));
+        }
+        // Raw frames with their configuration in an AVI header stay as they are.
+        let raw = Track { private: vec![0x11, 0x90], ..track(CodecId::Aac) };
+        let mut out = Vec::new();
+        Framer::new(&raw, Container::Avi).push(&payloads[0], 3.0, &mut out);
+        assert_eq!((data(&out), out[0].pts), (vec![payloads[0].as_slice()], Some(3.0)));
+    }
+
+    #[test]
+    fn frames_are_found_again_after_garbage_and_damage() {
+        let payload = |value: u8| vec![value; 200];
+        let good = |value: u8| adts_frame(&payload(value), false);
+        // Garbage that holds a whole header with no other header after its frame.
+        let mut garbage = vec![0x55; 300];
+        garbage[40..47].copy_from_slice(&[0xFF, 0xF1, 0x4C, 0x80, 0x02, 0x9F, 0xFC]);
+        let stream = [garbage, good(1), good(2)].concat();
+        for size in [64, stream.len()] {
+            assert_eq!(data(&cut(CodecId::Aac, &stream, size).0), [payload(1), payload(2)], "packets of {size} bytes");
+        }
+        // A frame whose header is destroyed costs itself and at most the one before it.
+        let mut packets: Vec<Vec<u8>> = (1..=6).map(good).collect();
+        packets[2][..7].fill(0);
+        let mut framer = Framer::new(&track(CodecId::Aac), Container::MpegTs);
+        let mut out = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            framer.push(packet, index as f64, &mut out);
+        }
+        framer.finish(&mut out);
+        let found: Vec<(u8, Option<f64>)> = out.iter().map(|frame| (frame.data[0], frame.pts)).collect();
+        assert!(found.contains(&(1, Some(0.0))) && !found.iter().any(|(value, _)| *value == 3), "{found:?}");
+        assert_eq!(&found[found.len() - 3..], [(4, Some(3.0)), (5, Some(4.0)), (6, Some(5.0))]);
+        assert!(out.iter().all(|frame| frame.data.len() == 200));
+    }
+
+    #[test]
+    fn the_last_frame_is_handed_on_even_when_it_is_cut_off() {
+        let stream = [adts_frame(&[1; 200], false), adts_frame(&[2; 200], false)].concat();
+        let (out, _) = cut(CodecId::Aac, &stream[..stream.len() - 150], 188);
+        assert_eq!(data(&out), [&[1; 200][..], &[2; 50][..]]);
+        // The first bytes of a header are no frame.
+        let (out, _) = cut(CodecId::Aac, &stream[..207 + 3], 188);
+        assert_eq!(data(&out), [&[1; 200][..]]);
+        assert!(cut(CodecId::Aac, &[], 188).0.is_empty());
+    }
+
+    #[test]
+    fn megabytes_without_a_frame_are_not_kept() {
+        for (codec, frame) in [(CodecId::Aac, adts_frame(&[7; 200], false)), (CodecId::Ac3, ac3_frame()), (CodecId::Mp3, [&[0xFF, 0xFB, 0x90, 0x00][..], &[0; 413]].concat())] {
+            let mut framer = Framer::new(&track(codec.clone()), Container::MpegTs);
+            let mut out = Vec::new();
+            let mut most = 0;
+            for _ in 0..48 {
+                framer.push(&[0x55; 1 << 16], 1.0, &mut out);
+                most = most.max(framer.pending.len());
+            }
+            assert!(out.is_empty() && most <= LIMIT, "{codec:?}: {most} bytes kept");
+            framer.push(&frame, 2.0, &mut out);
+            framer.push(&frame, 3.0, &mut out);
+            framer.finish(&mut out);
+            assert_eq!(out.iter().map(|frame| frame.pts).collect::<Vec<_>>(), [Some(2.0), Some(3.0)], "{codec:?}");
+        }
+    }
+
+    /// An E-AC-3 frame of `size` bytes: independent, or a dependent one that extends it.
+    fn eac3_frame(size: usize, dependent: bool, fill: u8) -> Vec<u8> {
+        let words = size / 2 - 1;
+        let mut frame = vec![fill; size];
+        // Stream type, substream 0 and the size; 48 kHz, 6 blocks, 3/2 with LFE; bsid 16.
+        frame[..6].copy_from_slice(&[0x0B, 0x77, u8::from(dependent) << 6 | (words >> 8) as u8, words as u8, 0x3F, 0x80]);
+        frame
+    }
+
+    #[test]
+    fn dependent_frames_travel_with_the_frame_they_extend() {
+        let program = |fill: u8| [eac3_frame(64, false, fill), eac3_frame(32, true, fill), eac3_frame(48, true, fill)].concat();
+        let programs: Vec<Vec<u8>> = (1..=3).map(program).collect();
+        let stream = programs.concat();
+        for size in [10, 64, 100, stream.len()] {
+            assert_eq!(data(&cut(CodecId::Eac3, &stream, size).0), programs.iter().map(Vec::as_slice).collect::<Vec<_>>(), "packets of {size} bytes");
+        }
+        // Without extensions every frame stands alone.
+        let plain = [eac3_frame(64, false, 1), eac3_frame(80, false, 2)].concat();
+        assert_eq!(cut(CodecId::Eac3, &plain, 50).0.iter().map(|frame| frame.data.len()).collect::<Vec<_>>(), [64, 80]);
+    }
+
+    #[test]
+    fn ac3_frames_at_44_1_khz_alternate_their_sizes() {
+        // 192 kbps at 44.1 kHz: 417 words, 418 with the odd code (A/52 Table 5.18).
+        let frame = |code: u8| {
+            let mut frame = vec![code; if code & 1 == 0 { 834 } else { 836 }];
+            frame[..6].copy_from_slice(&[0x0B, 0x77, 0, 0, 0x40 | code, 0x40]);
+            frame
+        };
+        let frames = [frame(20), frame(21), frame(21), frame(20)];
+        for size in [188, 835, 4_000] {
+            assert_eq!(data(&cut(CodecId::Ac3, &frames.concat(), size).0), frames.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        }
+        assert_eq!(ac3(&[0x0B, 0x77, 0, 0, 0xC0, 0x40, 0, 0]), None, "A reserved sample rate");
+        assert_eq!(ac3(&[0x0B, 0x77, 0, 0, 38, 0x40, 0, 0]), None, "A reserved size");
+    }
+
+    #[test]
+    fn dts_extensions_travel_with_their_core_frame() {
+        let core = |size: usize, fill: u8| {
+            let mut frame = vec![fill; size];
+            frame[..8].copy_from_slice(&(0x7FFE_8001u64 << 32 | (size as u64 - 1) << 4).to_be_bytes());
+            frame
+        };
+        let extension = [&[0x64, 0x58, 0x20, 0x25][..], &[9; 60]].concat();
+        let frames = [[core(200, 1), extension.clone()].concat(), [core(300, 2), extension].concat(), core(200, 3)];
+        for size in [50, 230, 2_000] {
+            assert_eq!(data(&cut(CodecId::Dts, &frames.concat(), size).0), frames.iter().map(Vec::as_slice).collect::<Vec<_>>(), "packets of {size} bytes");
+        }
+        assert_eq!(dts(&core(100, 0)), Some(100));
     }
 }

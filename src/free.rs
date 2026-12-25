@@ -30,8 +30,8 @@ pub const MAX_TRACKS: usize = 64;
 pub const MAX_CLIPS: usize = 5_000;
 /// The longest Free recording, in seconds.
 pub const MAX_RECORDING: f64 = 600.0;
-/// The largest uploaded Free recording: [`MAX_RECORDING`] of 16-bit mono at 48 kHz.
-pub const MAX_RECORDING_BYTES: u64 = 60 * 1024 * 1024;
+/// The largest uploaded Free recording: [`MAX_RECORDING`] of 16-bit mono at 192 kHz.
+pub const MAX_RECORDING_BYTES: u64 = 240 * 1024 * 1024;
 /// Free timeline past the last clip, so that there is room to record after it.
 pub const HEADROOM: f64 = 10.0;
 /// The largest clip gain (about +12 dB).
@@ -73,6 +73,9 @@ pub enum FreeOp {
     InstallClip(Box<Clip>),
     /// Splits a clip at timeline second `at`; the right part gets `id` (empty: a new one).
     SplitClip { clip: String, at: f64, id: String },
+    /// Several `SplitClip` at once, each a clip and the id of its right part. Hosts up to
+    /// 2.0.0-dev.14 do not know it, so guests send single splits.
+    SplitClips { clips: Vec<(String, String)>, at: f64 },
     /// Moves a clip's edges to timeline seconds `start` and `end`; what plays slides with
     /// them (dragging an edge). Fades shrink to fit.
     TrimClip { clip: String, start: f64, end: f64 },
@@ -117,6 +120,7 @@ impl FreeOp {
     pub fn clips(&self) -> Vec<&str> {
         match self {
             FreeOp::SplitClip { clip, .. } | FreeOp::TrimClip { clip, .. } | FreeOp::ClipFades { clip, .. } => vec![clip.as_str()],
+            FreeOp::SplitClips { clips, .. } => clips.iter().map(|(clip, _)| clip.as_str()).collect(),
             FreeOp::MoveClips(moves) => moves.iter().map(|item| item.clip.as_str()).collect(),
             FreeOp::DeleteClips(clips) | FreeOp::RippleDelete(clips) | FreeOp::ClipGain { clips, .. } => {
                 clips.iter().map(String::as_str).collect()
@@ -142,6 +146,12 @@ fn valid_name(name: &str) -> bool {
 /// The track `id`, on the timeline or in the trash.
 pub fn track<'a>(scene: &'a Scene, id: &str) -> Option<&'a FreeTrack> {
     scene.tracks.iter().find(|track| track.id == id)
+}
+
+/// Clips on the timeline: those of a deleted track are kept, but neither seen nor heard.
+pub fn live_clips(scene: &Scene) -> impl Iterator<Item = &Clip> {
+    let live: BTreeSet<&str> = live_tracks(scene).map(|track| track.id.as_str()).collect();
+    scene.clips.iter().filter(move |clip| live.contains(clip.track.as_str()))
 }
 
 /// Tracks on the timeline, in order.
@@ -548,6 +558,11 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
             fit_fades(left);
             scene.clips.push(right);
         }
+        FreeOp::SplitClips { clips, at } => {
+            for (clip, id) in clips {
+                apply_staged(scene, actor, FreeOp::SplitClip { clip, at, id })?;
+            }
+        }
         FreeOp::TrimClip { clip, start, end } => {
             let index = editable(scene, actor, &clip)?;
             // A longer clip could reach into a recording under way.
@@ -608,6 +623,8 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
         }
         FreeOp::RippleDelete(ids) => {
             ensure!(!ids.is_empty() && ids.len() <= MAX_CLIPS, "Invalid edit batch");
+            // A clip named twice leaves the track once.
+            let ids: BTreeSet<String> = ids.into_iter().collect();
             let mut removed: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
             for id in &ids {
                 let index = editable(scene, actor, id)?;
@@ -687,7 +704,8 @@ fn install(scene: &mut Scene, actor: &Actor, mut clip: Clip) -> Result<()> {
         !clips_on(scene, &clip.track).any(|other| other.recorded_by != name && other.start < to - EPSILON && other.end() > from + EPSILON),
         Error::Overlap
     );
-    // Punch-in: the actor's own clips give way where the new recording lies.
+    // Punch-in: the actor's own clips give way where the new recording lies. As in a split,
+    // the cut edges have no fade, so that the sound left on either side keeps its level.
     let mut kept = Vec::with_capacity(scene.clips.len() + 1);
     for other in std::mem::take(&mut scene.clips) {
         if other.track != clip.track || other.start >= to - EPSILON || other.end() <= from + EPSILON {
@@ -697,7 +715,7 @@ fn install(scene: &mut Scene, actor: &Actor, mut clip: Clip) -> Result<()> {
         if other.start < from - MIN_CLIP + EPSILON {
             let mut left = other.clone();
             left.source_out = left.source_in + (from - left.start);
-            left.fade_out = left.fade_out.min(left.length());
+            left.fade_out = 0.0;
             fit_fades(&mut left);
             kept.push(left);
         }
@@ -707,6 +725,7 @@ fn install(scene: &mut Scene, actor: &Actor, mut clip: Clip) -> Result<()> {
             right.upload_id = if right.id == other.id { other.upload_id.clone() } else { None };
             right.source_in = other.source_in + (to - other.start);
             right.start = to;
+            right.fade_in = 0.0;
             fit_fades(&mut right);
             kept.push(right);
         }
@@ -1124,5 +1143,112 @@ mod tests {
         assert!(broken(|scene| scene.tracks[0].volume = 3.0));
         assert!(broken(|scene| scene.tracks[0].name = " ".into()));
         assert!(broken(|scene| scene.tracks[0].voice.voice_preset_id = Some("missing".into())));
+    }
+
+    #[test]
+    fn ripples_over_several_tracks_shift_each_by_what_left_it() -> Result<()> {
+        let mut scene = scene();
+        scene.clips.push(clip("four", "a", "Ann", 9.0, 1.0));
+        scene.clips.push(clip("five", "b", "Bob", 6.0, 1.0));
+        normalize(&mut scene);
+        // 2 s leave track A at 5 s and 3 s leave track B at 1 s.
+        run(&mut scene, "Host", FreeOp::RippleDelete(vec!["two".into(), "three".into()]))?;
+        assert_eq!((get(&scene, "one").start, get(&scene, "four").start, get(&scene, "five").start), (0.0, 7.0, 3.0));
+        assert_eq!(scene.clips.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clip_listed_twice_in_a_ripple_counts_once() {
+        let mut scene = scene();
+        scene.clips.push(clip("four", "a", "Ann", 12.0, 1.0));
+        // Refused, like a repeated clip in a move, or counted once.
+        if run(&mut scene, "Ann", FreeOp::RippleDelete(vec!["two".into(), "two".into()])).is_ok() {
+            assert_eq!(get(&scene, "four").start, 10.0, "2 s left the track");
+        }
+    }
+
+    /// What lies on track A: id, start and end, and the part of the recording that plays.
+    fn on_a(scene: &Scene) -> Vec<(&str, [f64; 4])> {
+        let round = |value: f64| (value * 1e6).round() / 1e6;
+        clips_on(scene, "a").map(|clip| (clip.id.as_str(), [clip.start, clip.end(), clip.source_in, clip.source_out].map(round))).collect()
+    }
+
+    /// Ann's new recording on A, playing its seconds 1 to 1 + `length`.
+    fn punch(start: f64, length: f64) -> FreeOp {
+        FreeOp::InstallClip(Box::new(Clip { upload_id: Some("new-upload".into()), ..clip("new", "a", "Ann", start, length) }))
+    }
+
+    #[test]
+    fn a_punch_in_drops_leftovers_too_short_to_be_clips() -> Result<()> {
+        // Clip "two" lies from 5 s to 7 s and plays its recording from 1 s to 3 s.
+        let short = MIN_CLIP * 0.75;
+        let one = ("one", [0.0, 2.0, 1.0, 3.0]);
+        let cases = [
+            // Just long enough on the left, then on the right.
+            (5.0 + MIN_CLIP, 7.5, vec![one, ("two", [5.0, 5.02, 1.0, 1.02]), ("new", [5.02, 7.5, 1.0, 3.48])]),
+            (4.5, 7.0 - MIN_CLIP, vec![one, ("new", [4.5, 6.98, 1.0, 3.48]), ("two", [6.98, 7.0, 2.98, 3.0])]),
+            // Too short on either side, then on both.
+            (5.0 + short, 7.5, vec![one, ("new", [5.015, 7.5, 1.0, 3.485])]),
+            (4.5, 7.0 - short, vec![one, ("new", [4.5, 6.985, 1.0, 3.485])]),
+            (5.0 + short, 7.0 - short, vec![one, ("new", [5.015, 6.985, 1.0, 2.97])]),
+            // Touching at the edge cuts nothing.
+            (7.0, 8.0, vec![one, ("two", [5.0, 7.0, 1.0, 3.0]), ("new", [7.0, 8.0, 1.0, 2.0])]),
+        ];
+        for (from, to, expected) in cases {
+            let mut scene = scene();
+            run(&mut scene, "Ann", punch(from, to - from))?;
+            assert_eq!(on_a(&scene), expected, "{from} to {to}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_punch_in_over_several_clips_cuts_the_first_and_the_last() -> Result<()> {
+        let mut scene = scene();
+        for (index, id) in ["one", "two"].into_iter().enumerate() {
+            let clip = scene.clips.iter_mut().find(|clip| clip.id == id).expect("clip");
+            (clip.upload_id, clip.gain) = (Some(format!("upload-{index}")), 0.5);
+        }
+        scene.clips.push(clip("inside", "a", "Ann", 3.0, 1.0));
+        normalize(&mut scene);
+        run(&mut scene, "Ann", punch(1.0, 5.0))?;
+        assert_eq!(on_a(&scene), [("one", [0.0, 1.0, 1.0, 2.0]), ("new", [1.0, 6.0, 1.0, 6.0]), ("two", [6.0, 7.0, 2.0, 3.0])]);
+        assert_eq!(["one", "two", "new"].map(|id| get(&scene, id).gain), [0.5, 0.5, 1.0]);
+        assert_eq!(["one", "two", "new"].map(|id| get(&scene, id).upload_id.as_deref()), [Some("upload-0"), Some("upload-1"), Some("new-upload")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_punch_in_keeps_each_upload_on_one_piece_and_cuts_split_clips_where_they_lie() -> Result<()> {
+        let mut scene = scene();
+        scene.clips.iter_mut().filter(|clip| clip.id == "two").for_each(|clip| clip.upload_id = Some("upload".into()));
+        let mut middle = scene.clone();
+        run(&mut middle, "Ann", punch(5.5, 1.0))?;
+        let holders: Vec<f64> = clips_on(&middle, "a").filter(|clip| clip.upload_id.as_deref() == Some("upload")).map(|clip| clip.start).collect();
+        assert_eq!(holders, [5.0], "A retried upload is recognised, and only once");
+        // Cut in two at 6 s before the new recording runs from 5.5 s to 6.5 s.
+        run(&mut scene, "Ann", FreeOp::SplitClip { clip: "two".into(), at: 6.0, id: "tail".into() })?;
+        run(&mut scene, "Ann", punch(5.5, 1.0))?;
+        let expected = [("one", [0.0, 2.0, 1.0, 3.0]), ("two", [5.0, 5.5, 1.0, 1.5]), ("new", [5.5, 6.5, 1.0, 2.0]), ("tail", [6.5, 7.0, 2.5, 3.0])];
+        assert_eq!(on_a(&scene), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_punch_in_leaves_the_sound_around_it_at_its_level() -> Result<()> {
+        let mut scene = scene();
+        run(&mut scene, "Ann", FreeOp::ClipFades { clip: "two".into(), fade_in: 0.5, fade_out: 0.5 })?;
+        let level = |scene: &Scene, at: f64| {
+            let clip = clips_on(scene, "a").find(|clip| clip.start <= at && at < clip.end()).expect("clip");
+            let (fade_in, fade_out) = edge_fades(scene, clip);
+            envelope(at - clip.start, clip.length(), fade_in, fade_out)
+        };
+        let before = scene.clone();
+        run(&mut scene, "Ann", punch(5.75, 0.5))?;
+        // From the clip's own fades up to just short of the cuts at 5.75 s and 6.25 s.
+        let changed: Vec<f64> = [5.1, 5.25, 5.5, 5.7, 6.3, 6.5, 6.75, 6.9].into_iter().filter(|at| (level(&scene, *at) - level(&before, *at)).abs() > 1e-6).collect();
+        assert!(changed.is_empty(), "Another level at {changed:?} s");
+        Ok(())
     }
 }

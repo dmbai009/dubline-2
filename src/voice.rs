@@ -455,4 +455,69 @@ mod tests {
         echo.parameters.feedback = Some(0.7);
         assert!(!safe(0.0, &[echo]));
     }
+
+    #[test]
+    fn presets_belong_to_their_creator_and_the_moderators() {
+        let scene = scene();
+        let preset = &scene.voice_presets["p"];
+        for (actor, moderator, allowed) in [("Ann", false, true), ("Bob", false, false), ("Bob", true, true), ("", false, false), ("", true, false), ("ann", false, false)] {
+            for update in [false, true] {
+                assert_eq!(can_edit_preset(&scene, preset, actor, moderator, update), allowed, "{actor:?} {moderator} {update}");
+            }
+        }
+        // A role's preset also needs the role: its creator loses it with the claim.
+        let own = Preset { role: Some("Hero".into()), ..preset.clone() };
+        assert!(!can_edit_preset(&scene, &own, "Ann", false, true));
+        assert!(can_edit_preset(&scene, &own, "Bob", true, false));
+        // Nobody edits the preset of a role that is gone.
+        let orphan = Preset { role: Some("Gone".into()), ..preset.clone() };
+        assert!(!can_edit_preset(&scene, &orphan, "Ann", true, true));
+    }
+
+    #[test]
+    fn a_link_to_a_missing_preset_plays_what_the_take_and_the_role_hold() {
+        let mut scene = scene();
+        scene.voice_presets.clear();
+        let line = scene.lines[0].clone();
+        let mut take = Take::default();
+        link(&mut take, "p", false);
+        take.pitch = 2.0;
+        take.pitch_mode = PitchMode::Override;
+        // The linked chain is gone; the take's own pitch stays.
+        assert_eq!(resolve(&scene, &line, &take), (2.0, Vec::new()));
+        let private = modify(&scene, &Voice::of_take(&take));
+        assert_eq!((private.modified, private.pitch, private.effects.len()), (Some(true), 2.0, 0));
+        let mut copy = take.clone();
+        detach(&scene, &mut copy);
+        assert_eq!((copy.voice_preset_id.clone(), copy.preset_modified), (None, Some(true)));
+        assert_eq!(resolve(&scene, &line, &copy), (2.0, Vec::new()));
+        // A private variant needs no preset.
+        let echo = Effect { id: "echo".into(), ..Effect::new(EffectKind::Echo) };
+        let mut chain = Chain {
+            pitch: -1.0,
+            effects: vec![echo.clone()],
+            voice_preset_id: Some("p".into()),
+            use_preset_pitch: true,
+            preset_modified: Some(true),
+        };
+        scene.role_effects.insert("Hero".into(), chain.clone());
+        assert_eq!(role_voice(&scene, "Hero"), (-1.0, vec![echo.clone()]));
+        detach_role(&scene, &mut chain);
+        assert!(chain.voice_preset_id.is_none() && !chain.use_preset_pitch);
+        scene.role_effects.insert("Hero".into(), chain);
+        assert_eq!(role_voice(&scene, "Hero"), (-1.0, vec![echo]));
+    }
+
+    #[test]
+    fn a_role_detached_from_its_preset_keeps_the_sound() {
+        let mut scene = scene();
+        let mut chain = Chain { pitch: -1.0, voice_preset_id: Some("p".into()), use_preset_pitch: true, preset_modified: Some(false), ..Chain::default() };
+        scene.role_effects.insert("Hero".into(), chain.clone());
+        let linked = role_voice(&scene, "Hero");
+        assert_eq!((linked.0, linked.1[0].kind), (3.0, EffectKind::Robot));
+        detach_role(&scene, &mut chain);
+        scene.role_effects.insert("Hero".into(), chain);
+        scene.voice_presets.clear();
+        assert_eq!(role_voice(&scene, "Hero"), linked);
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -288,21 +288,101 @@ impl LineTail {
     }
 }
 
+/// What the device callback and the writer of a recording tell the studio.
+#[derive(Default)]
+struct Signals {
+    first: std::sync::OnceLock<Instant>,
+    level: AtomicU32,
+    line_finished: AtomicBool,
+    /// Some of the sound is missing.
+    interrupted: AtomicBool,
+    /// Nothing more will be recorded: the microphone is gone, or the disk refuses the sound.
+    lost: AtomicBool,
+}
+
+impl Signals {
+    /// Hands a block to the writer, without waiting for it.
+    fn deliver(&self, tx: &Sender<Vec<f32>>, block: Vec<f32>) {
+        // The writer goes away only once it has all it may record, or has said why it stopped.
+        if let Err(TrySendError::Full(_)) = tx.try_send(block) {
+            self.interrupted.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn lose(&self) {
+        self.interrupted.store(true, Ordering::Relaxed);
+        self.lost.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A microphone that was heard and then gives nothing for this long is gone, whether or not
+/// its driver reports it: an open one sends silence too.
+const MICROPHONE_SILENT: Duration = Duration::from_secs(3);
+
+/// Writes the blocks of a recording to its file until the microphone closes or `most` frames
+/// are in it, and measures them.
+fn write_recording(
+    rx: &Receiver<Vec<f32>>,
+    mut output: PartialWriter,
+    path: &Path,
+    most: u64,
+    mut tail: Option<LineTail>,
+    signals: &Signals,
+    silent: Duration,
+) -> Result<Stats> {
+    let mut stats = Stats::default();
+    let mut failed = false;
+    loop {
+        let data = match rx.recv_timeout(silent) {
+            Ok(data) => data,
+            Err(RecvTimeoutError::Timeout) => {
+                if stats.count > 0 {
+                    signals.lose();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        // A full disk keeps what was captured so far.
+        if output.write(&data).is_err() {
+            failed = true;
+            signals.lose();
+            break;
+        }
+        signals.line_finished.store(stats.add_block(&data, tail.as_mut()), Ordering::Relaxed);
+        if stats.count >= most {
+            break;
+        }
+    }
+    if output.finalize().is_err() || failed {
+        signals.interrupted.store(true, Ordering::Relaxed);
+        let frames = repair_wav(path).unwrap_or(0);
+        stats.count = stats.count.min(frames);
+    }
+    ensure!(stats.count > 0, "Microphone returned no samples");
+    File::options().write(true).open(path)?.sync_all()?;
+    Ok(stats)
+}
+
 pub struct Capture {
-    stream: cpal::Stream,
+    /// The open microphone; tests record without one.
+    stream: Option<cpal::Stream>,
     path: std::path::PathBuf,
-    worker: std::thread::JoinHandle<Result<(Quality, Option<(f64, f64)>, Instant)>>,
+    worker: std::thread::JoinHandle<Result<(Quality, Option<(f64, f64)>)>>,
     pub started: Instant,
-    first: Arc<std::sync::OnceLock<Instant>>,
-    error: Arc<AtomicBool>,
-    level: Arc<AtomicU32>,
-    line_finished: Arc<AtomicBool>,
+    signals: Arc<Signals>,
 }
 
 impl Capture {
     /// Peak input level since the previous call, for the live meter.
     pub fn level(&self) -> f32 {
-        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+        f32::from_bits(self.signals.level.swap(0, Ordering::Relaxed))
+    }
+
+    /// The recording cannot go on: the microphone was unplugged or taken away, or the disk
+    /// is full. [`Self::finish`] keeps what was recorded until then.
+    pub(crate) fn failed(&self) -> bool {
+        self.signals.lost.load(Ordering::Relaxed)
     }
 
     /// Records a take: at most 215 seconds, what a take upload carries.
@@ -315,7 +395,7 @@ impl Capture {
     }
 
     pub(crate) fn line_finished(&self) -> bool {
-        self.line_finished.load(Ordering::Relaxed)
+        self.signals.line_finished.load(Ordering::Relaxed)
     }
 
     /// Records at most `seconds` (Free recordings run up to [`crate::free::MAX_RECORDING`]).
@@ -329,26 +409,19 @@ impl Capture {
         let config = supported.config();
         let channels = usize::from(config.channels);
         let rate = config.sample_rate.0;
-        let name = format!("recordings/{}.wav", Uuid::new_v4());
-        let path = partial_path(store, &name)?;
-        std::fs::create_dir_all(crate::archive::parent(&path))?;
-        let mut output = PartialWriter::create(&path, rate)?;
+        let (name, file) = Self::create(store, rate)?;
         let (tx, rx) = bounded::<Vec<f32>>(64);
-        let error = Arc::new(AtomicBool::new(false));
-        let first = Arc::new(std::sync::OnceLock::new());
-        let level = Arc::new(AtomicU32::new(0));
+        let signals = Arc::new(Signals::default());
         macro_rules! input {
             ($ty:ty, $convert:expr) => {{
-                let meter = level.clone();
-                let stream_error = error.clone();
-                let callback_error = error.clone();
-                let first = first.clone();
+                let stream_signals = signals.clone();
+                let signals = signals.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[$ty], info| {
                         let stamp = info.timestamp();
                         let timestamp = Instant::now();
-                        let _ = first.set(
+                        let _ = signals.first.set(
                             timestamp
                                 .checked_sub(
                                     stamp
@@ -367,16 +440,13 @@ impl Capture {
                             })
                             .collect::<Vec<f32>>();
                         let peak = mono.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-                        if peak > f32::from_bits(meter.load(Ordering::Relaxed)) {
-                            meter.store(peak.to_bits(), Ordering::Relaxed);
+                        if peak > f32::from_bits(signals.level.load(Ordering::Relaxed)) {
+                            signals.level.store(peak.to_bits(), Ordering::Relaxed);
                         }
-                        if tx.try_send(mono).is_err() {
-                            callback_error.store(true, Ordering::Relaxed);
-                        }
+                        signals.deliver(&tx, mono);
                     },
-                    move |_| {
-                        stream_error.store(true, Ordering::Relaxed);
-                    },
+                    // The stream ends with its first error.
+                    move |_| stream_signals.lose(),
                     None,
                 )?
             }};
@@ -390,57 +460,54 @@ impl Capture {
         };
         let started = Instant::now();
         stream.play()?;
-        let worker_first = first.clone();
-        let worker_error = error.clone();
-        let worker_path = path.clone();
-        let line_finished = Arc::new(AtomicBool::new(false));
-        let worker_finished = line_finished.clone();
+        Ok((name, Self { started, ..Self::write(Some(stream), rx, file, rate, seconds, timing, signals) }))
+    }
+
+    /// Records the blocks of `rx` into `file` on a thread of its own.
+    fn write(
+        stream: Option<cpal::Stream>,
+        rx: Receiver<Vec<f32>>,
+        (path, output): (std::path::PathBuf, PartialWriter),
+        rate: u32,
+        seconds: u64,
+        timing: Option<LineTiming>,
+        signals: Arc<Signals>,
+    ) -> Self {
+        let (worker_path, worker_signals) = (path.clone(), signals.clone());
         let worker = std::thread::spawn(move || {
-            let mut tail = timing.map(|timing| LineTail::new(timing, rate));
-            let mut stats = Stats::default();
-            let mut failed = false;
-            while let Ok(data) = rx.recv() {
-                // A full disk keeps what was captured so far.
-                if output.write(&data).is_err() {
-                    failed = true;
-                    break;
-                }
-                worker_finished.store(stats.add_block(&data, tail.as_mut()), Ordering::Relaxed);
-                if stats.count >= u64::from(rate) * seconds {
-                    break;
-                }
-            }
-            if output.finalize().is_err() || failed {
-                worker_error.store(true, Ordering::Relaxed);
-                let frames = repair_wav(&worker_path).unwrap_or(0);
-                stats.count = stats.count.min(frames);
-            }
-            ensure!(stats.count > 0, "Microphone returned no samples");
-            File::options().write(true).open(&worker_path)?.sync_all()?;
-            let trim = stats.trim(rate);
-            Ok((
-                stats.quality(rate),
-                trim,
-                *worker_first.get().unwrap_or(&started),
-            ))
+            let tail = timing.map(|timing| LineTail::new(timing, rate));
+            let stats = write_recording(&rx, output, &worker_path, u64::from(rate) * seconds, tail, &worker_signals, MICROPHONE_SILENT)?;
+            Ok((stats.quality(rate), stats.trim(rate)))
         });
-        Ok((
-            name,
-            Self {
-                stream,
-                path,
-                worker,
-                started,
-                first,
-                error,
-                level,
-                line_finished,
-            },
-        ))
+        Self { stream, path, worker, started: Instant::now(), signals }
+    }
+
+    /// A Free recording at [`RATE`] of these blocks, without a microphone, which is then
+    /// closed or lost.
+    #[cfg(test)]
+    pub(crate) fn without_microphone(store: &Store, blocks: Vec<Vec<f32>>, unplugged: bool) -> Result<(String, Self)> {
+        let (name, file) = Self::create(store, RATE)?;
+        let (tx, rx) = bounded(blocks.len().max(1));
+        let signals = Arc::new(Signals::default());
+        let _ = signals.first.set(Instant::now());
+        blocks.into_iter().for_each(|block| signals.deliver(&tx, block));
+        if unplugged {
+            signals.lose();
+        }
+        Ok((name, Self::write(None, rx, file, RATE, crate::free::MAX_RECORDING as u64, None, signals)))
+    }
+
+    /// The name and the file of a new recording.
+    fn create(store: &Store, rate: u32) -> Result<(String, (std::path::PathBuf, PartialWriter))> {
+        let name = format!("recordings/{}.wav", Uuid::new_v4());
+        let path = partial_path(store, &name)?;
+        std::fs::create_dir_all(crate::archive::parent(&path))?;
+        let output = PartialWriter::create(&path, rate)?;
+        Ok((name, (path, output)))
     }
 
     pub fn first_frame(&self) -> Option<Instant> {
-        self.first.get().copied()
+        self.signals.first.get().copied()
     }
 
     pub fn finish(
@@ -453,10 +520,11 @@ impl Capture {
     ) -> Result<(Take, bool)> {
         drop(self.stream);
         // A failed capture keeps its partial file: the next start offers what it holds.
-        let (quality, trim, first) = self
+        let (quality, trim) = self
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("Capture worker failed"))??;
+        let first = *self.signals.first.get().unwrap_or(&self.started);
         let target = store.path(&key)?;
         ensure!(!target.exists(), "Recording already exists");
         std::fs::rename(&self.path, &target)?;
@@ -480,7 +548,7 @@ impl Capture {
                 quality: Some(quality),
                 ..Take::default()
             },
-            self.error.load(Ordering::Relaxed),
+            self.signals.interrupted.load(Ordering::Relaxed),
         ))
     }
 }
@@ -1216,6 +1284,9 @@ pub fn check_range(from: f64, to: f64) -> Result<()> {
     ensure!(from.is_finite() && to.is_finite() && from >= 0.0 && to > from, "Invalid export range");
     Ok(())
 }
+
+#[cfg(test)]
+mod processing_tests;
 
 #[cfg(test)]
 mod stretch_tests {
@@ -2166,6 +2237,61 @@ impl Wsola {
     }
 }
 
+/// Renders `from..to` at `speed` times real time for a device at `rate`, in blocks for
+/// `send`; stops, giving `false`, once `send` does.
+fn render_feed(mixer: &mut Mixer, from: f64, to: f64, speed: f64, rate: u32, mut send: impl FnMut(Vec<Stereo>) -> bool) -> Result<bool> {
+    let mut position = (from * f64::from(RATE)).round() as u64;
+    let stop = (to * f64::from(RATE)).round() as u64;
+    let mut buffer = vec![[0.0, 0.0]; BLOCK];
+    let mut stretch = (speed != 1.0).then(|| Wsola::new(speed));
+    let mut resample = crate::media::decode::Resample::to(rate);
+    let mut emit = |samples: &[Stereo]| -> Result<bool> {
+        let mut output = Vec::with_capacity(samples.len() * rate.max(RATE) as usize / RATE as usize + 1);
+        for &sample in samples {
+            resample.push(RATE, sample, &mut |frame| {
+                output.push(frame);
+                Ok(())
+            })?;
+        }
+        Ok(output.is_empty() || send(output))
+    };
+    loop {
+        if let Some(wsola) = &mut stretch {
+            while wsola.needs() > 0 && position < stop {
+                let count = (stop - position).min(BLOCK as u64) as usize;
+                mixer.render(position, &mut buffer[..count])?;
+                wsola.input.extend_from_slice(&buffer[..count]);
+                position += count as u64;
+            }
+            match wsola.hop(position >= stop) {
+                Some(hop) => {
+                    if !emit(&hop)? {
+                        return Ok(false);
+                    }
+                }
+                None => break,
+            }
+        } else {
+            if position >= stop {
+                break;
+            }
+            let count = (stop - position).min(BLOCK as u64) as usize;
+            mixer.render(position, &mut buffer[..count])?;
+            if !emit(&buffer[..count])? {
+                return Ok(false);
+            }
+            position += count as u64;
+        }
+    }
+    // The converter looks ahead of what it gives: the last frames are still in it.
+    let mut rest = Vec::new();
+    resample.finish(&mut |frame| {
+        rest.push(frame);
+        Ok(())
+    })?;
+    Ok(rest.is_empty() || send(rest))
+}
+
 pub struct Output {
     _stream: cpal::Stream,
     frames: Arc<AtomicU64>,
@@ -2320,63 +2446,17 @@ impl Output {
     fn spawn_feed(&self, feed: u64, from: f64, to: f64) {
         let (tx, tx_error, current) = (self.tx.clone(), self.tx_error.clone(), self.feed.clone());
         let (mut mixer, rate, speed) = (self.mixer.clone(), self.rate, self.speed);
-        let start = (from * f64::from(RATE)).round() as u64;
-        let stop = (to * f64::from(RATE)).round() as u64;
-        let mut send = move || -> Result<()> {
-            let mut position = start;
-            let mut phase = 0;
-            let mut buffer = vec![[0.0, 0.0]; BLOCK];
-            let mut stretch = (speed != 1.0).then(|| Wsola::new(speed));
-            let mut emit = |samples: &[Stereo]| -> bool {
-                if current.load(Ordering::Acquire) != feed {
-                    // A seek replaced this feed.
-                    return false;
-                }
-                let mut output =
-                    Vec::with_capacity(samples.len() * rate.max(RATE) as usize / RATE as usize + 1);
-                for &sample in samples {
-                    phase += rate;
-                    while phase >= RATE {
-                        phase -= RATE;
-                        output.push(sample);
-                    }
-                }
-                output.is_empty() || tx.send((feed, Some(output))).is_ok()
-            };
-            loop {
-                if let Some(wsola) = &mut stretch {
-                    while wsola.needs() > 0 && position < stop {
-                        let count = (stop - position).min(BLOCK as u64) as usize;
-                        mixer.render(position, &mut buffer[..count])?;
-                        wsola.input.extend_from_slice(&buffer[..count]);
-                        position += count as u64;
-                    }
-                    match wsola.hop(position >= stop) {
-                        Some(hop) => {
-                            if !emit(&hop) {
-                                return Ok(());
-                            }
-                        }
-                        None => break,
-                    }
-                } else {
-                    if position >= stop {
-                        break;
-                    }
-                    let count = (stop - position).min(BLOCK as u64) as usize;
-                    mixer.render(position, &mut buffer[..count])?;
-                    if !emit(&buffer[..count]) {
-                        return Ok(());
-                    }
-                    position += count as u64;
-                }
-            }
-            let _ = tx.send((feed, None));
-            Ok(())
-        };
         std::thread::spawn(move || {
-            if let Err(error) = send() {
-                let _ = tx_error.try_send(format!("{error:#}"));
+            // A seek replaces this feed.
+            let send = |block| current.load(Ordering::Acquire) == feed && tx.send((feed, Some(block))).is_ok();
+            match render_feed(&mut mixer, from, to, speed, rate, send) {
+                Ok(true) => {
+                    let _ = tx.send((feed, None));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = tx_error.try_send(format!("{error:#}"));
+                }
             }
         });
     }
@@ -2520,6 +2600,59 @@ mod capture_tests {
         Ok(())
     }
 
+    /// Records `blocks` with a limit of `most` frames; what is left out of the writer's sight
+    /// stays in the channel.
+    fn written(store: &Store, blocks: &[Vec<f32>], most: u64, signals: &Signals, keep_open: bool) -> Result<(u64, Stats)> {
+        let (_, (path, output)) = Capture::create(store, RATE)?;
+        let (tx, rx) = bounded(64);
+        let stats = std::thread::scope(|scope| {
+            let path = &path;
+            // The writer owns its end of the channel, as in a recording.
+            let writer = scope.spawn(move || write_recording(&rx, output, path, most, None, signals, Duration::from_millis(50)));
+            for block in blocks {
+                signals.deliver(&tx, block.clone());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while keep_open && !signals.lost.load(Ordering::Relaxed) {
+                assert!(Instant::now() < deadline, "The silence went unnoticed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(tx);
+            writer.join().expect("writer")
+        })?;
+        Ok((u64::from(hound::WavReader::open(&path)?.duration()), stats))
+    }
+
+    #[test]
+    fn the_longest_recording_ends_without_an_interruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        // Blocks keep coming after the last one that fits.
+        let signals = Signals::default();
+        let (frames, stats) = written(&store, &vec![vec![0.1; 480]; 12], 4_800, &signals, false)?;
+        assert_eq!((frames, stats.count), (4_800, 4_800));
+        assert!(!signals.interrupted.load(Ordering::Relaxed) && !signals.lost.load(Ordering::Relaxed));
+        // A writer that falls behind loses sound, and the recording says so but goes on.
+        let (tx, _rx) = bounded(1);
+        signals.deliver(&tx, vec![0.1; 480]);
+        assert!(!signals.interrupted.load(Ordering::Relaxed));
+        signals.deliver(&tx, vec![0.1; 480]);
+        assert!(signals.interrupted.load(Ordering::Relaxed) && !signals.lost.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_microphone_that_falls_silent_is_lost_and_its_sound_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let signals = Signals::default();
+        let (frames, _) = written(&store, &vec![vec![0.1; 480]; 5], 48_000, &signals, true)?;
+        assert_eq!(frames, 2_400);
+        assert!(signals.interrupted.load(Ordering::Relaxed));
+        Ok(())
+    }
+
     #[test]
     fn empty_partial_recordings_are_removed() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2578,6 +2711,69 @@ mod mix_tests {
         assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, 72_000);
         take.audio_start = Some(-0.5);
         assert_eq!(place_take(&scene, &line, &take, &processed, 1.0).offset, -24_000);
+        Ok(())
+    }
+
+    /// `seconds` of a tone, 0.5 loud on the left and 0.25 on the right.
+    fn tone(hertz: f64, seconds: f64) -> Result<Mixer> {
+        let count = (seconds * f64::from(RATE)).round() as u64;
+        Mixer::samples((0..count).map(|n| (std::f64::consts::TAU * hertz * n as f64 / f64::from(RATE)).sin() as f32).map(|value| [value * 0.5, value * 0.25]).collect())
+    }
+
+    /// Everything a device at `rate` gets.
+    fn played(mut mixer: Mixer, from: f64, to: f64, speed: f64, rate: u32) -> Result<Vec<Stereo>> {
+        let mut out = Vec::new();
+        let ended = render_feed(&mut mixer, from, to, speed, rate, |block| {
+            assert!(!block.is_empty());
+            out.extend(block);
+            true
+        })?;
+        assert!(ended);
+        Ok(out)
+    }
+
+    #[test]
+    fn playback_at_another_device_rate_is_clean_and_exactly_as_long() -> Result<()> {
+        for rate in [16_000u32, 32_000, 44_100, 88_200, 96_000, 192_000] {
+            for hertz in [1_000.0, 6_000.0] {
+                // The feed starts inside the sound, as after a seek.
+                let out = played(tone(hertz, 1.0)?, 0.25, 0.8, 1.0, rate)?;
+                assert_eq!(out.len() as u64, u64::from(rate) * 55 / 100, "{rate} Hz");
+                let (mut signal, mut noise) = (0.0, 0.0);
+                for (k, [left, right]) in out.iter().enumerate().skip(400).take(out.len() - 800) {
+                    let ideal = (std::f64::consts::TAU * hertz * (0.25 + k as f64 / f64::from(rate))).sin() * 0.5;
+                    signal += ideal * ideal;
+                    noise += (f64::from(*left) - ideal).powi(2);
+                    assert!((left * 0.5 - right).abs() < 1e-6);
+                }
+                let snr = 10.0 * (signal / noise).log10();
+                assert!(snr > 70.0, "{hertz} Hz at {rate} Hz: {snr:.1} dB");
+            }
+        }
+        // What the device cannot play is left out instead of folded back.
+        let out = played(tone(11_000.0, 0.5)?, 0.0, 0.5, 1.0, 16_000)?;
+        let level = out[200..out.len() - 200].iter().map(|[left, _]| left.abs()).fold(0.0, f32::max);
+        assert!(level < 1e-3, "{level}");
+        Ok(())
+    }
+
+    #[test]
+    fn playback_at_the_project_rate_is_untouched_and_a_replaced_feed_stops() -> Result<()> {
+        let mut mixer = tone(1_000.0, 0.5)?;
+        let mut expected = vec![[0.0; 2]; 12_000];
+        mixer.render(4_800, &mut expected)?;
+        assert_eq!(played(mixer.clone(), 0.1, 0.35, 1.0, RATE)?, expected);
+        // Half speed lasts twice as long at every rate, up to one step of the stretcher.
+        let half = |rate| played(mixer.clone(), 0.0, 0.5, 0.5, rate).map(|out| out.len());
+        let (own, other) = (half(RATE)?, half(44_100)?);
+        assert!((48_000..=48_000 + WSOLA_HOP).contains(&own), "{own}");
+        assert_eq!(other, own * 441 / 480);
+        let mut blocks = 0;
+        let ended = render_feed(&mut mixer, 0.0, 0.5, 1.0, 44_100, |_| {
+            blocks += 1;
+            blocks < 2
+        })?;
+        assert!(!ended && blocks == 2);
         Ok(())
     }
 

@@ -357,7 +357,7 @@ impl Studio {
     fn player_stats(&self) -> BTreeMap<String, PlayerStats> {
         let mut stats: BTreeMap<String, PlayerStats> = BTreeMap::new();
         // A Free scene counts clips by who recorded them.
-        for clip in &self.scene.clips {
+        for clip in crate::free::live_clips(&self.scene) {
             stats.entry(clip.recorded_by.clone()).or_default().recorded += 1;
         }
         for line in &self.scene.lines {
@@ -792,10 +792,38 @@ pub(super) fn local_offset() -> i64 {
     local_offset_seconds()
 }
 
+/// The offset that applied at a moment, in seconds since 1970: it differs between summer and
+/// winter.
+#[cfg(windows)]
+pub(super) fn local_offset_at(seconds: i64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    /// File times count 100 ns steps.
+    const SECOND: i64 = 10_000_000;
+    const EPOCH: i64 = 11_644_473_600;
+    let offset = || -> windows::core::Result<i64> {
+        let ticks = (seconds + EPOCH) * SECOND;
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut there, mut here, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
+        unsafe {
+            FileTimeToSystemTime(&utc, &mut there)?;
+            SystemTimeToTzSpecificLocalTime(None, &there, &mut here)?;
+            SystemTimeToFileTime(&here, &mut local)?;
+        }
+        let local = i64::from(local.dwHighDateTime) << 32 | i64::from(local.dwLowDateTime);
+        Ok((local - ticks) / SECOND)
+    };
+    offset().unwrap_or_else(|_| local_offset_seconds())
+}
+
+#[cfg(not(windows))]
+pub(super) fn local_offset_at(_: i64) -> i64 {
+    0
+}
+
 fn chat_time(stamp: u64) -> String {
-    let seconds = stamp / 1000;
-    let offset = local_offset_seconds();
-    let local = (seconds as i64 + offset).rem_euclid(86_400);
+    let seconds = (stamp / 1000) as i64;
+    let local = (seconds + local_offset_at(seconds)).rem_euclid(86_400);
     format!("{:02}:{:02}", local / 3600, local % 3600 / 60)
 }
 
@@ -877,3 +905,6 @@ fn splitter(ui: &mut Ui, id: u8, handle: Rect, vertical: bool) -> egui::Response
     }
     response
 }
+
+#[cfg(test)]
+mod panel_tests;

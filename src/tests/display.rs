@@ -93,7 +93,7 @@ fn synthetic(format: PixelFormat, color: ColorInfo, width: usize, height: usize)
             vec![plane8(samples, width * 4, height)]
         }
     };
-    VideoFrame { width, height, format, planes, pts: 0.0, duration: 0.04, color }
+    VideoFrame { width, height, format, planes, pts: 0.0, duration: 0.04, color, shown: None }
 }
 
 fn compare(gpu: &mut Offscreen, frame: &VideoFrame, width: usize, height: usize, dither: bool) -> (u8, f64) {
@@ -198,7 +198,7 @@ fn decoded_clips_look_the_same_on_the_gpu() -> anyhow::Result<()> {
 
 /// Normalised Y′CbCr of 8-bit codes through the decoding of `color`, as R′G′B′ codes.
 fn rgb8(color: ColorInfo, bits: u8, y: u16, cb: u16, cr: u16) -> [f64; 3] {
-    let decoding = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C444, bits }, color.guess(1080));
+    let decoding = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C444, bits }, color.guess(1920, 1080));
     let (lo, ls) = decoding.luma;
     let (co, cs) = decoding.chroma;
     let rgb = decoding.matrix((f32::from(y) - lo) * ls, (f32::from(cb) - co) * cs, (f32::from(cr) - co) * cs);
@@ -237,7 +237,7 @@ fn bt709_75_percent_colour_bars_decode_to_their_rgb() {
 fn matrices_follow_their_luma_weights() {
     // R′ = Y′ + 2(1 − Kr)Cr, B′ = Y′ + 2(1 − Kb)Cb, G′ from Kr and Kb (BT.601, 709, 2020).
     for (codes, kr, kb) in [(BT601, 0.299, 0.114), (BT709, 0.2126, 0.0722), (BT2020, 0.2627, 0.0593)] {
-        let decoding = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C420, bits: 8 }, colour(codes, false).guess(1080));
+        let decoding = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C420, bits: 8 }, colour(codes, false).guess(1920, 1080));
         let kg = 1.0 - kr - kb;
         let expected = [2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb)];
         for (value, expected) in decoding.matrix.iter().zip(expected) {
@@ -329,7 +329,7 @@ fn the_tone_curve_keeps_shadows_and_rolls_highlights_off_to_white() {
 
 #[test]
 fn pq_reference_white_is_shown_near_sdr_white_and_black_stays_black() {
-    let pq = colour(PQ, false).guess(2160);
+    let pq = colour(PQ, false).guess(3840, 2160);
     let decoding = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C420, bits: 10 }, pq);
     let tone = decoding.tone.expect("PQ is HDR");
     // 203 cd/m² grey, 10-bit studio range code 573.
@@ -358,6 +358,7 @@ fn pq_reference_white_is_shown_near_sdr_white_and_black_stays_black() {
         pts: 0.0,
         duration: 0.04,
         color: pq,
+        shown: None,
     };
     let rgba = convert::to_rgba(&frame, 4, 4);
     assert!(rgba.chunks(4).all(|pixel| pixel[..3].iter().all(|&value| (f64::from(value) - expected * 255.0).abs() <= 1.0)), "{:?}", &rgba[..4]);
@@ -371,7 +372,7 @@ fn pq_reference_white_is_shown_near_sdr_white_and_black_stays_black() {
 #[test]
 fn bt2020_pq_colour_bars_stay_in_their_hue_on_sdr() {
     // 75% PQ bars of BT.2111 (BT.2020 primaries): yellow, cyan, green, magenta, red, blue.
-    let pq = colour(PQ, false).guess(2160);
+    let pq = colour(PQ, false).guess(3840, 2160);
     let tone = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C444, bits: 10 }, pq).tone.expect("HDR");
     let level = 0.75;
     for (bar, [r, g, b]) in [("yellow", [1, 1, 0]), ("cyan", [0, 1, 1]), ("green", [0, 1, 0]), ("magenta", [1, 0, 1]), ("red", [1, 0, 0]), ("blue", [0, 0, 1])] {
@@ -391,14 +392,14 @@ fn bt2020_pq_colour_bars_stay_in_their_hue_on_sdr() {
 #[test]
 fn the_cpu_tables_follow_the_exact_tone_mapping() {
     for (name, codes) in [("PQ", PQ), ("HLG", HLG)] {
-        let color = colour(codes, true).guess(1080);
+        let color = colour(codes, true).guess(1920, 1080);
         let tone = Decoding::new(PixelFormat::Yuv { chroma: Chroma::C444, bits: 12 }, color).tone.expect("HDR");
         // A 4:4:4 12-bit full-range frame of signal steps, one pixel each.
         let steps: Vec<[u16; 3]> = (0..4096u32).map(|i| [i as u16, ((i * 37) % 4096) as u16, ((i * 91) % 4096) as u16]).collect();
         let width = steps.len();
         let plane = |component: usize| Plane::packed(Samples::U16(Arc::new(steps.iter().map(|rgb| rgb[component]).collect())), width, 1);
         // Planar RGB through the identity matrix carries the signal straight to the tone mapping.
-        let frame = VideoFrame { width, height: 1, format: PixelFormat::Yuv { chroma: Chroma::C444, bits: 12 }, planes: vec![plane(1), plane(2), plane(0)], pts: 0.0, duration: 0.04, color: ColorInfo { matrix: Matrix::Rgb, ..color } };
+        let frame = VideoFrame { width, height: 1, format: PixelFormat::Yuv { chroma: Chroma::C444, bits: 12 }, planes: vec![plane(1), plane(2), plane(0)], pts: 0.0, duration: 0.04, color: ColorInfo { matrix: Matrix::Rgb, ..color }, shown: None };
         let rgba = convert::to_rgba(&frame, width, 1);
         let mut largest = 0.0f64;
         for (pixel, rgb) in rgba.chunks(4).zip(&steps) {

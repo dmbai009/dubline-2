@@ -127,10 +127,11 @@ impl ColorInfo {
         }
     }
 
-    /// What players assume for a picture of this height when nothing is said: BT.601 up to
-    /// PAL height, BT.709 above, studio range, SDR.
-    pub fn guess(self, height: usize) -> ColorInfo {
-        let sd = height <= 576;
+    /// What players assume for a picture of this size when nothing is said: BT.601 up to
+    /// PAL height, BT.709 above and for wide pictures (films cropped to less than that
+    /// height), studio range, SDR.
+    pub fn guess(self, width: usize, height: usize) -> ColorInfo {
+        let sd = width < 1280 && height <= 576;
         let matrix = match (self.matrix, self.primaries) {
             (Matrix::Unspecified, Primaries::Bt2020) => Matrix::Bt2020Ncl,
             (Matrix::Unspecified, _) if sd => Matrix::Bt601,
@@ -239,6 +240,8 @@ pub struct Decoding {
     pub chroma: (f32, f32),
     /// Cr → R′, Cb → G′, Cr → G′, Cb → B′: R′ = Y′ + m₀Cr, G′ = Y′ − m₁Cb − m₂Cr, B′ = Y′ + m₃Cb.
     pub matrix: [f32; 4],
+    /// Cb → R′ and Cr → B′, which only YCgCo has: R′ += c₀Cb, B′ += c₁Cr.
+    pub cross: [f32; 2],
     /// How far chroma sits from where centred chroma would, in chroma samples (x, y): a
     /// quarter sample right for left-sited (co-sited) 4:2:x, a quarter down for top-sited 4:2:0.
     pub siting: (f64, f64),
@@ -313,7 +316,12 @@ impl Decoding {
             _ => (0.2126, 0.0722),
         };
         let kg = 1.0 - kr - kb;
-        let matrix = [2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb)];
+        let (matrix, cross) = if color.matrix == Matrix::YCgCo {
+            // Cb holds Cg and Cr holds Co: R′ = Y′ − Cg + Co, G′ = Y′ + Cg, B′ = Y′ − Cg − Co.
+            ([1.0, -1.0, 0.0, -1.0], [-1.0, -1.0])
+        } else {
+            ([2.0 * (1.0 - kr), 2.0 * kb * (1.0 - kb) / kg, 2.0 * kr * (1.0 - kr) / kg, 2.0 * (1.0 - kb)], [0.0, 0.0])
+        };
         // Left-sited chroma (MPEG-2, H.264, HEVC, the default) sits on even luma columns, a
         // quarter chroma sample left of centred chroma (JPEG, MPEG-1); top-left 4:2:0 (BT.2020
         // UHD) also sits on even rows.
@@ -323,7 +331,7 @@ impl Decoding {
             if shift_y == 1 && color.chroma_location == ChromaLocation::TopLeft { 0.25 } else { 0.0 },
         );
         let tone = color.is_hdr().then(|| Tone { hlg: color.transfer == Transfer::Hlg, gamut: color.primaries == Primaries::Bt2020 });
-        Self { rgb, luma, chroma, matrix, siting, tone }
+        Self { rgb, luma, chroma, matrix, cross, siting, tone }
     }
 
     /// Gamma-encoded R′G′B′ (SDR, not clamped) of normalised Y′, Cb, Cr.
@@ -333,7 +341,8 @@ impl Decoding {
             return [y, u, v];
         }
         let [rv, gu, gv, bu] = self.matrix;
-        [y + rv * v, y - gu * u - gv * v, y + bu * u]
+        let [ru, bv] = self.cross;
+        [y + ru * u + rv * v, y - gu * u - gv * v, y + bu * u + bv * v]
     }
 }
 
@@ -350,9 +359,42 @@ mod tests {
         assert_eq!(unsaid, ColorInfo::default());
         let container = ColorInfo::from_codes(1, 1, 1, Some(true));
         assert_eq!(unsaid.or(container).matrix, Matrix::Bt709);
-        assert_eq!(unsaid.guess(480).matrix, Matrix::Bt601);
-        assert_eq!(unsaid.guess(1080).matrix, Matrix::Bt709);
-        assert_eq!(unsaid.guess(1080).full_range, Some(false));
-        assert_eq!(ColorInfo { primaries: Primaries::Bt2020, ..unsaid }.guess(2160).matrix, Matrix::Bt2020Ncl);
+        assert_eq!(unsaid.guess(640, 480).matrix, Matrix::Bt601);
+        assert_eq!(unsaid.guess(1920, 1080).matrix, Matrix::Bt709);
+        assert_eq!(unsaid.guess(1920, 1080).full_range, Some(false));
+        assert_eq!(ColorInfo { primaries: Primaries::Bt2020, ..unsaid }.guess(3840, 2160).matrix, Matrix::Bt2020Ncl);
+    }
+
+    #[test]
+    fn untagged_pictures_are_sd_up_to_pal_height() {
+        let guess = |height| ColorInfo::default().guess(720, height);
+        assert_eq!((guess(576).matrix, guess(576).primaries), (Matrix::Bt601, Primaries::Bt601Ntsc));
+        assert_eq!((guess(577).matrix, guess(577).primaries), (Matrix::Bt709, Primaries::Bt709));
+        // Cropping leaves a wide film lower than that.
+        assert_eq!(ColorInfo::default().guess(1280, 536).matrix, Matrix::Bt709);
+        assert_eq!(ColorInfo::default().guess(1279, 536).matrix, Matrix::Bt601);
+        assert_eq!((guess(1).transfer, guess(1).full_range), (Transfer::Sdr, Some(false)));
+        // What the file says stays, whatever the size.
+        let tagged = ColorInfo { matrix: Matrix::Bt709, full_range: Some(true), transfer: Transfer::Hlg, ..ColorInfo::default() };
+        let guessed = tagged.guess(640, 480);
+        assert_eq!((guessed.matrix, guessed.full_range, guessed.transfer), (Matrix::Bt709, Some(true), Transfer::Hlg));
+        // A BT.2020 matrix alone means BT.2020 primaries.
+        assert_eq!(ColorInfo { matrix: Matrix::Bt2020Ncl, ..ColorInfo::default() }.guess(640, 480).primaries, Primaries::Bt2020);
+    }
+
+    #[test]
+    fn each_field_comes_from_the_bitstream_first_and_the_container_second() {
+        let container = ColorInfo { matrix: Matrix::Bt709, primaries: Primaries::Bt709, transfer: Transfer::Sdr, full_range: Some(true), chroma_location: ChromaLocation::Center };
+        let unsaid = ColorInfo::default();
+        assert_eq!(unsaid.or(container), container);
+        assert_eq!(container.or(unsaid), container);
+        let stream = ColorInfo { matrix: Matrix::Bt2020Ncl, primaries: Primaries::Bt2020, transfer: Transfer::Pq, full_range: Some(false), chroma_location: ChromaLocation::TopLeft };
+        assert_eq!(stream.or(container), stream);
+        // One field said by the bitstream leaves the others to the container.
+        assert_eq!(ColorInfo { matrix: stream.matrix, ..unsaid }.or(container), ColorInfo { matrix: stream.matrix, ..container });
+        assert_eq!(ColorInfo { primaries: stream.primaries, ..unsaid }.or(container), ColorInfo { primaries: stream.primaries, ..container });
+        assert_eq!(ColorInfo { transfer: stream.transfer, ..unsaid }.or(container), ColorInfo { transfer: stream.transfer, ..container });
+        assert_eq!(ColorInfo { full_range: stream.full_range, ..unsaid }.or(container), ColorInfo { full_range: stream.full_range, ..container });
+        assert_eq!(ColorInfo { chroma_location: stream.chroma_location, ..unsaid }.or(container), ColorInfo { chroma_location: stream.chroma_location, ..container });
     }
 }

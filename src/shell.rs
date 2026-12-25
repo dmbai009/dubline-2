@@ -111,6 +111,36 @@ pub fn flash() {
     imp::flash();
 }
 
+/// Tells a new copy of Dubline that the one before it is still closing.
+const RESTARTED: &str = "--restarted";
+
+/// Starts Dubline again, for this copy to close right after.
+pub fn restart() {
+    // The running program of a test is the test runner.
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg(RESTARTED).spawn();
+    }
+}
+
+/// Lets the copy that started this one with [`restart`] close first: while it runs, it
+/// would answer for this one, which would then just exit.
+pub fn finish_restart(args: &[std::ffi::OsString]) {
+    if args.iter().any(|arg| arg == RESTARTED) {
+        wait_while(crate::desktop::running, std::time::Duration::from_secs(20));
+    }
+}
+
+/// Waits until `running` is over, at most for `limit`.
+fn wait_while(running: impl Fn() -> bool, limit: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while running() && started.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Opens a folder in Windows Explorer.
 pub fn open_folder(path: &std::path::Path) {
     #[cfg(windows)]
@@ -120,5 +150,30 @@ pub fn open_folder(path: &std::path::Path) {
     #[cfg(not(windows))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_restarted_copy_waits_for_the_last_one_to_close() {
+        let asked = std::cell::Cell::new(0);
+        wait_while(
+            || {
+                asked.set(asked.get() + 1);
+                asked.get() < 4
+            },
+            Duration::from_secs(60),
+        );
+        assert_eq!(asked.get(), 4);
+        // One that never closes does not hold it forever.
+        let started = Instant::now();
+        wait_while(|| true, Duration::from_millis(150));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        // The argument is no project to open.
+        assert_eq!(crate::desktop::project_from_args([RESTARTED.into()], &std::env::temp_dir()), None);
     }
 }

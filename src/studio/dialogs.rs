@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Align, Button, CornerRadius, Frame, Layout, Shadow};
 
+mod clear;
 mod files;
 mod notifications;
 mod scene_kind;
@@ -60,6 +61,22 @@ fn accepts_host(address: &str) -> bool {
         && (address.parse::<std::net::Ipv4Addr>().is_err() || entry::direct_ip(address).is_some())
 }
 
+/// The host and port an invitation names, from an address as people paste it: with `tcp://`
+/// in front, as tunnels show it, or with a port of its own. Without one the port is `port`;
+/// a tunnel (`None`) always needs its own.
+fn endpoint(address: &str, port: Option<u16>) -> Option<(&str, u16)> {
+    let address = address.trim();
+    let address = address.strip_prefix("tcp://").unwrap_or(address).trim_end_matches('/');
+    let ipv6 = |host: &str| host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::Ipv6Addr>().is_ok();
+    let (host, port) = match (address.rsplit_once(':'), port) {
+        (None, port) => (address, port?),
+        (Some(_), Some(port)) if ipv6(address) => (address, port),
+        (Some((host, typed)), _) => (host, typed.parse().ok().filter(|port| *port > 0)?),
+    };
+    let name = host.strip_prefix("https://").or_else(|| host.strip_prefix("http://")).unwrap_or(host);
+    (accepts_host(name) && (!name.contains(':') || ipv6(name))).then_some((host, port))
+}
+
 /// The two pages of Help: the workflow guide and the keyboard shortcut sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HelpTab {
@@ -108,12 +125,9 @@ impl VideoExport {
         acceleration: Acceleration,
     ) -> VideoOptions {
         let custom = self.quality == VideoQuality::Custom;
-        let max_height = if custom && self.height != 0 {
-            self.height
-        } else {
-            2160
-        };
-        let factor = (3840.0 / f64::from(info.width))
+        let (max_width, max_height) = media::picture_limits(info.height > info.width);
+        let max_height = if custom && self.height != 0 { self.height.min(max_height) } else { max_height };
+        let factor = (f64::from(max_width) / f64::from(info.width))
             .min(f64::from(max_height) / f64::from(info.height))
             .min(1.0);
         let width = ((f64::from(info.width) * factor) as u32).max(2) & !1;
@@ -175,6 +189,8 @@ pub(super) struct DialogState {
     tunnel_endpoint: String,
     workshop: String,
     pub saved_packs: Option<Vec<(PathBuf, u64)>>,
+    /// The projects folder `saved_packs` was read from.
+    packs_root: PathBuf,
     pub(super) form: SceneForm,
     /// Host only the file chosen in the launcher, and only if the dialog is confirmed.
     host_video: Option<PathBuf>,
@@ -184,7 +200,10 @@ pub(super) struct DialogState {
     /// What the picture of the export's source allows, checked in the background.
     picture: files::PictureCheck,
     preview_line: Option<u64>,
-    actor_audio: Option<(model::NoiseSetting, f64)>,
+    /// Voice settings changed but not applied, with the scene and the name they are for.
+    actor_audio: Option<((String, String), model::NoiseSetting, f64)>,
+    /// All data was deleted: nothing may be saved until the window is closed.
+    pub(super) cleared: bool,
     /// The last file check of Check scene: lines whose take file is missing and missing sources.
     pub review_files: Option<(BTreeSet<u64>, Vec<&'static str>)>,
     /// The question what kind of scene to make, while open: where it was asked and the kind
@@ -901,14 +920,9 @@ impl Studio {
                         .desired_width(f32::INFINITY),
                 );
                 let address = address.trim();
-                let valid = if method == ConnectionTab::Tunnel {
-                    address.rsplit_once(':').is_some_and(|(host, port)| {
-                        !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
-                    })
-                } else {
-                    accepts_host(address)
-                };
+                let place = endpoint(address, (method != ConnectionTab::Tunnel).then_some(port));
                 if matches!(method, ConnectionTab::Direct | ConnectionTab::Vpn) {
+                    let (address, port) = place.unwrap_or((address, port));
                     let ipv4 = entry::direct_ip(address).is_some();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("{}: {port}", lang.tr("entry.direct.port")));
@@ -921,13 +935,7 @@ impl Studio {
                     });
                     muted(ui, lang.tr("entry.direct.hostHelp"));
                 }
-                let invitation = valid.then(|| {
-                    if method == ConnectionTab::Tunnel {
-                        format!("{address}#{}", host.public_key)
-                    } else {
-                        host.invite(address)
-                    }
-                });
+                let invitation = place.map(|(address, port)| format!("{address}:{port}#{}", host.public_key));
                 self.share_buttons(ui, invitation);
             }
         }
@@ -1088,6 +1096,9 @@ pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Respon
 }
 
 #[cfg(test)]
+mod scenario_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1116,6 +1127,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_address_is_taken_as_people_paste_it() {
+        for (address, port, expected) in [
+            ("studio-pc", Some(27850), Some(("studio-pc", 27850))),
+            (" 192.168.0.20 ", Some(27850), Some(("192.168.0.20", 27850))),
+            // A port of its own, as when the router forwards another one.
+            ("192.168.0.20:5000", Some(27850), Some(("192.168.0.20", 5000))),
+            ("2001:db8::7", Some(27850), Some(("2001:db8::7", 27850))),
+            ("[2001:db8::7]", Some(27850), Some(("[2001:db8::7]", 27850))),
+            ("[2001:db8::7]:5000", Some(27850), Some(("[2001:db8::7]", 5000))),
+            ("192.168.0.20:27850:27850", Some(27850), None),
+            ("0.0.0.0:27850", Some(27850), None),
+            ("studio-pc:", Some(27850), None),
+            ("tcp://0.tcp.example:12345", None, Some(("0.tcp.example", 12345))),
+            ("tcp://0.tcp.example:12345/", None, Some(("0.tcp.example", 12345))),
+            ("https://tunnel.example:443", None, Some(("https://tunnel.example", 443))),
+            ("udp://tunnel.example:443", None, None),
+            ("tunnel.example", None, None),
+            ("tunnel .example:443", None, None),
+            ("tunnel.example:0", None, None),
+        ] {
+            assert_eq!(endpoint(address, port), expected, "{address:?}");
+        }
+    }
+
     fn info(width: u32, height: u32, fps: f32) -> VideoInfo {
         VideoInfo { duration: 10.0, width, height, fps, has_audio: true }
     }
@@ -1129,6 +1165,38 @@ mod tests {
             manual_bitrate: bitrate.is_some(),
             ..VideoExport::default()
         }
+    }
+
+    /// A 4K phone video filmed upright, exported with the settings the dialog starts with.
+    #[cfg(windows)]
+    #[test]
+    fn a_portrait_4k_video_keeps_its_picture_at_the_default_quality() -> Result<()> {
+        use crate::media::{Acceleration, demux::{self, TrackKind}};
+        let dir = tempfile::tempdir()?;
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/h264_main.mp4");
+        let (source, out) = (dir.path().join("phone.mp4"), dir.path().join("out.mp4"));
+        let silence = || crate::audio::Mixer::samples(vec![[0.0; 2]; crate::audio::RATE as usize]);
+        let make = media::VideoOptions { from: 0.0, to: 0.25, width: 3840, height: 2160, fps: 24, bitrate: 20_000_000, acceleration: Acceleration::Off, copy_video: false };
+        media::export(&source, &clip, &mut silence()?, make, |_| Ok(()))?;
+        // The track says to show the picture turned clockwise, as phones write it.
+        let mut bytes = fs::read(&source)?;
+        let identity: Vec<u8> = [0x10000i32, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000].iter().flat_map(|value| value.to_be_bytes()).collect();
+        let turned: Vec<u8> = [0i32, 0x10000, 0, -0x10000, 0, 0, 2160 << 16, 0, 0x4000_0000].iter().flat_map(|value| value.to_be_bytes()).collect();
+        let track = bytes.windows(4).position(|window| window == b"tkhd").unwrap();
+        let at = track + bytes[track..].windows(36).position(|window| window == identity).unwrap();
+        bytes[at..at + 36].copy_from_slice(&turned);
+        fs::write(&source, &bytes)?;
+        let info = media::probe(&source)?;
+        let options = VideoExport::default().options(info, 0.0, info.duration, Acceleration::Off);
+        media::export(&out, &source, &mut silence()?, options, |_| Ok(()))?;
+        let stored = |path: &Path| -> Result<(u32, u32)> {
+            let demuxer = demux::open(path)?;
+            let track = demuxer.tracks().iter().find(|track| track.kind == TrackKind::Video).unwrap();
+            Ok((track.width, track.height))
+        };
+        assert_eq!(stored(&source)?, (3840, 2160));
+        assert_eq!(stored(&out)?, (3840, 2160), "\"Copies the working video stream\" made a smaller picture anew: {options:?}");
+        Ok(())
     }
 
     #[test]
@@ -1164,9 +1232,10 @@ mod tests {
         for source in [info(7680, 4320, 120.0), info(3840, 16, 24.0), info(16, 4000, 24.0), info(1, 1, 0.0), info(2160, 3840, 59.94)] {
             for export in [working, original, custom(480, 30, Some(4.0))] {
                 let settings = export.options(source, 0.0, 10.0, Acceleration::Auto);
+                let (widest, highest) = media::picture_limits(source.height > source.width);
                 assert!(
-                    (2..=3840).contains(&settings.width)
-                        && (2..=2160).contains(&settings.height)
+                    (2..=widest).contains(&settings.width)
+                        && (2..=highest).contains(&settings.height)
                         && settings.width % 2 == 0
                         && settings.height % 2 == 0
                         && (1..=60).contains(&settings.fps)

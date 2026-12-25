@@ -134,8 +134,8 @@ pub(super) fn download(pack: &Pack, output: &mut fs::File, cancel: &AtomicBool) 
             null,
             0,
         ))?;
+        // A pack may take long on a slow connection; only one that stops arriving is given up.
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 30_000)?;
-        let deadline = Instant::now() + Duration::from_secs(120);
         for redirect in 0..=3 {
             ensure!(!cancel.load(Ordering::Relaxed), "Download canceled");
             let host: Vec<u16> = host_name.encode_utf16().chain([0]).collect();
@@ -190,10 +190,6 @@ pub(super) fn download(pack: &Pack, output: &mut fs::File, cancel: &AtomicBool) 
             let mut bytes = [0u8; 64 * 1024];
             loop {
                 ensure!(!cancel.load(Ordering::Relaxed), "Download canceled");
-                ensure!(
-                    Instant::now() < deadline,
-                    "Voxalike Workshop download timed out"
-                );
                 let mut count = 0;
                 WinHttpReadData(
                     request.0,

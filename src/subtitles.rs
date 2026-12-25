@@ -190,6 +190,63 @@ struct AssCue {
     caption: String,
 }
 
+/// The text of a file people made with any editor: UTF-8, UTF-16 with its mark, or the code page
+/// of older programs.
+pub fn decode_text(bytes: &[u8]) -> String {
+    let units = |pair: fn([u8; 2]) -> u16| bytes[2..].chunks_exact(2).map(|two| pair([two[0], two[1]])).collect::<Vec<_>>();
+    match bytes {
+        [0xFF, 0xFE, ..] => return String::from_utf16_lossy(&units(u16::from_le_bytes)),
+        [0xFE, 0xFF, ..] => return String::from_utf16_lossy(&units(u16::from_be_bytes)),
+        _ => {}
+    }
+    let text = String::from_utf8_lossy(bytes);
+    // Only bytes that are no UTF-8 count as broken: a valid file may hold U+FFFD itself.
+    let (mut letters, mut broken) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        letters += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        broken += usize::from(!chunk.invalid().is_empty());
+    }
+    // A few broken bytes do not make UTF-8 text something else.
+    if broken == 0 || letters > broken {
+        return text.into_owned();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetACP, MultiByteToWideChar};
+        let page = code_page(bytes, unsafe { GetACP() });
+        let mut wide = vec![0u16; bytes.len()];
+        let count = unsafe { MultiByteToWideChar(page, Default::default(), bytes, Some(&mut wide)) };
+        if count > 0 {
+            return String::from_utf16_lossy(&wide[..count as usize]);
+        }
+    }
+    text.into_owned()
+}
+
+/// The code page to read `bytes` with on a computer that uses `system`. Cyrillic words are runs
+/// of bytes above ASCII, in Western text such letters stand alone; other scripts are the
+/// system's to know.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn code_page(bytes: &[u8], system: u32) -> u32 {
+    const CYRILLIC: u32 = 1251;
+    const WESTERN: u32 = 1252;
+    const UTF_8: u32 = 65001;
+    let high = |byte: Option<&u8>| byte.is_some_and(|byte| *byte >= 0x80);
+    let (mut joined, mut alone) = (0, 0);
+    for index in (0..bytes.len()).filter(|index| high(bytes.get(*index))) {
+        if high(bytes.get(index + 1)) || index > 0 && high(bytes.get(index - 1)) {
+            joined += 1;
+        } else {
+            alone += 1;
+        }
+    }
+    match system {
+        1250 | WESTERN | 1254 | 1257 | 1258 | UTF_8 if joined > alone => CYRILLIC,
+        CYRILLIC | UTF_8 if joined <= alone => WESTERN,
+        _ => system,
+    }
+}
+
 fn digest(line: &str) -> String {
     hex::encode(Sha256::digest(line.as_bytes()))
 }
@@ -294,11 +351,19 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             {
                 cursor += 1;
             }
+            // Without an empty row in between, the number of the next cue stands right before
+            // its times.
+            let mut last = cursor;
+            if cursor < rows.len() && rows[cursor].contains("-->") && last > first
+                && rows[last - 1].trim().bytes().all(|byte| byte.is_ascii_digit())
+            {
+                last -= 1;
+            }
             // A cue whose times cannot be read is left out, as the original does.
             let (Some(start), Some(end)) = (start, end) else {
                 continue;
             };
-            let caption = rows[first..cursor].join("\n");
+            let caption = rows[first..last].join("\n");
             // A WebVTT voice, with optional classes: `<v Name>` or `<v.loud Name>`.
             let (character, body) = caption
                 .strip_prefix("<v")
@@ -360,7 +425,8 @@ pub fn serialize(lines: &[Line], format: Format) -> Result<String> {
                     .replace('\n', "\\N")
             );
             let metadata = AssCue {
-                hash: digest(&dialogue),
+                // The row is read without the spaces around it.
+                hash: digest(dialogue.trim()),
                 start,
                 end,
                 character,
@@ -377,7 +443,7 @@ pub fn serialize(lines: &[Line], format: Format) -> Result<String> {
                 .replace('[', "&#91;");
             let body = escape(&caption)
                 .split('\n')
-                .map(|row| if row.is_empty() { "&#8203;" } else { row })
+                .map(|row| if row.trim().is_empty() { format!("{row}&#8203;") } else { row.to_owned() })
                 .collect::<Vec<_>>()
                 .join("\n");
             writeln!(
@@ -409,6 +475,35 @@ mod tests {
         assert_eq!((lines[1].character.as_str(), lines[1].caption.as_str()), ("Sam", "Hi"));
         assert_eq!(lines[2].character, "Time 10");
         Ok(())
+    }
+
+    #[test]
+    fn valid_utf_8_with_replacement_characters_stays_as_it_is() {
+        // What a careless conversion leaves of curly quotes: a valid file all the same.
+        let text = "1\n00:00:01,000 --> 00:00:02,000\nI don\u{fffd}t know\n";
+        assert_eq!(decode_text(text.as_bytes()), text);
+        // A cut letter next to such characters does not make the file something else either.
+        let cut = [&b"\xb0 "[..], "І\u{fffd}ван".as_bytes()].concat();
+        assert_eq!(decode_text(&cut), "\u{fffd} І\u{fffd}ван");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_in_old_encodings_is_told_apart() {
+        let cyrillic = b"[Script Info]\n\xcf\xf0\xe8\xe2\xe5\xf2, \xff \xe8 \xf2\xfb"; // "Привет, я и ты"
+        let western = b"Voil\xe0, un caf\xe9 \x96 c\x92est tout";
+        for system in [1250, 1251, 1252, 65001] {
+            assert_eq!(code_page(cyrillic, system), 1251, "{system}");
+        }
+        assert_eq!([1250, 1251, 1252, 65001].map(|system| code_page(western, system)), [1250, 1252, 1252, 1252]);
+        // Greek and Japanese computers read their own files.
+        assert_eq!([1253, 932].map(|system| code_page(cyrillic, system)), [1253, 932]);
+        assert_eq!(decode_text("Привіт".as_bytes()), "Привіт");
+        // UTF-8 cut in the middle of a letter stays UTF-8.
+        let cut = "Привіт, як справи?".as_bytes();
+        assert!(decode_text(&cut[1..]).ends_with("ривіт, як справи?"));
+        assert_eq!(decode_text(b"\xff\xfeA\0B"), "A", "Half a letter at the end");
+        assert_eq!(decode_text(b""), "");
     }
 
     #[test]

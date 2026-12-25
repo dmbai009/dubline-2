@@ -164,7 +164,10 @@ fn bridge_client(mut socket: TcpStream, port: u16) -> Result<()> {
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         accept_key(&key)
     )?;
-    socket.set_read_timeout(Some(Duration::from_secs(120)))?;
+    // During a download the guest says nothing until the end, however long that takes. The room
+    // gives up silent guests itself, which ends the bridge; one that takes nothing ends here.
+    socket.set_read_timeout(None)?;
+    socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     let writer = Arc::new(Mutex::new(socket.try_clone()?));
     // Room → guest.
     let (mut from_room, to_guest) = (room.try_clone()?, writer.clone());
@@ -268,6 +271,9 @@ pub enum Status {
 /// A running Cloudflare quick tunnel to the room.
 pub struct Tunnel {
     child: Child,
+    /// Ends the child when Dubline ends without dropping this: after a crash or from outside.
+    #[cfg(windows)]
+    _job: Option<job::Job>,
     started: Instant,
     status: Arc<Mutex<Status>>,
     closed: Arc<AtomicBool>,
@@ -291,6 +297,8 @@ impl Tunnel {
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let job = job::Job::of(&child).ok();
         let stop = closed.clone();
         std::thread::spawn(move || serve_bridge(listener, room_port, stop));
         let started = Instant::now();
@@ -324,7 +332,14 @@ impl Tunnel {
                 *current = Status::Failed("The Cloudflare tunnel stopped.".into());
             }
         });
-        Ok(Self { child, started, status, closed })
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            _job: job,
+            started,
+            status,
+            closed,
+        })
     }
 
     pub fn status(&self) -> Status {
@@ -356,6 +371,61 @@ impl Drop for Tunnel {
         self.closed.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// A Windows job whose processes end with its last handle, and Windows closes that when this
+/// program ends in any way.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+
+    pub struct Job(#[allow(dead_code)] OwnedHandle);
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        working_set: [usize; 2],
+        processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    const EXTENDED_LIMITS: i32 = 9;
+    const KILL_ON_CLOSE: u32 = 0x2000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, limits: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    impl Job {
+        /// Puts a process that just started into a job of its own.
+        pub fn of(child: &Child) -> std::io::Result<Self> {
+            let done = |result: i32| if result == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+            let limits = Limits { flags: KILL_ON_CLOSE, ..Limits::default() };
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let job = Self(OwnedHandle::from_raw_handle(handle));
+                done(SetInformationJobObject(handle, EXTENDED_LIMITS, (&raw const limits).cast(), size_of::<Limits>() as u32))?;
+                done(AssignProcessToJobObject(handle, child.as_raw_handle()))?;
+                Ok(job)
+            }
+        }
     }
 }
 
@@ -860,5 +930,226 @@ mod tests {
         })();
         closed.store(true, Ordering::Release);
         result
+    }
+
+    /// A room that sends `frames` pieces of 1 KB, one every 50 ms, and only then ends.
+    fn sending_room(frames: usize) -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                for _ in 0..frames {
+                    if socket.write_all(&[5; 1024]).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        Ok(port)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_download_outlasts_the_silence_of_the_guest() -> Result<()> {
+        use std::os::windows::io::{AsRawSocket, FromRawSocket};
+        const FRAMES: usize = 60;
+        let room = sending_room(FRAMES)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let opened = std::thread::spawn(move || upgrade(port, PATH));
+        let (accepted, _) = listener.accept()?;
+        // The very socket the bridge reads: a clone would keep a time limit of its own. The
+        // bridge owns it and holds it open until the download below ends.
+        let same = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_socket(accepted.as_raw_socket()) });
+        std::thread::spawn(move || bridge_client(accepted, room));
+        let (mut socket, head) = opened.join().expect("guest")?;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        // The bridge answers just before it replaces the ten seconds allowed for the headers.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limit = loop {
+            let limit = same.read_timeout()?;
+            if limit != Some(Duration::from_secs(10)) {
+                break limit;
+            }
+            ensure!(Instant::now() < deadline, "The bridge kept the time limit of the headers");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // The bridge's own limit for a silent guest, a hundred times shorter: the download
+        // takes more than twice as long.
+        if let Some(limit) = limit.filter(|limit| *limit > Duration::from_secs(20)) {
+            same.set_read_timeout(Some(limit / 100))?;
+        }
+        // The new limit holds from the next frame of the guest on.
+        send(&mut socket, 9, true, b"ping")?;
+        let mut received = 0;
+        while received < FRAMES * 1024 {
+            match read_frame(&mut socket)? {
+                (2, data) => received += data.len(),
+                (8, _) => bail!("The bridge ended the download after {received} of {} bytes", FRAMES * 1024),
+                // WinHTTP answers the pings of a bridge by itself.
+                (9, data) => send(&mut socket, 10, true, &data)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A tunnel around a process that is not cloudflared.
+    #[cfg(windows)]
+    fn stand_in(started: Instant, status: Status) -> Result<(Tunnel, std::process::ChildStdout)> {
+        use std::os::windows::process::CommandExt;
+        // Runs for half a minute unless it is ended.
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        let output = child.stdout.take().context("output")?;
+        let job = Some(job::Job::of(&child)?);
+        Ok((Tunnel { child, _job: job, started, status: Arc::new(Mutex::new(status)), closed: Arc::default() }, output))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_a_tunnel_ends_its_process_and_its_bridge() -> Result<()> {
+        let (tunnel, mut output) = stand_in(Instant::now(), Status::Connecting)?;
+        let closed = tunnel.closed.clone();
+        let dropped = Instant::now();
+        drop(tunnel);
+        // The pipe ends only when the process does.
+        std::io::copy(&mut output, &mut std::io::sink())?;
+        assert!(dropped.elapsed() < Duration::from_secs(10), "The process ran on for {:?}", dropped.elapsed());
+        assert!(closed.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    /// Runs this test again in a process that starts a tunnel and ends without cleaning up. The
+    /// tunnel's process holds the pipe of its output, which closes only when it ends too.
+    #[cfg(windows)]
+    #[test]
+    fn the_tunnel_process_does_not_outlive_a_crash() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "DUBLINE_TEST_TUNNEL_CRASH";
+        if std::env::var_os(CHILD).is_some() {
+            let mut child = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()?;
+            let _job = job::Job::of(&child)?;
+            ensure!(child.try_wait()?.is_none(), "The stand-in ended by itself");
+            std::process::exit(86);
+        }
+        let started = Instant::now();
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", "tunnel::tests::the_tunnel_process_does_not_outlive_a_crash", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()?;
+        assert_eq!(output.status.code(), Some(86), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(started.elapsed() < Duration::from_secs(15), "The process ran on for {:?}", started.elapsed());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_ready_tunnel_has_an_invitation() -> Result<()> {
+        let url = "https://quiet-river-1234.trycloudflare.com";
+        let (tunnel, _output) = stand_in(Instant::now(), Status::Connecting)?;
+        assert_eq!((tunnel.status(), tunnel.invitation("ab")), (Status::Connecting, None));
+        *tunnel.status.lock().unwrap() = Status::Verifying;
+        assert_eq!(tunnel.invitation("ab"), None);
+        *tunnel.status.lock().unwrap() = Status::Ready(url.into());
+        assert_eq!(tunnel.invitation("ab").as_deref(), Some("https://quiet-river-1234.trycloudflare.com/dubline#ab"));
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(31)).context("The computer just started")?;
+        let (tunnel, _output) = stand_in(long_ago, Status::Connecting)?;
+        assert_eq!(tunnel.invitation("ab"), None);
+        assert!(matches!(tunnel.status(), Status::Failed(reason) if reason.contains("30 seconds")));
+        Ok(())
+    }
+
+    /// Dubline looks for cloudflared next to its own executable. This test runs a copy of
+    /// itself from a folder where that name belongs to a program that ends at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_tunnel_program_that_ends_at_once_is_reported() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "DUBLINE_TEST_TUNNEL_CHILD";
+        let own = std::env::current_exe()?;
+        if std::env::var_os(CHILD).is_some() {
+            let folder = own.parent().context("folder")?;
+            ensure!(cloudflared() == Some(folder.join("cloudflared.exe")), "Found another program");
+            let tunnel = Tunnel::start(9)?;
+            let started = Instant::now();
+            while tunnel.status() == Status::Connecting {
+                ensure!(started.elapsed() < Duration::from_secs(15), "Still connecting");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(tunnel.status(), Status::Failed("The Cloudflare tunnel stopped.".into()));
+            assert_eq!(tunnel.invitation("ab"), None);
+            return Ok(());
+        }
+        let folder = tempfile::tempdir_in(own.parent().context("folder")?)?;
+        // The test executable knows none of cloudflared's options and exits with an error.
+        for name in ["tests.exe", "cloudflared.exe"] {
+            std::fs::hard_link(&own, folder.path().join(name))?;
+        }
+        let output = Command::new(folder.path().join("tests.exe"))
+            .args(["--exact", "tunnel::tests::a_tunnel_program_that_ends_at_once_is_reported", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    }
+
+    /// Answers one HTTP request with `answer` and returns the request.
+    #[cfg(windows)]
+    fn http(answer: &'static str) -> Result<(u16, std::thread::JoinHandle<String>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let serving = std::thread::spawn(move || {
+            let mut request = Vec::new();
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && socket.read(&mut byte).is_ok_and(|count| count == 1) {
+                    request.push(byte[0]);
+                }
+                let _ = socket.write_all(answer.as_bytes());
+            }
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        Ok((port, serving))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tunnel_addresses_are_read_and_refusals_are_named() -> Result<()> {
+        // The port and path of the address are used; an address without a path asks for "/".
+        for (path, asked) in [("/dubline", "GET /dubline HTTP/1.1"), ("", "GET / HTTP/1.1"), ("/a/b?c=d", "GET /a/b?c=d HTTP/1.1")] {
+            let (port, serving) = http("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            let error = WsStream::connect(&format!("http://127.0.0.1:{port}{path}")).err().context("Refused")?;
+            assert!(format!("{error:#}").contains("HTTP 403"), "{error:#}");
+            let request = serving.join().expect("server");
+            assert_eq!(request.lines().next(), Some(asked));
+            assert!(request.to_lowercase().contains(&format!("host: 127.0.0.1:{port}")), "{request}");
+            assert!(request.to_lowercase().contains("upgrade: websocket"), "{request}");
+        }
+        for address in ["ftp://127.0.0.1/dubline", "127.0.0.1:80/dubline", "", "http://127.0.0.1:99999/dubline"] {
+            assert!(WsStream::connect(address).is_err(), "{address}");
+        }
+        // Nothing listens there any more.
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let started = Instant::now();
+        assert!(WsStream::connect(&format!("http://127.0.0.1:{port}/dubline")).is_err());
+        assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+        Ok(())
     }
 }

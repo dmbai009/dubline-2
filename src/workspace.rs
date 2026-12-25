@@ -11,6 +11,9 @@ use crate::{
 };
 
 const LIBRARY: &str = "scenes";
+/// The folders of a workspace: sources and working videos, recordings, the scene library, saved
+/// Voxalike packs and deleted recordings.
+pub(crate) const FOLDERS: [&str; 5] = ["media", "recordings", LIBRARY, "packs", RECYCLE];
 
 #[derive(Clone, Debug)]
 pub struct Library {
@@ -110,19 +113,27 @@ impl Library {
 
     pub fn list(&self) -> Result<Vec<Entry>> {
         let mut entries = Vec::new();
+        let mut files = Vec::new();
         for file in fs::read_dir(&self.root)? {
             let file = file?;
-            if !file.file_type()?.is_file() {
-                continue;
+            if file.file_type()?.is_file() {
+                files.push(file.path());
             }
-            let path = file.path();
+        }
+        let mut waited = false;
+        for path in files {
             let Some(id) = scene_id(&path) else {
                 continue;
             };
-            let file = BufReader::new(
-                File::open(&path).with_context(|| format!("Opening {}", path.display()))?,
-            );
-            if let Ok(record) = serde_json::from_reader::<_, Summary>(file) {
+            let mut file = File::open(&path);
+            // A backup or a virus scan holds a scene for a moment. One that stays held is left
+            // out until the next listing, rather than hiding every other scene.
+            if file.is_err() && !std::mem::replace(&mut waited, true) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                file = File::open(&path);
+            }
+            let Ok(file) = file else { continue };
+            if let Ok(record) = serde_json::from_reader::<_, Summary>(BufReader::new(file)) {
                 let recorded = record.scene.lines.iter().filter(|line| line.take.asset.is_some()).count();
                 let takes = record
                     .scene
@@ -443,8 +454,7 @@ pub fn size_text(bytes: u64) -> String {
 /// The project files of a workspace: media, recordings and the scene library.
 fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
     let mut files = Vec::new();
-    // Saved Voxalike packs travel with the projects too.
-    for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
+    for subdir in FOLDERS {
         let from = root.join(subdir);
         if !from.is_dir() {
             continue;
@@ -539,7 +549,7 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
         for path in written {
             let _ = fs::remove_file(path);
         }
-        for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
+        for subdir in FOLDERS {
             let _ = fs::remove_dir(destination.join(subdir));
         }
         if !existed {
@@ -602,13 +612,13 @@ pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
         let copied = current
             || (|| -> Result<()> {
                 fs::create_dir_all(new.join(&subdir))?;
-                let mut file = tempfile::NamedTempFile::new_in(new.join(&subdir))?;
+                let mut file = archive::temp_in(&new.join(&subdir))?;
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
                 if scene {
-                    file.persist(&target).map_err(|failed| failed.error)?;
+                    file.persist(archive::long(&target)).map_err(|failed| failed.error)?;
                 } else {
-                    file.persist_noclobber(&target).map_err(|failed| failed.error)?;
+                    file.persist_noclobber(archive::long(&target)).map_err(|failed| failed.error)?;
                 }
                 Ok(())
             })()
@@ -628,7 +638,7 @@ pub fn remove_workspace_files(root: &Path) -> Vec<PathBuf> {
             leftovers.push(path);
         }
     }
-    for subdir in ["media", "recordings", LIBRARY, "packs", RECYCLE] {
+    for subdir in FOLDERS {
         let _ = fs::remove_dir(root.join(subdir));
     }
     let _ = fs::remove_dir(root);

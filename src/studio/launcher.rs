@@ -192,7 +192,7 @@ impl Studio {
                     self.ask_new_scene(super::dialogs::NewSceneFrom::Launcher);
                 }
                 let open = if self.launch.project_mode == 1 { "launcher.openProjectHost" } else { "launcher.openProjectSolo" };
-                if ui.add(CssButton::new(Kind::Outline, lang.tr(open)).padding(15.0, 10.0).size(14.0)).clicked() {
+                if ui.add_enabled(self.task.is_none(), CssButton::new(Kind::Outline, lang.tr(open)).padding(15.0, 10.0).size(14.0)).clicked() {
                     self.launch_project();
                 }
                 let modes = vec![text(lang, OPEN_SINGLE).to_owned(), text(lang, OPEN_MULTI).to_owned()];
@@ -363,7 +363,6 @@ impl Studio {
         };
         self.launch_after_open = self.launch.project_mode == 1;
         self.open_path(path);
-        self.launching = false;
     }
 
     fn launch_host(&mut self) {
@@ -416,5 +415,62 @@ impl Studio {
             let name = vpn.as_ref().map(|(name, _)| name.as_str()).unwrap_or_default();
             Event::Tools(crate::desktop::network_tools(name == "Radmin VPN", name == "Hamachi"))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::Tool;
+
+    /// A studio at the launcher whose rooms take any free port.
+    fn studio(dir: &Path) -> Result<Studio> {
+        fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Ann","locale":"english"}"#)?;
+        let mut app = Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())?;
+        app.port = 0;
+        app.launching = true;
+        app.launch.mode = HostMode::Direct;
+        Ok(app)
+    }
+
+    #[test]
+    fn a_hosted_room_opens_the_studio_and_clears_an_earlier_problem() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.launch.error = "Old problem".into();
+        app.launch_host();
+        assert!(!app.launching && app.session.host().is_some());
+        assert_eq!(app.launch.error, "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_room_that_cannot_start_stays_in_the_launcher_with_its_reason() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        app.prefs.name = "A name longer than sixteen".into();
+        app.launch_host();
+        assert!(app.launching && app.local());
+        assert!(app.launch.error.contains("nickname"), "{}", app.launch.error);
+        // Corrected, the same button works.
+        app.prefs.name = " Ann ".into();
+        app.launch_host();
+        assert!(!app.launching && app.launch.error.is_empty());
+        assert_eq!(app.participants, ["Ann"]);
+        Ok(())
+    }
+
+    #[test]
+    fn each_state_of_a_network_tool_has_its_own_badge() {
+        let badge = |tool| tool_badge(Locale::English, tool);
+        let tool = |installed, running| Some(Tool { installed, running });
+        assert_eq!(badge(None).0, Locale::English.tr("launcher.checking"));
+        assert_eq!(badge(tool(false, false)).0, Locale::English.tr("launcher.notFound"));
+        assert_eq!(badge(tool(true, false)).0, Locale::English.tr("launcher.notRunning"));
+        assert_eq!(badge(tool(true, true)).0, Locale::English.tr("launcher.toolRunning"));
+        // A portable copy runs without being installed.
+        assert_eq!(badge(tool(false, true)), badge(tool(true, true)));
+        let colors: std::collections::BTreeSet<[u8; 4]> = [None, tool(false, false), tool(true, false), tool(true, true)].map(|tool| badge(tool).1.to_array()).into();
+        assert_eq!(colors.len(), 4);
     }
 }

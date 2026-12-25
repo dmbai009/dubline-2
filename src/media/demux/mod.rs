@@ -5,7 +5,7 @@
 //! Times are seconds (`f64`) everywhere: packet and track times, durations, seek targets.
 //! A packet's `pts` is its presentation time on the file's timeline (MP4 edit lists applied),
 //! so the video and audio of one file line up as a player shows them.
-use crate::media::video::ColorInfo;
+use crate::media::video::{ColorInfo, Turn, nal, square_size};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -155,8 +155,13 @@ pub struct Track {
     pub private: Vec<u8>,
     /// The FourCC or codec name the container uses, for messages.
     pub codec_name: String,
+    /// The size of the pictures as they are stored: neither turned nor squared.
     pub width: u32,
     pub height: u32,
+    /// Width to height of a pixel, when the file says.
+    pub pixel_aspect: Option<(u32, u32)>,
+    /// How the stored pictures are turned to stand upright (phones film on their side).
+    pub turn: Turn,
     /// Frames per second the container declares (or measured from the first timestamps).
     pub frame_rate: Option<f64>,
     pub sample_rate: u32,
@@ -181,6 +186,29 @@ pub struct Track {
     pub end: Option<f64>,
     /// How uncompressed audio samples are stored.
     pub pcm: Option<PcmFormat>,
+}
+
+impl Track {
+    /// The size the pictures are shown at: upright, with square pixels.
+    pub fn shown_size(&self) -> (u32, u32) {
+        self.turn.size(square_size((self.width, self.height), self.pixel_aspect))
+    }
+
+    /// Whether the pictures are not shown just as they are stored.
+    pub fn is_shaped(&self) -> bool {
+        !self.turn.is_none() || square_size((self.width, self.height), self.pixel_aspect) != (self.width, self.height)
+    }
+}
+
+/// The pixel shape a codec configuration states, for files whose container states none.
+fn stream_aspect(codec: &CodecId, private: &[u8]) -> Option<(u32, u32)> {
+    let sets = |config: Option<nal::Config>| config.map(|config| config.parameter_sets).unwrap_or_default();
+    match codec {
+        CodecId::H264 => sets(nal::avcc(private)).iter().find_map(|unit| nal::h264_sps(unit)),
+        CodecId::Hevc => sets(nal::hvcc(private)).iter().find_map(|unit| nal::hevc_sps(unit)),
+        _ => None,
+    }?
+    .pixel_aspect
 }
 
 /// Preview, codec selection and export must use the same camera angle.
@@ -318,6 +346,19 @@ fn read_head(source: &Source, head: &mut [u8]) -> Result<usize> {
     Ok(length)
 }
 
+/// Fails on a file that would take Windows' own reader down, and the program with it.
+pub(crate) fn check(path: &Path) -> Result<()> {
+    mp4::check(&Source::new(File::open(crate::archive::simplified(path)).context("Media file is unavailable")?)?)
+}
+
+/// The container of a file.
+pub fn container(path: &Path) -> Option<Container> {
+    let source = Source::new(File::open(crate::archive::simplified(path)).ok()?).ok()?;
+    let mut head = [0u8; 4096];
+    let length = read_head(&source, &mut head).ok()?;
+    sniff(&head[..length])
+}
+
 /// The container of a file from its first bytes.
 pub fn sniff(head: &[u8]) -> Option<Container> {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -387,7 +428,8 @@ macro_rules! byte_source {
 }
 byte_source!(filmcraft_avi, filmcraft_mpegts, filmcraft_matroska, filmcraft_isobmff);
 
-/// Frames per second from presentation times: the median step, snapped to common rates.
+/// Frames per second from presentation times in any order: the mean of the steps near the median,
+/// snapped to common rates.
 pub(crate) fn rate_from_times(times: &[f64]) -> Option<f64> {
     let mut sorted: Vec<f64> = times.iter().copied().filter(|time| time.is_finite()).collect();
     if sorted.len() < 3 {
@@ -397,7 +439,14 @@ pub(crate) fn rate_from_times(times: &[f64]) -> Option<f64> {
     let mut steps: Vec<f64> = sorted.windows(2).map(|pair| pair[1] - pair[0]).filter(|step| *step > 1e-6).collect();
     steps.sort_by(f64::total_cmp);
     let median = *steps.get(steps.len() / 2)?;
-    let close: Vec<f64> = steps.iter().copied().filter(|step| (step - median).abs() <= median * 0.25).collect();
+    let within = |least: f64, most: f64| steps.iter().copied().filter(|step| (least..=most).contains(&(step / median))).collect::<Vec<f64>>();
+    // Rounded times jitter (42, 41, 42 ms), and a dropped picture makes a step twice as long.
+    let close = within(0.75, 1.25);
+    // Film on DVD shows its pictures for two and three fields in turn, about as many of each:
+    // neither of these steps is the rate, their mean is. A few pictures held for longer, as
+    // phones do in low light, leave the rate as it is.
+    let turns = within(0.6, 1.6);
+    let close = if (turns.len() - close.len()) * 5 > steps.len() * 2 { turns } else { close };
     let step = close.iter().sum::<f64>() / close.len().max(1) as f64;
     snap_rate(1.0 / step)
 }
@@ -451,5 +500,48 @@ mod tests {
         let rounded: Vec<f64> = (0..48).map(|frame| (f64::from(frame) / 25.0 * 1000.0).round() / 1000.0).collect();
         assert_eq!(rate_from_times(&rounded), Some(25.0));
         assert_eq!(rate_from_times(&[0.0, 1.0]), None);
+        let dropped: Vec<f64> = (0..40).filter(|frame| frame % 9 != 5).map(|frame| f64::from(frame) / 25.0).collect();
+        assert_eq!(rate_from_times(&dropped), Some(25.0));
+        for shown_longer in [0, 1] {
+            let film: Vec<f64> = (0..48).map(|frame| f64::from(frame * 5 / 2 + shown_longer * (frame % 2)) * 1001.0 / 60_000.0).collect();
+            assert!(rate_from_times(&film).is_some_and(|rate| (rate - 23.976).abs() < 0.15), "{:?}", rate_from_times(&film));
+        }
+        // One picture in so many is held for half as long again.
+        for every in [30, 20, 10, 5, 3] {
+            let phone: Vec<f64> = (0..120).map(|frame| (f64::from(frame) + 0.5 * f64::from(frame / every)) / 30.0).collect();
+            assert_eq!(rate_from_times(&phone), Some(30.0), "one in {every}");
+        }
+    }
+
+    #[test]
+    fn rates_near_a_common_one_snap_to_it() {
+        assert_eq!(snap_rate(24_000.0 / 1001.0), Some(23.976));
+        assert_eq!(snap_rate(24.001), Some(24.0));
+        assert_eq!(snap_rate(60_000.0 / 1001.0), Some(59.94));
+        assert_eq!(snap_rate(119.88), Some(120.0));
+        // Other rates stay, from one to 480 pictures a second.
+        for rate in [1.0, 12.5, 15.0, 26.0, 90.0, 144.0, 480.0] {
+            assert_eq!(snap_rate(rate), Some(rate));
+        }
+        for rate in [0.0, 0.5, 0.999, 480.1, 90_000.0, -25.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(snap_rate(rate), None, "{rate}");
+        }
+    }
+
+    #[test]
+    fn pictures_past_sixteen_thousand_pixels_are_refused() {
+        let track = |kind, width, height| Track { kind, width, height, ..sized() };
+        assert!(check_size(&track(TrackKind::Video, 16_384, 16_384)).is_ok());
+        assert!(check_size(&track(TrackKind::Video, 0, 0)).is_ok());
+        for (width, height) in [(16_385, 16), (16, 16_385), (u32::MAX, u32::MAX)] {
+            assert!(check_size(&track(TrackKind::Video, width, height)).is_err());
+            assert!(check_size(&track(TrackKind::Audio, width, height)).is_ok());
+        }
+    }
+
+    /// A track to be given a size.
+    fn sized() -> Track {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/h264_main.mp4");
+        open(&path).unwrap().tracks()[0].clone()
     }
 }

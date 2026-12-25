@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use zip::{ZipArchive, ZipWriter};
 
+/// Line numbers stay below this; a date used as a name can be larger.
+const LINE_ID_LIMIT: u64 = 9_007_199_254_740_990;
 const PACK_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
 
 fn unquote(value: &str) -> String {
@@ -65,10 +67,13 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
         ensure!(total <= PACK_LIMIT, "Voxalike archive is too large");
         if matches!(ext, "ini" | "txt") && file.size() <= 128 * 1024 {
             let size = file.size();
-            let mut text = String::new();
-            file.take(size + 1).read_to_string(&mut text)?;
+            let mut bytes = Vec::new();
+            file.take(size + 1).read_to_end(&mut bytes)?;
+            let text = crate::subtitles::decode_text(&bytes);
+            // Notes that describe no line do not matter, whatever they are named.
+            let used = stem == "_pack_info" || properties(&text).contains_key("dub_timestamps");
             ensure!(
-                text.len() as u64 == size && text_files.insert(stem.to_owned(), text).is_none(),
+                bytes.len() as u64 == size && (!used || text_files.insert(stem.to_owned(), text).is_none()),
                 "Invalid pack text"
             );
         } else if archive::AUDIO_EXTENSIONS.contains(&ext)
@@ -155,7 +160,7 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
             })
             .cloned();
         let id = numeric_id(&stem)
-            .filter(|id| *id > 0 && !scene.lines.iter().any(|line| line.id == *id))
+            .filter(|id| (1..LINE_ID_LIMIT).contains(id) && !scene.lines.iter().any(|line| line.id == *id))
             .unwrap_or_else(|| scene.next_id());
         if !scene.roles.contains(&character) {
             scene.roles.push(character.clone());

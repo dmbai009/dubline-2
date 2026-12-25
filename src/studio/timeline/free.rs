@@ -401,6 +401,8 @@ pub(in crate::studio) struct FreeView {
     pub audition: Option<String>,
     /// Where the clips and tracks were drawn last, on screen.
     pub drawn: Vec<(String, Rect)>,
+    /// The clip the last press was on when that press itself moved it, and how far.
+    pub pressed: Option<(String, Vec2)>,
     pub lanes: Vec<(String, Rect)>,
 }
 
@@ -499,10 +501,7 @@ impl Studio {
     }
 
     pub(in crate::studio) fn free_rules(&self, skip: &BTreeSet<String>, tolerance: f64) -> Rules<'_> {
-        let mut targets: Vec<f64> = self
-            .scene
-            .clips
-            .iter()
+        let mut targets: Vec<f64> = free::live_clips(&self.scene)
             .filter(|clip| !skip.contains(&clip.id))
             .flat_map(|clip| [clip.start, clip.end()])
             .collect();
@@ -525,9 +524,10 @@ impl Studio {
         }
     }
 
-    /// Selected clips as they are now, in time order.
+    /// Selected clips in time order, as they are now or, for a guest, will be once the host
+    /// has taken the edits on their way.
     pub(in crate::studio) fn selected_clips(&self) -> Vec<Clip> {
-        self.scene.clips.iter().filter(|clip| self.free_view.clips.contains(&clip.id)).cloned().collect()
+        self.newest_clips(&self.free_view.clips)
     }
 
     /// The track new clips go to: the one in focus, else the one this participant holds,
@@ -868,6 +868,15 @@ impl Studio {
                 drawn.push((clip.id.clone(), rect));
             }
         }
+        // A press ends the edit of a number in the inspector. That may just have moved the clip
+        // from under the pointer, which still takes hold of the clip it was seen on.
+        if let Some(press) = ui.input(|input| input.pointer.primary_pressed().then(|| input.pointer.press_origin()).flatten()) {
+            let seen = self.free_view.drawn.iter().find(|(_, rect)| rect.contains(press));
+            self.free_view.pressed = seen.and_then(|(id, old)| {
+                let (_, now) = drawn.iter().find(|(clip, rect)| clip == id && rect != old)?;
+                Some((id.clone(), now.min - old.min))
+            });
+        }
         self.free_view.drawn = drawn;
         self.free_view.lanes = layout.rows.iter().map(|(id, top, height)| (id.clone(), Rect::from_min_size(Pos2::new(tracks_area.left(), *top), Vec2::new(tracks_area.width(), *height)))).collect();
         // Live recordings: this participant's and everyone else's, growing to their limit.
@@ -923,7 +932,14 @@ impl Studio {
         if body.drag_started_by(egui::PointerButton::Primary)
             && let Some(press) = ui.input(|input| input.pointer.press_origin())
         {
-            match self.free_hit(&layout, press) {
+            let hit = match self.free_view.pressed.take() {
+                Some((id, moved)) => match self.free_hit(&layout, press + moved) {
+                    Hit::Clip(hit, grip) if hit == id => Hit::Clip(id, grip),
+                    _ => Hit::Clip(id, Grip::Body),
+                },
+                None => self.free_hit(&layout, press),
+            };
+            match hit {
                 Hit::Clip(id, grip) => self.begin_gesture(&id, grip, press, &layout, &order, modifiers, &mut actions),
                 Hit::Lane(_) | Hit::None if self.free_view.gesture.is_none() => {
                     self.free_view.band = Some((layout.time(press.x), press.y - body_top + scroll.y, modifiers.shift || modifiers.command));
@@ -1556,6 +1572,8 @@ impl Studio {
 
     /// The header of a track: effects, name and holder; record, mute, solo, volume and pan.
     fn track_header(&mut self, ui: &mut Ui, track: &FreeTrack, actions: &mut Vec<Do>) {
+        let newest = self.newest_track(&track.id);
+        let track = newest.as_ref().unwrap_or(track);
         let lang = self.prefs.locale;
         let palette = self.prefs.theme.palette();
         let available = ui.available_height();
@@ -1629,30 +1647,29 @@ impl Studio {
             if response.changed() || response.double_clicked() {
                 self.free_view.mix_draft = Some((track.id.clone(), value as f32, pan));
             }
-            if (response.drag_stopped() || response.clicked() || response.double_clicked()) && let Some((_, volume, pan)) = self.free_view.mix_draft.take() {
-                actions.push(Do::Edit(FreeOp::TrackMix { track: track.id.clone(), volume, pan, muted: track.muted, solo: track.solo }));
-            }
         });
-        if !third_row {
-            return;
+        if third_row {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(lang.tr("free.pan")).size(10.0).color(palette.secondary));
+                let mut value = f64::from(pan);
+                let width = (ui.available_width() - 40.0).max(24.0);
+                let response = ui.add_enabled_ui(can, |ui| widgets::range(ui, &mut value, -1.0..=1.0, width, lang.tr("free.pan"))).inner;
+                if response.double_clicked() {
+                    value = 0.0;
+                }
+                if response.changed() || response.double_clicked() {
+                    self.free_view.mix_draft = Some((track.id.clone(), volume, ((value * 100.0).round() / 100.0) as f32));
+                }
+                ui.label(RichText::new(pan_text(value as f32)).size(10.0).color(palette.secondary));
+            });
         }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new(lang.tr("free.pan")).size(10.0).color(palette.secondary));
-            let mut value = f64::from(pan);
-            let width = (ui.available_width() - 40.0).max(24.0);
-            let response = ui.add_enabled_ui(can, |ui| widgets::range(ui, &mut value, -1.0..=1.0, width, lang.tr("free.pan"))).inner;
-            if response.double_clicked() {
-                value = 0.0;
-            }
-            if response.changed() || response.double_clicked() {
-                self.free_view.mix_draft = Some((track.id.clone(), volume, ((value * 100.0).round() / 100.0) as f32));
-            }
-            if (response.drag_stopped() || response.clicked() || response.double_clicked()) && let Some((_, volume, pan)) = self.free_view.mix_draft.take() {
-                actions.push(Do::Edit(FreeOp::TrackMix { track: track.id.clone(), volume, pan, muted: track.muted, solo: track.solo }));
-            }
-            ui.label(RichText::new(pan_text(value as f32)).size(10.0).color(palette.secondary));
-        });
+        // Saved once the pointer or the arrow key lets go, also of the slider in the inspector.
+        if !widgets::holding(ui)
+            && let Some((_, volume, pan)) = self.free_view.mix_draft.take_if(|(id, ..)| *id == track.id)
+        {
+            actions.push(Do::Edit(FreeOp::TrackMix { track: track.id.clone(), volume, pan, muted: track.muted, solo: track.solo }));
+        }
     }
 
     fn holder_chip_width(&self, ui: &Ui, track: &FreeTrack, recorder: Option<&str>) -> f32 {
@@ -1795,7 +1812,7 @@ impl Studio {
                 item(ui, editable && (clip.fade_in > 0.0 || clip.fade_out > 0.0), lang.tr("free.removeFades"), Do::Edit(FreeOp::ClipFades { clip: id.clone(), fade_in: 0.0, fade_out: 0.0 }));
                 let ids: Vec<String> = selected.iter().filter(|clip| self.can_edit_clip(clip)).map(|clip| clip.id.clone()).collect();
                 item(ui, all_editable && selected.iter().any(|clip| (clip.gain - 1.0).abs() > 1e-3), lang.tr("free.resetGain"), Do::Edit(FreeOp::ClipGain { clips: ids, gain: 1.0 }));
-                item(ui, true, lang.tr("free.exportClip"), Do::ExportClip(id.clone()));
+                item(ui, audible, lang.tr("free.exportClip"), Do::ExportClip(id.clone()));
                 ui.separator();
                 item(ui, all_editable, &format!("{} (Delete)", lang.tr("free.delete")), Do::Delete(false));
                 item(ui, all_editable, &format!("{} (Shift+Delete)", lang.tr("free.ripple")), Do::Delete(true));
@@ -1898,7 +1915,7 @@ impl Studio {
     pub(in crate::studio) fn free_split(&mut self, at: f64, ids: Option<Vec<String>>) {
         let inside = |clip: &Clip| at > clip.start + MIN_CLIP - EPSILON && at < clip.end() - MIN_CLIP + EPSILON;
         let candidates: Vec<Clip> = match ids {
-            Some(ids) => self.scene.clips.iter().filter(|clip| ids.contains(&clip.id)).cloned().collect(),
+            Some(ids) => self.newest_clips(&ids.into_iter().collect()),
             None => {
                 let selected: Vec<Clip> = self.selected_clips().into_iter().filter(|clip| inside(clip)).collect();
                 if !selected.is_empty() {
@@ -1918,15 +1935,17 @@ impl Studio {
             self.overlays.toast(self.prefs.locale.tr(why));
             return;
         }
-        let mut pieces = BTreeSet::new();
-        for clip in targets {
-            let id = free::new_id();
-            if self.free_edit(FreeOp::SplitClip { clip: clip.id, at, id: id.clone() }) {
-                pieces.insert(id);
+        let mut splits: Vec<(String, String)> = targets.into_iter().map(|clip| (clip.id, free::new_id())).collect();
+        if splits.len() > 1 && !self.guest() {
+            // One edit, one undo step.
+            if !self.free_edit(FreeOp::SplitClips { clips: splits.clone(), at }) {
+                return;
             }
+        } else {
+            splits.retain(|(clip, id)| self.free_edit(FreeOp::SplitClip { clip: clip.clone(), at, id: id.clone() }));
         }
-        if !pieces.is_empty() {
-            self.free_view.clips = pieces;
+        if !splits.is_empty() {
+            self.free_view.clips = splits.into_iter().map(|(_, id)| id).collect();
         }
     }
 
@@ -2022,7 +2041,7 @@ impl Studio {
         let skip = clips.iter().map(|clip| clip.id.clone()).collect();
         let rules = self.free_rules(&skip, 0.0);
         let gesture = Gesture { grip: Grip::Body, primary: clips[0].id.clone(), clips, from: (0.0, row), to: (shift, target), gain: 1.0, snap: false, copy: false };
-        let plan = plan(&self.scene, &order, &gesture, &rules);
+        let plan = plan(&self.newest_scene(), &order, &gesture, &rules);
         match plan.op {
             Some(op) => {
                 self.free_edit(op);
@@ -2034,7 +2053,7 @@ impl Studio {
     /// Alt+wheel over a clip: its gain (or the selection's, when it is selected) in steps
     /// of half a decibel, kept once the wheel rests.
     fn wheel_gain(&mut self, id: &str, direction: f32) {
-        let Some(clip) = free::clip(&self.scene, id).cloned() else { return };
+        let Some(clip) = self.newest_clips(&BTreeSet::from([id.to_owned()])).pop() else { return };
         if let Some(why) = self.clip_refusal(&clip) {
             self.overlays.toast(self.prefs.locale.tr(why));
             return;
@@ -2101,19 +2120,13 @@ impl Studio {
 
     /// Selects every clip on the timeline (Ctrl+A).
     pub(in crate::studio) fn free_select_all(&mut self) {
-        self.free_view.clips = self
-            .scene
-            .clips
-            .iter()
-            .filter(|clip| free::track(&self.scene, &clip.track).is_some_and(|track| track.deleted.is_none()))
-            .map(|clip| clip.id.clone())
-            .collect();
+        self.free_view.clips = free::live_clips(&self.scene).map(|clip| clip.id.clone()).collect();
     }
 
     /// N / Shift+N: the next or previous clip in time on the track in focus (or any track).
     pub(in crate::studio) fn free_step(&mut self, forward: bool) {
         let track = self.free_view.track.clone();
-        let mut clips: Vec<&Clip> = self.scene.clips.iter().filter(|clip| track.as_ref().is_none_or(|track| clip.track == *track)).collect();
+        let mut clips: Vec<&Clip> = free::live_clips(&self.scene).filter(|clip| track.as_ref().is_none_or(|track| clip.track == *track)).collect();
         clips.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
         let current = self.free_view.clips.iter().next().and_then(|id| clips.iter().position(|clip| clip.id == *id));
         let position = self.transport.position;
@@ -2479,3 +2492,6 @@ mod tests {
         assert!(near(placed[0].start, 1.0) && placed[0].track == "c");
     }
 }
+
+#[cfg(test)]
+mod command_tests;

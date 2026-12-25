@@ -79,7 +79,6 @@ impl Studio {
         });
         if seek.inner.changed() {
             self.seek(position);
-            self.watch_sync();
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -88,7 +87,6 @@ impl Studio {
             ui.add_enabled_ui(can, |ui| {
                 if ui.add(small("−3").hint(lang.tr("studio.back"))).clicked() {
                     self.seek(self.transport.position - 3.0);
-                    self.watch_sync();
                 }
                 if ui
                     .add(
@@ -103,7 +101,6 @@ impl Studio {
                 }
                 if ui.add(small("+3").hint(lang.tr("studio.forward"))).clicked() {
                     self.seek(self.transport.position + 3.0);
-                    self.watch_sync();
                 }
             });
             ui.label(
@@ -225,7 +222,7 @@ impl Studio {
         if self.transport.rate == rate {
             return;
         }
-        let resume = self.transport.playback.is_some();
+        let resume = self.transport.playing();
         self.stop();
         self.transport.rate = rate;
         if resume {
@@ -591,5 +588,147 @@ fn speaker_button(ui: &Ui, rect: Rect, response: &egui::Response, muted: bool, p
                 .collect();
             painter.add(egui::Shape::line(points, line));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room::Watch;
+
+    const PICTURE: Rect = Rect { min: Pos2::ZERO, max: Pos2 { x: 960.0, y: 540.0 } };
+
+    fn studio(dir: &Path) -> Result<(Studio, Context)> {
+        fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Ann","locale":"english"}"#)?;
+        let ctx = Context::default();
+        let mut app = Studio::new_at(ctx.clone(), "test".into(), None, dir.to_path_buf())?;
+        app.launching = false;
+        Ok((app, ctx))
+    }
+
+    /// Every text `draw` paints, with where its letters are.
+    fn painted(ctx: &Context, draw: impl Fn(&egui::Painter)) -> Vec<(String, Rect)> {
+        fn collect(shape: &egui::Shape, texts: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                egui::Shape::Text(text) => texts.push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(PICTURE), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| draw(ui.painter()));
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut texts));
+        texts
+    }
+
+    fn texts(ctx: &Context, draw: impl Fn(&egui::Painter)) -> Vec<String> {
+        painted(ctx, draw).into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn line(id: u64, start: f64, end: f64, caption: &str) -> Line {
+        Line { id, character: format!("Role {id}"), caption: caption.into(), start, end, ..Line::default() }
+    }
+
+    #[test]
+    fn the_clock_counts_whole_seconds_and_shows_hours_when_there_are_any() {
+        for (seconds, text) in [(0.0, "0:00"), (59.0, "0:59"), (59.999, "0:59"), (60.0, "1:00"), (3599.9, "59:59"), (3600.0, "1:00:00"), (36_061.0, "10:01:01"), (-3.0, "0:00")] {
+            assert_eq!(short_clock(seconds), text, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn the_prompter_shows_the_lines_spoken_now_and_counts_the_rest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        app.scene.lines = vec![line(1, 3.0, 5.0, "Third"), line(2, 1.0, 5.0, "First"), line(3, 1.0, 4.0, ""), line(4, 5.0, 6.0, "Next"), line(5, 3.5, 9.0, "Fourth"), line(6, 3.6, 9.0, "Fifth"), line(7, 3.7, 9.0, "Sixth")];
+        let shown = |app: &Studio| texts(&ctx, |p| app.prompter(p, PICTURE));
+        app.transport.position = 0.99;
+        assert!(shown(&app).is_empty(), "Before the first line");
+        // From its first moment until just before its last, in order of appearance.
+        app.transport.position = 1.0;
+        assert_eq!(shown(&app), ["Role 2:First", "Role 3:…"]);
+        app.transport.position = 3.8;
+        assert_eq!(shown(&app), ["Role 2:First", "Role 3:…", "Role 1:Third", "Role 5:Fourth", "+2 more at the same time"]);
+        app.transport.position = 5.0;
+        assert_eq!(shown(&app), ["Role 5:Fourth", "Role 6:Fifth", "Role 7:Sixth", "Role 4:Next"]);
+        app.prefs.captions = false;
+        assert!(shown(&app).is_empty(), "Switched off");
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_caption_wraps_inside_the_picture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let long = "Whoever said that the shortest way home is the longest one never had to walk it in the rain with a suitcase in each hand. ".repeat(2);
+        app.scene.lines = vec![line(1, 0.0, 5.0, &long)];
+        app.transport.position = 1.0;
+        for picture in [PICTURE, Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(480.0, 270.0))] {
+            let drawn = painted(&ctx, |p| app.prompter(p, picture));
+            let [(text, place)] = &drawn[..] else { panic!("one line: {drawn:?}") };
+            assert!(text.ends_with(&long), "The whole caption is laid out");
+            assert!(picture.contains_rect(*place) && place.width() <= picture.width() * 0.85, "{place:?} in {picture:?}");
+            assert!((place.center().x - picture.center().x).abs() < 12.0, "Centred: {place:?} in {picture:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_screening_counts_down_from_three_by_the_clock_of_the_host() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, ctx) = studio(dir.path())?;
+        let shown = |app: &Studio| texts(&ctx, |p| app.watch_countdown(p, PICTURE));
+        assert!(shown(&app).is_empty(), "No screening");
+        let starts_in = |app: &mut Studio, millis: i64| {
+            let at = (crate::model::timestamp_ms() as i64 + millis) as u64;
+            app.watch = Some(Watch { serial: 1, playing: true, position: 0.0, rate: 1.0, at, by: "Ann".into() });
+        };
+        // The number and its shadow.
+        for (millis, number) in [(2_900, "3"), (1_900, "2"), (900, "1"), (9_000, "3")] {
+            starts_in(&mut app, millis);
+            assert_eq!(shown(&app), [number, number], "{millis} ms before the start");
+        }
+        starts_in(&mut app, -1);
+        assert!(shown(&app).is_empty(), "It runs");
+        starts_in(&mut app, 1_700);
+        app.watch_left = true;
+        assert!(shown(&app).is_empty(), "Left");
+        app.watch_left = false;
+        // A guest whose clock is a second behind the host's.
+        let host = Host::start(0, "Host".into(), Scene::new("Studio".into()), Store::new(dir.path().join("host"))?)?;
+        app.session = Session::Joined(Box::new(GuestSession::new(Guest::join(&host.invite("127.0.0.1"), &host.code, "Ann")?)));
+        app.clock_offset = 1_000;
+        starts_in(&mut app, 2_900);
+        assert_eq!(shown(&app), ["2", "2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_rate_keeps_the_playhead_and_starts_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.transport.position = 4.5;
+        app.set_rate(1.5);
+        assert_eq!((app.transport.rate, app.transport.position, app.transport.playing()), (1.5, 4.5, false));
+        // The same rate again leaves a start being prepared alone.
+        app.transport.pending = true;
+        let serial = app.transport.serial;
+        app.set_rate(1.5);
+        assert_eq!((app.transport.pending, app.transport.serial), (true, serial));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_rate_while_playback_is_prepared_does_not_cancel_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut app, _ctx) = studio(dir.path())?;
+        app.play();
+        assert!(app.transport.playing() && app.transport.playback.is_none(), "The mix is being prepared");
+        app.set_rate(2.0);
+        assert_eq!(app.transport.rate, 2.0);
+        assert!(app.transport.playing(), "Play was pressed and nobody stopped it");
+        Ok(())
     }
 }

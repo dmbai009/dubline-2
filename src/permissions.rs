@@ -1,6 +1,6 @@
 //! Who may do what in a scene. The room host enforces these rules and the interface
 //! enables its controls by the same ones, so that both always agree.
-use crate::model::{EditorMode, Line, Scene};
+use crate::model::{EditorMode, Line, Scene, Take};
 
 /// Whether the scene is being edited rather than dubbed.
 pub fn editing(scene: &Scene) -> bool {
@@ -27,8 +27,13 @@ pub fn can_edit_line(scene: &Scene, line: &Line, actor: &str, moderator: bool) -
 /// Changing the voice of a take (`DublineTakeMix.canEdit`): a moderator, whoever recorded
 /// it, or the owner of a line nobody has recorded yet.
 pub fn can_edit_voice(scene: &Scene, line: &Line, actor: &str, moderator: bool) -> bool {
+    can_edit_take_voice(scene, line, &line.take, actor, moderator)
+}
+
+/// [`can_edit_voice`] for any take of the line, its previous takes included.
+pub fn can_edit_take_voice(scene: &Scene, line: &Line, take: &Take, actor: &str, moderator: bool) -> bool {
     moderator
-        || match line.take.recorded_by.as_deref() {
+        || match take.recorded_by.as_deref() {
             Some(author) => author == actor,
             None => owns(scene, line, actor),
         }

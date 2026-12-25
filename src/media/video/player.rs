@@ -8,8 +8,8 @@
 //! backend of the chain takes over from the last keyframe and the frames already passed are
 //! skipped.
 use super::chain::{Backend, Chain, Factory, default_factories};
-use super::{VideoDecoder, VideoFrame, convert};
-use crate::media::demux::{self, Demuxer, Track, TrackKind};
+use super::{VideoDecoder, VideoFrame, convert, square_size};
+use crate::media::demux::{self, Container, Demuxer, Track, TrackKind};
 use crate::media::{Frame, VideoInfo};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -48,6 +48,8 @@ pub struct Player {
     ended: bool,
     /// The keyframe time decoding started from.
     started_at: f64,
+    /// The time asked for by the last seek (an unindexed file may start well before it).
+    sought: f64,
     /// After a fallback: frames up to this time were handed out already.
     skip_until: Option<f64>,
     /// The time of the last frame [`Player::next_frame`] handed out.
@@ -55,6 +57,8 @@ pub struct Player {
     interrupt: Option<Box<dyn Fn() -> bool + Send>>,
     /// The last RGBA conversion, handed out again for the same frame and size.
     last_rgba: Option<(f64, (usize, usize), Frame)>,
+    /// The last picture turned upright by the time it is shown at, handed out again likewise.
+    last_turned: Option<VideoFrame>,
 }
 
 impl Player {
@@ -70,7 +74,9 @@ impl Player {
     /// Plays the default (else first) video track of `demuxer`.
     pub fn from_demuxer(mut demuxer: Box<dyn Demuxer>, factories: Vec<Factory>) -> Result<Self> {
         let (track, info) = describe(&mut *demuxer)?;
-        let keyframes = demuxer.keyframes(track.index).filter(|times| !times.is_empty());
+        // Without an index an AVI only starts over from its first picture.
+        let start = || (demuxer.container() == Container::Avi).then(|| vec![0.0]);
+        let keyframes = demuxer.keyframes(track.index).filter(|times| !times.is_empty()).or_else(start);
         let chain = Chain::open(&track, factories)?;
         Ok(Self {
             demuxer,
@@ -83,10 +89,12 @@ impl Player {
             in_sync: false,
             ended: false,
             started_at: 0.0,
+            sought: 0.0,
             skip_until: None,
             delivered: None,
             interrupt: None,
             last_rgba: None,
+            last_turned: None,
         })
     }
 
@@ -125,6 +133,7 @@ impl Player {
         self.skip_until = None;
         self.ended = false;
         self.in_sync = false;
+        self.sought = time;
         self.started_at = self.demuxer.seek(self.track.index, time)?;
         self.in_sync = true;
         Ok(())
@@ -135,24 +144,60 @@ impl Player {
         if !self.in_sync {
             return true;
         }
-        let Some(current) = &self.current else {
-            // Freshly sought: decoding goes on from the keyframe, unless `next_frame` read
-            // to the end since.
-            return self.ended || target + 1e-6 < self.started_at;
+        let from = match &self.current {
+            Some(current) => {
+                // `next_frame` may have read past the frame reached last: what lies between, and
+                // at the end everything, only comes again from a keyframe.
+                let passed = self.delivered.is_some_and(|delivered| delivered > current.pts + 1e-6 && (self.ended || target + 1e-6 < delivered));
+                if passed {
+                    return true;
+                }
+                current.pts
+            }
+            // Freshly sought or interrupted: decoding goes on from the keyframe, unless
+            // `next_frame` read to the end since.
+            None if self.ended => return true,
+            None => self.started_at,
         };
-        // Behind, or nothing left to decode forward from (`next_frame` may have read past the
-        // frame handed out last).
-        if target + 1e-6 < current.pts || self.ended {
+        if target + 1e-6 < from {
             return true;
         }
         match &self.keyframes {
-            Some(keyframes) => keyframes.iter().any(|&key| key > current.pts + KEYFRAME_GAIN && key <= target + 1e-6),
-            None => target - current.pts > FORWARD_LIMIT,
+            Some(keyframes) => keyframes.iter().any(|&key| key > from + KEYFRAME_GAIN && key <= target + 1e-6),
+            // Asking again for the same time would only start over.
+            None => target - from.max(self.sought) > FORWARD_LIMIT,
         }
     }
 
-    /// The frame shown at `time` (clamped to the video).
+    /// The frame shown at `time` (clamped to the video), standing upright.
     pub fn frame_at(&mut self, time: f64) -> Result<VideoFrame> {
+        let frame = self.stored_at(time)?;
+        Ok(self.upright(frame))
+    }
+
+    /// A decoded frame as the file says to show it: turned upright, with the size it has with
+    /// square pixels.
+    fn upright(&mut self, mut frame: VideoFrame) -> VideoFrame {
+        if !self.track.is_shaped() {
+            return frame;
+        }
+        if let Some(last) = &self.last_turned
+            && last.pts == frame.pts
+        {
+            return last.clone();
+        }
+        let (width, height) = square_size((frame.width as u32, frame.height as u32), self.track.pixel_aspect);
+        frame.shown = Some((width as usize, height as usize)).filter(|shown| *shown != (frame.width, frame.height));
+        if self.track.turn.is_none() {
+            return frame;
+        }
+        let turned = convert::turned(&frame, self.track.turn);
+        self.last_turned = Some(turned.clone());
+        turned
+    }
+
+    /// [`Player::frame_at`] as the decoder made it.
+    fn stored_at(&mut self, time: f64) -> Result<VideoFrame> {
         let fps = f64::from(self.info.fps.max(1.0));
         let target = if time.is_finite() { time.clamp(0.0, (self.info.duration - 0.5 / fps).max(0.0)) } else { 0.0 };
         if let Some(current) = &self.current
@@ -165,13 +210,14 @@ impl Player {
         }
         let mut retried = false;
         loop {
-            let Some(frame) = self.next_frame()? else {
+            let Some(frame) = self.next_stored()? else {
                 // Past the last frame: it stays on screen.
                 return self.current.clone().context("The video has no frames");
             };
             if frame.pts > target + 1e-6 {
                 if let Some(current) = &self.current {
                     let current = current.clone();
+                    self.delivered = Some(current.pts);
                     self.ahead.push_front(frame);
                     return Ok(current);
                 }
@@ -197,8 +243,14 @@ impl Player {
     }
 
     /// The next frame in display order from where the player is (the first frame of the file
-    /// on the first call).
+    /// on the first call), standing upright.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        let frame = self.next_stored()?;
+        Ok(frame.map(|frame| self.upright(frame)))
+    }
+
+    /// [`Player::next_frame`] as the decoder made it.
+    fn next_stored(&mut self) -> Result<Option<VideoFrame>> {
         if !self.in_sync {
             self.seek(0.0)?;
         }
@@ -250,7 +302,11 @@ impl Player {
         if error.is::<Interrupted>() {
             return Err(error);
         }
-        self.chain.fail_over(&error).map_err(|failed| failed.context(format!("{error:#}")))?;
+        if let Err(failed) = self.chain.fail_over(&error) {
+            // The next request starts at a keyframe again, which may lie behind the damage.
+            self.in_sync = false;
+            return Err(failed.context(format!("{error:#}")));
+        }
         let resume = self.current.as_ref().map(|frame| frame.pts).or(self.delivered);
         let skip = match (self.delivered, resume) {
             (Some(delivered), Some(resume)) => Some(delivered.max(resume)),
@@ -267,7 +323,7 @@ impl Player {
     /// The frame shown at `time` as RGBA, scaled down to fit `limit`.
     pub fn rgba_at(&mut self, time: f64, limit: Option<(usize, usize)>) -> Result<Frame> {
         let frame = self.frame_at(time)?;
-        let size = fit((frame.width, frame.height), limit);
+        let size = fit(frame.shown_size(), limit);
         if let Some((pts, last_size, rgba)) = &self.last_rgba
             && *pts == frame.pts
             && *last_size == size
@@ -298,7 +354,8 @@ pub fn describe(demuxer: &mut dyn Demuxer) -> Result<(Track, VideoInfo)> {
         duration > 0.0 && duration <= crate::model::MAX_DURATION && (1..=16_384).contains(&track.width) && (1..=16_384).contains(&track.height),
         "Unsupported video dimensions or duration"
     );
-    let info = VideoInfo { duration, width: track.width, height: track.height, fps: fps as f32, has_audio };
+    let (width, height) = track.shown_size();
+    let info = VideoInfo { duration, width, height, fps: fps as f32, has_audio };
     Ok((track, info))
 }
 

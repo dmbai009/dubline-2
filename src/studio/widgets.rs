@@ -595,7 +595,7 @@ pub(super) fn stock_focus_ring(ctx: &egui::Context) {
         data.remove::<egui::Id>(drawn);
         own
     }) == Some(id);
-    if own || ctx.egui_wants_keyboard_input() {
+    if own || ctx.text_edit_focused() {
         return;
     }
     if let Some(response) = ctx.read_response(id) {
@@ -727,6 +727,47 @@ pub(super) fn range(
     response
 }
 
+/// Whether the pointer or an arrow key is held down, anywhere.
+pub(super) fn holding(ui: &Ui) -> bool {
+    ui.input(|input| input.pointer.any_down() || input.key_down(egui::Key::ArrowLeft) || input.key_down(egui::Key::ArrowRight))
+}
+
+/// Whether an edit of a slider still goes on: the pointer or an arrow key is held on it.
+/// What it changed is saved once it ends.
+pub(super) fn held(ui: &Ui, response: &Response) -> bool {
+    response.dragged() || response.is_pointer_button_down_on() || response.has_focus() && holding(ui)
+}
+
+/// Ends the edit of a number field at a press elsewhere. A click takes the focus from it
+/// anyway, but a drag does not, and what was typed would be applied after the drag.
+fn leave_on_press(ui: &Ui, field: &Response) {
+    if field.has_focus() && !field.hovered() && ui.input(|input| input.pointer.any_pressed()) {
+        field.surrender_focus();
+    }
+}
+
+/// A number field that keeps what is typed or dragged to itself (under `key`) and returns it
+/// once the edit ends. Escape drops it.
+pub(super) fn number(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, value: f64, field: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>) -> Option<f64> {
+    let key = egui::Id::unique(("number-field", key));
+    let pass = ui.ctx().cumulative_pass_nr();
+    // An edit whose field went away unfinished is not picked up again later.
+    let draft = ui.data(|data| data.get_temp::<(f64, u64)>(key)).filter(|(_, seen)| pass.saturating_sub(*seen) <= 1);
+    let mut shown = draft.map_or(value, |(draft, _)| draft);
+    let response = ui.add(field(egui::DragValue::new(&mut shown)).clamp_existing_to_range(false));
+    leave_on_press(ui, &response);
+    if draft.is_none() && !response.changed() {
+        return None;
+    }
+    if response.dragged() || response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(key, (shown, pass)));
+        return None;
+    }
+    ui.data_mut(|data| data.remove::<(f64, u64)>(key));
+    let cancelled = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    (!cancelled && (shown - value).abs() > 1e-6).then_some(shown)
+}
+
 /// Keyboard state of an open dropdown: the highlighted option, the search query
 /// and the type-ahead buffer (`dropdown.js`).
 #[derive(Clone, Default)]
@@ -810,6 +851,12 @@ pub(super) fn select(
     let visible: Vec<usize> = (0..options.len())
         .filter(|&index| state.query.is_empty() || options[index].to_lowercase().contains(&state.query.to_lowercase()))
         .collect();
+    // A search moves the highlight to its first result.
+    if !visible.contains(&state.active)
+        && let Some(first) = visible.first()
+    {
+        state.active = *first;
+    }
     // Keys reach a focused dropdown, and an open one whichever way it was opened.
     if (response.has_focus() || was_open) && enabled {
         if response.has_focus() {
@@ -910,9 +957,14 @@ pub(super) fn select(
                 if !was_open {
                     search.request_focus();
                 }
+                // Enter takes the focus from the field in the same frame.
+                if (search.has_focus() || search.lost_focus()) && was_open && ui.input(|input| input.key_pressed(egui::Key::Enter)) && visible.contains(&state.active) {
+                    chosen = Some(state.active);
+                    ui.close();
+                }
                 if search.has_focus() {
                     ui.memory_mut(|memory| memory.set_focus_lock_filter(search.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
-                    let (down, up, enter) = ui.input(|input| (input.key_pressed(egui::Key::ArrowDown), input.key_pressed(egui::Key::ArrowUp), input.key_pressed(egui::Key::Enter)));
+                    let (down, up) = ui.input(|input| (input.key_pressed(egui::Key::ArrowDown), input.key_pressed(egui::Key::ArrowUp)));
                     let at = visible.iter().position(|&index| index == state.active);
                     let last = visible.len().saturating_sub(1);
                     if down || up {
@@ -921,10 +973,6 @@ pub(super) fn select(
                             state.active = *next;
                             state.scroll = true;
                         }
-                    }
-                    if enter && visible.contains(&state.active) {
-                        chosen = Some(state.active);
-                        ui.close();
                     }
                 }
                 ui.add_space(5.0);
@@ -1043,6 +1091,17 @@ pub(super) fn slider<N: egui::emath::Numeric>(
     decimals: usize,
     suffix: &str,
 ) -> Response {
+    slider_edit(ui, value, range, decimals, suffix).0
+}
+
+/// [`slider`], and whether the edit of its handle or of its number still goes on.
+pub(super) fn slider_edit<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    decimals: usize,
+    suffix: &str,
+) -> (Response, bool) {
     let palette = Palette::of(ui.ctx());
     let (low, high) = (range.start().to_f64(), range.end().to_f64());
     let width = ui.spacing().slider_width.max(48.0);
@@ -1116,5 +1175,12 @@ pub(super) fn slider<N: egui::emath::Numeric>(
         *value = edited;
         response.mark_changed();
     }
-    response | field
+    leave_on_press(ui, &field);
+    let editing = held(ui, &response) || field.dragged() || field.has_focus();
+    (response | field, editing)
 }
+
+#[cfg(test)]
+pub(super) mod bench;
+#[cfg(test)]
+mod control_tests;

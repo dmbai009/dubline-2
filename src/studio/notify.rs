@@ -426,7 +426,7 @@ pub(super) struct Background {
     /// The chat was scrolled to that message already.
     pub chat_scrolled: bool,
     /// The connection loss was notified, so its return is news too.
-    lost: bool,
+    pub(super) lost: bool,
     /// When to give unused memory back after hiding.
     trim_after: Option<Instant>,
     /// The task running last: what it does and the file it writes.
@@ -451,6 +451,7 @@ impl Studio {
             #[cfg(not(windows))]
             let _ = frame.window_handle();
         }
+        let was_hidden = self.background.hidden;
         let events = self.background.port.as_mut().map(|port| port.events()).unwrap_or_default();
         for event in events {
             match event {
@@ -464,9 +465,16 @@ impl Studio {
         }
         let seen = self.seen(ctx);
         if seen == Seen::Focused {
-            self.background.notifier.seen();
+            if self.prefs.notifications.background_only {
+                self.background.notifier.seen();
+            } else {
+                // Notifications are wanted in front too, so what a pause holds back still comes.
+                self.background.notifier.unread = 0;
+            }
         }
+        // A window an event above brought back still counts as minimized in this pass.
         if self.prefs.tray.minimize
+            && !was_hidden
             && !self.background.hidden
             && self.background.port.is_some()
             && ctx.input(|input| input.viewport().minimized.unwrap_or(false))
@@ -938,6 +946,9 @@ impl Studio {
         tray::State { tooltip, attention: unread > 0, menu: entries }
     }
 }
+
+#[cfg(test)]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {

@@ -129,6 +129,8 @@ pub struct Chain {
     next: usize,
     current: Option<(Backend, Guarded)>,
     failures: Vec<String>,
+    /// The factory whose decoder showed pictures last, with the failures known then.
+    proven: Option<(usize, usize)>,
     deadline: Duration,
 }
 
@@ -140,7 +142,7 @@ impl Chain {
 
     /// Like [`Chain::open`], with a custom per-call deadline for the watchdog.
     pub fn with_deadline(track: &Track, factories: Vec<Factory>, deadline: Duration) -> Result<Self> {
-        let mut chain = Self { track: track.clone(), factories, next: 0, current: None, failures: Vec::new(), deadline };
+        let mut chain = Self { track: track.clone(), factories, next: 0, current: None, failures: Vec::new(), proven: None, deadline };
         chain.open_next()?;
         Ok(chain)
     }
@@ -203,12 +205,19 @@ impl VideoDecoder for Chain {
     }
 
     fn receive(&mut self) -> Option<VideoFrame> {
-        self.current.as_mut()?.1.receive()
+        let frame = self.current.as_mut()?.1.receive()?;
+        self.proven = Some((self.next - 1, self.failures.len()));
+        Some(frame)
     }
 
     fn reset_for_seek(&mut self) {
         if let Some((_, decoder)) = &mut self.current {
             decoder.reset_for_seek();
+        } else if let Some((factory, failures)) = self.proven {
+            // The last decoder gave up on a damaged part; it may well play another.
+            self.next = factory;
+            self.failures.truncate(failures);
+            let _ = self.open_next();
         }
     }
 }

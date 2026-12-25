@@ -161,3 +161,33 @@ impl Demuxer for Avi {
         Some(stream.chunks.iter().zip(&self.times[track]).filter(|(chunk, _)| chunk.key && chunk.size > 0).map(|(_, time)| *time).collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_formats_name_their_samples() {
+        let wave = |format_tag, bits_per_sample, block_align, extra: &[u8]| {
+            wave_pcm(&avi::WaveFormat { format_tag, channels: 2, sample_rate: 48_000, avg_bytes_per_sec: 0, block_align, bits_per_sample, extra: extra.to_vec() })
+                .map(|format| (format.bits, format.float, format.signed, format.big_endian))
+        };
+        // Eight bits are unsigned, more are signed.
+        assert_eq!(wave(1, 8, 2, &[]), Some((8, false, false, false)));
+        assert_eq!(wave(1, 16, 4, &[]), Some((16, false, true, false)));
+        assert_eq!(wave(1, 24, 6, &[]), Some((24, false, true, false)));
+        assert_eq!(wave(1, 32, 8, &[]), Some((32, false, true, false)));
+        assert_eq!(wave(3, 32, 8, &[]), Some((32, true, true, false)));
+        assert_eq!(wave(3, 64, 16, &[]), Some((64, true, true, false)));
+        // Twenty bits fill three bytes, and a missing depth follows from the block.
+        assert_eq!(wave(1, 20, 6, &[]), Some((24, false, true, false)));
+        assert_eq!(wave(1, 0, 4, &[]), Some((16, false, true, false)));
+        // WAVE_FORMAT_EXTENSIBLE: valid bits, speakers, then the format it extends.
+        let extensible = |tag: u8| [&[24, 0, 3, 0, 0, 0, tag, 0, 0, 0, 0, 0, 0x10, 0][..], &[0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]].concat();
+        assert_eq!(wave(0xFFFE, 24, 6, &extensible(1)), Some((24, false, true, false)));
+        assert_eq!(wave(0xFFFE, 32, 8, &extensible(3)), Some((32, true, true, false)));
+        assert_eq!(wave(0xFFFE, 32, 8, &extensible(0x55)), None);
+        assert_eq!(wave(0xFFFE, 32, 8, &[24, 0, 3]), None);
+        assert_eq!(wave(0x55, 0, 1, &[]), None);
+    }
+}

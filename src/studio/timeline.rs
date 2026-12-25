@@ -67,7 +67,7 @@ pub(super) struct TimelineView {
     role_drag: Option<RoleDrag>,
     height_drag: Option<(String, f32, f32)>,
     map_drag: Option<MapDrag>,
-    selecting: Option<f64>,
+    pub selecting: Option<f64>,
     pub(super) take_drag: Option<TakeDrag>,
     pub follow: bool,
     /// Where the lane context menu was opened: time and role.
@@ -620,6 +620,8 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let roles = self.track_order();
         let mut close = false;
+        // A click that chooses in the open list lies outside the picker, but belongs to it.
+        let listing = egui::Popup::is_any_open(ui.ctx());
         let area = egui::Area::new(egui::Id::unique("timeline-filter-picker"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor.left_bottom() + Vec2::new(0.0, 5.0))
@@ -699,7 +701,7 @@ impl Studio {
             });
         if close
             || ui.input(|input| input.key_pressed(egui::Key::Escape))
-            || area.response.clicked_elsewhere() && !ui.rect_contains_pointer(anchor)
+            || !listing && area.response.clicked_elsewhere() && !ui.rect_contains_pointer(anchor)
         {
             self.tl.picker = false;
         }
@@ -1735,6 +1737,7 @@ impl Studio {
                     let drag = self.tl.role_drag.take().expect("role drag");
                     if (drag.pointer - drag.origin).abs() > 4.0
                         && let Some((target, after)) = role_drag_target
+                        && target != drag.role
                     {
                         let order: Vec<String> = roles.iter().filter(|role| **role != drag.role).cloned().collect();
                         let mut index = order.iter().position(|role| *role == target).unwrap_or(order.len());
@@ -1881,6 +1884,32 @@ impl Studio {
         }
     }
 
+    /// Deleting a track asks where its lines go; an empty one is only confirmed.
+    pub(super) fn ask_role_deletion(&mut self, role: String) {
+        let lang = self.prefs.locale;
+        let lines = self.scene.lines.iter().filter(|line| line.character == role).count();
+        if lines == 0 {
+            let mut prompt = prompt::Prompt::confirm(
+                lang.tf("track.deleteEmpty", &[("name", &role)]),
+                prompt::PromptAction::DeleteRole(role),
+            );
+            prompt.danger = true;
+            self.ask(prompt);
+        } else {
+            let takes = self.scene.lines.iter().filter(|line| line.character == role && line.take.asset.is_some()).count();
+            let mut choices: Vec<String> = self.track_order().iter().filter(|name| **name != role).cloned().collect();
+            choices.push(lang.tr("track.new").to_owned());
+            let mut prompt = prompt::Prompt::confirm(
+                format!("{}\n\n{}", lang.tf("track.deleteTitle", &[("name", &role)]), lang.tf("track.deleteCounts", &[("n", &lines), ("m", &takes)])),
+                prompt::PromptAction::DeleteTrack(role),
+            );
+            prompt.choices = Some((choices, 0));
+            prompt.text = Some(String::new());
+            prompt.confirm_key = "track.transfer";
+            self.ask(prompt);
+        }
+    }
+
     fn timeline_action(&mut self, action: Action) {
         let lang = self.prefs.locale;
         match action {
@@ -1931,29 +1960,7 @@ impl Studio {
                 prompt.text = Some(role);
                 self.ask(prompt);
             }
-            Action::DeleteRole(role) => {
-                let lines = self.scene.lines.iter().filter(|line| line.character == role).count();
-                if lines == 0 {
-                    let mut prompt = prompt::Prompt::confirm(
-                        lang.tf("track.deleteEmpty", &[("name", &role)]),
-                        prompt::PromptAction::DeleteRole(role),
-                    );
-                    prompt.danger = true;
-                    self.ask(prompt);
-                } else {
-                    let takes = self.scene.lines.iter().filter(|line| line.character == role && line.take.asset.is_some()).count();
-                    let mut choices: Vec<String> = self.track_order().iter().filter(|name| **name != role).cloned().collect();
-                    choices.push(lang.tr("track.new").to_owned());
-                    let mut prompt = prompt::Prompt::confirm(
-                        format!("{}\n\n{}", lang.tf("track.deleteTitle", &[("name", &role)]), lang.tf("track.deleteCounts", &[("n", &lines), ("m", &takes)])),
-                        prompt::PromptAction::DeleteTrack(role),
-                    );
-                    prompt.choices = Some((choices, 0));
-                    prompt.text = Some(String::new());
-                    prompt.confirm_key = "track.transfer";
-                    self.ask(prompt);
-                }
-            }
+            Action::DeleteRole(role) => self.ask_role_deletion(role),
             Action::AddRole => {
                 let mut prompt = prompt::Prompt::confirm(lang.tr("editor.trackPrompt").into(), prompt::PromptAction::AddRole);
                 prompt.text = Some(String::new());
@@ -2017,9 +2024,9 @@ impl Studio {
                 if let Some(latency) = latency {
                     // Dragging right makes takes sound later, so the correction decreases.
                     let ms = (latency - delta * 1000.0).round().clamp(-1000.0, 1000.0);
-                    let noise = self.scene.noise_reduction.actors.get(&self.prefs.name).cloned().unwrap_or_default();
+                    let noise = self.with_newest(|scene| scene.noise_reduction.actors.get(&self.prefs.name).cloned()).unwrap_or_default();
                     self.edit_room(Edit::ActorAudio { noise, delay: ms });
-                } else if let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() {
+                } else if let Some(line) = self.newest_line(id) {
                     let mut next = line.clone();
                     next.take.audio_start = Some(((start + delta).max(0.0) * 1000.0).round() / 1000.0);
                     self.edit_room(Edit::UpdateLine { expected: line, line: next.clone() });
@@ -2029,7 +2036,7 @@ impl Studio {
                 }
             }
             Action::TakeTrim(id, end, value) => {
-                let Some(line) = self.scene.lines.iter().find(|line| line.id == id).cloned() else { return };
+                let Some(line) = self.newest_line(id) else { return };
                 let Some(length) = self.take_length(&line) else { return };
                 let (mut from, mut to) = trim_bounds(&line.take, length);
                 if end {
@@ -2858,8 +2865,7 @@ impl Studio {
             }
         }
         let personal = self.monitor.is_some();
-        let mut mix = self.monitor.clone().unwrap_or_else(|| self.scene.mix.clone());
-        let mut changed = false;
+        let mut mix = self.monitor.clone().unwrap_or_else(|| self.with_newest(|scene| scene.mix.clone()));
         let mut commit = false;
         let mut y = sources.bottom();
         for (channel, name) in rows {
@@ -2895,24 +2901,28 @@ impl Studio {
                         } else {
                             channel_mix.solo = !value;
                         }
-                        changed = true;
                         commit = true;
                     }
                 }
             });
             child.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let mut volume = f64::from(channel_mix.volume);
+                let draft = self.mix_draft.as_ref().filter(|(of, changed, _)| *of == personal && changed == channel).map(|(.., volume)| *volume);
+                let mut volume = f64::from(draft.unwrap_or(channel_mix.volume));
                 let width = (ui.available_width() - 40.0).max(30.0);
                 let response = widgets::range(ui, &mut volume, 0.0..=1.5, width, &format!("{} volume", lang.tr(name)));
                 if response.double_clicked() {
                     volume = 1.0;
                 }
                 if response.changed() || response.double_clicked() {
-                    channel_mix.volume = volume as f32;
-                    changed = true;
+                    self.mix_draft = Some((personal, (*channel).to_owned(), volume as f32));
                 }
-                commit |= response.drag_stopped() || response.clicked() || response.double_clicked();
+                if !widgets::held(ui, &response)
+                    && let Some((_, _, volume)) = self.mix_draft.take_if(|(of, changed, _)| *of == personal && changed == channel)
+                {
+                    channel_mix.volume = volume;
+                    commit = true;
+                }
                 ui.label(RichText::new(format!("{}%", (volume * 100.0).round())).size(11.0).color(palette.text));
             });
             if *channel != "dub" {
@@ -2920,22 +2930,18 @@ impl Studio {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(RichText::new(lang.tr("studio.offset")).size(11.0).color(palette.text));
                     let enabled = self.can_mix() && !personal;
-                    let response = ui.add_enabled(
-                        enabled,
-                        egui::DragValue::new(&mut channel_mix.offset).speed(0.01).range(-43_200.0..=43_200.0).max_decimals(3),
-                    );
-                    if response.changed() {
-                        changed = true;
+                    let offset = ui.add_enabled_ui(enabled, |ui| {
+                        widgets::number(ui, ("channel-offset", *channel), channel_mix.offset, |field| field.speed(0.01).range(-43_200.0..=43_200.0).max_decimals(3))
+                    });
+                    if let Some(offset) = offset.inner {
+                        channel_mix.offset = offset;
+                        commit = true;
                     }
-                    commit |= response.drag_stopped() || response.lost_focus();
                     ui.label(RichText::new("s").size(11.0).color(palette.text));
                 });
             }
         }
-        if changed {
-            self.mix_draft = Some((personal, mix.clone()));
-        }
-        if commit && let Some((personal, mix)) = self.mix_draft.take() {
+        if commit {
             let personal = personal || !self.can_mix();
             actions.push(Action::Mix(Box::new(mix), personal));
         }
@@ -3266,7 +3272,15 @@ fn scrollbar(ui: &mut Ui, id: &str, track: Rect, offset: f32, content: f32, view
 }
 
 impl Studio {
-    fn apply_timeline_drag(&mut self, drag: Drag) {
+    fn apply_timeline_drag(&mut self, mut drag: Drag) {
+        // A guest's quick moves add up before the host has answered the first.
+        for original in &mut drag.original {
+            if self.scene.lines.contains(original)
+                && let Some(newest) = self.newest_line(original.id)
+            {
+                *original = newest;
+            }
+        }
         let candidates: Vec<_> = drag
             .original
             .iter()
@@ -3284,8 +3298,7 @@ impl Studio {
             return;
         }
         self.select(drag.primary, false);
-        self.selected
-            .extend(drag.original.iter().map(|line| line.id));
+        self.selected = drag.original.iter().map(|line| line.id).collect();
     }
 
     /// Alt+↑/↓: every selected line moves to the track just above or below its own
@@ -3295,7 +3308,7 @@ impl Studio {
         let Some(primary) = self.draft.as_ref().map(|line| line.id) else {
             return;
         };
-        let original: Vec<Line> = self.scene.lines.iter().filter(|line| self.selected.contains(&line.id)).cloned().collect();
+        let original: Vec<Line> = self.newest_scene().lines.iter().filter(|line| self.selected.contains(&line.id)).cloned().collect();
         let Some(targets) = track_shift(&original, &self.scene.roles, direction) else {
             self.overlays.toast(self.prefs.locale.tr("timeline.trackBoundary"));
             return;
@@ -3314,7 +3327,7 @@ impl Studio {
             return;
         }
         self.select(primary, false);
-        self.selected.extend(original.iter().map(|line| line.id));
+        self.selected = original.iter().map(|line| line.id).collect();
     }
 
     pub(super) fn nudge_selection(&mut self, offset: f64, hovered_role: Option<String>) {
@@ -3529,3 +3542,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tool_tests;

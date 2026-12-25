@@ -251,7 +251,7 @@ fn colour_comes_from_the_bitstream_with_the_container_as_fallback() -> Result<()
     // SDR clips that say nothing are BT.709 for HD-like sizes once guessed.
     let sdr = Player::with_factories(&clip("vp9_8.webm"), software())?.frame_at(0.5)?;
     assert!(!sdr.color.is_hdr());
-    assert_eq!(ColorInfo::default().guess(720).matrix, Matrix::Bt709);
+    assert_eq!(ColorInfo::default().guess(1280, 720).matrix, Matrix::Bt709);
     Ok(())
 }
 
