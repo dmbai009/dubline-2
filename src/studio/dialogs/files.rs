@@ -225,6 +225,7 @@ impl Studio {
                     ));
                 }
                 copy_pack(&path, &destination, &cancel)?;
+                archive::register_path(&destination);
                 Ok(scene)
             })())
         });
@@ -253,7 +254,9 @@ impl Studio {
                 let scene = voxalike::import(file.path(), &store)?;
                 validate_scene_video(&scene, &store)?;
                 file.as_file().sync_all()?;
-                file.persist(crate::archive::long(&dir.join(pack.filename()))).map_err(|failed| failed.error)?;
+                let target = dir.join(pack.filename());
+                file.persist(crate::archive::long(&target)).map_err(|failed| failed.error)?;
+                archive::register_path(&target);
                 Ok(scene)
             })())
         });

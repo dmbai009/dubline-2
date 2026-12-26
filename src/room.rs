@@ -26,12 +26,14 @@ use uuid::Uuid;
 pub mod delta;
 mod error;
 mod history;
+mod recordings;
 mod session;
 mod state;
 
 pub use session::{Link, LinkEvent, Timing};
 pub use error::Error;
 pub use state::State;
+pub(crate) use recordings::UnverifiedRecording;
 use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer, same_name};
 
 const NOISE: &str = "Noise_NK_25519_ChaChaPoly_BLAKE2s";
@@ -295,6 +297,8 @@ enum Request {
         #[serde(default = "fetches_from_peers")]
         peers: bool,
     },
+    /// Hashes of already cached recordings. Only sent to hosts advertising this feature.
+    RecordingInfo { token: String, names: Vec<String> },
     Leave {
         token: String,
     },
@@ -355,7 +359,8 @@ enum Response {
         error: Error,
     },
     Joined(String),
-    JoinedScene { token: String, scene: Option<String> },
+    JoinedScene { token: String, scene: Option<String>, #[serde(default)] recording_info: bool },
+    Recordings(Vec<Option<Asset>>),
     Snapshot(Option<Box<Snapshot>>),
     /// A poll answer with the host clock, used to synchronize watch-together.
     Polled {
@@ -922,6 +927,7 @@ impl Request {
             Request::Join { version, .. } => return *version,
             Request::Poll { token, .. }
             | Request::Locate { token, .. }
+            | Request::RecordingInfo { token, .. }
             | Request::Leave { token }
             | Request::Edit { token, .. }
             | Request::Download { token, .. }
@@ -1511,7 +1517,7 @@ fn answer(
                 );
                 state.revision += 1;
                 if include_scene {
-                    Response::JoinedScene { token, scene: state.active_session.clone() }
+                    Response::JoinedScene { token, scene: state.active_session.clone(), recording_info: true }
                 } else {
                     Response::Joined(token)
                 }
@@ -1553,6 +1559,19 @@ fn answer(
         }
         // Sessions are served before requests reach here.
         Request::Open { .. } => bail!("Unexpected live session request"),
+        Request::RecordingInfo { token, names } => {
+            ensure!(names.len() <= recordings::BATCH, "Too many recordings");
+            {
+                let mut room = lock(state);
+                room.authorize(&token)?;
+                let shared = room.scene.asset_refs();
+                ensure!(names.iter().all(|name| name.starts_with("recordings/")
+                    && room.scene.media.original_video.as_deref() != Some(name.as_str())
+                    && shared.contains(name.as_str())), "Asset is unavailable to guests");
+            }
+            let files = names.iter().map(|name| describe_once(store, name).ok()).collect();
+            wire.send(&Response::Recordings(files))?;
+        }
         Request::Locate { token, asset, peers: fetches } => {
             let peers = {
                 let mut state = lock(state);
@@ -1877,6 +1896,8 @@ pub struct Guest {
     tunnel: Option<String>,
     /// Files received from other participants instead of the host.
     peer_downloads: Arc<AtomicUsize>,
+    recording_info: bool,
+    verified: Arc<recordings::Verified>,
     /// Whether this guest shares media with other participants and fetches from them
     /// (`p2p`): off until the participant agrees.
     peer_sharing: Arc<AtomicBool>,
@@ -1931,6 +1952,8 @@ impl Guest {
             relay_room,
             tunnel,
             peer_downloads: Arc::new(AtomicUsize::new(0)),
+            recording_info: false,
+            verified: Arc::default(),
             peer_sharing: Arc::new(AtomicBool::new(false)),
             withdraw: Arc::new(AtomicBool::new(false)),
             target: Arc::new(Mutex::new(Target { id: None })),
@@ -1953,7 +1976,7 @@ impl Guest {
         }
     }
 
-    fn admit(&self, version: u16, code: &str, author: &str, device: &str) -> Result<String> {
+    fn admit(&mut self, version: u16, code: &str, author: &str, device: &str) -> Result<String> {
         let mut wire = self
             .connect()
             .context("Opening an encrypted room socket")?;
@@ -1969,7 +1992,8 @@ impl Guest {
             .response()
             .context("Reading the room admission response")?
         {
-            Response::JoinedScene { token, scene } => {
+            Response::JoinedScene { token, scene, recording_info } => {
+                self.recording_info = recording_info;
                 lock(&self.target).id = scene;
                 Ok(token)
             }
@@ -2205,7 +2229,7 @@ impl Guest {
         let missing: Vec<&str> = scene
             .asset_refs()
             .into_iter()
-            .filter(|name| store.path(name).is_ok_and(|path| !path.is_file()))
+            .filter(|name| self.needs_media(store, name) || revision.is_some() && name.starts_with("recordings/"))
             .collect();
         self.sync_files(store, &missing, revision, cancel, progress)
     }
@@ -2214,6 +2238,7 @@ impl Guest {
     pub(crate) fn sync_files(&self, store: &Store, missing: &[&str], revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
         // Legacy polling also passes snapshots without any new media.
         let _keep_alive = revision.filter(|_| !missing.is_empty()).map(|rev| self.keep_alive(rev, Duration::from_secs(15)));
+        let stale = self.check_cached(store, missing, cancel)?;
         let count = missing.len().max(1) as f32;
         // A participant that fails once is not asked again in this batch: an unreachable
         // one would otherwise cost a timeout for every file.
@@ -2221,7 +2246,7 @@ impl Guest {
         let mut lost = MissingMedia { files: Vec::new(), refusals: Vec::new() };
         for (index, &name) in missing.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
-            if store.path(name)?.is_file() {
+            if !stale.contains_key(name) && !self.needs_media(store, name) {
                 continue;
             }
             let target = store.path(name)?;
@@ -2256,11 +2281,7 @@ impl Guest {
             {
                 progress((index as f32 + 1.0) / count);
                 self.peer_downloads.fetch_add(1, Ordering::Relaxed);
-                match store.commit(name, file) {
-                    Ok(()) => {}
-                    Err(_) if store.describe(name).is_ok_and(|local| local.sha256 == info.sha256 && local.size == info.size) => {}
-                    Err(error) => return Err(error),
-                }
+                self.install_media(store, info, file, stale.get(name))?;
                 continue;
             }
             let info = download_media(|| self.connect(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
@@ -2274,14 +2295,7 @@ impl Guest {
                 }
                 info => info?,
             };
-            match store.commit(name, file) {
-                Ok(()) => {}
-                Err(_)
-                    if store.describe(name).is_ok_and(|local| {
-                        local.sha256 == info.sha256 && local.size == info.size
-                    }) => {}
-                Err(error) => return Err(error),
-            }
+            self.install_media(store, &info, file, stale.get(name))?;
         }
         if lost.files.is_empty() { Ok(()) } else { Err(lost.into()) }
     }
@@ -3105,6 +3119,37 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_with_stale_audio_repairs_it_with_new_and_older_hosts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, guest, local) = claimed_room(dir.path())?;
+        let store = lock(&host.store).clone();
+        let asset = wav(&store)?;
+        let mut scene = host.snapshot().scene;
+        scene.lines[0].take = Take {
+            id: Some("one".into()), recorded_by: Some("Alice".into()),
+            asset: Some(asset.clone()), ..Take::default()
+        };
+        host.replace(scene.clone(), vec![])?;
+        assert!(guest.recording_info);
+        guest.sync(&local, &scene)?;
+        guest.leave()?;
+        let path = local.path(&asset)?;
+        let original = std::fs::read(&path)?;
+        for legacy in [false, true] {
+            let mut damaged = original.clone();
+            damaged[44..].fill(0);
+            std::fs::write(&path, damaged)?;
+            let mut again = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+            if legacy { again.recording_info = false; }
+            again.sync(&local, &scene)?;
+            assert_eq!(std::fs::read(&path)?, original);
+            assert!(!again.needs_media(&local, &asset));
+            again.leave()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn an_edit_in_transit_at_shutdown_is_retryable() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let (host, guest, _) = claimed_room(workspace.path())?;
@@ -3481,6 +3526,7 @@ mod tests {
             let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into(), offset: 0 })?;
             assert!(text.contains("unavailable"), "{asset}: {text}");
             assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into(), peers: true })?.contains("unavailable"));
+            assert!(refused(&host, &Request::RecordingInfo { token: guest.token.clone(), names: vec![asset.into()] })?.contains("unavailable"));
         }
         // Take uploads that are not room recordings, too large, or not what they claim.
         let take = wav(&local)?;

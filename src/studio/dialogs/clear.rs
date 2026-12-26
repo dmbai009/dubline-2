@@ -16,65 +16,24 @@ const DATA_FILES: [&str; 8] = [
     "pending-take.json",
 ];
 
-/// Whether the name before the first dot is an identifier, as Dubline names what it stores
-/// (`<id>.mp4`, `<id>.partial.wav`). Only the form with hyphens counts: a checksum, which
-/// other programs name files by, would pass for the one without.
-fn identified(name: &str) -> bool {
-    let id = name.split('.').next().unwrap_or_default();
-    id.len() == 36 && Uuid::parse_str(id).is_ok()
-}
-
-/// A file being written when Dubline or the computer stopped.
-fn unfinished(name: &str) -> bool {
-    name.starts_with(".tmp")
-}
-
-/// A deleted recording: when it was recycled and its former name.
-fn recycled(name: &str) -> bool {
-    name.split_once('-').is_some_and(|(stamp, original)| stamp.parse::<u64>().is_ok() && archive::safe_asset(&format!("recordings/{original}")))
-}
-
-/// A ZIP with a dub video, which every saved pack has.
-fn is_pack(path: &Path) -> bool {
-    let Some(zip) = fs::File::open(path).ok().and_then(|file| zip::ZipArchive::new(file).ok()) else { return false };
-    zip.file_names().any(|name| {
-        let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
-        name.eq_ignore_ascii_case("dub_video.mp4") || name.eq_ignore_ascii_case("dub_video.webm")
-    })
-}
-
-/// The files directly in `dir` that `ours` recognizes by name and path.
-fn collect(dir: &Path, found: &mut Vec<PathBuf>, ours: impl Fn(&str, &Path) -> bool) {
-    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = file.path();
-        let name = file.file_name().to_string_lossy().into_owned();
-        if file.file_type().is_ok_and(|kind| kind.is_file()) && (unfinished(&name) || ours(&name, &path)) {
-            found.push(path);
-        }
-    }
-}
-
-/// What a projects folder holds of Dubline's: the files, and the folders it made for them.
+/// Gather managed files, never guessing from a .tmp prefix or a UUID. A leftover
+/// receipt is harmless even after a crash removed its media before its receipt.
 fn project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut files = Vec::new();
-    let scenes = root.join("scenes");
-    collect(&scenes, &mut files, |name, _| identified(name));
-    // Media a scene uses is Dubline's whatever its name.
-    let mut used = BTreeSet::new();
-    for scene in &files {
-        if let Ok(document) = fs::read(scene).map_err(anyhow::Error::from).and_then(|bytes| Ok(serde_json::from_slice::<workspace::Document>(&bytes)?)) {
-            used.extend(workspace::references(&document.scene, &document.trash));
+    let mut files: Vec<_> = workspace::project_files(root).into_iter().collect();
+    files.extend(archive::ownership_files(root));
+    let folders = workspace::FOLDERS.iter().copied().chain([archive::OWNERSHIP])
+        .map(|folder| root.join(folder)).filter(|dir| archive::plain_dir(dir))
+        .chain([root.to_owned()]).collect();
+    (files, folders)
+}
+
+fn collect(dir: &Path, found: &mut Vec<PathBuf>, ours: impl Fn(&str) -> bool) {
+    if !archive::plain_dir(dir) { return; }
+    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if file.file_type().is_ok_and(|kind| kind.is_file()) && ours(&file.file_name().to_string_lossy()) {
+            found.push(file.path());
         }
     }
-    for folder in ["media", "recordings"] {
-        collect(&root.join(folder), &mut files, |name, _| identified(name) || used.contains(&format!("{folder}/{name}")));
-    }
-    collect(&root.join("packs"), &mut files, |_, path| is_pack(path));
-    collect(&root.join(workspace::RECYCLE), &mut files, |name, _| recycled(name));
-    // The only scene of early versions.
-    files.extend(Some(root.join("scene.json")).filter(|path| path.is_file()));
-    let folders = ["media", "recordings", "packs", workspace::RECYCLE].map(|folder| root.join(folder));
-    (files, folders.into_iter().chain([scenes, root.to_owned()]).collect())
 }
 
 /// Removes a file; one that a decoder or a scan is just letting go of gets a moment.
@@ -104,9 +63,11 @@ pub(super) fn clear(store: &Path, data: &Path) -> Result<()> {
         files.extend(more);
         folders.extend(made);
     }
-    collect(&data.join("pending-takes"), &mut files, |name, _| identified(name));
+    collect(&data.join("pending-takes"), &mut files, |name| {
+        name.strip_suffix(".json").is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok())
+    });
     folders.push(data.join("pending-takes"));
-    collect(data, &mut files, |name, _| DATA_FILES.contains(&name));
+    collect(data, &mut files, |name| DATA_FILES.contains(&name));
     folders.push(data.to_owned());
     super::super::setup::clean_leftovers(data);
     let mut failed = None;
@@ -132,6 +93,12 @@ mod tests {
         Ok(path)
     }
 
+    fn managed(path: PathBuf) -> Result<PathBuf> {
+        let path = write(path)?;
+        archive::register_path(&path);
+        Ok(path)
+    }
+
     fn pack(path: PathBuf, entry: &str) -> Result<PathBuf> {
         fs::create_dir_all(path.parent().context("a folder")?)?;
         let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
@@ -150,21 +117,23 @@ mod tests {
         let mut scene = Scene::new("Mine".into());
         scene.media.video = Some("media/older-name.mp4".into());
         library.save(&id(), &scene, &[])?;
+        let legacy = projects.join("scene.json");
+        fs::write(&legacy, serde_json::to_vec(&scene)?)?;
         let mut ours = vec![
-            write(projects.join("scenes").join(format!("{}.json", id())))?,
-            write(projects.join("scene.json"))?,
+            managed(projects.join("scenes").join(format!("{}.json", id())))?,
+            legacy,
             write(projects.join("media").join("older-name.mp4"))?,
-            write(projects.join("media").join(format!("{}.mp4", id())))?,
-            write(projects.join("media").join(".tmpA1b2C3.mp4"))?,
-            write(projects.join("recordings").join(format!("{}.wav", id())))?,
-            write(projects.join("recordings").join(format!("{}.partial.wav", id())))?,
-            write(projects.join("recordings").join(format!("{}.partial.json", id())))?,
-            write(projects.join("recycle").join(format!("1700000000000-{}.wav", id())))?,
-            pack(projects.join("packs").join("Any name.zip"), "Episode/dub_video.mp4")?,
+            managed(projects.join("media").join(format!("{}.mp4", id())))?,
+            managed(projects.join("media").join(".tmpA1b2C3.mp4"))?,
+            managed(projects.join("recordings").join(format!("{}.wav", id())))?,
+            managed(projects.join("recordings").join(format!("{}.partial.wav", id())))?,
+            managed(projects.join("recordings").join(format!("{}.partial.json", id())))?,
+            managed(projects.join("recycle").join(format!("1700000000000-{}.wav", id())))?,
+            pack(projects.join("packs").join("voxalike-episode.zip"), "Episode/dub_video.mp4")?,
             write(data.join("pending-takes").join(format!("{}.json", id())))?,
             write(data.join("audio-check").join("check-1.wav"))?,
             // Projects left in the default folder.
-            write(data.join("workspace").join("media").join(format!("{}.mp4", id())))?,
+            managed(data.join("workspace").join("media").join(format!("{}.mp4", id())))?,
         ];
         for name in DATA_FILES {
             ours.push(write(data.join(name))?);
@@ -190,6 +159,31 @@ mod tests {
             assert!(path.exists(), "{} is gone", path.display());
         }
         assert!(!data.join("workspace").exists() && !data.join("pending-takes").exists(), "Empty folders go");
+        Ok(())
+    }
+
+    #[test]
+    fn reset_spares_unrelated_names_even_when_they_resemble_our_own() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let projects = dir.path().join("Dubline");
+        let id = Uuid::new_v4();
+        let files = [
+            write(projects.join("scene.json"))?,
+            write(projects.join("media/.tmp-personal.txt"))?,
+            write(projects.join("media/.tmpA1b2C3.mp4"))?,
+            write(projects.join("media").join(format!("{id}.mp4")))?,
+            write(projects.join("recordings").join(format!("{id}.notes")))?,
+            write(projects.join("recordings").join(format!("{id}.{id}.wav.bak")))?,
+            write(projects.join("scenes").join(format!("{id}.json")))?,
+            write(projects.join("recycle").join(format!("1700000000000-{id}.wav")))?,
+            pack(projects.join("packs/backup.zip"), "dub_video.mp4")?,
+            write(projects.join(archive::OWNERSHIP).join("personal.txt"))?,
+        ];
+        clear(&projects, &data)?;
+        for path in files {
+            assert!(path.exists(), "{} is gone", path.display());
+        }
         Ok(())
     }
 

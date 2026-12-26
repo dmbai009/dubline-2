@@ -346,6 +346,9 @@ fn deleting_all_data_removes_the_projects_and_reports_what_it_could_not() -> Res
     app.switch_document(Uuid::new_v4().to_string(), titled("Old work"), Vec::new())?;
     let clip = projects.join("media").join(format!("{}.mp4", Uuid::new_v4()));
     fs::write(&clip, b"media")?;
+    archive::register_path(&clip);
+    let other = projects.join("media").join(format!("{}.mp4", Uuid::new_v4()));
+    fs::write(&other, b"user file")?;
     let beside = dir.path().join("drive").join("Other work.txt");
     fs::write(&beside, b"keep")?;
     // Declined, nothing happens.
@@ -353,6 +356,7 @@ fn deleting_all_data_removes_the_projects_and_reports_what_it_could_not() -> Res
     assert!(workspace::is_workspace(&projects));
     app.answer(Prompt::confirm(String::new(), PromptAction::ClearData), true, false);
     assert!(!workspace::is_workspace(&projects) && !clip.exists());
+    assert_eq!(fs::read(other)?, b"user file");
     assert!(beside.exists(), "Only the projects folder is Dubline's");
     assert!(app.error && !app.close_confirmed, "Dubline stays open to say so");
     let message = app.prefs.locale.tf("desktop.clearData.error", &[("message", &"")]);

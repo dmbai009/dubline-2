@@ -329,6 +329,7 @@ enum TaskLabel {
     Key(String),
     /// Moving project data, in megabytes.
     Moving { done: u64, total: u64 },
+    VerifyingMove { done: u64, total: u64 },
 }
 
 impl TaskLabel {
@@ -337,6 +338,7 @@ impl TaskLabel {
             TaskLabel::Key(key) => lang.tr_or(key).to_owned(),
             TaskLabel::Import(_) => lang.tr("task.importingScene").to_owned(),
             TaskLabel::Moving { done, total } => lang.tf("storage.moving", &[("done", done), ("total", total)]),
+            TaskLabel::VerifyingMove { done, total } => lang.tf("storage.verifying", &[("done", done), ("total", total)]),
         }
     }
 }
@@ -364,6 +366,7 @@ enum Event {
     /// Files the host was missing arrived after the scene that uses them.
     MediaArrived(u64),
     WorkspaceCopied(Result<PathBuf>),
+    WorkspaceVerified(Vec<PathBuf>),
     /// Whether the project storage folder still accepts files: `Some(reason)` when not.
     Storage(Option<String>),
     MoveProgress(u64, u64),
@@ -596,26 +599,56 @@ fn last_scene(store: &Store, library: &Library, prefs: &mut Preferences) -> (Sce
     (scene, Vec::new(), problem)
 }
 
-/// The recording of an unsent take is not in the project folder, though the folder is there.
+/// Retrying these takes only helps after the person restores the recording.
 #[derive(Debug)]
-struct LostRecording;
+enum RecordingProblem {
+    Missing,
+    Damaged,
+}
 
-impl std::fmt::Display for LostRecording {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "The recording is not in the open project folder")
+impl RecordingProblem {
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Missing => "unsent.missing",
+            Self::Damaged => "unsent.damaged",
+        }
     }
 }
 
-impl std::error::Error for LostRecording {}
+impl std::fmt::Display for RecordingProblem {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.key())
+    }
+}
 
-/// Fails with [`LostRecording`] when the project folder lost the recording. It runs in the
-/// upload job: a folder on a network share that went away can take long to answer.
+impl std::error::Error for RecordingProblem {}
+
+/// Check the local WAV in the upload job, before hashing it or contacting the room.
+/// A missing drive or a read error can clear by itself and stays retryable.
 fn recording_here(store: &Store, name: Option<&str>) -> Result<()> {
-    let lost = match name {
-        Some(name) => !store.path(name)?.is_file() && store.root().is_dir(),
-        None => false,
+    use std::io::{BufReader, ErrorKind, Seek};
+    let path = store.path(name.ok_or(RecordingProblem::Missing)?).map_err(|_| RecordingProblem::Damaged)?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound && store.root().is_dir() => return Err(RecordingProblem::Missing.into()),
+        Err(error) => return Err(error.into()),
     };
-    ensure!(!lost, LostRecording);
+    let size = file.metadata()?.len();
+    let mut input = BufReader::new(file);
+    let header = hound::WavReader::new(&mut input).map(|wav| (wav.spec(), wav.duration()));
+    let start = input.stream_position()?;
+    let (spec, frames) = match header {
+        Ok(info) => info,
+        // hound also reports an incomplete header at EOF as an I/O error.
+        Err(hound::Error::IoError(error)) if start < size => return Err(error.into()),
+        Err(_) => return Err(RecordingProblem::Damaged.into()),
+    };
+    ensure!(
+        frames > 0 && spec.channels == 1 && spec.bits_per_sample == 16
+            && (8_000..=192_000).contains(&spec.sample_rate)
+            && u64::from(frames) * 2 <= size.saturating_sub(start),
+        RecordingProblem::Damaged
+    );
     Ok(())
 }
 
@@ -1056,11 +1089,15 @@ impl Studio {
             (Some(RoomError::ClipUnavailable), _) => self.prefs.locale.tr("free.clipUnavailable").to_owned(),
             (Some(RoomError::NotYours), _) => self.prefs.locale.tr("free.notYours").to_owned(),
             (Some(RoomError::AlreadyRecording), _) => self.prefs.locale.tr("free.alreadyRecording").to_owned(),
+            _ if error.is::<audio::NoMicrophoneInput>() => self.prefs.locale.tr("record.noInput").to_owned(),
             (_, Some(space)) => self.prefs.locale.tf(
                 "space.notEnough",
                 &[("needed", &workspace::size_text(space.needed)), ("free", &workspace::size_text(space.free))],
             ),
-            _ => format!("{error:#}"),
+            _ => match error.downcast_ref::<crate::room::UnverifiedRecording>() {
+                Some(asset) => self.prefs.locale.tf("files.verifyRecording", &[("file", &asset.0)]),
+                None => format!("{error:#}"),
+            },
         };
         if self.task.is_none() && self.operation.is_none() {
             self.overlays.toast(self.status.clone());
@@ -1869,11 +1906,14 @@ impl Studio {
         let (store, lang) = (self.store.clone(), self.prefs.locale);
         if !self.export_destination(&path) { return; }
         let cancel = self.begin("task.savingProject");
+        let guest = self.session.guest().cloned();
         self.task_output(&path);
         self.job(move || {
             Event::Operation(
                 cancel.clone(),
-                archive::save_cancellable(&path, &scene, &store, &cancel).map(|()| lang.tf("status.saved", &[("path", &path.display())])),
+                guest.as_ref().map_or(Ok(()), |guest| guest.check_export(&store, &scene, true, &cancel))
+                    .and_then(|()| archive::save_cancellable(&path, &scene, &store, &cancel))
+                    .map(|()| lang.tf("status.saved", &[("path", &path.display())])),
                 false,
             )
         });
@@ -1930,13 +1970,9 @@ impl Studio {
         });
     }
 
-    // Overwriting a file in the managed store can break every project referencing it.
+    // Exports belong to the user. Keep even a brand new file outside managed folders.
     fn export_destination(&mut self, path: &Path) -> bool {
-        if path.exists() && let Ok(parent) = archive::parent(path).canonicalize()
-            && ["recordings", "media"].iter().any(|dir| {
-                self.store.root().join(dir).canonicalize().is_ok_and(|managed| parent == managed)
-            })
-        {
+        if workspace::managed_destination(self.store.root(), path) {
             self.failure(anyhow::anyhow!("{}", self.prefs.locale.tr("files.protectedAsset")));
             return false;
         }
@@ -2025,6 +2061,7 @@ impl Studio {
         let cache = self.mix_cache.clone();
         let acceleration = self.prefs.acceleration;
         let lang = self.prefs.locale;
+        let guest = self.session.guest().cloned();
         let cancel = self.begin(task);
         self.task_output(&path);
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
@@ -2036,6 +2073,9 @@ impl Studio {
                 Ok(())
             };
             let result = (|| {
+                if let Some(guest) = &guest {
+                    guest.check_export(&store, &scene, false, &cancel)?;
+                }
                 if stems {
                     export_stems(&path, &scene, &store, &cache, duration, &cancel, progress)?;
                 } else {
@@ -2189,7 +2229,7 @@ impl Studio {
         if !self.guest() {
             return scene;
         }
-        let missing = |name: &str| self.store.path(name).is_ok_and(|path| !path.is_file());
+        let missing = |name: &str| self.session.guest().is_some_and(|guest| guest.needs_media(&self.store, name));
         if scene.original_audio().is_some_and(missing) {
             (scene.media.original, scene.media.original_track) = (None, -1);
         }
@@ -2884,14 +2924,15 @@ impl Studio {
         self.last_upload = Instant::now() - Duration::from_secs(10);
     }
 
-    /// A take whose recording is not in the project folder open now cannot be sent: it is held
-    /// for the person to decide, and the others go on.
-    fn hold_take_without_recording(&mut self, id: &str) {
-        let reason = self.prefs.locale.tr("unsent.missing");
-        if self.pending.update(id, |item| item.held = Some("unsent.missing".into())).is_ok() {
+    /// Keep the entry and its file for recovery while letting later takes through.
+    fn hold_unusable_recording(&mut self, id: &str, problem: &RecordingProblem) {
+        let reason = self.prefs.locale.tr(problem.key());
+        if let Err(error) = self.pending.hold(id, problem.key()) {
+            self.failure(error);
+        } else {
             self.overlays.toast(self.prefs.locale.tf("unsent.kept", &[("reason", &reason)]));
-            self.notice_upload(Some(reason));
         }
+        self.notice_upload(Some(reason));
         self.upload_failures = 0;
         self.last_upload = Instant::now() - Duration::from_secs(10);
     }
@@ -3309,7 +3350,11 @@ impl Studio {
                 Event::MoveProgress(done, total) => {
                     if let Some(task) = &mut self.task {
                         task.progress = if total == 0 { 1.0 } else { done as f32 / total as f32 };
-                        task.description = TaskLabel::Moving { done: done >> 20, total: total >> 20 };
+                        task.description = if matches!(task.description, TaskLabel::VerifyingMove { .. }) {
+                            TaskLabel::VerifyingMove { done: done >> 20, total: total >> 20 }
+                        } else {
+                            TaskLabel::Moving { done: done >> 20, total: total >> 20 }
+                        };
                     }
                 }
                 Event::Storage(problem) => {
@@ -3324,8 +3369,6 @@ impl Studio {
                     }
                 }
                 Event::WorkspaceCopied(result) => {
-                    self.workspace_moving = false;
-                    self.task = None;
                     let lang = self.prefs.locale;
                     let old_root = self.store.root().to_path_buf();
                     match result.and_then(|path| {
@@ -3338,27 +3381,48 @@ impl Studio {
                             self.prefs.workspace = previous;
                             return Err(error);
                         }
-                        // Takes that reached the old folder during the copy move along too.
-                        let leftovers = workspace::finish_move(&old_root, store.root());
                         self.store = store;
                         self.library = library;
                         self.storage_problem = None;
-                        self.invalidate_mix();
-                        self.reload_video();
-                        Ok(leftovers)
+                        Ok(self.store.root().to_path_buf())
                     }) {
-                        Ok(leftovers) => {
-                            if leftovers.is_empty() {
-                                self.status("status.workspaceMoved");
-                            } else {
-                                let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
-                                self.status(lang.tf("storage.leftovers", &[("paths", &paths.join(", "))]));
+                        Ok(new_root) => {
+                            // The switch is committed. Verify large files off the UI thread
+                            // before removing any originals, including late arrivals.
+                            if let Some(task) = &mut self.task {
+                                task.description = TaskLabel::VerifyingMove { done: 0, total: 0 };
+                                task.progress = 0.0;
+                            }
+                            let (tx, ctx) = (self.events.clone(), self.ctx.clone());
+                            let fallback = old_root.clone();
+                            let active = self.active_media();
+                            self.job_or(move || {
+                                Event::WorkspaceVerified(workspace::finish_move_with_progress(&old_root, &new_root, &active, |done, total| {
+                                    let _ = tx.send(Event::MoveProgress(done, total));
+                                    ctx.request_repaint();
+                                }))
+                            }, move |_| Event::WorkspaceVerified(vec![fallback]));
+                        }
+                        Err(error) => {
+                            self.workspace_moving = false;
+                            self.task = None;
+                            match error.chain().find_map(|cause| cause.downcast_ref::<workspace::StorageError>()) {
+                                Some(problem) => self.failure(anyhow::anyhow!(lang.tr(problem.key()))),
+                                None => self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &format!("{error:#}"))]))),
                             }
                         }
-                        Err(error) => match error.chain().find_map(|cause| cause.downcast_ref::<workspace::StorageError>()) {
-                            Some(problem) => self.failure(anyhow::anyhow!(lang.tr(problem.key()))),
-                            None => self.failure(anyhow::anyhow!(lang.tf("storage.error.io", &[("message", &format!("{error:#}"))]))),
-                        },
+                    }
+                }
+                Event::WorkspaceVerified(leftovers) => {
+                    self.workspace_moving = false;
+                    self.task = None;
+                    self.invalidate_mix();
+                    self.reload_video();
+                    if leftovers.is_empty() {
+                        self.status("status.workspaceMoved");
+                    } else {
+                        let paths: Vec<String> = leftovers.iter().take(3).map(|path| path.display().to_string()).collect();
+                        self.failure(anyhow::anyhow!(self.prefs.locale.tf("storage.leftovers", &[("paths", &paths.join(", "))])));
                     }
                 }
                 Event::Rejoined(generation, result) if generation == self.guest_generation => {
@@ -3498,12 +3562,17 @@ impl Studio {
                             }
                             self.finish_upload(&id);
                         }
-                        Err(error) if error.is::<LostRecording>() && self.storage_problem.is_none() => self.hold_take_without_recording(&id),
                         Err(error) => {
                             // A folder that is away as a whole comes back with everything in
                             // it: until then the other takes go first.
-                            if error.is::<LostRecording>() && self.pending.send_last(&id) {
-                                self.last_upload = Instant::now() - Duration::from_secs(10);
+                            if let Some(problem) = error.downcast_ref::<RecordingProblem>() {
+                                if self.storage_problem.is_none() || matches!(problem, RecordingProblem::Damaged) {
+                                    self.hold_unusable_recording(&id, problem);
+                                    continue;
+                                }
+                                if self.pending.send_last(&id) {
+                                    self.last_upload = Instant::now() - Duration::from_secs(10);
+                                }
                             }
                             let message = format!("{error:#}");
                             let reason = RoomError::find(&error);
@@ -5013,6 +5082,7 @@ impl Studio {
         let cancel = self.begin("task.movingData");
         self.stop();
         let source = self.store.clone();
+        let active = self.active_media();
         let (tx, ctx) = (self.events.clone(), self.ctx.clone());
         self.job_or(move || {
             let progress = |done: u64, total: u64| {
@@ -5021,7 +5091,7 @@ impl Studio {
                 ctx.request_repaint();
                 Ok(())
             };
-            Event::WorkspaceCopied(workspace::copy_workspace(&source, &parent, &progress))
+            Event::WorkspaceCopied(workspace::copy_workspace_with_active(&source, &parent, &active, &progress))
         }, |error| Event::WorkspaceCopied(Err(error)));
     }
 
@@ -6078,6 +6148,24 @@ mod reliability_tests {
     }
 
     #[test]
+    fn a_move_keeps_a_pending_take_from_before_ownership_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("data"))?;
+        app.switch_document(Uuid::new_v4().to_string(), scene(), vec![])?;
+        let id = queue_take(&mut app, 1)?;
+        let asset = app.pending.get(&id).unwrap().take.asset.clone().unwrap();
+        let original = app.store.path(&asset)?;
+        archive::forget_path(&original);
+        let wav = fs::read(&original)?;
+        app.move_workspace(dir.path().join("new"));
+        wait(&mut app, |app| !app.workspace_moving);
+        assert!(!original.exists());
+        assert_eq!(fs::read(app.store.path(&asset)?)?, wav);
+        assert!(app.pending.get(&id).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn a_workspace_move_requested_in_a_room_waits_for_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let data = dir.path().join("host");
@@ -6141,6 +6229,7 @@ mod reliability_tests {
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
         for name in [&undone, &unsent, &orphan] {
             fs::File::options().write(true).open(app.store.path(name)?)?.set_modified(old)?;
+            app.store.register(name);
         }
         // The take was deleted; undo can bring it back.
         let mut before = scene();

@@ -359,6 +359,45 @@ fn room_individual_clip_and_local_recovery_wav() -> Result<()> {
 }
 
 #[test]
+fn guests_repair_a_same_size_silent_recording_and_never_export_it() -> Result<()> {
+    for kind in [SceneKind::Dub, SceneKind::Free] {
+        let dir = tempfile::tempdir()?;
+        let [host, mut guest] = room(dir.path(), kind, true, false)?;
+        let name = if guest.scene.free() {
+            &guest.scene.clips[0].asset
+        } else {
+            guest.scene.lines[0].take.asset.as_ref().unwrap()
+        };
+        let src = guest.store.path(name)?;
+        let original = fs::read(&src)?;
+        let mut silent = original.clone();
+        assert_eq!(&silent[36..40], b"data");
+        silent[44..].fill(0);
+        let modified = fs::metadata(&src)?.modified()?;
+        fs::write(&src, &silent)?;
+        fs::File::options().write(true).open(&src)?.set_modified(modified)?;
+        let path = dir.path().join("mix.wav");
+        fs::write(&path, b"last good mix")?;
+        guest.export_media_to(path.clone(), None, false, false, false);
+        assert!(finish(&mut guest).is_err());
+        assert_eq!(fs::read(&path)?, b"last good mix");
+
+        let client = guest.session.guest().unwrap();
+        let snapshot = client.poll(0)?.context("scene")?;
+        client.sync_on_join(&guest.store, &snapshot, &AtomicBool::new(false), &|_| {})?;
+        assert_eq!(fs::read(&src)?, original);
+        assert!(fs::read_dir(src.parent().unwrap())?.flatten().any(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "bak") && fs::read(entry.path()).is_ok_and(|bytes| bytes == silent)
+        }));
+        drop(host);
+        guest.export_media_to(path.clone(), None, false, false, false);
+        finish(&mut guest)?;
+        assert_eq!(voices(&samples(&path)?), (true, true));
+    }
+    Ok(())
+}
+
+#[test]
 fn room_missing_recording_never_overwrites_the_last_good_export() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for app in &mut room(dir.path(), SceneKind::Dub, true, false)? {
@@ -438,6 +477,21 @@ fn room_free_audio_beyond_the_last_frame_and_expired_selection() -> Result<()> {
         assert!(finish(app).is_err());
         assert!(fs::read(wav)? == cut);
     }
+    Ok(())
+}
+
+#[test]
+fn new_exports_stay_outside_managed_folders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [mut app, _guest] = room(dir.path(), SceneKind::Dub, true, false)?;
+    for folder in ["media", "recordings", "scenes", "packs", "recycle", archive::OWNERSHIP, "media/nested"] {
+        let path = app.store.root().join(folder).join("final.wav");
+        app.error = false;
+        app.export_media_to(path.clone(), None, false, false, false);
+        assert!(app.error && app.task.is_none() && !path.exists(), "accepted {}", path.display());
+    }
+    let safe = app.store.root().join("media exports").join("final.wav");
+    assert!(app.export_destination(&safe));
     Ok(())
 }
 

@@ -405,6 +405,91 @@ fn a_take_without_its_recording_does_not_hold_back_the_next_one() -> Result<()> 
 }
 
 #[test]
+fn a_damaged_line_take_can_be_restored_after_the_next_take_arrives() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (host, mut app) = joined_room(dir.path())?;
+    let first = queue_take(&mut app, 1)?;
+    let second = queue_take(&mut app, 2)?;
+    restore_damaged_upload(&host, &mut app, &first, &second, b"RIFF bad recording")?;
+    let lines = host.snapshot().scene.lines;
+    assert_eq!(lines[0].take.upload_id, Some(first));
+    assert_eq!(lines[1].take.upload_id, Some(second));
+    assert!(lines.iter().all(|line| line.take_history.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn an_empty_free_clip_can_be_restored_after_the_next_clip_arrives() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut scene = Scene::with_kind("Free".into(), SceneKind::Free);
+    scene.tracks = vec![model::FreeTrack::new("a".into(), "A".into())];
+    let host = Host::start(0, "Alice".into(), scene, Store::new(dir.path().join("host"))?)?;
+    let mut app = studio(&dir.path().join("guest"))?;
+    app.invite_input = host.invite("127.0.0.1");
+    let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+    app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+    app.take_snapshot(host.snapshot());
+    let mut queue_clip = |at| -> Result<String> {
+        let asset = super::reliability_tests::recording(&app.store)?;
+        let id = Uuid::new_v4().to_string();
+        let clip = free::recorded_clip("a", asset, 0.1, at, "Bob", Some(id.clone()), None);
+        let entry = app.pending_clip_entry(clip, Take::default(), None);
+        app.pending.push(entry, None)?;
+        Ok(id)
+    };
+    let first = queue_clip(1.0)?;
+    let second = queue_clip(3.0)?;
+    restore_damaged_upload(&host, &mut app, &first, &second, b"")?;
+    let clips = host.snapshot().scene.clips;
+    assert_eq!(clips.len(), 2);
+    for id in [first, second] {
+        assert!(clips.iter().any(|clip| clip.upload_id.as_ref() == Some(&id)));
+    }
+    Ok(())
+}
+
+fn restore_damaged_upload(host: &Host, app: &mut Studio, first: &str, second: &str, damaged: &[u8]) -> Result<()> {
+    let first_item = app.pending.get(first).context("first")?.clone();
+    let second_item = app.pending.get(second).context("second")?.clone();
+    let path = app.store.path(first_item.take.asset.as_deref().context("recording")?)?;
+    let original = fs::read(&path)?;
+    fs::write(&path, damaged)?;
+    app.send_pending(true);
+    wait(app, |app| app.upload_in_flight.is_none());
+    assert_eq!(app.upload_failures, 0);
+    assert_eq!(fs::read(&path)?, damaged);
+    // The reason survives a restart. The normal automatic tick skips the held entry.
+    app.pending = crate::recovery::PendingTakes::open(&app.data_dir);
+    assert_eq!(app.pending.get(first).and_then(|item| item.held.as_deref()), Some("unsent.damaged"));
+    app.send_pending(false);
+    assert_eq!(app.upload_in_flight.as_deref(), Some(second));
+    wait(app, |app| app.upload_in_flight.is_none());
+    let scene = host.snapshot().scene;
+    assert!(!first_item.installed_in(&scene) && second_item.installed_in(&scene));
+    fs::write(&path, original)?;
+    app.retry_unsent(first);
+    wait(app, |app| app.upload_in_flight.is_none());
+    assert!(first_item.installed_in(&host.snapshot().scene));
+    assert!(app.pending.is_empty() && crate::recovery::PendingTakes::open(&app.data_dir).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_truncated_wav_header_or_payload_is_damaged_even_if_the_file_exists() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_owned())?;
+    let key = super::reliability_tests::recording(&store)?;
+    let path = store.path(&key)?;
+    let bytes = fs::read(&path)?;
+    for len in [0, 8, 44, bytes.len() - 1] {
+        fs::write(&path, &bytes[..len])?;
+        let error = recording_here(&store, Some(&key)).expect_err("truncated");
+        assert!(matches!(error.downcast_ref::<RecordingProblem>(), Some(RecordingProblem::Damaged)), "{len}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn recordings_are_looked_for_in_the_upload_job_only() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (_host, mut app) = joined_room(dir.path())?;
@@ -475,6 +560,28 @@ fn record(app: &mut Studio, free: Option<String>, unplugged: bool) -> Result<()>
     let (key, input) = Capture::without_microphone(&app.store, vec![block; 10], unplugged)?;
     let previous = app.scene.lines.first().and_then(|line| line.take.id.clone());
     app.recording = Some(Recording { key, input, monitor: None, line: 1, free, previous, start: 1.0, stop: 600.0, clock: Instant::now(), cues: Arc::default() });
+    Ok(())
+}
+
+#[test]
+fn a_microphone_lost_before_the_first_block_preserves_the_previous_take() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, _recorder) = super::tray_tests::studio(&dir.path().join("local"), "Bob")?;
+    app.prefs.output = NO_DEVICE.into();
+    app.switch_document(Uuid::new_v4().to_string(), scene(), Vec::new())?;
+    record(&mut app, None, false)?;
+    app.stop_recording();
+    let previous = app.scene.lines[0].take.clone();
+    assert!(previous.asset.is_some());
+    let (key, input) = Capture::without_microphone(&app.store, vec![], true)?;
+    app.recording = Some(Recording {
+        key, input, monitor: None, line: 1, free: None, previous: previous.id.clone(),
+        start: 1.0, stop: 600.0, clock: Instant::now(), cues: Arc::default(),
+    });
+    super::tray_tests::tick(&mut app, &mut eframe::Frame::_new_kittest());
+    assert!(app.recording.is_none());
+    assert_eq!(app.scene.lines[0].take, previous);
+    assert_eq!(toast(&app), app.prefs.locale.tr("record.noInput"));
     Ok(())
 }
 
@@ -1038,10 +1145,14 @@ fn an_ended_recording_silences_its_countdown() {
 #[test]
 fn a_guest_hears_the_scene_without_the_files_the_host_is_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (_host, app) = joined_room(dir.path())?;
-    let here = super::reliability_tests::recording(&app.store)?;
+    let (host, app) = joined_room(dir.path())?;
+    let here = super::reliability_tests::recording(&Store::new(dir.path().join("host"))?)?;
     let mut shared = app.scene.clone();
+    shared.lines[0].take.id = Some("available".into());
+    shared.lines[0].take.recorded_by = Some("Alice".into());
     shared.lines[0].take.asset = Some(here.clone());
+    host.replace(shared.clone(), vec![])?;
+    app.session.guest().unwrap().sync(&app.store, &shared)?;
     shared.lines[1].take.asset = Some("recordings/gone.wav".into());
     (shared.media.original, shared.media.backing) = (Some("media/gone.wav".into()), Some(here.clone()));
     let heard = app.playable(shared.clone());

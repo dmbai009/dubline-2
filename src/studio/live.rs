@@ -69,10 +69,10 @@ impl Drop for Live {
     }
 }
 
-/// The files of the scene that are not on this computer.
-fn missing(snapshot: &Snapshot, store: &Store) -> BTreeSet<String> {
+/// Downloads and local recordings that still need verification.
+fn missing(snapshot: &Snapshot, store: &Store, guest: &Guest) -> BTreeSet<String> {
     let names = snapshot.scene.asset_refs().into_iter();
-    names.filter(|name| store.path(name).is_ok_and(|path| !path.is_file())).map(str::to_owned).collect()
+    names.filter(|name| guest.needs_media(store, name)).map(str::to_owned).collect()
 }
 
 fn admit(gate: &Arc<Gate>, guest: &Guest, store: &Store, generation: u64, events: &Sender<Event>, ctx: &eframe::egui::Context, snapshot: Snapshot) {
@@ -82,7 +82,7 @@ fn admit(gate: &Arc<Gate>, guest: &Guest, store: &Store, generation: u64, events
         state.latest = Some(snapshot);
         return;
     }
-    let missing = missing(&snapshot, store);
+    let missing = missing(&snapshot, store, guest);
     if missing.is_subset(&state.absent) {
         // Files the scene no longer uses are not asked for any more.
         state.absent = missing;
@@ -185,7 +185,7 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
             ctx.request_repaint();
             continue;
         };
-        let (wanted, absent) = (missing(&snapshot, store), lock().absent.clone());
+        let (wanted, absent) = (missing(&snapshot, store, guest), lock().absent.clone());
         let new: Vec<&str> = wanted.difference(&absent).map(String::as_str).collect();
         let result = fetch(&new);
         let _ = events.send(Event::Download(generation, None));
@@ -202,7 +202,7 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
         }
         {
             let mut state = lock();
-            state.absent = missing(&snapshot, store);
+            state.absent = missing(&snapshot, store, guest);
             state.holding = state.latest.is_some();
             let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
         }
@@ -337,9 +337,24 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_recording_is_repaired_before_showing_the_update() -> Result<()> {
+        let room = Room::open()?;
+        let key = file(&room.theirs, b"good")?;
+        room.guest.sync(&room.ours, &room.update("initial", Some(&key))?.scene)?;
+        let path = room.ours.path(&key)?;
+        std::fs::write(&path, b"corrupt")?;
+        let gate = Arc::new(Gate::default());
+        room.admit(&gate, room.update("repaired", Some(&key))?);
+        assert_eq!(caption(room.next(10))?, "repaired");
+        assert_eq!(std::fs::read(path)?, b"good");
+        Ok(())
+    }
+
+    #[test]
     fn updates_whose_media_is_here_pass_at_once_and_in_order() -> Result<()> {
         let room = Room::open()?;
-        let here = file(&room.ours, b"mine")?;
+        let here = file(&room.theirs, b"mine")?;
+        room.guest.sync(&room.ours, &room.update("synced", Some(&here))?.scene)?;
         let gate = Arc::new(Gate::default());
         for text in ["one", "two", "three"] {
             room.admit(&gate, room.update(text, Some(&here))?);

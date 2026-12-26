@@ -15,6 +15,24 @@ const LIBRARY: &str = "scenes";
 /// Voxalike packs and deleted recordings.
 pub(crate) const FOLDERS: [&str; 5] = ["media", "recordings", LIBRARY, "packs", RECYCLE];
 
+/// Resolve aliases, including an existing ancestor of a new path, before comparing it
+/// against the managed folders. A sibling called "media exports" is fine.
+pub(crate) fn managed_destination(root: &Path, path: &Path) -> bool {
+    let parent = archive::parent(path);
+    let resolved = parent.ancestors().find_map(|dir| {
+        let real = dir.canonicalize().ok()?;
+        Some(real.join(parent.strip_prefix(dir).ok()?))
+    });
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let parent = resolved.as_deref().unwrap_or(parent);
+    let first = parent.strip_prefix(&root).ok()
+        .and_then(|relative| relative.iter().next()).and_then(|dir| dir.to_str());
+    FOLDERS.iter().copied().chain([archive::OWNERSHIP]).any(|dir| {
+        first.is_some_and(|folder| folder.eq_ignore_ascii_case(dir))
+            || root.join(dir).canonicalize().is_ok_and(|managed| parent.starts_with(managed))
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Library {
     root: PathBuf,
@@ -182,7 +200,9 @@ impl Library {
 
     /// Removes a scene document; its media is reclaimed by [`collect_garbage`].
     pub fn delete(&self, id: &str) -> Result<()> {
-        fs::remove_file(self.path(id)?)?;
+        let path = self.path(id)?;
+        fs::remove_file(&path)?;
+        archive::forget_path(&path);
         Ok(())
     }
 
@@ -208,7 +228,9 @@ impl Library {
         {
             fs::create_dir_all(folder)?;
         }
-        archive::atomic_write(&path, |file| Ok(file.write_all(&bytes)?))
+        archive::atomic_write(&path, |file| Ok(file.write_all(&bytes)?))?;
+        archive::register_path(&path);
+        Ok(())
     }
 }
 
@@ -235,6 +257,59 @@ pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<S
     refs
 }
 
+/// Registered media, plus files identifiable from older Dubline documents. Unknown
+/// files survive even when their names happen to resemble UUIDs or temporary files.
+pub(crate) fn project_files(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut owned = std::collections::BTreeSet::new();
+    let mut used = std::collections::BTreeSet::new();
+    let legacy = root.join("scene.json");
+    if legacy.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && let Ok(file) = File::open(&legacy)
+        && let Ok(scene) = serde_json::from_reader::<_, Scene>(BufReader::new(file))
+        && validate(&scene, &[]).is_ok()
+    {
+        used.extend(references(&scene, &[]));
+        owned.insert(legacy);
+    }
+    for folder in [LIBRARY, "media", "recordings", "packs", RECYCLE] {
+        let dir = root.join(folder);
+        if !archive::plain_dir(&dir) { continue; }
+        for file in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+            let path = file.path();
+            let name = file.file_name().to_string_lossy().into_owned();
+            if folder == LIBRARY && scene_id(&path).is_some()
+                && let Ok(file) = File::open(&path)
+                && let Ok(doc) = serde_json::from_reader::<_, Document>(BufReader::new(file))
+                && validate(&doc.scene, &doc.trash).is_ok()
+            {
+                used.extend(references(&doc.scene, &doc.trash));
+                owned.insert(path);
+                continue;
+            }
+            if archive::owns_path(&path) {
+                owned.insert(path);
+                continue;
+            }
+            // A changed file at the path of a registered one may now be someone else's.
+            if archive::registered_path(&path) { continue; }
+            let key = format!("{folder}/{name}");
+            let saved = archive::safe_asset(&key) && used.contains(&key);
+            let workshop = folder == "packs" && name.starts_with("voxalike-") && name.ends_with(".zip")
+                && File::open(&path).ok().and_then(|file| zip::ZipArchive::new(file).ok()).is_some_and(|zip| {
+                    zip.file_names().any(|entry| {
+                        let name = entry.rsplit(['/', '\\']).next().unwrap_or_default();
+                        name.eq_ignore_ascii_case("dub_video.mp4") || name.eq_ignore_ascii_case("dub_video.webm")
+                    })
+                });
+            if saved || workshop {
+                owned.insert(path);
+            }
+        }
+    }
+    owned
+}
+
 /// Files no saved scene (nor `keep`) refers to: the media cache of rooms and leftovers,
 /// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped,
 /// so imports and uploads in progress survive, and so are recordings still being captured.
@@ -246,6 +321,7 @@ fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTree
     let referenced: std::collections::BTreeSet<_> = referenced.into_iter().map(|name| name.to_ascii_lowercase()).collect();
     let mut found = Vec::new();
     for folder in ["media", "recordings"] {
+        if !archive::plain_dir(&store.root().join(folder)) { continue; }
         let Ok(files) = fs::read_dir(store.root().join(folder)) else {
             continue;
         };
@@ -257,7 +333,7 @@ fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTree
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             let young = modified.elapsed().map_or(true, |age| age.as_secs() < 600);
             let partial = name.ends_with(crate::audio::PARTIAL);
-            if !meta.is_file() || young || partial || referenced.contains(&name) || !archive::safe_asset(&name) {
+            if !meta.is_file() || young || partial || referenced.contains(&name) || !store.owns(&name) {
                 continue;
             }
             // The recorder has renamed the WAV, but a crash may have prevented
@@ -301,14 +377,25 @@ pub fn collect_garbage(
             kept += size;
             continue;
         }
+        // A replacement between the scan and cleanup is no longer ours.
+        if !archive::owns_path(&path) { continue; }
         let recording = path.parent().and_then(|dir| dir.file_name()).is_some_and(|dir| dir == "recordings");
         let gone = if recording {
             let name = format!("{}-{}", timestamp_ms(), path.file_name().unwrap_or_default().to_string_lossy());
-            fs::create_dir_all(&recycle).is_ok() && fs::rename(&path, recycle.join(name)).is_ok()
+            let target = recycle.join(name);
+            if fs::create_dir_all(&recycle).is_ok() && archive::plain_dir(&recycle)
+                && target.try_exists().is_ok_and(|exists| !exists) && fs::rename(&path, &target).is_ok()
+            {
+                archive::register_path(&target);
+                true
+            } else {
+                false
+            }
         } else {
             fs::remove_file(&path).is_ok()
         };
         if gone {
+            archive::forget_path(&path);
             removed += 1;
         }
     }
@@ -318,14 +405,17 @@ pub fn collect_garbage(
 
 /// Deletes recycled recordings older than `age` milliseconds.
 fn purge_recycled(store: &Store, age: u64) {
+    if !archive::plain_dir(&store.root().join(RECYCLE)) { return; }
     let Ok(files) = fs::read_dir(store.root().join(RECYCLE)) else { return };
     let now = timestamp_ms();
     for file in files.flatten() {
         let name = file.file_name().to_string_lossy().into_owned();
         let Some((stamp, original)) = name.split_once('-') else { continue };
         let Ok(recycled) = stamp.parse::<u64>() else { continue };
-        if now.saturating_sub(recycled) > age && archive::safe_asset(&format!("recordings/{original}")) {
-            let _ = fs::remove_file(file.path());
+        if now.saturating_sub(recycled) > age && archive::safe_asset(&format!("recordings/{original}"))
+            && archive::owns_path(&file.path()) && fs::remove_file(file.path()).is_ok()
+        {
+            archive::forget_path(&file.path());
         }
     }
 }
@@ -452,17 +542,33 @@ pub fn size_text(bytes: u64) -> String {
 }
 
 /// The project files of a workspace: media, recordings and the scene library.
-fn workspace_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>> {
+fn workspace_files(
+    root: &Path,
+    active: &std::collections::BTreeSet<String>,
+    mut unknown: impl FnMut(&Path, &str),
+) -> Result<Vec<(PathBuf, String, u64)>> {
+    let owned = project_files(root);
+    #[cfg(windows)]
+    let active: std::collections::BTreeSet<_> = active.iter().map(|name| name.to_ascii_lowercase()).collect();
     let mut files = Vec::new();
     for subdir in FOLDERS {
         let from = root.join(subdir);
         if !from.is_dir() {
             continue;
         }
+        ensure!(archive::plain_dir(&from), "Linked project folder: {}", from.display());
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
-                files.push((entry.path(), subdir.to_owned(), entry.metadata()?.len()));
+                let path = entry.path();
+                let name = format!("{subdir}/{}", entry.file_name().to_string_lossy());
+                #[cfg(windows)]
+                let name = name.to_ascii_lowercase();
+                if owned.contains(&path) || (archive::safe_asset(&name) && active.contains(&name)) {
+                    files.push((path, subdir.to_owned(), entry.metadata()?.len()));
+                } else {
+                    unknown(&path, subdir);
+                }
             }
         }
     }
@@ -506,6 +612,15 @@ impl std::error::Error for StorageError {}
 /// empty, outside the current folder and large enough. Reports copied and total bytes.
 /// A copy that fails or is canceled removes what it wrote, so the folder can be chosen again.
 pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64) -> Result<()>) -> Result<PathBuf> {
+    copy_workspace_with_active(source, parent, &Default::default(), progress)
+}
+
+pub(crate) fn copy_workspace_with_active(
+    source: &Store,
+    parent: &Path,
+    active: &std::collections::BTreeSet<String>,
+    progress: &dyn Fn(u64, u64) -> Result<()>,
+) -> Result<PathBuf> {
     let source_root = fs::canonicalize(source.root()).map_err(|_| StorageError::Missing)?;
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
@@ -518,7 +633,15 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
     if existed {
         ensure!(fs::read_dir(&destination)?.next().is_none(), StorageError::Occupied);
     }
-    let files = workspace_files(&source_root)?;
+    // A changed file can still be essential to a scene. Copy it without granting
+    // permission to remove the original. Pending takes and undo may be the only
+    // references to older files which have no ownership receipt.
+    let mut needed = active.clone();
+    let library = Library { root: source_root.join(LIBRARY) };
+    if archive::plain_dir(&library.root) {
+        needed.extend(library.all_references()?);
+    }
+    let files = workspace_files(&source_root, &needed, |_, _| {})?;
     let total: u64 = files.iter().map(|(_, _, size)| size).sum();
     if let Some(free) = free_space(&parent) {
         ensure!(free > total + 64 * 1024 * 1024, StorageError::Space);
@@ -531,11 +654,13 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
         for (path, subdir, size) in files {
             let to = destination.join(&subdir);
             fs::create_dir_all(&to)?;
+            ensure!(archive::plain_dir(&to), "Linked destination: {}", to.display());
             let mut file = tempfile::NamedTempFile::new_in(&to)?;
             std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
             file.as_file().sync_all()?;
             let target = to.join(path.file_name().context("Unnamed file")?);
             file.persist_noclobber(&target).map_err(|failed| failed.error)?;
+            archive::register_path(&target);
             written.push(target);
             done += size;
             progress(done, total)?;
@@ -547,8 +672,12 @@ pub fn copy_workspace(source: &Store, parent: &Path, progress: &dyn Fn(u64, u64)
     })();
     if let Err(error) = result {
         for path in written {
-            let _ = fs::remove_file(path);
+            // An unrelated replacement created while the copy ran must survive cancellation.
+            if archive::owns_path(&path) && fs::remove_file(&path).is_ok() {
+                archive::forget_path(&path);
+            }
         }
+        let _ = fs::remove_dir(destination.join(archive::OWNERSHIP));
         for subdir in FOLDERS {
             let _ = fs::remove_dir(destination.join(subdir));
         }
@@ -587,57 +716,126 @@ pub fn destination_for(parent: &Path) -> PathBuf {
     if parent.file_name().is_some_and(|name| name == "Dubline") { parent.to_path_buf() } else { parent.join("Dubline") }
 }
 
-/// Completes a move after the copy: files that appeared or scenes that were saved again in `old`
-/// meanwhile (a take that arrived during the copy) are copied too, then each old file is
-/// removed once its copy is in place.
-/// Returns the files that stay in the old folder.
+/// Compare the actual copies with bounded memory. On Windows block writes throughout
+/// verification, and keep the destination open against replacement until removal.
+fn remove_verified_copy(source: &Path, target: &Path) -> Result<()> {
+    use std::io::Read;
+    ensure!(fs::symlink_metadata(source)?.is_file() && fs::symlink_metadata(target)?.is_file(), "Expected regular files");
+    let mut from = File::options();
+    let mut to = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_READ};
+        from.share_mode(FILE_SHARE_READ.0).access_mode(FILE_GENERIC_READ.0 | DELETE.0);
+        to.share_mode(FILE_SHARE_READ.0);
+    }
+    let mut a = from.read(true).open(source)?;
+    let mut b = to.read(true).open(target)?;
+    let mut remaining = a.metadata()?.len();
+    ensure!(remaining == b.metadata()?.len(), "Length changed");
+    let mut left = vec![0; 128 * 1024];
+    let mut right = vec![0; left.len()];
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        ensure!(left[..n] == right[..n], "Content changed");
+        remaining -= n as u64;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle belongs to the still-open source file and disposition
+        // outlives the call. Delete precisely the file we compared, even if a parent
+        // directory was renamed while we read a long video.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(a.as_raw_handle()), FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )?;
+        }
+    }
+    #[cfg(not(windows))]
+    fs::remove_file(source)?;
+    drop(a);
+    archive::forget_path(source);
+    Ok(())
+}
+
+/// Copy late arrivals and remove only sources with a verified copy. Conflicts stay in
+/// both folders so a concurrent edit in either folder cannot silently disappear.
 pub fn finish_move(old: &Path, new: &Path) -> Vec<PathBuf> {
-    let Ok(files) = workspace_files(old) else { return vec![old.to_owned()] };
+    finish_move_with_progress(old, new, &Default::default(), |_, _| {})
+}
+
+pub(crate) fn finish_move_with_progress(
+    old: &Path,
+    new: &Path,
+    active: &std::collections::BTreeSet<String>,
+    mut progress: impl FnMut(u64, u64),
+) -> Vec<PathBuf> {
+    let mut leftovers = Vec::new();
+    // A reference allows a copy, but cannot authorize deletion of a file
+    // that was replaced outside Dubline, even in the currently open scene.
+    let legacy = active.iter().filter(|name| archive::safe_asset(name)
+        && !archive::registered_path(&old.join(name))).cloned().collect();
+    let Ok(files) = workspace_files(old, &legacy, |path, subdir| {
+        // An updated file may no longer match its ownership receipt. Report the conflict
+        // if we made a copy of it, leaving all other unrelated files alone.
+        if let Some(name) = path.file_name() && archive::owns_path(&new.join(subdir).join(name)) {
+            leftovers.push(path.to_owned());
+        }
+    }) else { return vec![old.to_owned()] };
     // Never delete files when the destination disappeared or resolves back
     // to the source (e.g. a changed drive mapping since the initial copy).
     if !matches!((fs::canonicalize(old), fs::canonicalize(new)), (Ok(a), Ok(b)) if a != b) {
         return files.into_iter().map(|(path, _, _)| path).collect();
     }
-    let mut leftovers = Vec::new();
+    let total = files.iter().map(|(_, _, size)| size).sum();
+    let mut done = 0;
+    progress(done, total);
     for (path, subdir, size) in files {
         let Some(name) = path.file_name() else { continue };
-        let target = new.join(&subdir).join(name);
-        // Media and takes never change once written, but a scene is saved again in place (a
-        // room keeps saving during the copy): then the old folder holds the newer version.
-        let scene = subdir == LIBRARY;
-        let current = fs::metadata(&target).is_ok_and(|meta| {
-            meta.is_file() && meta.len() == size
-                && (!scene || matches!((fs::read(&path), fs::read(&target)), (Ok(a), Ok(b)) if a == b))
-        });
-        let copied = current
-            || (|| -> Result<()> {
-                fs::create_dir_all(new.join(&subdir))?;
-                let mut file = archive::temp_in(&new.join(&subdir))?;
+        let dir = new.join(&subdir);
+        let target = dir.join(name);
+        let result = (|| -> Result<()> {
+            ensure!(!archive::registered_path(&path) || archive::owns_path(&path), "Original changed");
+            fs::create_dir_all(&dir)?;
+            ensure!(archive::plain_dir(&dir), "Linked destination");
+            if !target.try_exists()? {
+                let mut file = archive::temp_in(&dir)?;
                 std::io::copy(&mut File::open(&path)?, file.as_file_mut())?;
                 file.as_file().sync_all()?;
-                if scene {
-                    file.persist(archive::long(&target)).map_err(|failed| failed.error)?;
-                } else {
-                    file.persist_noclobber(archive::long(&target)).map_err(|failed| failed.error)?;
-                }
-                Ok(())
-            })()
-            .is_ok();
-        if !copied || fs::remove_file(&path).is_err() {
+                file.persist_noclobber(archive::long(&target)).map_err(|failed| failed.error)?;
+                archive::register_path(&target);
+            }
+            remove_verified_copy(&path, &target)
+        })();
+        if result.is_err() {
             leftovers.push(path);
         }
+        done += size;
+        progress(done, total);
     }
+    let _ = fs::remove_dir(old.join(archive::OWNERSHIP));
     leftovers
 }
 
 /// Removes the project files of a workspace that moved; returns what could not be removed.
 pub fn remove_workspace_files(root: &Path) -> Vec<PathBuf> {
     let mut leftovers = Vec::new();
-    for (path, _, _) in workspace_files(root).unwrap_or_default() {
+    for (path, _, _) in workspace_files(root, &Default::default(), |_, _| {}).unwrap_or_default() {
         if fs::remove_file(&path).is_err() {
             leftovers.push(path);
+        } else {
+            archive::forget_path(&path);
         }
     }
+    let _ = fs::remove_dir(root.join(archive::OWNERSHIP));
     for subdir in FOLDERS {
         let _ = fs::remove_dir(root.join(subdir));
     }
@@ -648,6 +846,38 @@ pub fn remove_workspace_files(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn manual_and_automatic_cleanup_only_touch_registered_cache_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let library = Library::open(&store)?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let unknown = format!("media/{}.mp4", Uuid::new_v4());
+        let files = ["media/my-final-mix.wav", "recordings/my-song.wav", &unknown, "media/replaced.wav"];
+        for name in files {
+            let path = store.path(name)?;
+            fs::write(&path, b"user file")?;
+            if name == "media/replaced.wav" {
+                store.register(name);
+                fs::write(&path, b"replaced with user file")?;
+            }
+            File::options().write(true).open(path)?.set_modified(old)?;
+        }
+        let recent = store.path("media/cached.wav")?;
+        fs::write(&recent, b"cache")?;
+        File::options().write(true).open(&recent)?.set_modified(old + std::time::Duration::from_secs(600))?;
+        archive::register_path(&recent);
+        let reopened = Store::new(store.root().to_owned())?;
+        assert_eq!(cache_usage(&reopened, &library, &Default::default()), 5);
+        assert_eq!(collect_garbage(&reopened, &library, &Default::default(), 5)?, 0);
+        assert_eq!(collect_garbage(&reopened, &library, &Default::default(), 0)?, 1);
+        assert!(!recent.exists());
+        for name in files {
+            assert!(store.path(name)?.is_file(), "removed {name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn garbage_collection_keeps_referenced_and_recent_files() -> Result<()> {
@@ -669,6 +899,7 @@ mod gc_tests {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for name in [&used, &orphan] {
             File::options().write(true).open(store.path(name)?)?.set_modified(old)?;
+            store.register(name);
         }
         assert!(cache_usage(&store, &library, &Default::default()) > 0);
         assert_eq!(collect_garbage(&store, &library, &Default::default(), u64::MAX)?, 0, "Within the limit the cache stays");
@@ -695,6 +926,9 @@ mod tests {
         fs::write(new.path().join("recordings").join("a.wav"), b"aaaa").unwrap();
         fs::write(old.path().join("recordings").join("late.wav"), b"late").unwrap();
         fs::write(old.path().join("packs").join("pack.zip"), b"zip").unwrap();
+        for name in ["recordings/a.wav", "recordings/late.wav", "packs/pack.zip"] {
+            archive::register_path(&old.path().join(name));
+        }
         assert!(finish_move(old.path(), new.path()).is_empty());
         assert_eq!(fs::read(new.path().join("recordings").join("late.wav")).unwrap(), b"late");
         assert_eq!(fs::read(new.path().join("packs").join("pack.zip")).unwrap(), b"zip");
@@ -711,6 +945,7 @@ mod tests {
         let library = Library::open(&source)?;
         library.save(&Uuid::new_v4().to_string(), &Scene::new("First".into()), &[])?;
         fs::write(source.root().join("recordings").join("a.wav"), b"RIFF")?;
+        archive::register_path(&source.root().join("recordings/a.wav"));
         let target = temp.path().join("destination");
         let calls = std::cell::Cell::new(0);
         let cancel = |_: u64, _: u64| {

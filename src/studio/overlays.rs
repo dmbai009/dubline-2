@@ -155,7 +155,10 @@ impl Studio {
                     }
                     operation.progress = Some(task.progress);
                     let percent = (task.progress * 100.0).round();
-                    operation.text = if let TaskLabel::Moving { .. } = task.description {
+                    if matches!(task.description, TaskLabel::VerifyingMove { .. }) {
+                        operation.cancel = None;
+                    }
+                    operation.text = if matches!(task.description, TaskLabel::Moving { .. } | TaskLabel::VerifyingMove { .. }) {
                         task.description.text(lang)
                     } else if let TaskLabel::Import(stage) = task.description {
                         let key = match stage {
@@ -173,7 +176,13 @@ impl Studio {
             }
             (Some(task), None) => {
                 let title = task.description.text(lang);
-                self.operation = Some(self.overlays.begin(title, task.cancel.clone()));
+                let id = self.overlays.begin(title, task.cancel.clone());
+                if matches!(task.description, TaskLabel::VerifyingMove { .. })
+                    && let Some(operation) = self.overlays.operations.iter_mut().find(|item| item.id == id)
+                {
+                    operation.cancel = None;
+                }
+                self.operation = Some(id);
             }
             (None, Some(id)) => {
                 let text = if self.error {

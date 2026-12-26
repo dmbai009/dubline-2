@@ -117,14 +117,25 @@ impl Store {
     pub fn commit(&self, name: &str, temp: NamedTempFile) -> Result<()> {
         temp.as_file().sync_all()?;
         temp.persist_noclobber(long(&self.path(name)?)).map_err(|failed| failed.error)?;
+        self.register(name);
         Ok(())
+    }
+
+    pub(crate) fn register(&self, name: &str) {
+        if let Ok(path) = self.path(name) {
+            register_path(&path);
+        }
+    }
+
+    pub(crate) fn owns(&self, name: &str) -> bool {
+        self.path(name).is_ok_and(|path| owns_path(&path))
     }
 
     pub fn describe(&self, name: &str) -> Result<Asset> {
         self.describe_cancellable(name, &AtomicBool::new(false))
     }
 
-    fn describe_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Asset> {
+    pub(crate) fn describe_cancellable(&self, name: &str, cancel: &AtomicBool) -> Result<Asset> {
         let stream =
             File::open(self.path(name)?).with_context(|| format!("Missing asset {name}"))?;
         let (size, sha256) = copy_hash(&mut Cancellable(stream, cancel), &mut io::sink())?;
@@ -136,6 +147,99 @@ impl Store {
         ensure!(valid_asset(&asset), "Invalid asset {name}");
         Ok(asset)
     }
+}
+
+/// Persistent receipts for files written by this application. The user chooses the
+/// workspace, so neither a supported extension nor a UUID proves a file belongs to us.
+/// One small receipt per file lets concurrent imports proceed independently.
+pub(crate) const OWNERSHIP: &str = ".dubline-assets";
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Receipt {
+    dubline_asset: String,
+    bytes: u64,
+    created: Option<std::time::SystemTime>,
+    modified: std::time::SystemTime,
+}
+
+/// A linked folder can lead outside the chosen workspace, including a Windows junction.
+pub(crate) fn plain_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; } // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    meta.is_dir()
+}
+
+fn receipt_path(path: &Path) -> Option<(PathBuf, String)> {
+    let dir = path.parent()?;
+    let folder = dir.file_name()?.to_str()?;
+    if !crate::workspace::FOLDERS.contains(&folder) || !plain_dir(dir) {
+        return None;
+    }
+    let name = format!("{folder}/{}", path.file_name()?.to_str()?);
+    #[cfg(windows)]
+    let name = name.to_ascii_lowercase();
+    let key = hex::encode(Sha256::digest(name.as_bytes()));
+    Some((dir.parent()?.join(OWNERSHIP).join(key), name))
+}
+
+fn receipt(path: &Path, name: String) -> Option<Receipt> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() { return None; }
+    Some(Receipt {
+        dubline_asset: name,
+        bytes: meta.len(),
+        created: meta.created().ok(),
+        modified: meta.modified().ok()?,
+    })
+}
+
+fn read_receipt(marker: &Path) -> Option<Receipt> {
+    let meta = fs::symlink_metadata(marker).ok()?;
+    if !meta.is_file() || meta.len() > 4096 { return None; }
+    let record: Receipt = serde_json::from_slice(&fs::read(marker).ok()?).ok()?;
+    let key = hex::encode(Sha256::digest(record.dubline_asset.as_bytes()));
+    (marker.file_name()? == key.as_str()).then_some(record)
+}
+
+/// Failure to record ownership must never lose a successful recording or import.
+/// An unregistered file will simply be left alone by automatic cleanup.
+pub(crate) fn register_path(path: &Path) {
+    let Some((marker, name)) = receipt_path(path) else { return };
+    let Some(record) = receipt(path, name) else { return };
+    let dir = parent(&marker);
+    if fs::create_dir_all(dir).is_err() || !plain_dir(dir) { return; }
+    if marker.try_exists().unwrap_or(true) && read_receipt(&marker).is_none() { return; }
+    let _ = atomic_write(&marker, |file| Ok(serde_json::to_writer(file, &record)?));
+}
+
+pub(crate) fn owns_path(path: &Path) -> bool {
+    let Some((marker, name)) = receipt_path(path) else { return false };
+    if !plain_dir(parent(&marker)) { return false; }
+    let Some(record) = read_receipt(&marker) else { return false };
+    receipt(path, name).is_some_and(|current| current == record)
+}
+
+pub(crate) fn registered_path(path: &Path) -> bool {
+    receipt_path(path).is_some_and(|(marker, _)| plain_dir(parent(&marker)) && read_receipt(&marker).is_some())
+}
+
+pub(crate) fn forget_path(path: &Path) {
+    if let Some((marker, _)) = receipt_path(path)
+        && plain_dir(parent(&marker)) && read_receipt(&marker).is_some()
+    {
+        let _ = fs::remove_file(marker);
+    }
+}
+
+pub(crate) fn ownership_files(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(OWNERSHIP);
+    if !plain_dir(&dir) { return Vec::new(); }
+    fs::read_dir(dir).into_iter().flatten().flatten()
+        .map(|entry| entry.path()).filter(|path| read_receipt(path).is_some()).collect()
 }
 
 pub fn extension(path: &Path) -> Option<String> {

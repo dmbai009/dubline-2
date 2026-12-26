@@ -747,6 +747,7 @@ fn garbage_collection_keeps_every_recording_a_free_scene_uses() -> Result<()> {
     let old = std::time::SystemTime::now() - Duration::from_secs(3600);
     for name in [&used, &copied, &orphan] {
         std::fs::File::options().write(true).open(store.path(name)?)?.set_modified(old)?;
+        store.register(name);
     }
     assert_eq!(crate::workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 1);
     assert!(store.path(&used)?.exists() && store.path(&copied)?.exists() && !store.path(&orphan)?.exists());

@@ -1372,7 +1372,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
         // A guest of the previous release joins with protocol 3 and polls.
-        let old = Guest::join(&host.invite("127.0.0.1"), &host.code, "Old")?;
+        let mut old = Guest::join(&host.invite("127.0.0.1"), &host.code, "Old")?;
         let token = old.admit(3, &host.code, "Older", "")?;
         let older = Guest { token, ..old.clone() };
         assert!(older.poll(0)?.is_some_and(|snapshot| snapshot.participants.contains(&"Older".to_owned())));
@@ -1697,7 +1697,7 @@ mod tests {
                 std::thread::spawn(move || -> Result<()> {
                     let mut wire = Wire::connect(socket, &key, true)?;
                     match wire.receive::<Request>(MANIFEST_LIMIT)? {
-                        Request::Join { .. } => wire.send(&Response::JoinedScene { token: "token".into(), scene: None })?,
+                        Request::Join { .. } => wire.send(&Response::JoinedScene { token: "token".into(), scene: None, recording_info: false })?,
                         Request::Open { .. } => {
                             wire.send(&Response::Opened { epoch: 1 })?;
                             loop {

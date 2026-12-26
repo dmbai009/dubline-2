@@ -257,6 +257,14 @@ impl PendingTakes {
         Ok(())
     }
 
+    /// Keep a broken recording out of automatic retries even when the disk is full.
+    /// Its original queue entry will be checked again at the next start in that case.
+    pub(crate) fn hold(&mut self, upload_id: &str, reason: &str) -> Result<()> {
+        let Some(index) = self.items.iter().position(|item| item.upload_id == upload_id) else { return Ok(()) };
+        self.items[index].held = Some(reason.to_owned());
+        self.save(&self.items[index])
+    }
+
     /// Forgets an entry once the room has it (or the person discards it).
     pub fn remove(&mut self, upload_id: &str) -> Option<PendingTake> {
         let index = self.items.iter().position(|item| item.upload_id == upload_id)?;
@@ -368,6 +376,22 @@ mod tests {
         // Takes follow their scene, not the invitation, which changes when the host restarts.
         assert_eq!(reopened.next(Some("scene-a"), "other:2#new").map(|item| item.line), Some(2));
         assert!(reopened.next(Some("scene-b"), "host:1#key").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsaved_hold_still_lets_the_next_recording_through() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut queue = PendingTakes::open(dir.path());
+        let first = entry(1, "scene");
+        queue.push(first.clone(), None)?;
+        queue.push(entry(2, "scene"), None)?;
+        // Make the profile unwritable without changing permissions.
+        fs::rename(&queue.dir, dir.path().join("saved"))?;
+        fs::write(&queue.dir, b"blocked")?;
+        assert!(queue.hold(&first.upload_id, "unsent.damaged").is_err());
+        assert_eq!(queue.next(Some("scene"), "").map(|take| take.line), Some(2));
+        assert!(queue.get(&first.upload_id).is_some());
         Ok(())
     }
 

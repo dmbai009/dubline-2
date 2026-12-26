@@ -202,6 +202,7 @@ pub fn recover_partials(store: &Store) -> Vec<Recovered> {
         if std::fs::rename(&path, &target).is_err() {
             continue;
         }
+        store.register(&key);
         found.push(Recovered { key, duration: frames as f64 / f64::from(rate), note });
     }
     found
@@ -303,6 +304,10 @@ struct Signals {
 impl Signals {
     /// Hands a block to the writer, without waiting for it.
     fn deliver(&self, tx: &Sender<Vec<f32>>, block: Vec<f32>) {
+        // A callback without frames is not evidence that the stream has started.
+        if block.is_empty() {
+            return;
+        }
         // The writer goes away only once it has all it may record, or has said why it stopped.
         if let Err(TrySendError::Full(_)) = tx.try_send(block) {
             self.interrupted.store(true, Ordering::Relaxed);
@@ -315,9 +320,20 @@ impl Signals {
     }
 }
 
-/// A microphone that was heard and then gives nothing for this long is gone, whether or not
-/// its driver reports it: an open one sends silence too.
+/// A working microphone delivers blocks even in a quiet room. Bound the wait for the first
+/// block too: an open driver may never call either the data or the error callback.
 const MICROPHONE_SILENT: Duration = Duration::from_secs(3);
+
+#[derive(Debug)]
+pub(crate) struct NoMicrophoneInput;
+
+impl std::fmt::Display for NoMicrophoneInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Microphone returned no samples")
+    }
+}
+
+impl std::error::Error for NoMicrophoneInput {}
 
 /// Writes the blocks of a recording to its file until the microphone closes or `most` frames
 /// are in it, and measures them.
@@ -336,10 +352,8 @@ fn write_recording(
         let data = match rx.recv_timeout(silent) {
             Ok(data) => data,
             Err(RecvTimeoutError::Timeout) => {
-                if stats.count > 0 {
-                    signals.lose();
-                }
-                continue;
+                signals.lose();
+                break;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
@@ -359,7 +373,8 @@ fn write_recording(
         let frames = repair_wav(path).unwrap_or(0);
         stats.count = stats.count.min(frames);
     }
-    ensure!(stats.count > 0, "Microphone returned no samples");
+    ensure!(stats.count > 0 || !failed, "Failed to write the recording");
+    ensure!(stats.count > 0, NoMicrophoneInput);
     File::options().write(true).open(path)?.sync_all()?;
     Ok(stats)
 }
@@ -528,6 +543,7 @@ impl Capture {
         let target = store.path(&key)?;
         ensure!(!target.exists(), "Recording already exists");
         std::fs::rename(&self.path, &target)?;
+        store.register(&key);
         let shift = if first >= playback_started {
             first.duration_since(playback_started).as_secs_f64()
         } else {
@@ -1649,7 +1665,7 @@ fn take_key(scene: &Scene, store: &Store, line: &Line, take: &Take, normalize: b
     let active = crate::voice::active(&chain);
     Ok(Some(format!(
         "take|{}|{:?}|{:?}|{}|{}|{}",
-        path.display(),
+        recording_source(&path),
         trim_span(take),
         noise_strength(scene, take),
         pitch,
@@ -1789,9 +1805,14 @@ fn clip_noise(scene: &Scene, clip: &Clip) -> Option<f32> {
         .map(|setting| setting.strength)
 }
 
-/// Identifies a Free recording as the clips that share it start from.
+/// Repairing a guest's cached recording replaces the file at the same path.
+fn recording_source(path: &Path) -> String {
+    let version = std::fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok(), meta.created().ok()));
+    format!("{}|{version:?}", path.display())
+}
+
 fn recording_key(path: &Path, noise: Option<f32>, normalize: bool) -> String {
-    format!("recording|{}|{noise:?}|{normalize}", path.display())
+    format!("recording|{}|{noise:?}|{normalize}", recording_source(path))
 }
 
 /// The frames of a clip's recording that play: from `source_in` to `source_out`.
@@ -2639,6 +2660,22 @@ mod capture_tests {
         assert!(!signals.interrupted.load(Ordering::Relaxed));
         signals.deliver(&tx, vec![0.1; 480]);
         assert!(signals.interrupted.load(Ordering::Relaxed) && !signals.lost.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_microphone_that_never_starts_times_out_but_silent_audio_is_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().to_owned())?;
+        let signals = Signals::default();
+        let error = written(&store, &[], 48_000, &signals, true).err().context("Missing input must fail")?;
+        assert!(error.is::<NoMicrophoneInput>());
+        assert!(signals.lost.load(Ordering::Relaxed));
+        assert!(recover_partials(&store).is_empty());
+        let signals = Signals::default();
+        let (frames, _) = written(&store, &[vec![0.0; 480]], 480, &signals, false)?;
+        assert_eq!(frames, 480);
+        assert!(!signals.lost.load(Ordering::Relaxed));
         Ok(())
     }
 

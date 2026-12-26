@@ -702,6 +702,7 @@ fn durability_collect_respects_the_case_insensitive_store() -> Result<()> {
     let file = store.path("recordings/TAKE0.WAV")?;
     fs::write(&file, b"audio")?;
     age(&file, Duration::from_secs(3600))?;
+    archive::register_path(&file);
     library.save(&Uuid::new_v4().to_string(), &scene, &[])?;
     assert!(store.path("recordings/take0.wav")?.is_file());
     assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 0);
@@ -799,6 +800,7 @@ fn a_scene_file_in_another_uuid_spelling_neither_lists_nor_stops_collection() ->
     let orphan = store.root().join("media").join(format!("{}.mp4", Uuid::new_v4()));
     fs::write(&orphan, b"cached video")?;
     age(&orphan, Duration::from_secs(3600))?;
+    archive::register_path(&orphan);
     assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 1);
     Ok(())
 }
@@ -835,6 +837,7 @@ fn collection_keeps_everything_a_scene_or_its_trash_refers_to() -> Result<()> {
         let key = name.to_owned();
         fs::write(store.path(&key)?, name)?;
         age(&store.path(&key)?, Duration::from_secs(3600))?;
+        store.register(&key);
         Ok(key)
     };
     let mut scene = narrated("Everything", 0);
@@ -869,7 +872,7 @@ fn collection_keeps_everything_a_scene_or_its_trash_refers_to() -> Result<()> {
     let before = tree(store.root());
     assert_eq!(workspace::collect_garbage(&store, &library, &[kept].into(), 0)?, 2);
     let after = tree(store.root());
-    let gone: Vec<_> = before.iter().filter(|path| !after.contains(path)).cloned().collect();
+    let gone: Vec<_> = before.iter().filter(|path| !path.starts_with(archive::OWNERSHIP) && !after.contains(path)).cloned().collect();
     assert_eq!(gone, orphans);
     // The orphaned recording waits in the recycle folder; cached media is simply removed.
     let recycled = tree(&store.root().join(workspace::RECYCLE));
@@ -887,6 +890,9 @@ fn collection_spares_partial_young_and_foreign_files_and_trims_the_oldest_first(
         fs::create_dir_all(archive::parent(&path))?;
         fs::write(&path, b"0123456789")?;
         age(&path, Duration::from_secs(hours * 3600 + 1))?;
+        if archive::safe_asset(key) {
+            store.register(key);
+        }
         Ok(path)
     };
     let spared = [
@@ -924,6 +930,7 @@ fn recycled_recordings_are_purged_after_two_weeks_only() -> Result<()> {
     let recent = recycle.join(format!("{}-{}.wav", timestamp_ms() - 13 * day, Uuid::new_v4()));
     for path in [&expired, &recent] {
         fs::write(path, b"take")?;
+        archive::register_path(path);
     }
     assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), u64::MAX)?, 0);
     assert!(!expired.exists() && recent.exists());
@@ -945,7 +952,8 @@ fn populated(root: &Path) -> Result<(Store, Vec<(String, Vec<u8>)>)> {
     for (name, bytes) in &files {
         let path = root.join(name);
         fs::create_dir_all(archive::parent(&path))?;
-        fs::write(path, bytes)?;
+        fs::write(&path, bytes)?;
+        archive::register_path(&path);
     }
     for entry in fs::read_dir(root.join("scenes"))? {
         let path = entry?.path();
@@ -1107,6 +1115,7 @@ fn finishing_a_move_never_drops_a_newer_file_of_the_old_folder() -> Result<()> {
     library.save(&same, &narrated("Final", 0), &[])?;
     library.save(&longer, &narrated("A much longer title", 0), &[])?;
     fs::write(old.root().join("recordings").join("late.wav"), b"late")?;
+    archive::register_path(&old.root().join("recordings/late.wav"));
     let leftovers = workspace::finish_move(old.root(), &new);
     let moved = Library::open(&Store::new(new.clone())?)?;
     for (id, title) in [(&same, "Final"), (&longer, "A much longer title")] {
@@ -1115,6 +1124,68 @@ fn finishing_a_move_never_drops_a_newer_file_of_the_old_folder() -> Result<()> {
         assert!(title_new == title || kept_old && library.read(id)?.scene.title == title, "{title} was lost");
     }
     assert_eq!(fs::read(new.join("recordings").join("late.wav"))?, b"late");
+    Ok(())
+}
+
+#[test]
+fn a_move_copies_a_changed_file_needed_by_a_saved_scene_without_removing_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("Old"))?;
+    let library = Library::open(&store)?;
+    let id = Uuid::new_v4().to_string();
+    let name = "recordings/take0.wav";
+    let path = store.path(name)?;
+    fs::write(&path, b"original")?;
+    archive::register_path(&path);
+    library.save(&id, &narrated("Older project", 1), &[])?;
+    fs::write(&path, b"externally edited")?;
+    assert!(!archive::owns_path(&path));
+    let new = workspace::copy_workspace(&store, &dir.path().join("New"), &|_, _| Ok(()))?;
+    let active = [name.to_owned()].into();
+    let leftovers = workspace::finish_move_with_progress(store.root(), &new, &active, |_, _| {});
+    assert!(leftovers.contains(&path));
+    assert_eq!(fs::read(path)?, b"externally edited");
+    let moved = Store::new(new)?;
+    let doc = Library::open(&moved)?.read(&id)?;
+    let asset = doc.scene.lines[0].take.asset.as_deref().context("saved recording")?;
+    assert_eq!(fs::read(moved.path(asset)?)?, b"externally edited");
+    Ok(())
+}
+
+#[test]
+fn a_move_preserves_unrelated_files_and_reports_same_length_conflicts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, _) = populated(&dir.path().join("Old"))?;
+    let personal = ["packs/notes.txt", "packs/holiday.zip", "media/holiday.mp4", "recordings/final.wav"];
+    for name in personal {
+        fs::write(store.root().join(name), b"first")?;
+    }
+    let moved = workspace::copy_workspace(&store, &dir.path().join("New"), &|_, _| Ok(()))?;
+    for name in personal {
+        assert!(!moved.join(name).exists());
+        fs::write(store.root().join(name), b"later")?;
+    }
+    // A registered pack was saved again. Make the new receipt valid too, so the check
+    // has to compare contents and cannot rely on names, length or ownership alone.
+    let pack = store.root().join("packs/Аниме.zip");
+    fs::write(&pack, b"edit")?;
+    archive::register_path(&pack);
+    let video = moved.join("media/video.mp4");
+    let mut changed = fs::read(&video)?;
+    *changed.last_mut().unwrap() = 8;
+    fs::write(&video, &changed)?;
+    let leftovers = workspace::finish_move(store.root(), &moved);
+    assert!(leftovers.contains(&pack) && leftovers.contains(&store.root().join("media/video.mp4")));
+    assert_eq!(fs::read(&pack)?, b"edit");
+    assert_eq!(fs::read(moved.join("packs/Аниме.zip"))?, b"pack");
+    assert_eq!(fs::read(store.root().join("media/video.mp4"))?, vec![7; 300_000]);
+    assert_eq!(fs::read(&video)?, changed);
+    for name in personal {
+        assert_eq!(fs::read(store.root().join(name))?, b"later");
+        assert!(!moved.join(name).exists());
+    }
+    assert!(!store.root().join("recordings/take.wav").exists());
+    assert!(archive::owns_path(&moved.join("recordings/take.wav")));
     Ok(())
 }
 

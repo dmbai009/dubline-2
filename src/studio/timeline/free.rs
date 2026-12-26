@@ -2099,6 +2099,7 @@ impl Studio {
     pub(in crate::studio) fn export_clip_to(&mut self, clip: Clip, path: PathBuf) {
         if !self.export_destination(&path) { return; }
         let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
+        let guest = self.session.guest().cloned();
         let cancel = self.begin("task.exportingMix");
         let output = path.clone();
         self.job(move || {
@@ -2108,6 +2109,9 @@ impl Studio {
                     Ok(())
                 };
                 check(0.0)?;
+                if let Some(guest) = &guest {
+                    guest.check_export_recording(&store, &clip.asset, &cancel)?;
+                }
                 let mut mixer = Mixer::clip_cached_cancellable(&scene, &store, &clip, &cache, &cancel)?;
                 let length = mixer.length();
                 archive::atomic_write_cancellable(&output, &cancel, |file| mixer.output_wav(file, 0.0, length, check))?;
