@@ -394,10 +394,9 @@ fn add(target: &mut [f32], source: &[f32]) {
     }
 }
 
-/// The effect graph of `buildEffect` applied to `input`.
-fn build(input: &[f32], effect: &Effect, rate: f32) -> Signal {
+/// The effect graph of `buildEffect`, reusing the padded wet buffer.
+fn build(mut x: Signal, effect: &Effect, rate: f32) -> Signal {
     let p = &effect.parameters;
-    let mut x = input.to_vec();
     match effect.kind {
         EffectKind::Pitch => x,
         EffectKind::Equalizer => {
@@ -536,11 +535,18 @@ fn render_voice(input: &[f32], effect: Option<&Effect>, pitch: f32, rate: f32, u
             EffectKind::Monster => -6.0,
             _ => 0.0,
         };
-    let mut wet = if total == pitch { dry.clone() } else { pitch_shift(input, total, rate) };
     // Tails are decimal seconds in the original; drop the f32 noise before rounding up.
     let tail = (f64::from(crate::voice::tail(effect)) * 1e6).round() / 1e6;
-    wet.resize(wet.len() + (tail * f64::from(rate) - 1e-9).ceil() as usize, 0.0);
-    let mut processed = build(&wet, effect, rate);
+    let extra = (tail * f64::from(rate) - 1e-9).ceil() as usize;
+    let mut wet = if total == pitch {
+        let mut wet = Vec::with_capacity(dry.len() + extra);
+        wet.extend_from_slice(&dry);
+        wet
+    } else {
+        pitch_shift(input, total, rate)
+    };
+    wet.resize(wet.len() + extra, 0.0);
+    let mut processed = build(wet, effect, rate);
     let gain = if unscaled { 1.0 } else { correction(&dry, &processed, rate) };
     let amount = effect.amount;
     for (index, sample) in processed.iter_mut().enumerate() {

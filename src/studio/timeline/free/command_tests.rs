@@ -81,6 +81,46 @@ fn stepping_leaves_out_deleted_tracks() -> Result<()> {
 }
 
 #[test]
+fn trashing_a_track_removes_its_clips_from_the_active_selection() -> Result<()> {
+    let mut bench = strip(tracks())?;
+    bench.app.free_view.track = Some("b".into());
+    bench.app.free_view.clips = ids(&["one", "three"]);
+    bench.app.wheel_gain("three", 1.0);
+    assert!(bench.app.free_view.wheel_gain.is_some());
+    bench.app.adopt(trashed(), Vec::new());
+    // A hotkey can run before the timeline draws another frame.
+    assert!(bench.app.free_view.wheel_gain.is_none());
+    assert_eq!(bench.app.free_view.track, None);
+    assert_eq!(bench.app.free_view.clips, ids(&["one"]));
+    bench.app.free_delete(false);
+    assert!(free::clip(&bench.app.scene, "one").is_none());
+    assert!(free::clip(&bench.app.scene, "three").is_some());
+    Ok(())
+}
+
+#[test]
+fn free_index_tracks_scene_edits_while_the_video_clock_stays_live() -> Result<()> {
+    let mut bench = strip(tracks())?;
+    let app = &mut bench.app;
+    let first = app.free_index();
+    assert_eq!(first.rows, [vec![0, 2], vec![1], vec![]]);
+    assert_eq!(app.duration(), 40.0);
+    app.info = None;
+    assert_eq!(app.duration(), 7.0 + free::HEADROOM);
+    assert!(std::rc::Rc::ptr_eq(&first, &app.free_index()));
+    let mut scene = tracks();
+    scene.tracks[0].voice.effects.push(model::Effect::new(model::EffectKind::Cave));
+    scene.tracks.swap(0, 1);
+    app.adopt(scene, Vec::new());
+    assert_eq!(app.duration(), 9.0 + free::HEADROOM);
+    assert_eq!(app.free_index().rows, [vec![1], vec![0, 2], vec![]]);
+    app.adopt(trashed(), Vec::new());
+    assert_eq!(app.free_index().rows, [vec![0, 2], vec![]]);
+    assert_eq!(app.duration(), free::timeline_length(&app.scene, None, None));
+    Ok(())
+}
+
+#[test]
 fn clips_snap_to_other_clips_the_playhead_and_the_start() -> Result<()> {
     let mut bench = Bench::new(tracks(), 20.0)?;
     bench.app.transport.position = 7.5;

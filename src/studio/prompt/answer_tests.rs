@@ -78,6 +78,39 @@ fn free_tracks_are_renamed_trashed_and_removed_for_good() -> Result<()> {
 }
 
 #[test]
+fn prompt_tab_to_cancel_keeps_focus_and_enter_cancels() -> Result<()> {
+    let mut bench = Bench::new(editing(), 20.0)?;
+    let mut prompt = Prompt::confirm("Name?".into(), PromptAction::AddRole);
+    prompt.text = Some("Dog".into());
+    bench.app.ask(prompt);
+    bench.rest();
+    assert!(bench.ctx.text_edit_focused());
+    bench.press(egui::Key::Tab);
+    bench.rest();
+    assert!(!bench.ctx.text_edit_focused());
+    bench.press(egui::Key::Enter);
+    assert!(bench.app.prompt.is_none());
+    assert_eq!(bench.app.scene.roles, ["A", "B", "C"]);
+    Ok(())
+}
+
+#[test]
+fn prompt_empty_enter_keeps_typing_available_until_valid() -> Result<()> {
+    let mut bench = Bench::new(editing(), 20.0)?;
+    let mut prompt = Prompt::confirm("Name?".into(), PromptAction::AddRole);
+    prompt.text = Some(String::new());
+    bench.app.ask(prompt);
+    bench.rest();
+    bench.press(egui::Key::Enter);
+    assert!(bench.app.prompt.is_some() && bench.ctx.text_edit_focused());
+    bench.type_text("Dog");
+    bench.press(egui::Key::Enter);
+    assert!(bench.app.prompt.is_none());
+    assert_eq!(bench.app.scene.roles, ["A", "B", "C", "Dog"]);
+    Ok(())
+}
+
+#[test]
 fn a_question_declined_or_escaped_changes_nothing() -> Result<()> {
     let actions = [
         PromptAction::TrashTrack("A".into()),

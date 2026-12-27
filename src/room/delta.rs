@@ -256,20 +256,15 @@ fn patch(map: &mut Map<String, Value>, change: &Fields) {
     }
 }
 
-fn unique<T: Keyed>(rows: &[T]) -> bool {
-    let mut seen = BTreeSet::new();
-    rows.iter().all(|row| seen.insert(row.key()))
-}
-
 fn rows<T: Keyed>(prev: &[T], next: &[T]) -> Option<Rows<T>> {
     if prev == next {
         return None;
     }
-    if !unique(prev) || !unique(next) {
-        return Some(Rows::Replace(next.to_vec()));
-    }
     let before: BTreeMap<T::Key, &T> = prev.iter().map(|row| (row.key(), row)).collect();
     let after: BTreeSet<T::Key> = next.iter().map(Keyed::key).collect();
+    if before.len() != prev.len() || after.len() != next.len() {
+        return Some(Rows::Replace(next.to_vec()));
+    }
     let remove: Vec<T::Key> = prev.iter().map(Keyed::key).filter(|key| !after.contains(key)).collect();
     let upsert: Vec<T> = next.iter().filter(|row| before.get(&row.key()) != Some(row)).cloned().collect();
     // Without an order, survivors keep their places and new rows follow them.

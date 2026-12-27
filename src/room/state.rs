@@ -36,6 +36,11 @@ const OPERATION_MEMORY: usize = 500;
 
 /// Presence older than this is dropped, healing lost updates.
 pub(super) const PRESENCE_TTL: Duration = Duration::from_secs(6);
+const RECORDING_TTL: Duration = Duration::from_secs(900);
+
+fn free_recording_ttl() -> Duration {
+    Duration::from_secs_f64(free::MAX_RECORDING + 60.0)
+}
 
 /// Undo steps kept per author.
 const HISTORY: usize = 40;
@@ -253,6 +258,8 @@ impl State {
         match edit {
             Edit::UndoCaptionEdit => return self.step(author, false, host),
             Edit::Redo => return self.step(author, true, host),
+            Edit::UpdateLine { expected, line } => return self.update_lines(author, vec![(expected, line)], host),
+            Edit::UpdateLines(changes) => return self.update_lines(author, changes, host),
             _ => {}
         }
         let undoable = edit.undoable();
@@ -268,24 +275,27 @@ impl State {
         if let Some((scene, trash)) = before {
             let mut change = Change::between(&scene, &trash, &self.scene, &self.trash)?;
             change.editing = editing;
-            if !change.is_empty() {
-                let steps = self.undo.entry(author.to_owned()).or_default();
-                if steps.len() == HISTORY {
-                    steps.remove(0);
-                }
-                steps.push(change);
-                self.redo.remove(author);
-            }
+            self.remember_change(author, change);
         }
         Ok(())
+    }
+
+    fn remember_change(&mut self, author: &str, change: Change) {
+        if !change.is_empty() {
+            let steps = self.undo.entry(author.to_owned()).or_default();
+            if steps.len() == HISTORY {
+                steps.remove(0);
+            }
+            steps.push(change);
+            self.redo.remove(author);
+        }
     }
 
     /// Undoes (or redoes) the author's latest step, if what it changed is still as it left it.
     fn step(&mut self, author: &str, redo: bool, host: bool) -> Result<()> {
         let from = if redo { &self.redo } else { &self.undo };
         let change = from.get(author).and_then(|steps| steps.last()).ok_or(Error::NothingToUndo)?;
-        let (mut scene, mut trash) = (self.scene.clone(), self.trash.clone());
-        let inverse = change.revert(&mut scene, &mut trash)?;
+        let (scene, trash, inverse) = change.reverted(&self.scene, &self.trash)?;
         self.check_history_locks(author, &scene)?;
         // Moderator controls remain protected even if access changed after the edit.
         ensure!(
@@ -384,7 +394,7 @@ impl State {
     fn check_history_locks(&self, author: &str, next: &Scene) -> Result<()> {
         let line = |id| next.lines.iter().find(|row| row.id == id);
         for (name, (id, at)) in &self.recording {
-            if at.elapsed() >= Duration::from_secs(900) { continue; }
+            if at.elapsed() >= RECORDING_TTL { continue; }
             if let Some(old) = self.scene.lines.iter().find(|row| row.id == *id) {
                 ensure!(line(*id).is_some_and(|new| {
                     new.take.id == old.take.id && new.start == old.start && new.end == old.end
@@ -443,10 +453,9 @@ impl State {
     /// Participant → the Free track they record on now. A mark older than the longest
     /// recording was left behind (a crash) and counts no more.
     fn free_recorders(&self) -> BTreeMap<String, String> {
-        let stale = Duration::from_secs_f64(free::MAX_RECORDING + 60.0);
         self.free_recording
             .iter()
-            .filter(|(_, (_, at))| at.elapsed() < stale)
+            .filter(|(_, (_, at))| at.elapsed() < free_recording_ttl())
             .map(|(name, (mark, _))| (name.clone(), mark.track.clone()))
             .collect()
     }
@@ -488,6 +497,12 @@ impl State {
     }
 
     pub(super) fn refresh_presence(&mut self) {
+        // The guest can stay online after losing its "recording stopped" edit.
+        // Expiry changes the snapshot, so publish it even when the room is idle.
+        let marks = self.recording.len() + self.free_recording.len();
+        self.recording.retain(|_, (_, at)| at.elapsed() < RECORDING_TTL);
+        self.free_recording.retain(|_, (_, at)| at.elapsed() < free_recording_ttl());
+        let expired = marks != self.recording.len() + self.free_recording.len();
         // Decide a peer's expiry once. Otherwise a second peer crossing the
         // timeout between two passes could disappear while leaving its locks.
         let mut gone = Vec::new();
@@ -505,6 +520,8 @@ impl State {
                 self.forget_marks(author);
                 self.forget_history(author);
             }
+        }
+        if expired || !gone.is_empty() {
             self.revision += 1;
         }
     }
@@ -556,13 +573,11 @@ impl State {
                 signals.recording = self
                     .recording
                     .iter()
-                    .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
                     .map(|(name, (line, _))| (name.clone(), *line))
                     .collect();
                 signals.free_recording = self
                     .free_recording
                     .iter()
-                    .filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(900))
                     .map(|(name, (mark, _))| (name.clone(), mark.clone()))
                     .collect();
                 signals.banned = self.banned.len();
@@ -740,7 +755,7 @@ impl State {
                 let reason = if !editing && allowed_in(true) { "Switch to Edit mode first" } else { "Only the host or a moderator can do this" };
                 if !editing && let SceneOp::SetCharacter { ids, .. } = &op {
                     for (name, (id, at)) in &self.recording {
-                        if at.elapsed() < Duration::from_secs(900) && ids.contains(id) {
+                        if at.elapsed() < RECORDING_TTL && ids.contains(id) {
                             bail!(Error::Locked { by: name.clone() });
                         }
                     }
@@ -956,7 +971,7 @@ impl State {
                 self.leased(author, &patches.iter().map(|patch| patch.id).collect::<Vec<_>>())?;
                 editor::apply(&mut self.scene, &patches)?;
             }
-            Edit::UndoCaptionEdit | Edit::Redo => bail!("Undo is not an edit of its own"),
+            Edit::UndoCaptionEdit | Edit::Redo | Edit::UpdateLines(_) | Edit::UpdateLine { .. } => unreachable!("handled by State::edit"),
             Edit::SetTitle(title) => {
                 ensure!(host, "This change requires the host");
                 let title = title.trim();
@@ -1076,38 +1091,46 @@ impl State {
                 );
                 self.scene.lines[index].claimed_by = (!release).then(|| author.into());
             }
-            Edit::UpdateLines(changes) => {
-                ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
-                let (scene, notices) = (self.scene.clone(), self.signals.notices.clone());
-                // The scene is checked once for the whole batch: every check reads all of it.
-                let result = changes
-                    .into_iter()
-                    .try_for_each(|(expected, line)| self.update_line(author, expected, line, host))
-                    .and_then(|()| self.scene.validate());
-                if let Err(error) = result {
-                    self.scene = scene;
-                    self.signals.notices = notices;
-                    return Err(error);
-                }
-            }
-            Edit::UpdateLine { expected, line } => return self.apply(author, Edit::UpdateLines(vec![(expected, line)]), host),
         }
         self.revision += 1;
         Ok(())
     }
 
-    /// Changes one line with the rules of the room. The caller validates the scene and goes
-    /// back to its copy of it and of the notices when anything is refused.
-    fn update_line(&mut self, author: &str, expected: Line, mut line: Line, host: bool) -> Result<()> {
+    /// Line updates cannot add, move or remove rows. The first displaced value of
+    /// each touched row suffices for both rollback and undo, even for repeated ids.
+    fn update_lines(&mut self, author: &str, changes: Vec<(Line, Line)>, host: bool) -> Result<()> {
+        ensure!(changes.len() <= crate::model::MAX_LINES, "Too many lines");
+        let positions = (changes.len() > 1).then(|| {
+            self.scene.lines.iter().enumerate().map(|(index, line)| (line.id, index)).collect::<BTreeMap<_, _>>()
+        });
+        let notices = self.signals.notices.clone();
+        let mut before = BTreeMap::new();
+        let result = changes.into_iter().try_for_each(|(expected, line)| {
+            let index = match &positions {
+                Some(positions) => positions.get(&line.id).copied(),
+                None => self.scene.lines.iter().position(|stored| stored.id == line.id),
+            }.ok_or(Error::LineUnavailable)?;
+            let old = self.update_line(author, index, expected, line, host)?;
+            before.entry(index).or_insert(old);
+            Ok(())
+        }).and_then(|()| self.scene.validate());
+        if let Err(error) = result {
+            for (index, old) in before {
+                self.scene.lines[index] = old;
+            }
+            self.signals.notices = notices;
+            return Err(error);
+        }
+        self.remember_change(author, Change::line_updates(before, &self.scene.lines));
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Checks one replacement and returns the displaced line to the caller.
+    fn update_line(&mut self, author: &str, index: usize, expected: Line, mut line: Line, host: bool) -> Result<Line> {
         if expected.caption != line.caption || expected.start != line.start || expected.end != line.end || expected.character != line.character {
             self.leased(author, &[line.id])?;
         }
-        let index = self
-            .scene
-            .lines
-            .iter()
-            .position(|stored| stored.id == line.id)
-            .ok_or(Error::LineUnavailable)?;
         let previous = &self.scene.lines[index];
         ensure!(
             *previous == expected,
@@ -1198,7 +1221,7 @@ impl State {
                 .map(str::to_owned);
             (owner, previous.id, line.retake_comment.clone().unwrap_or_default())
         });
-        self.scene.lines[index] = line;
+        let old = std::mem::replace(&mut self.scene.lines[index], line);
         if let Some((Some(owner), id, comment)) = notice
             && owner != author
         {
@@ -1208,7 +1231,7 @@ impl State {
                 self.signals.notices.remove(0);
             }
         }
-        Ok(())
+        Ok(old)
     }
 
     /// Applies a change to a Free scene (without the revision, which [`Self::apply`] moves).
@@ -1218,7 +1241,7 @@ impl State {
         let recording = self.free_recorders();
         match op {
             FreeOp::Recording(Some(mark)) => {
-                let known = BTreeSet::new;
+                let known = BTreeMap::new;
                 let actor = free::Actor { name: author, moderator, recording: &recording, known: &known };
                 free::start_recording(&mut self.scene, &actor, &mark)?;
                 self.free_recording.insert(author.to_owned(), (mark, Instant::now()));
@@ -1232,7 +1255,8 @@ impl State {
                 let mut leased: Vec<&str> = op.clips();
                 // A ripple also moves the later clips of the tracks it deletes from.
                 if let FreeOp::RippleDelete(ids) = &op {
-                    let tracks: BTreeSet<&str> = self.scene.clips.iter().filter(|clip| ids.contains(&clip.id)).map(|clip| clip.track.as_str()).collect();
+                    let ids: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+                    let tracks: BTreeSet<&str> = self.scene.clips.iter().filter(|clip| ids.contains(clip.id.as_str())).map(|clip| clip.track.as_str()).collect();
                     leased.extend(self.scene.clips.iter().filter(|clip| tracks.contains(clip.track.as_str())).map(|clip| clip.id.as_str()));
                 }
                 // The clips of a track go to the trash, or for good, with it.
@@ -1241,10 +1265,10 @@ impl State {
                 }
                 self.leased_clips(author, &leased)?;
                 let install = matches!(op, FreeOp::InstallClip(_));
-                let assets = || self.undo_assets();
+                let assets = || self.undo.values().chain(self.redo.values()).flatten()
+                    .flat_map(Change::clips).map(|clip| (clip.asset.as_str(), clip)).collect();
                 let actor = free::Actor { name: author, moderator, recording: &recording, known: &assets };
-                let mut scene = self.scene.clone();
-                free::apply(&mut scene, &actor, op)?;
+                let scene = free::edited(&self.scene, &actor, op)?;
                 // A recording is acknowledged only once the scene that holds it is on disk.
                 if install && let Some(saver) = self.saver.clone() {
                     saver(&scene, &self.trash)?;
@@ -1258,9 +1282,9 @@ impl State {
     /// Refuses a guest's Free recording before it is uploaded when it could not be placed.
     pub(super) fn check_clip(&self, author: &str, clip: &Clip) -> Result<()> {
         let recording = self.free_recorders();
-        let known = BTreeSet::new;
+        let known = BTreeMap::new;
         let actor = free::Actor { name: author, moderator: self.moderators.contains(author), recording: &recording, known: &known };
-        free::apply(&mut self.scene.clone(), &actor, FreeOp::InstallClip(Box::new(clip.clone())))
+        free::edited(&self.scene, &actor, FreeOp::InstallClip(Box::new(clip.clone()))).map(|_| ())
     }
 
     /// Places a guest's uploaded Free recording as an undo step of the guest, saving the
@@ -1268,10 +1292,9 @@ impl State {
     pub(super) fn install_upload(&mut self, author: &str, clip: Clip) -> Result<()> {
         self.change(author, true, false, |state| {
             let recording = state.free_recorders();
-            let known = BTreeSet::new;
+            let known = BTreeMap::new;
             let actor = free::Actor { name: author, moderator: state.moderators.contains(author), recording: &recording, known: &known };
-            let mut scene = state.scene.clone();
-            free::apply(&mut scene, &actor, FreeOp::InstallClip(Box::new(clip)))?;
+            let scene = free::edited(&state.scene, &actor, FreeOp::InstallClip(Box::new(clip)))?;
             if let Some(saver) = state.saver.clone() {
                 saver(&scene, &state.trash)?;
             }
@@ -1529,6 +1552,38 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_changes_each_line_once_in_history_and_rolls_back_notices() -> Result<()> {
+        let mut state = State::new("Host".into(), scene(), vec![]);
+        state.scene.lines[0].claimed_by = Some("Bob".into());
+        state.scene.lines[0].take = Take { recorded_by: Some("Bob".into()), ..take("bob") };
+        let initial = state.scene.clone();
+        let first = line(&state, 1);
+        let middle = Line { needs_retake: true, ..first.clone() };
+        let last = Line { retake_comment: Some("Again".into()), ..middle.clone() };
+        let second = line(&state, 2);
+        let batch = vec![
+            (first.clone(), middle.clone()),
+            (second.clone(), Line { caption: "Edited".into(), ..second }),
+            (middle, last),
+        ];
+        let mut stale = batch.clone();
+        stale.push((first.clone(), first));
+        assert!(state.edit("Host", Edit::UpdateLines(stale), true).is_err());
+        assert_eq!(state.scene, initial);
+        assert!(state.signals.notices.is_empty());
+        assert!(!state.can_undo("Host"));
+        state.edit("Host", Edit::UpdateLines(batch), true)?;
+        assert_eq!(state.signals.notices.len(), 2);
+        let changed = state.scene.clone();
+        state.edit("Host", Edit::UndoCaptionEdit, true)?;
+        assert_eq!(state.scene, initial);
+        assert!(!state.can_undo("Host"));
+        state.edit("Host", Edit::Redo, true)?;
+        assert_eq!(state.scene, changed);
+        Ok(())
+    }
+
+    #[test]
     fn parity_moderator_releases_cast_and_individual_lines() -> Result<()> {
         let mut state = State::new("Host".into(), scene(), vec![]);
         state.edit("Host", Edit::RandomCast, true)?;
@@ -1730,6 +1785,30 @@ mod tests {
             assert!(state.edit("Bob", edit, false).is_err());
             assert_eq!(state.scene.protect_timings, !redo);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_recording_marks_publish_one_update_even_without_an_edit() -> Result<()> {
+        let mut state = State::new("Ann".into(), scene(), vec![]);
+        state.edit("Ann", Edit::Recording(Some(1)), true)?;
+        let revision = state.revision();
+        state.recording.get_mut("Ann").unwrap().1 = Instant::now() - Duration::from_secs(901);
+        state.refresh_presence();
+        assert_eq!(state.revision(), revision + 1);
+        assert!(state.snapshot().signals.recording.is_empty());
+        assert_eq!(state.revision(), revision + 1);
+
+        let mark = FreeRecording { track: "a".into(), start: 1.0 };
+        let stale = Instant::now() - Duration::from_secs_f64(free::MAX_RECORDING + 61.0);
+        state.free_recording.insert("Ann".into(), (mark.clone(), stale));
+        state.free_recording.insert("Bob".into(), (mark, Instant::now()));
+        assert!(!state.free_recorders().contains_key("Ann"));
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.revision, revision + 2);
+        assert!(!snapshot.signals.free_recording.contains_key("Ann"));
+        assert!(snapshot.signals.free_recording.contains_key("Bob"));
+        assert_eq!(state.snapshot().revision, snapshot.revision);
         Ok(())
     }
 

@@ -176,6 +176,23 @@ fn a_picture_costs_only_the_packets_it_needs() -> Result<()> {
 }
 
 #[test]
+fn switching_between_sequential_and_timed_reads_preserves_the_cursor() -> Result<()> {
+    let (factories, fed) = counting();
+    let mut player = Player::with_factories(&clip("h264_main.mp4"), factories)?;
+    let first = player.next_frame()?.context("first picture")?;
+    let second = player.next_frame()?.context("second picture")?;
+    let count = fed.load(Ordering::Relaxed);
+    let same = player.frame_at(second.pts + FRAME * 0.5)?;
+    assert_eq!(hash(&same), hash(&second));
+    assert_eq!(fed.load(Ordering::Relaxed), count, "the current picture is already decoded");
+    let third = player.next_frame()?.context("third picture")?;
+    assert!(near(third.pts, 2.0 * FRAME));
+    assert_eq!(hash(&player.frame_at(first.pts)?), hash(&first));
+    assert_eq!(hash(&player.next_frame()?.context("second picture after rewind")?), hash(&second));
+    Ok(())
+}
+
+#[test]
 fn the_end_of_a_video_is_decoded_once() -> Result<()> {
     let (factories, fed) = counting();
     let mut player = Player::with_factories(&clip("h264_main.mp4"), factories)?;

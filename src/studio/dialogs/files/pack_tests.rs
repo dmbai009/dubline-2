@@ -64,6 +64,25 @@ fn imported_packs_are_kept_under_their_own_names() -> Result<()> {
 }
 
 #[test]
+fn a_pack_with_unreadable_video_leaves_no_media_or_receipts() -> Result<()> {
+    use std::io::Write;
+    let dir = tempfile::tempdir()?;
+    let mut app = studio(&dir.path().join("data"))?;
+    let path = dir.path().join("bad-video.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
+    zip.start_file("dub_video.mp4", archive::options(false, 0))?;
+    zip.write_all(b"unreadable video")?;
+    zip.finish()?;
+    let before = archive::ownership_files(app.store.root());
+    app.import_pack(path);
+    finish(&mut app)?;
+    assert!(app.error);
+    assert_eq!(fs::read_dir(app.store.root().join("media"))?.count(), 0);
+    assert_eq!(archive::ownership_files(app.store.root()), before);
+    Ok(())
+}
+
+#[test]
 fn a_damaged_pack_leaves_the_open_scene_and_the_saved_packs_alone() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut app = studio(&dir.path().join("data"))?;

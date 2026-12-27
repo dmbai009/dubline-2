@@ -349,8 +349,14 @@ struct Session {
 impl Session {
     fn push(&self, event: Arc<Encoded>) {
         let mut outbox = lock(&self.outbox);
-        if outbox.events.len() >= QUEUE {
-            // A guest this far behind gets the room whole instead.
+        if outbox.resync || outbox.closing || outbox.closed {
+            // The next snapshot includes all changes published up to its retrieval.
+            return;
+        }
+        // Pending references can pin deltas long after they left the shared ring.
+        // Always allow one delta on its own, even if it exceeds the ring budget.
+        let queued = outbox.events.iter().map(|change| change.bytes.len()).sum::<usize>();
+        if outbox.events.len() >= QUEUE || (queued > 0 && queued + event.bytes.len() > RING_BYTES) {
             outbox.events.clear();
             outbox.resync = true;
         } else {
@@ -647,6 +653,18 @@ struct LinkState {
     fulls: usize,
 }
 
+impl LinkState {
+    fn expire_call(&mut self, id: u64) {
+        self.waiting.remove(&id);
+        self.calls.retain(|(queued, _)| *queued != id);
+    }
+
+    /// A previous write in this batch may have blocked past the caller's deadline.
+    fn can_send_call(&self, id: u64) -> bool {
+        !self.stop && self.waiting.contains_key(&id)
+    }
+}
+
 /// Notes when anything arrives from the host: a large room update can take longer than the
 /// host may stay silent.
 struct Heard {
@@ -671,6 +689,9 @@ pub(super) struct Shared {
     timing: Timing,
     started: Instant,
     sink: Box<dyn Fn(LinkEvent) + Send + Sync>,
+    /// A reconnect can start a new reader before the previous one finishes
+    /// processing a snapshot. Deliver their updates in order without holding state.
+    delivery: Mutex<()>,
     state: Mutex<LinkState>,
     wake: Condvar,
 }
@@ -689,6 +710,7 @@ impl Link {
             timing,
             started: Instant::now(),
             sink: Box::new(sink),
+            delivery: Mutex::new(()),
             state: Mutex::new(LinkState::default()),
             wake: Condvar::new(),
         });
@@ -774,7 +796,7 @@ impl Shared {
         };
         self.wake.notify_all();
         Called::Done(answer.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| {
-            lock(&self.state).waiting.remove(&id);
+            lock(&self.state).expire_call(id);
             Err(anyhow!("The room did not answer the edit"))
         }))
     }
@@ -788,7 +810,7 @@ impl Shared {
             let state = lock(&self.state);
             (state.epoch, state.snapshot.as_ref().map_or(0, |snapshot| snapshot.revision))
         };
-        let mut wire = self.guest.connect()?;
+        let mut wire = self.guest.connect_once()?;
         wire.send(&Request::Open { token: self.guest.token.clone(), epoch, revision })?;
         match wire.response()? {
             Response::Opened { .. } => Ok(wire),
@@ -849,6 +871,9 @@ impl Shared {
                 }
             }
             for message in out {
+                if let Up::Call { id, .. } = &message && !lock(&self.state).can_send_call(*id) {
+                    continue;
+                }
                 if let Err(error) = writer.send(&message) {
                     break 'session End::Lost(format!("{error:#}"));
                 }
@@ -883,7 +908,7 @@ impl Shared {
                 // Reading a large message takes a while as well.
                 state.heard = Some(Instant::now());
             }
-            if let Err(end) = self.handle(message) {
+            if let Err(end) = self.handle_on(connection, message) {
                 break end;
             }
         };
@@ -894,16 +919,30 @@ impl Shared {
         self.wake.notify_all();
     }
 
+    #[cfg(test)]
     fn handle(&self, message: Down) -> Result<(), End> {
+        let connection = lock(&self.state).connection;
+        self.handle_on(connection, message)
+    }
+
+    fn handle_on(&self, connection: u64, message: Down) -> Result<(), End> {
+        let _delivery = lock(&self.delivery);
+        {
+            let state = lock(&self.state);
+            if state.connection != connection || state.stop {
+                return Ok(());
+            }
+        }
         match message {
             Down::Snapshot { epoch, snapshot } => {
-                let snapshot = match self.guest.check_snapshot(Some(snapshot)) {
-                    Ok(Some(snapshot)) => snapshot,
-                    Ok(None) => return Ok(()),
-                    Err(error) => return Err(End::Lost(format!("{error:#}"))),
-                };
+                let snapshot = stripped(*snapshot);
+                verify(&snapshot).map_err(|error| End::Lost(format!("{error:#}")))?;
                 {
                     let mut state = lock(&self.state);
+                    // Validation can outlast the connection. Change the target
+                    // together with the accepted snapshot, never before it.
+                    if state.connection != connection || state.stop { return Ok(()); }
+                    lock(&self.guest.target).id = snapshot.active_session.clone();
                     state.epoch = epoch;
                     state.snapshot = Some(snapshot.clone());
                     #[cfg(test)]
@@ -928,7 +967,7 @@ impl Shared {
                             })
                             .and_then(|()| verify(&snapshot));
                         let mut state = lock(&self.state);
-                        if state.snapshot.as_ref().is_none_or(|held| held.revision != delta.from) {
+                        if state.connection != connection || state.stop || state.snapshot.as_ref().is_none_or(|held| held.revision != delta.from) {
                             // Another connection brought a newer room meanwhile: this update is old.
                         } else if applied.is_ok() {
                             lock(&self.guest.target).id = snapshot.active_session.clone();
@@ -1468,6 +1507,21 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_guest_releases_large_deltas_before_the_count_limit() {
+        let slow = detached("slow");
+        let bytes: Arc<[u8]> = vec![0; RING_BYTES / 2 + 1].into();
+        let change = |from| Arc::new(Encoded { from, to: from + 1, bytes: bytes.clone() });
+        slow.push(change(1));
+        assert_eq!(lock(&slow.outbox).events.len(), 1);
+        slow.push(change(2));
+        slow.push(change(3));
+        let outbox = lock(&slow.outbox);
+        assert!(outbox.resync);
+        assert!(outbox.events.is_empty());
+        assert_eq!(Arc::strong_count(&bytes), 1);
+    }
+
+    #[test]
     fn a_lagging_guest_gets_one_snapshot_instead_of_its_backlog() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
@@ -1611,6 +1665,30 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_reader_cannot_switch_the_scene_or_apply_a_late_delta() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = room(directory.path())?;
+        let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+        let (link, events) = listen(&guest);
+        let _ = snapshot_at(&events, 0)?;
+        let (old_connection, current) = {
+            let state = lock(&link.shared.state);
+            (state.connection - 1, state.snapshot.clone().context("current room")?)
+        };
+        let mut late = current.clone();
+        late.active_session = Some(Uuid::new_v4().to_string());
+        late.scene.title = "Old room".into();
+        late.revision += 1;
+        let delta = delta::diff(&current, &late)?;
+        assert!(link.shared.handle_on(old_connection, Down::Delta(Box::new(delta))).is_ok());
+        assert!(link.shared.handle_on(old_connection, Down::Snapshot { epoch: 42, snapshot: Box::new(late) }).is_ok());
+        assert_eq!(lock(&link.shared.state).snapshot.as_ref(), Some(&current));
+        assert_eq!(lock(&guest.target).id, current.active_session);
+        assert!(!events.try_iter().any(|event| matches!(event, LinkEvent::Snapshot(snapshot) if snapshot.scene.title == "Old room")));
+        Ok(())
+    }
+
+    #[test]
     fn a_delta_that_does_not_add_up_makes_the_guest_fetch_the_whole_room() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = room(directory.path())?;
@@ -1721,6 +1799,27 @@ mod tests {
             }
         });
         Ok((port, keys.public, heard))
+    }
+
+    #[test]
+    fn a_timeout_drops_unsent_edits_even_if_the_writer_already_took_the_batch() {
+        let mut state = LinkState::default();
+        for id in 1..=3 {
+            state.waiting.insert(id, mpsc::channel().0);
+            state.calls.push_back((id, Call::Edit {
+                edit: Box::new(Edit::Chat(format!("edit {id}"))), operation: None, target: None,
+            }));
+        }
+        state.expire_call(1);
+        let mut batch = vec![];
+        gather(&mut state, &mut batch, false);
+        assert!(!batch.iter().any(|message| matches!(message, Up::Call { id: 1, .. })));
+        state.expire_call(2);
+        let deliverable: Vec<_> = batch.iter().filter_map(|message| match message {
+            Up::Call { id, .. } if state.can_send_call(*id) => Some(*id),
+            _ => None,
+        }).collect();
+        assert_eq!(deliverable, [3]);
     }
 
     #[test]

@@ -166,8 +166,9 @@ fn line(id: u64, start: f64, end: f64, character: String, caption: String) -> Re
 fn prefixed_speaker(text: &str) -> Option<(&str, &str)> {
     for (open, close) in [('[', "]:"), ('(', "):")] {
         if let Some((name, caption)) = text.strip_prefix(open).and_then(|rest| rest.split_once(close))
-            && !name.is_empty()
-            && !name.contains(['\n', ']', ')'])
+            && !name.trim().is_empty()
+            && !name.contains('\n')
+            && !name.contains(if open == '[' { ']' } else { ')' })
         {
             return Some((name.trim(), caption.trim_start()));
         }
@@ -345,16 +346,21 @@ pub fn parse(text: &str, format: Format) -> Result<Vec<Line>> {
             let start = time(from.trim());
             let end = to.split_whitespace().next().and_then(time);
             let first = cursor;
+            // An SRT dialogue line can itself contain an arrow. Only a time
+            // boundary starts a new cue when the blank separator is absent.
+            let boundary = |row: &str| row.split_once("-->").is_some_and(|(left, right)| {
+                time(left.trim()).is_some() || right.split_whitespace().next().and_then(time).is_some()
+            });
             while cursor < rows.len()
                 && !rows[cursor].trim().is_empty()
-                && !rows[cursor].contains("-->")
+                && !boundary(rows[cursor])
             {
                 cursor += 1;
             }
             // Without an empty row in between, the number of the next cue stands right before
             // its times.
             let mut last = cursor;
-            if cursor < rows.len() && rows[cursor].contains("-->") && last > first
+            if cursor < rows.len() && boundary(rows[cursor]) && last > first
                 && rows[last - 1].trim().bytes().all(|byte| byte.is_ascii_digit())
             {
                 last -= 1;

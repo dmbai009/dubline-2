@@ -865,6 +865,25 @@ fn added_tracks_have_a_valid_name_an_id_of_their_own_and_a_limit() -> Result<()>
 }
 
 #[test]
+fn a_paste_uses_the_recording_owner_and_length_even_after_deletion() -> Result<()> {
+    let mut state = State::new("Hal".into(), free_scene(), Vec::new());
+    let mut copy = clip("bob", "a", "Ann", 10.0, 4.0);
+    copy.id = "copy".into();
+    copy.duration = 80.0;
+    let paste = |copy: &Clip| Edit::Free(FreeOp::PasteClips(vec![copy.clone()]));
+    assert_eq!(reason(state.edit("Ann", paste(&copy), false)), Some(Error::NotYours));
+    state.edit("Bob", Edit::Free(FreeOp::DeleteClips(vec!["bob".into()])), false)?;
+    assert_eq!(reason(state.edit("Ann", paste(&copy), false)), Some(Error::NotYours));
+    state.edit("Bob", Edit::Rename("Rob".into()), false)?;
+    copy.track = "b".into();
+    copy.recorded_by = "Bob".into();
+    state.edit("Rob", paste(&copy), false)?;
+    let pasted = free::clip(state.scene(), "copy").context("pasted clip")?;
+    assert_eq!((pasted.recorded_by.as_str(), pasted.duration), ("Rob", 4.0));
+    Ok(())
+}
+
+#[test]
 fn copies_stop_at_the_clip_limit() -> Result<()> {
     let mut start = free_scene();
     start.clips = (0..MAX_CLIPS - 1).map(|index| Clip { asset: "recordings/ann.wav".into(), ..clip(&format!("c{index}"), "a", "Ann", index as f64, 1.0) }).collect();

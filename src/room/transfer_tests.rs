@@ -101,6 +101,38 @@ fn download_with_cuts(chunks: usize, cuts: usize) -> Result<(usize, Result<bool>
 }
 
 #[test]
+fn direct_sync_needs_only_one_request_per_missing_asset() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = Store::new(directory.path().join("source"))?;
+    let destination = Store::new(directory.path().join("guest"))?;
+    let (name, mut file) = source.allocate("mp4", false)?;
+    file.write_all(b"scene")?;
+    source.commit(&name, file)?;
+    let info = source.describe(&name)?;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let received = requests.clone();
+    let (port, key) = stand_in(move |_, wire| {
+        match wire.receive::<Request>(MANIFEST_LIMIT)? {
+            Request::Join { .. } => wire.send(&Response::Joined("token".into())),
+            Request::Download { .. } => {
+                received.fetch_add(1, Ordering::Relaxed);
+                wire.send(&Response::Asset(info.clone()))?;
+                wire.send_file(&b"scene"[..], info.size)
+            }
+            _ => {
+                received.fetch_add(1, Ordering::Relaxed);
+                wire.send(&Response::Error("Unexpected request".into()))
+            }
+        }
+    })?;
+    let guest = Guest::join(&format!("127.0.0.1:{port}#{}", hex::encode(key)), "1234", "Bob")?;
+    guest.sync_files(&destination, &[&name], None, &AtomicBool::new(false), &|_| {})?;
+    assert_eq!(std::fs::read(destination.path(&name)?)?, b"scene");
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
 fn a_download_survives_three_interruptions_and_arrives_whole() -> Result<()> {
     let (connections, arrived) = download_with_cuts(5, 3)?;
     assert!(arrived?, "Every byte is in its place");
@@ -113,6 +145,66 @@ fn a_download_that_keeps_advancing_is_not_given_up() -> Result<()> {
     let (_, arrived) = download_with_cuts(7, 5)?;
     assert!(arrived.context("The download was given up while it advanced")?);
     Ok(())
+}
+
+#[test]
+fn a_real_connect_refusal_during_resume_does_not_lose_the_download() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_host, guest, store, name) = media_room(dir.path(), 3 * CHUNK as u64)?;
+    let mut unavailable = guest.clone();
+    let reserved = TcpListener::bind("127.0.0.1:0")?;
+    unavailable.addresses = vec![reserved.local_addr()?];
+    drop(reserved);
+    let mut file = tempfile::tempfile()?;
+    let mut attempts = 0;
+    download_media(
+        || {
+            attempts += 1;
+            match attempts {
+                1 => {
+                    let mut wire = guest.connect_once()?;
+                    wire.reader.socket = Box::new(Cut(wire.reader.socket.take(CHUNK as u64 + 4096)));
+                    Ok(wire)
+                }
+                // The host's port is briefly closed during reconnection.
+                2 => unavailable.connect_once(),
+                _ => guest.connect_once(),
+            }
+        },
+        &guest.token, &name, &mut file, &AtomicBool::new(false), &|_| {},
+    )?;
+    assert_eq!(attempts, 3);
+    file.rewind()?;
+    let (_, digest) = archive::copy_hash(&mut file, &mut std::io::sink())?;
+    assert_eq!(digest, store.describe(&name)?.sha256);
+    Ok(())
+}
+
+#[test]
+fn a_reset_during_handshake_can_retry_but_a_sent_request_is_never_replayed() -> Result<()> {
+    let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let invite = format!("{}#{}", listener.local_addr()?, hex::encode(&keys.public));
+    let host = std::thread::spawn(move || -> Result<()> {
+        // The host drops the first connection before receiving the Join.
+        let (mut first, _) = listener.accept()?;
+        recv_frame(&mut first, &mut Vec::new())?;
+        drop(first);
+        let mut second = Wire::connect(listener.accept()?.0, &keys.private, true)?;
+        ensure!(matches!(second.receive::<Request>(MANIFEST_LIMIT)?, Request::Join { .. }), "Expected Join");
+        second.send(&Response::Joined("Bob".into()))?;
+        let mut third = Wire::connect(listener.accept()?.0, &keys.private, true)?;
+        // The reply to an edit is lost after it has already been handled.
+        ensure!(matches!(third.receive::<Request>(MANIFEST_LIMIT)?, Request::Edit { .. }), "Expected edit");
+        drop(third);
+        let mut fourth = Wire::connect(listener.accept()?.0, &keys.private, true)?;
+        ensure!(matches!(fourth.receive::<Request>(MANIFEST_LIMIT)?, Request::Poll { .. }), "Unexpected duplicate edit");
+        fourth.send(&Response::Snapshot(None))
+    });
+    let guest = Guest::join(&invite, "code", "Bob")?;
+    assert!(guest.edit(Edit::Chat("once".into())).is_err());
+    assert!(guest.poll(0)?.is_none());
+    host.join().expect("stand-in room")
 }
 
 #[test]

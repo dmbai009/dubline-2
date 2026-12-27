@@ -607,6 +607,7 @@ impl Studio {
                     });
                 } else if !self.launch.error.is_empty() {
                     self.join_error(ui);
+                    self.report_button(ui);
                 }
                 if self.entry.direct { return; }
                 egui::Frame::new()

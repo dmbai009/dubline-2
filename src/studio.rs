@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod dialogs;
+mod diagnostics;
 mod effects;
 mod entry;
 #[cfg(test)]
@@ -343,6 +344,9 @@ impl TaskLabel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheAction { Scan, Trim, Clear }
+
 enum Event {
     /// What the job of the task begun with this cancel flag brings: it counts only while the
     /// task runs and nobody cancelled it.
@@ -373,9 +377,9 @@ enum Event {
     Operation(Arc<AtomicBool>, Result<String>, bool),
     Progress(Arc<AtomicBool>, f32),
     ImportProgress(import::Stage, f32),
-    Wave(String, Result<waves::Wave>),
+    Wave(String, u64, Result<waves::Wave>),
     Rejoined(u64, Result<Guest>),
-    Garbage,
+    CacheFinished(Uuid, CacheAction, Result<Option<u64>>),
     Release(Option<crate::desktop::Release>),
     UpdateReady(Result<PathBuf>),
     /// A take upload finished: its `upload_id` and the outcome.
@@ -385,11 +389,13 @@ enum Event {
     FxPreview(u64, Result<Mixer>),
     Tools(crate::desktop::NetworkTools),
     EditSent(u64, String, Result<()>),
+    DiagnosticReport(Result<()>),
 }
 
 pub struct Studio {
     ctx: Context,
     gpu: String,
+    diagnostic_log: diagnostics::History,
     settings_path: PathBuf,
     store: Store,
     library: Library,
@@ -422,6 +428,8 @@ pub struct Studio {
     pointer: Option<crate::room::Cursor>,
     /// Media cache size and when it was measured.
     cache_size: Option<(Instant, u64)>,
+    cache_job: Option<Uuid>,
+    pending_trim: Option<CacheAction>,
     /// The room's sessions as the host lists them, and the open one (guests).
     room_sessions: (Vec<SceneEntry>, Option<String>),
     participants: Vec<String>,
@@ -728,6 +736,7 @@ impl Studio {
         let mut app = Self {
             ctx,
             gpu,
+            diagnostic_log: diagnostics::History::default(),
             settings_path,
             store,
             library,
@@ -749,6 +758,8 @@ impl Studio {
             remote_presence: Vec::new(),
             pointer: None,
             cache_size: None,
+            cache_job: None,
+            pending_trim: None,
             room_sessions: (Vec::new(), None),
             participants: Vec::new(),
             moderators: BTreeSet::new(),
@@ -1056,7 +1067,7 @@ impl Studio {
         // A Free timeline is as long as its video or its clips, and grows while recording.
         if self.scene.free() {
             let recording = self.recording.as_ref().map(|recording| self.transport.position.max(recording.start));
-            return free::timeline_length(&self.scene, self.info.map(|video| video.duration), recording);
+            return free::timeline_length_for_end(self.free_index().end, self.info.map(|video| video.duration), recording);
         }
         self.info.map(|video| video.duration).unwrap_or_else(|| {
             self.scene
@@ -1078,6 +1089,7 @@ impl Studio {
         }
     }
     fn failure(&mut self, error: anyhow::Error) {
+        self.diagnostic_log.error(&error);
         self.error = true;
         let space = error.chain().find_map(|cause| cause.downcast_ref::<workspace::NoSpace>().copied());
         self.status = match (RoomError::find(&error), space) {
@@ -1126,6 +1138,7 @@ impl Studio {
         let current = self.task.as_ref().is_some_and(|task| Arc::ptr_eq(&task.cancel, owner));
         let cancelled = owner.load(Ordering::Relaxed);
         if current && cancelled {
+            self.diagnostic_log.finish("cancelled");
             self.task = None;
             self.launch_after_open = false;
             self.dialogs.importing_form = false;
@@ -1392,6 +1405,9 @@ impl Studio {
         self.scene = scene;
         self.trash = trash;
         self.scene_generation += 1;
+        if self.scene.free() {
+            self.reconcile_free_selection();
+        }
         self.selected.retain(|id| self.scene.lines.iter().any(|line| line.id == *id));
         if untouched {
             self.draft = current_line.and_then(|id| self.scene.lines.iter().find(|line| line.id == id).cloned());
@@ -1759,7 +1775,7 @@ impl Studio {
             Event::NewScene((|| {
                 let mut scene = match ext.as_str() {
                     "dubline" => return archive::open_checked_cancellable(&path, &store, &cancel),
-                    "zip" => voxalike::import(&path, &store)?,
+                    "zip" => return voxalike::import_checked(&path, &store, &cancel, || Ok(())),
                     ext if archive::VIDEO_EXTENSIONS.contains(&ext) => {
                         let notice = |problem| {
                             let _ = tx.send(Event::CodecNotice(problem));
@@ -1824,6 +1840,7 @@ impl Studio {
     }
 
     fn begin(&mut self, description: &str) -> Arc<AtomicBool> {
+        self.diagnostic_log.start(description);
         let cancel = Arc::new(AtomicBool::new(false));
         // How the task ends is read from here: an older message is not its outcome.
         self.error = false;
@@ -2551,14 +2568,14 @@ impl Studio {
         self.prepare_recording(RecordTarget::Line(line.id));
     }
 
-    fn capture_line(&mut self, line: Line, monitor: Option<Output>) {
+    fn capture_line(&mut self, line: Line, mut monitor: Option<Output>) {
         let preroll = if self.prefs.adr_cues { self.prefs.preroll.max(3.0) } else { self.prefs.preroll };
         let timing = audio::LineTiming::new(&line, preroll, self.duration());
         match Capture::start_line(&self.store, &self.prefs.input, self.prefs.mic_gain, timing) {
             Ok((key, input)) => {
                 let (start, stop) = (timing.start, timing.stop);
                 let clock = Instant::now();
-                if let Some(output) = &monitor {
+                if let Some(output) = &mut monitor {
                     output.seek(start, stop);
                 }
                 self.transport.position = start;
@@ -2702,7 +2719,7 @@ impl Studio {
         self.prepare_recording(RecordTarget::Free(track, self.transport.position));
     }
 
-    fn capture_free(&mut self, track: Option<String>, monitor: Option<Output>) {
+    fn capture_free(&mut self, track: Option<String>, mut monitor: Option<Output>) {
         let name = self.prefs.name.clone();
         let track = match track.or_else(|| free::recording_track(&self.scene, &name)) {
             Some(track) => track,
@@ -2743,7 +2760,7 @@ impl Studio {
                 let stop = if known { free::recording_limit(&self.scene, &track, position, &name) } else { position + free::MAX_RECORDING };
                 self.transport.position = position;
                 let clock = Instant::now();
-                if let Some(output) = &monitor {
+                if let Some(output) = &mut monitor {
                     output.seek(position, stop);
                 }
                 self.recording = Some(Recording {
@@ -3144,6 +3161,7 @@ impl Studio {
                 event => event,
             };
             match event {
+                Event::DiagnosticReport(result) => self.report_written(result),
                 Event::NewScene(result) => {
                     self.task = None;
                     let start_room = std::mem::take(&mut self.launch_after_open);
@@ -3154,6 +3172,7 @@ impl Studio {
                         self.switch_document(Uuid::new_v4().to_string(), scene, Vec::new())
                     }) {
                         Ok(()) => {
+                            self.diagnostic_log.finish("completed");
                             if from_form {
                                 self.dialogs.form = Default::default();
                             }
@@ -3167,6 +3186,7 @@ impl Studio {
                             }
                         }
                         Err(error) => {
+                            self.diagnostic_log.finish("failed");
                             self.note_codec_problem(&error);
                             self.failure(error);
                         }
@@ -3179,9 +3199,11 @@ impl Studio {
                 }
                 Event::LocalVideo(result) => {
                     let task = self.task.take();
+                    let obsolete = task.is_some_and(|task| task.scene != self.draft_scene());
+                    self.diagnostic_log.finish(if result.is_err() { "failed" } else if obsolete { "cancelled" } else { "completed" });
                     match result {
                         // It belongs to a scene that is not open any more.
-                        Ok(_) if task.is_some_and(|task| task.scene != self.draft_scene()) => self.status("media.transfer.state.cancelled"),
+                        Ok(_) if obsolete => self.status("media.transfer.state.cancelled"),
                         Ok(path) => {
                             self.set_local_video(Some(path));
                             self.status("media.transfer.state.ready");
@@ -3191,6 +3213,7 @@ impl Studio {
                 }
                 Event::Operation(owner, result, signal)
                     if self.task.as_ref().is_some_and(|task| Arc::ptr_eq(&task.cancel, &owner)) => {
+                    self.diagnostic_log.finish(if result.is_ok() { "completed" } else if owner.load(Ordering::Relaxed) { "cancelled" } else { "failed" });
                     self.task = None;
                     match result {
                         Ok(message) => {
@@ -3311,6 +3334,7 @@ impl Studio {
                             let crate::room::PollAnswer { snapshot, time, presence, peers } = answer;
                             self.remote_presence = presence;
                             if self.offline > 0 {
+                                self.diagnostic_log.restored += 1;
                                 self.offline = 0;
                                 self.overlays.toast(self.prefs.locale.tr("conn.restored"));
                                 self.notice_restored();
@@ -3329,6 +3353,7 @@ impl Studio {
                             }
                         }
                         Err(error) => {
+                            self.diagnostic_log.poll_failed(&error);
                             let reason = RoomError::find(&error);
                             if reason == Some(&RoomError::Removed) {
                                 self.removed_from_room();
@@ -3383,6 +3408,7 @@ impl Studio {
                         }
                         self.store = store;
                         self.library = library;
+                        self.reset_cache_scan();
                         self.storage_problem = None;
                         Ok(self.store.root().to_path_buf())
                     }) {
@@ -3443,6 +3469,7 @@ impl Studio {
                         }
                         (Ok(_), None) => {}
                         (Err(error), session) => {
+                            self.diagnostic_log.poll_failed(&error);
                             if let Some(session) = session {
                                 session.polling = false;
                             }
@@ -3452,7 +3479,20 @@ impl Studio {
                         }
                     }
                 }
-                Event::Rejoined(..) | Event::Garbage => {}
+                Event::Rejoined(..) => {}
+                Event::CacheFinished(id, action, result) => {
+                    if self.cache_job == Some(id) {
+                        self.cache_job = None;
+                        match result {
+                            Ok(size) => self.cache_size = size.map(|bytes| (Instant::now(), bytes)),
+                            Err(error) if action == CacheAction::Clear => self.failure(error),
+                            Err(error) => self.diagnostic_log.error(&error),
+                        }
+                        if let Some(next) = self.pending_trim.take() {
+                            self.run_cache_job(next);
+                        }
+                    }
+                }
                 Event::Download(generation, fraction) if generation == self.guest_generation => self.download = fraction,
                 Event::MediaFailed(generation, message) if generation == self.guest_generation => {
                     // Told once, however often a reconnection or a new update finds it again.
@@ -3460,13 +3500,14 @@ impl Studio {
                         continue;
                     }
                     let label = self.prefs.locale.tr("media.transfer.state.failed");
+                    self.diagnostic_log.media_failures += 1;
                     self.failure(anyhow::anyhow!("{label}: {message}"));
                 }
                 Event::MediaArrived(generation) if generation == self.guest_generation => {
                     if let Some(session) = self.session.joined_mut() {
                         session.media_told.clear();
                     }
-                    self.waves.states.retain(|_, state| !matches!(state, waves::WaveState::Failed));
+                    self.waves.media_arrived();
                     self.invalidate_mix();
                     if self.info.is_none() && self.scene.media.video.is_some() {
                         self.reload_video();
@@ -3563,6 +3604,7 @@ impl Studio {
                             self.finish_upload(&id);
                         }
                         Err(error) => {
+                            self.diagnostic_log.error(&error);
                             // A folder that is away as a whole comes back with everything in
                             // it: until then the other takes go first.
                             if let Some(problem) = error.downcast_ref::<RecordingProblem>() {
@@ -3606,6 +3648,7 @@ impl Studio {
                 Event::Panicked(message, task) => {
                     // Release the task the failed job served, which would otherwise wait forever.
                     if task.is_some() && self.task.as_ref().map(|task| Arc::as_ptr(&task.cancel) as usize) == task {
+                        self.diagnostic_log.finish("failed");
                         self.task = None;
                         self.workspace_moving = false;
                     }
@@ -3614,19 +3657,7 @@ impl Studio {
                 Event::Release(version) => {
                     self.release = version.filter(|release| release.version != self.prefs.dismissed_update);
                 }
-                Event::Wave(key, result) => {
-                    // The worker can finish after a scene switch or a discarded take.
-                    if !matches!(self.waves.states.get(&key), Some(waves::WaveState::Loading)) {
-                        continue;
-                    }
-                    self.waves.states.insert(
-                        key,
-                        match result {
-                            Ok(wave) => waves::WaveState::Ready(Arc::new(wave)),
-                            Err(_) => waves::WaveState::Failed,
-                        },
-                    );
-                }
+                Event::Wave(key, request, result) => self.waves.finish(key, request, result),
                 Event::ImportProgress(stage, progress) => {
                     if let Some(task) = &mut self.task {
                         task.description = TaskLabel::Import(stage);
@@ -4019,6 +4050,14 @@ impl Studio {
         }
         if self.fullscreen && !self.native.popped {
             self.viewer(ui);
+            // Keep anything that blocks the player's shortcuts visible and dismissible.
+            self.dialogs(&ctx);
+            self.prompt_dialog(&ctx);
+            if self.setup.wizard.is_some() {
+                self.audio_setup_frame(&ctx);
+            }
+            widgets::stock_focus_ring(&ctx);
+            self.typing = ctx.text_edit_focused();
             return;
         }
         if self.workspace_moving {
@@ -4764,35 +4803,76 @@ impl Studio {
         self.room_sessions.1.clone().unwrap_or_else(|| self.invite_input.trim().to_owned())
     }
 
-    /// The saved edit queues by room, each as written: a queue this version cannot read (an
-    /// edit of a newer version) is kept as it is and never costs the other rooms theirs.
-    fn edit_queues(&self) -> BTreeMap<String, serde_json::Value> {
-        fs::read(self.edit_queue_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    /// Only a missing file means there are no queued edits. An I/O error must
+    /// never turn a read-modify-write into a replacement of the whole file.
+    fn edit_queue_bytes(&self) -> Result<Vec<u8>> {
+        match fs::read(self.edit_queue_path()) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(b"{}".to_vec()),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    /// Writes the queue of the room open now next to those of other rooms.
-    fn save_edit_queue(&self) {
-        let Some(session) = self.session.joined() else { return };
-        let path = self.edit_queue_path();
-        let mut queues = self.edit_queues();
-        let key = self.room_key();
-        if session.edit_queue.is_empty() {
-            queues.remove(&key);
-        } else if let Ok(queue) = serde_json::to_value(&session.edit_queue) {
-            queues.insert(key, queue);
+    fn save_edit_queue(&mut self) {
+        if let Err(error) = self.write_edit_queue() {
+            self.failure(error.context("Could not save pending room edits"));
         }
-        let _ = if queues.is_empty() {
-            fs::remove_file(&path).map_err(anyhow::Error::from)
+    }
+
+    /// Keep other rooms' entries as written, even when they contain newer edits.
+    fn write_edit_queue(&self) -> Result<()> {
+        let Some(session) = self.session.joined() else { return Ok(()) };
+        let path = self.edit_queue_path();
+        let key = self.room_key();
+        let bytes = self.edit_queue_bytes()?;
+        let parsed = serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes);
+        let unreadable = parsed.is_err() || parsed.as_ref().ok().and_then(|queues| queues.get(&key))
+            .is_some_and(|entry| Vec::<(String, Edit)>::deserialize(entry).is_err());
+        if unreadable {
+            // Never delete an unreadable queue. Preserve its exact bytes before
+            // accepting new work that needs this same room's slot.
+            if session.edit_queue.is_empty() {
+                return Ok(());
+            }
+            let backup = self.data_dir.join(format!("edit-queue.{}.json.bak", Uuid::new_v4()));
+            let mut temp = archive::temp_in(&self.data_dir)?;
+            temp.write_all(&bytes)?;
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(archive::long(&backup)).map_err(|error| error.error)?;
+        }
+        let mut queues = parsed.unwrap_or_default();
+        if session.edit_queue.is_empty() {
+            if queues.remove(&key).is_none() {
+                return Ok(());
+            }
+        } else {
+            queues.insert(key, serde_json::to_value(&session.edit_queue)?);
+        }
+        if queues.is_empty() {
+            Ok(fs::remove_file(&path)?)
         } else {
             archive::atomic_write(&path, |file| Ok(serde_json::to_writer(file, &queues)?))
-        };
+        }
+    }
+
+    fn edit_queues(&self) -> Result<BTreeMap<String, serde_json::Value>> {
+        Ok(serde_json::from_slice(&self.edit_queue_bytes()?)?)
     }
 
     /// Puts back the edits left unconfirmed when this room was last open; they replay once
     /// (the host recognizes each by its operation id).
     fn restore_edit_queue(&mut self) {
-        let Some(saved) = self.edit_queues().remove(&self.room_key()) else { return };
-        let Ok(saved) = serde_json::from_value::<Vec<(String, Edit)>>(saved) else { return };
+        let saved = self.edit_queues().and_then(|mut queues| {
+            queues.remove(&self.room_key()).map(serde_json::from_value::<Vec<(String, Edit)>>).transpose().map_err(Into::into)
+        });
+        let saved = match saved {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return,
+            Err(error) => {
+                self.failure(error.context("Could not restore pending room edits"));
+                return;
+            }
+        };
         let Some(session) = self.session.joined_mut() else { return };
         for entry in saved.into_iter().rev() {
             // Whoever comes back is not recording what they recorded when they were cut off.
@@ -4807,22 +4887,42 @@ impl Studio {
         self.flush_edits();
     }
 
-    /// Trims the media cache to its limit (`clear`: to nothing).
-    pub(super) fn collect_garbage_to(&self, clear: bool) {
+    fn reset_cache_scan(&mut self) {
+        self.cache_size = None;
+        self.cache_job = None;
+        self.pending_trim = None;
+    }
+
+    /// Scanning reads every project and file receipt. Keep that work off the
+    /// UI thread and serialize it with cleanup, even while dragging the limit.
+    fn run_cache_job(&mut self, action: CacheAction) {
+        if self.cache_job.is_some() {
+            if action != CacheAction::Scan && self.pending_trim != Some(CacheAction::Clear) {
+                self.pending_trim = Some(action);
+            }
+            return;
+        }
+        let id = Uuid::new_v4();
+        self.cache_job = Some(id);
         let keep = self.active_media();
-        let limit = if clear { 0 } else { (f64::from(self.prefs.cache_gb.clamp(0.25, 20.0)) * f64::from(1u32 << 30)) as u64 };
+        let queue_complete = self.pending.inventory_complete();
+        let limit = if action == CacheAction::Clear { 0 } else { (f64::from(self.prefs.cache_gb.clamp(0.25, 20.0)) * f64::from(1u32 << 30)) as u64 };
         let (store, library) = (self.store.clone(), self.library.clone());
         self.job_or(
             move || {
-                let _ = workspace::collect_garbage(&store, &library, &keep, limit);
-                Event::Garbage
+                let result = if action == CacheAction::Scan {
+                    Ok(Some(workspace::cache_usage_checked(&store, &library, &keep, queue_complete)))
+                } else {
+                    workspace::collect_garbage_checked(&store, &library, &keep, limit, queue_complete).map(|_| None)
+                };
+                Event::CacheFinished(id, action, result)
             },
-            |_| Event::Garbage,
+            move |error| Event::CacheFinished(id, action, Err(error)),
         );
     }
 
-    fn collect_garbage(&self) {
-        self.collect_garbage_to(false);
+    fn collect_garbage(&mut self) {
+        self.run_cache_job(CacheAction::Trim);
     }
 
     fn choose_workspace(&mut self) {
@@ -4874,7 +4974,11 @@ impl Studio {
         let unread = self.unread_scene.take();
         let (id, scene, trash) = match newest {
             Some((id, document)) => (id, document.scene, document.trash),
-            None => (Uuid::new_v4().to_string(), Scene::new(self.prefs.locale.tr("studio.untitledScene").into()), Vec::new()),
+            None => {
+                let scene = workspace::read_legacy(&store)
+                    .unwrap_or_else(|_| Scene::new(self.prefs.locale.tr("studio.untitledScene").into()));
+                (Uuid::new_v4().to_string(), scene, Vec::new())
+            }
         };
         self.prefs.active_scene = Some(id);
         if let Err(error) = self.save_prefs() {
@@ -4886,6 +4990,7 @@ impl Studio {
         }
         self.store = store;
         self.library = library;
+        self.reset_cache_scan();
         self.storage_problem = None;
         self.waves = waves::Waves::default();
         self.reset_timeline();
@@ -5459,6 +5564,7 @@ impl Studio {
             self.store.clone(),
         );
         let device = self.prefs.device.clone();
+        self.diagnostic_log.joining(&invite);
         let cancel = self.begin("task.joiningRoom");
         let events = self.events.clone();
         self.job(move || {
@@ -5516,6 +5622,7 @@ impl Studio {
         use crate::room::LinkEvent;
         let reached = |studio: &mut Self| {
             if studio.offline > 0 {
+                studio.diagnostic_log.restored += 1;
                 studio.offline = 0;
                 studio.overlays.toast(studio.prefs.locale.tr("conn.restored"));
                 studio.notice_restored();
@@ -5538,6 +5645,7 @@ impl Studio {
                 self.ping = Some(ping);
             }
             LinkEvent::Lost(reason) => {
+                self.diagnostic_log.link_failed();
                 self.offline += 1;
                 if self.offline == 3 {
                     let text = if reason == crate::room::TOO_LARGE { "conn.sceneTooLarge" } else { "conn.lost" };
@@ -5553,6 +5661,7 @@ impl Studio {
                     self.removed_from_room();
                 } else if !self.invite_input.is_empty() {
                     // The host forgot this guest after a long outage: join again.
+                    self.diagnostic_log.link_failed();
                     self.offline += 1;
                     self.rejoin();
                 }
@@ -5664,6 +5773,32 @@ mod reliability_tests {
         fs::create_dir_all(dir)?;
         fs::write(dir.join("settings.json"), r#"{"check_updates":false,"name":"Bob"}"#)?;
         Studio::new_at(Context::default(), "test".into(), None, dir.to_path_buf())
+    }
+
+    #[test]
+    fn cache_scans_are_coalesced_and_cannot_update_a_different_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(dir.path())?;
+        wait(&mut app, |app| app.cache_job.is_none());
+        app.run_cache_job(CacheAction::Scan);
+        let first = app.cache_job.context("scan started")?;
+        for _ in 0..10 {
+            app.run_cache_job(CacheAction::Scan);
+        }
+        assert_eq!(app.cache_job, Some(first));
+        assert!(app.cache_size.is_none() && app.pending_trim.is_none());
+        app.run_cache_job(CacheAction::Clear);
+        app.collect_garbage();
+        assert!(app.pending_trim == Some(CacheAction::Clear));
+        wait(&mut app, |app| app.cache_job.is_none());
+        assert!(app.cache_size.is_none() && app.pending_trim.is_none());
+        app.run_cache_job(CacheAction::Scan);
+        wait(&mut app, |app| app.cache_size.is_some());
+        app.reset_cache_scan();
+        app.events.send(Event::CacheFinished(first, CacheAction::Scan, Ok(Some(123))))?;
+        app.process_events();
+        assert!(app.cache_size.is_none());
+        Ok(())
     }
 
     pub(super) fn recording(store: &Store) -> Result<String> {
@@ -6148,6 +6283,27 @@ mod reliability_tests {
     }
 
     #[test]
+    fn switching_to_a_single_scene_workspace_opens_the_original_document() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = studio(&dir.path().join("data"))?;
+        let projects = dir.path().join("early");
+        fs::create_dir(&projects)?;
+        let legacy = projects.join("scene.json");
+        fs::write(&legacy, br#"{"document":"other"}"#)?;
+        assert!(!workspace::is_workspace(&projects));
+        let original = scene();
+        fs::write(&legacy, serde_json::to_vec(&original)?)?;
+        assert!(workspace::is_workspace(&projects));
+        app.use_workspace(projects)?;
+        assert_eq!(app.scene, original);
+        app.scene.title = "Revised".into();
+        app.persist()?;
+        assert_eq!(app.library.read(app.prefs.active_scene.as_deref().unwrap())?.scene, app.scene);
+        assert_eq!(workspace::read_legacy(&app.store)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn a_move_keeps_a_pending_take_from_before_ownership_receipts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut app = studio(&dir.path().join("data"))?;
@@ -6522,7 +6678,7 @@ mod reliability_tests {
         assert!(!joined(&mut app).edit_in_flight);
         app.take_snapshot(guest.poll(0)?.context("B")?);
         assert_eq!(app.session.queued_edits(), 0);
-        assert_eq!(app.edit_queues()["A"][0][0], id);
+        assert_eq!(app.edit_queues()?["A"][0][0], id);
         assert!(host.snapshot().scene.role_claims.is_empty());
         host.set_sessions(Vec::new(), Some("A".into()));
         app.take_snapshot(guest.poll(0)?.context("A")?);
@@ -6673,6 +6829,48 @@ mod reliability_tests {
         // Once the folder is back, the next start uses it again.
         app.save_prefs()?;
         assert_eq!(saved_workspace(dir.path())?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
+    fn broken_edit_queues_are_preserved_before_new_edits_are_saved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = Host::start(0, "Alice".into(), scene(), Store::new(dir.path().join("host"))?)?;
+        let mut app = studio(&dir.path().join("guest"))?;
+        app.invite_input = host.invite("127.0.0.1");
+        let guest = Guest::join(&app.invite_input, &host.code, "Bob")?;
+        app.session = Session::Joined(Box::new(GuestSession::new(guest)));
+        let path = app.edit_queue_path();
+        let key = app.room_key();
+        let other = serde_json::json!([["other-id", Edit::Chat("later".into())]]);
+        let future = serde_json::to_vec(&serde_json::json!({
+            (key.clone()): [["original", {"FutureEdit": 1}]], "other": other
+        }))?;
+        let truncated = br#"{"previous":[["left"#.to_vec();
+        for original in [&truncated, &future] {
+            fs::write(&path, original)?;
+            app.restore_edit_queue();
+            assert!(app.error && app.session.queued_edits() == 0);
+            app.write_edit_queue()?;
+            assert_eq!(&fs::read(&path)?, original, "empty queues leave the source alone");
+            joined(&mut app).edit_in_flight = true;
+            app.edit_room(Edit::Chat("new".into()));
+            let saved = app.edit_queues()?;
+            assert_eq!(saved[&key][0][1], serde_json::json!(Edit::Chat("new".into())));
+            if original == &future {
+                assert_eq!(saved["other"], other);
+            }
+            joined(&mut app).edit_queue.clear();
+            app.restore_edit_queue();
+            assert_eq!(app.session.queued_edits(), 1);
+            joined(&mut app).edit_queue.clear();
+        }
+        let copies: Vec<_> = fs::read_dir(&app.data_dir)?.flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("edit-queue."))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bak"))
+            .map(|entry| fs::read(entry.path())).collect::<std::io::Result<_>>()?;
+        assert_eq!(copies.len(), 2);
+        assert!(copies.contains(&truncated) && copies.contains(&future));
         Ok(())
     }
 

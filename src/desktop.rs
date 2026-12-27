@@ -103,7 +103,9 @@ enum Launch {
     First(Instance),
     /// The running instance took it over.
     HandedOver,
-    /// The data folder could not be claimed, nor its instance reached.
+    /// Another process still holds the data folder but did not acknowledge the request.
+    Busy,
+    /// No competing writer was identified, but the lock file could not be created.
     Unclaimed,
 }
 
@@ -124,7 +126,7 @@ fn launch(data: &Path, port: u16, open: Option<&Path>, patience: Duration) -> La
             return Launch::HandedOver;
         }
         if started.elapsed() >= patience {
-            return Launch::Unclaimed;
+            return Launch::Busy;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -142,7 +144,17 @@ pub fn claim(open: Option<&Path>) -> bool {
             true
         }
         Launch::HandedOver => false,
-        // Better a second window than a Dubline that does not start.
+        Launch::Busy => {
+            let message = crate::setup_ui::Lang::detect().t((
+                "Another Dubline window is using this data folder and did not respond. Check that window and try again.",
+                "Другое окно Dubline использует эту папку данных и не отвечает. Проверьте его и повторите попытку.",
+                "Інше вікно Dubline використовує цю папку даних і не відповідає. Перевірте його та повторіть спробу.",
+            ));
+            rfd::MessageDialog::new().set_title("Dubline 2").set_description(message)
+                .set_level(rfd::MessageLevel::Warning).show();
+            false
+        }
+        // Let Studio report storage problems when the folder itself is unavailable.
         Launch::Unclaimed => true,
     }
 }
@@ -264,7 +276,7 @@ pub fn incoming() -> Option<Option<PathBuf>> {
     INSTANCE.get()?.requests.try_recv().ok()
 }
 
-/// The text of a value under `HKCU`, or of the default value for an empty `name`; `None` when
+/// The text of a value under `HKCU` or `HKLM`, or of the default value for an empty `name`; `None` when
 /// it is not set. What `reg query` prints will not do: it writes the console's code page, which
 /// loses letters of folder names, and words in Windows' language for a value that is not set.
 #[cfg(windows)]
@@ -273,13 +285,19 @@ pub(crate) fn registry_text(key: &str, name: &str) -> Option<String> {
     // The `windows` crate has this call behind a feature that is off here.
     windows::core::link!("advapi32.dll" "system" fn RegGetValueW(key: isize, subkey: PCWSTR, value: PCWSTR, flags: u32, kind: *mut u32, data: *mut u16, size: *mut u32) -> u32);
     const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
     const RRF_RT_REG_SZ: u32 = 2;
-    let (key, name) = (HSTRING::from(key.strip_prefix("HKCU\\")?), HSTRING::from(name));
+    let (root, key) = match key.split_once('\\')? {
+        ("HKCU", key) => (HKEY_CURRENT_USER, key),
+        ("HKLM", key) => (HKEY_LOCAL_MACHINE, key),
+        _ => return None,
+    };
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     // More than a path or a command line can hold.
     let mut text = vec![0u16; 33_000];
     let mut size = (text.len() * 2) as u32;
     let read = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr(), &mut size)
+        RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr(), &mut size)
     };
     (read == 0).then(|| String::from_utf16_lossy(text.split(|unit| *unit == 0).next().unwrap_or_default()))
 }
@@ -1093,6 +1111,18 @@ mod tests {
         for list in [&[][..], &["--squirrel-firstrun"], &["--allow-file-access", "clip.mp4"], &["directory.dubline", "empty.dubline", ""]] {
             assert_eq!(picked(list), None, "{list:?}");
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unresponsive_instance_does_not_let_a_second_writer_in() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = lock(dir.path(), true)?;
+        // A window can own the workspace without ever publishing an IPC port.
+        assert!(matches!(launch(dir.path(), 0, None, Duration::ZERO), Launch::Busy));
+        drop(first);
+        assert!(matches!(launch(dir.path(), 0, None, Duration::ZERO), Launch::First(_)));
         Ok(())
     }
 

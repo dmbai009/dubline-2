@@ -928,12 +928,21 @@ fn recycled_recordings_are_purged_after_two_weeks_only() -> Result<()> {
     let day = 86_400_000;
     let expired = recycle.join(format!("{}-{}.wav", timestamp_ms() - 15 * day, Uuid::new_v4()));
     let recent = recycle.join(format!("{}-{}.wav", timestamp_ms() - 13 * day, Uuid::new_v4()));
-    for path in [&expired, &recent] {
+    let from_scene = recycle.join("1-take0.wav");
+    let from_queue = recycle.join("1-pending.wav");
+    for path in [&expired, &recent, &from_scene, &from_queue] {
         fs::write(path, b"take")?;
         archive::register_path(path);
     }
-    assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), u64::MAX)?, 0);
+    let id = Uuid::new_v4().to_string();
+    library.save(&id, &narrated("Restored", 1), &[])?;
+    let keep = ["recordings/pending.wav".to_owned()].into();
+    assert_eq!(workspace::collect_garbage(&store, &library, &keep, u64::MAX)?, 0);
     assert!(!expired.exists() && recent.exists());
+    assert!(from_scene.exists() && from_queue.exists());
+    library.delete(&id)?;
+    workspace::collect_garbage(&store, &library, &Default::default(), u64::MAX)?;
+    assert!(!from_scene.exists() && !from_queue.exists() && recent.exists());
     Ok(())
 }
 
@@ -1128,6 +1137,75 @@ fn finishing_a_move_never_drops_a_newer_file_of_the_old_folder() -> Result<()> {
 }
 
 #[test]
+fn a_damaged_legacy_scene_stops_cleanup_and_migration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("old"))?;
+    let library = Library::open(&store)?;
+    let mut scene = narrated("Early project", 1);
+    scene.media.video = Some("media/original.mp4".into());
+    for asset in scene.asset_refs() {
+        let path = store.path(asset)?;
+        fs::write(&path, b"the only copy")?;
+        age(&path, Duration::from_secs(3600))?;
+        store.register(asset);
+    }
+    let legacy = store.root().join("scene.json");
+    let mut bytes = serde_json::to_vec(&scene)?;
+    bytes.pop();
+    let mut invalid = scene.clone();
+    invalid.lines[0].end = 0.0;
+    for damaged in [bytes, serde_json::to_vec(&invalid)?] {
+        fs::write(&legacy, &damaged)?;
+        let before = tree(store.root());
+        assert!(workspace::collect_garbage(&store, &library, &Default::default(), 0).is_err());
+        assert!(workspace::copy_workspace(&store, &dir.path().join("new"), &|_, _| Ok(())).is_err());
+        assert_eq!(tree(store.root()), before);
+    }
+    fs::write(&legacy, serde_json::to_vec(&scene)?)?;
+    assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 0);
+    for asset in scene.asset_refs() {
+        assert_eq!(fs::read(store.path(asset)?)?, b"the only copy");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_legacy_scene_keeps_its_recording_through_cleanup_and_a_move() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("old"))?;
+    let library = Library::open(&store)?;
+    let scene = narrated("Legacy project", 1);
+    let asset = scene.lines[0].take.asset.as_deref().context("legacy recording")?;
+    let wav = store.path(asset)?;
+    fs::write(&wav, b"old voice")?;
+    age(&wav, Duration::from_secs(3600))?;
+    store.register(asset);
+    let legacy = store.root().join("scene.json");
+    fs::write(&legacy, serde_json::to_vec(&scene)?)?;
+    assert_eq!(workspace::collect_garbage(&store, &library, &Default::default(), 0)?, 0);
+    let parent = dir.path().join("new");
+    assert!(workspace::copy_workspace(&store, &parent, &|done, _| {
+        anyhow::ensure!(done == 0, "stop after copying the scene");
+        Ok(())
+    }).is_err());
+    assert!(!workspace::destination_for(&parent).exists());
+    assert!(legacy.exists() && wav.exists());
+    let copied = workspace::copy_workspace(&store, &parent, &|_, _| Ok(()))?;
+    assert!(workspace::finish_move(store.root(), &copied).is_empty());
+    let new = Store::new(copied)?;
+    assert_eq!(workspace::read_legacy(&new)?, scene);
+    assert_eq!(fs::read(new.path(asset)?)?, b"old voice");
+    assert!(!legacy.exists() && !wav.exists());
+    // A different application's file with a common name stays where it was.
+    fs::write(&legacy, br#"{"document":"other"}"#)?;
+    let copied = workspace::copy_workspace(&store, &dir.path().join("elsewhere"), &|_, _| Ok(()))?;
+    workspace::finish_move(store.root(), &copied);
+    assert!(!copied.join("scene.json").exists());
+    assert_eq!(fs::read(legacy)?, br#"{"document":"other"}"#);
+    Ok(())
+}
+
+#[test]
 fn a_move_copies_a_changed_file_needed_by_a_saved_scene_without_removing_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path().join("Old"))?;
@@ -1304,7 +1382,47 @@ fn recovering_partials_keeps_finished_and_unreadable_recordings() -> Result<()> 
     assert!((recovered[0].duration - 0.1).abs() < 1e-9);
     assert_eq!(fs::read(store.path(&finished)?)?, b"finished take");
     assert!(shadow.exists() && fs::read(&garbage)? == b"garbage");
-    assert!(audio::recover_partials(&store).is_empty(), "Recovery runs once per recording");
+    // Simulate a second crash before the queue has been committed. The marker
+    // protects the repaired file from both a restart and cache cleanup.
+    let retry = audio::recover_partials(&store);
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].key, lonely);
+    let note = audio::partial_note(&store, &lonely)?;
+    let target = store.path(&lonely)?;
+    age(&target, Duration::from_secs(3600))?;
+    store.register(&lonely);
+    assert_eq!(workspace::collect_garbage(&store, &Library::open(&store)?, &Default::default(), 0)?, 0);
+    assert!(target.exists());
+    fs::remove_file(note)?;
+    assert!(audio::recover_partials(&store).is_empty(), "The studio committed the recording and retired the marker");
+    Ok(())
+}
+
+#[test]
+fn recovery_ignores_unrelated_partial_files_and_waits_for_an_unavailable_note() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let mut wav = wav_header(1, &[], 0);
+    wav.extend([7u8; 100]);
+    let folder = store.root().join("recordings");
+    fs::write(folder.join("song.partial.wav"), &wav)?;
+    fs::write(folder.join("empty.partial.wav"), [])?;
+    fs::write(folder.join("empty.partial.json"), b"personal notes")?;
+    let pending = format!("recordings/{}.wav", Uuid::new_v4());
+    let path = audio::partial_path(&store, &pending)?;
+    let note = audio::partial_note(&store, &pending)?;
+    fs::write(&path, &wav)?;
+    fs::create_dir(&note)?;
+    assert!(audio::recover_partials(&store).is_empty());
+    assert_eq!(fs::read(folder.join("song.partial.wav"))?, wav);
+    assert!(folder.join("empty.partial.wav").is_file());
+    assert_eq!(fs::read(folder.join("empty.partial.json"))?, b"personal notes");
+    assert_eq!(fs::read(&path)?, wav);
+    fs::remove_dir(&note)?;
+    fs::write(&note, br#"{"line":2}"#)?;
+    let restored = audio::recover_partials(&store);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].note.as_deref(), Some(br#"{"line":2}"#.as_slice()));
     Ok(())
 }
 
@@ -1339,6 +1457,43 @@ fn pending(line: u64, scene: Option<&str>, recorded_at: u64) -> PendingTake {
         held: None,
         clip: None,
     }
+}
+
+#[test]
+fn a_damaged_queue_protects_recordings_but_still_allows_media_cleanup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().join("workspace"))?;
+    let library = Library::open(&store)?;
+    let mut queue = PendingTakes::open(dir.path());
+    let entry = pending(2, Some("s"), 20);
+    let wav = store.path(entry.take.asset.as_deref().unwrap())?;
+    let media = store.path("media/orphan.mp4")?;
+    let recycled = store.root().join(workspace::RECYCLE).join("1-previous.wav");
+    fs::create_dir_all(archive::parent(&recycled))?;
+    for path in [&wav, &media, &recycled] {
+        fs::write(path, b"test")?;
+        age(path, Duration::from_secs(3600))?;
+        archive::register_path(path);
+    }
+    queue.push(entry.clone(), None)?;
+    let file = dir.path().join("pending-takes").join(format!("{}.json", entry.upload_id));
+    let intact = fs::read(&file)?;
+    fs::write(&file, b"{")?;
+    let damaged = PendingTakes::open(dir.path());
+    assert!(damaged.is_empty() && !damaged.inventory_complete());
+    let keep = Default::default();
+    assert_eq!(workspace::cache_usage_checked(&store, &library, &keep, damaged.inventory_complete()), 4);
+    assert_eq!(workspace::collect_garbage_checked(&store, &library, &keep, 0, damaged.inventory_complete())?, 1);
+    assert!(wav.exists() && recycled.exists() && !media.exists());
+    let mut incomplete = entry.clone();
+    incomplete.take.asset = None;
+    fs::write(&file, serde_json::to_vec(&incomplete)?)?;
+    let readable = PendingTakes::open(dir.path());
+    assert!(!readable.inventory_complete() && readable.get(&entry.upload_id).is_some());
+    fs::write(&file, intact)?;
+    let restored = PendingTakes::open(dir.path());
+    assert!(restored.inventory_complete() && restored.get(&entry.upload_id).is_some());
+    Ok(())
 }
 
 #[test]
@@ -1407,7 +1562,9 @@ fn an_earlier_single_pending_take_without_audio_or_already_queued_is_not_importe
     fs::write(&legacy, serde_json::to_vec(&json!({ "line": 2, "take": Take::default() }))?)?;
     assert!(PendingTakes::open(dir.path()).is_empty() && !legacy.exists());
     fs::write(&legacy, b"{\"line\":")?;
-    assert!(PendingTakes::open(dir.path()).is_empty() && !legacy.exists());
+    let damaged = PendingTakes::open(dir.path());
+    assert!(damaged.is_empty() && !damaged.inventory_complete());
+    assert_eq!(fs::read(&legacy)?, b"{\"line\":");
     let mut queue = PendingTakes::open(dir.path());
     let queued = pending(2, None, 1);
     queue.push(queued.clone(), None)?;

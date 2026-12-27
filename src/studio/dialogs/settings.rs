@@ -420,13 +420,13 @@ impl Studio {
                     ui.add(egui::DragValue::new(&mut self.prefs.cache_gb).range(0.25..=20.0).speed(0.05).fixed_decimals(2).suffix(" GB"));
                 });
                 if self.cache_size.is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5)) {
-                    let size = crate::workspace::cache_usage(&self.store, &self.library, &self.active_media());
-                    self.cache_size = Some((std::time::Instant::now(), size));
+                    self.run_cache_job(crate::studio::CacheAction::Scan);
                 }
-                let size = self.cache_size.map_or(0, |(_, size)| size);
-                muted(ui, lang.tf("cache.usage", &[("size", &super::files::file_size(size))]));
-                if ui.add_enabled(size > 0, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("cache.clear"))).clicked() {
-                    self.collect_garbage_to(true);
+                let size = self.cache_size.map_or_else(|| "…".to_owned(), |(_, bytes)| super::files::file_size(bytes));
+                muted(ui, lang.tf("cache.usage", &[("size", &size)]));
+                let can_clear = self.cache_size.is_some_and(|(_, bytes)| bytes > 0);
+                if ui.add_enabled(can_clear, super::super::widgets::CssButton::new(super::super::widgets::Kind::Outline, lang.tr("cache.clear"))).clicked() {
+                    self.run_cache_job(crate::studio::CacheAction::Clear);
                     self.cache_size = None;
                 }
                 ui.horizontal(|ui| {
@@ -491,6 +491,8 @@ impl Studio {
                 }
             });
             section(&mut columns[1], "", |ui| {
+                muted(ui, lang.tr("settings.diagnosticsPrivacy"));
+                self.report_button(ui);
                 egui::CollapsingHeader::new(lang.tr("settings.diagnostics")).show(ui, |ui| self.build_info(ui));
             });
         });
@@ -750,14 +752,14 @@ impl Studio {
         let cursors = self.remote_presence.iter().filter(|(_, presence)| presence.cursor.is_some()).count();
         [
             format!("build: Dubline {} · {}/{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
-            format!("gpu: {}", self.gpu),
+            format!("gpu: {}", super::super::diagnostics::gpu_family(&self.gpu)),
             format!("frame: {:.1} ms", ctx.input(|input| input.stable_dt) * 1000.0),
             format!("timeline: {} cues · {} visible · zoom {:.0} px/s", self.scene.lines.len(), visible, zoom),
             format!("media: video {video}"),
             format!(
                 "media: working copy {} · original {} · audio tracks {} (original {}, background {}) · separate original {} · background {}",
                 media.original_video.is_some(),
-                media.original_video_name.as_deref().unwrap_or("-"),
+                media.original_video_name.is_some(),
                 media.audio_tracks.len(),
                 media.original_track,
                 media.backing_track,
@@ -776,7 +778,7 @@ impl Studio {
             ),
             format!(
                 "peers: serving {} · files from peers {}",
-                self.session.joined().and_then(|session| session.peer_server.as_ref()).map_or("-".to_owned(), |server| format!("port {} · {} files", server.port, server.info().have.len())),
+                self.session.joined().and_then(|session| session.peer_server.as_ref()).map_or("-".to_owned(), |server| format!("{} files", server.info().have.len())),
                 self.session.guest().map_or(0, |guest| guest.peer_downloads()),
             ),
             format!("cache: {}", self.cache_size.map_or("-".to_owned(), |(_, size)| super::files::file_size(size))),
@@ -827,4 +829,16 @@ fn device(ui: &mut Ui, lang: Locale, title: Key, current: &mut String, devices: 
                 ui.selectable_value(current, name.clone(), name);
             }
         });
+}
+
+#[test]
+fn copied_diagnostics_exclude_source_and_driver_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = crate::studio::reliability_tests::studio(dir.path())?;
+    app.gpu = "Radeon SECRET".into();
+    app.scene.media.original_video_name = Some("SECRET.avi".into());
+    let text = app.diagnostics(&app.ctx);
+    assert!(text.contains("gpu: Radeon") && text.contains("original true"));
+    assert!(!text.contains("SECRET"));
+    Ok(())
 }

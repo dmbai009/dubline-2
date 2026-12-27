@@ -60,15 +60,35 @@ pub(in crate::studio) fn free_shift(moving: &[(f64, f64, Vec<Span>)], wanted: f6
 /// within `tolerance` of a target or a `grid` line pull the shift there; the nearest pull wins
 /// and grid lines pull less than real edges.
 pub(in crate::studio) fn snap_shift(edges: &[f64], targets: &[f64], grid: f64, shift: f64, tolerance: f64) -> f64 {
+    // Sorting is only worthwhile for a group. Keep input order as the tie
+    // breaker between two equally close targets, including duplicate edges.
+    let mut sorted = Vec::new();
+    if edges.len() > 16 && targets.len() > 16 {
+        sorted.extend(targets.iter().copied().enumerate());
+        sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        sorted.dedup_by(|a, b| a.1 == b.1);
+    }
     let mut best: Option<(f64, f64)> = None;
+    let mut consider = |pull: f64, weight: f64| {
+        if pull.abs() <= tolerance && best.is_none_or(|(_, score)| pull.abs() * weight < score) {
+            best = Some((pull, pull.abs() * weight));
+        }
+    };
     for edge in edges {
         let at = edge + shift;
-        let lines = (grid > 0.0).then(|| (at / grid).round() * grid);
-        let pulls = targets.iter().map(|target| (target - at, 1.0)).chain(lines.map(|line| (line - at, 1.5)));
-        for (pull, weight) in pulls {
-            if pull.abs() <= tolerance && best.is_none_or(|(_, score)| pull.abs() * weight < score) {
-                best = Some((pull, pull.abs() * weight));
+        if sorted.is_empty() {
+            for target in targets {
+                consider(target - at, 1.0);
             }
+        } else {
+            let next = sorted.partition_point(|&(_, target)| target < at);
+            let neighbours = &sorted[next.saturating_sub(1)..(next + 1).min(sorted.len())];
+            if let Some(&(_, target)) = neighbours.iter().min_by_key(|&&(i, target)| (egui::emath::OrderedFloat((target - at).abs()), i)) {
+                consider(target - at, 1.0);
+            }
+        }
+        if grid > 0.0 {
+            consider((at / grid).round() * grid - at, 1.5);
         }
     }
     shift + best.map_or(0.0, |(pull, _)| pull)
@@ -209,6 +229,90 @@ fn spans_on(scene: &Scene, track: &str, skip: &BTreeSet<&str>) -> Vec<Span> {
     free::clips_on(scene, track).filter(|clip| !skip.contains(clip.id.as_str())).map(|clip| (clip.start, clip.end())).collect()
 }
 
+/// Keep one span list per landing track instead of copying it for each moving
+/// clip. Most drag positions fit and need no list of forbidden shifts at all.
+fn group_shift(scene: &Scene, moving: &[(f64, f64, &str)], skip: &BTreeSet<&str>, wanted: f64) -> f64 {
+    let mut occupied: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
+    for &(_, _, track) in moving {
+        occupied.entry(track).or_default();
+    }
+    for clip in &scene.clips {
+        if let Some(spans) = occupied.get_mut(clip.track.as_str())
+            && !skip.contains(clip.id.as_str())
+            && clip.length() > EPSILON
+        {
+            spans.push((clip.start, clip.end()));
+        }
+    }
+    let shortest = moving.iter().map(|(_, length, _)| *length).fold(f64::INFINITY, f64::min);
+    for spans in occupied.values_mut() {
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // Only close gaps whose forbidden shifts would overlap for *every*
+        // moving length. Leave exact fits and near-EPSILON cases to free_shift.
+        spans.dedup_by(|next, previous| {
+            if next.0 - previous.1 < shortest - 2.0 * EPSILON {
+                previous.1 = previous.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let floor = moving.iter().map(|(start, ..)| -start).fold(f64::NEG_INFINITY, f64::max);
+    let wanted = wanted.max(floor);
+    let rows: Vec<_> = moving.iter().map(|&(start, length, track)| (start, length, occupied[track].as_slice())).collect();
+    if rows.iter().all(|&(start, length, spans)| {
+        let next = spans.partition_point(|&(_, end)| end - start - EPSILON <= wanted);
+        spans.get(next).is_none_or(|&(from, _)| from - start - length >= wanted)
+    }) {
+        return wanted;
+    }
+    // Each moving clip produces a sorted list of forbidden shifts. Find just
+    // the connected interval around the pointer without storing every pair.
+    // Two intervals join iff the later start is below the earlier end - EPSILON.
+    use egui::emath::OrderedFloat;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut earlier = BinaryHeap::new();
+    let mut later = BinaryHeap::new();
+    for (row, &(start, length, spans)) in rows.iter().enumerate() {
+        let before = spans.partition_point(|&(from, _)| from - start - length < wanted);
+        if before > 0 {
+            earlier.push((OrderedFloat(spans[before - 1].1 - start), row, before - 1));
+        }
+        let after = spans.partition_point(|&(_, to)| to - start - EPSILON <= wanted);
+        if let Some(&(from, _)) = spans.get(after) {
+            later.push(Reverse((OrderedFloat(from - start - length), row, after)));
+        }
+    }
+    let Some(&(OrderedFloat(mut right), ..)) = earlier.peek() else { return wanted };
+    let mut left = wanted;
+    while let Some((OrderedFloat(to), row, i)) = earlier.pop() {
+        if left >= to - EPSILON {
+            break;
+        }
+        let (start, length, spans) = rows[row];
+        left = left.min(spans[i].0 - start - length);
+        if i > 0 {
+            earlier.push((OrderedFloat(spans[i - 1].1 - start), row, i - 1));
+        }
+    }
+    if wanted <= left + EPSILON {
+        return wanted;
+    }
+    while let Some(Reverse((OrderedFloat(from), row, i))) = later.pop() {
+        if from >= right - EPSILON {
+            break;
+        }
+        let (start, length, spans) = rows[row];
+        right = right.max(spans[i].1 - start);
+        if let Some(&(next, _)) = spans.get(i + 1) {
+            later.push(Reverse((OrderedFloat(next - start - length), row, i + 1)));
+        }
+    }
+    if left >= floor - EPSILON && wanted - left <= right - wanted { left } else { right }
+}
+
 /// Turns a gesture into the clips it shows and the edit it makes on release. `order` is the
 /// tracks on the timeline, top to bottom.
 pub(in crate::studio) fn plan(scene: &Scene, order: &[String], gesture: &Gesture, rules: &Rules) -> Plan {
@@ -248,15 +352,13 @@ pub(in crate::studio) fn plan(scene: &Scene, order: &[String], gesture: &Gesture
             };
             // Copies leave their originals where they are.
             let skip: BTreeSet<&str> = if gesture.copy { BTreeSet::new() } else { gesture.clips.iter().map(|clip| clip.id.as_str()).collect() };
-            let moving: Vec<(f64, f64, Vec<Span>)> = gesture
+            let moving: Vec<_> = gesture
                 .clips
                 .iter()
                 .zip(&tracks)
-                .map(|(clip, track)| {
-                    (clip.start, clip.length(), spans_on(scene, track, &skip))
-                })
+                .map(|(clip, track)| (clip.start, clip.length(), track.as_str()))
                 .collect();
-            let shift = free_shift(&moving, wanted);
+            let shift = group_shift(scene, &moving, &skip, wanted);
             if (shift - wanted).abs() > rules.tolerance.max(EPSILON) {
                 let at_zero = moving.iter().any(|(start, ..)| (start + shift).abs() <= EPSILON);
                 note = note.or(Some(if at_zero && wanted < shift { "free.timelineEdge" } else { "free.gapOnly" }));
@@ -350,9 +452,9 @@ pub(in crate::studio) fn paste_plan(scene: &Scene, order: &[String], clips: &[Cl
         }
         copies.push(Clip { id: String::new(), upload_id: None, track: target.clone(), start: clip.start - first + at, ..clip.clone() });
     }
-    let moving: Vec<(f64, f64, Vec<Span>)> = copies.iter().map(|copy| (copy.start, copy.length(), spans_on(scene, &copy.track, &BTreeSet::new()))).collect();
+    let moving: Vec<_> = copies.iter().map(|copy| (copy.start, copy.length(), copy.track.as_str())).collect();
     // Copies that land on one track keep their own distances, so they never overlap each other.
-    let shift = free_shift(&moving, 0.0);
+    let shift = group_shift(scene, &moving, &BTreeSet::new(), 0.0);
     for copy in &mut copies {
         copy.start = ((copy.start + shift) * 1e6).round() / 1e6;
     }
@@ -379,6 +481,7 @@ enum MenuTarget {
 /// Per-device state of the Free timeline.
 #[derive(Default)]
 pub(in crate::studio) struct FreeView {
+    index: std::cell::RefCell<Option<std::rc::Rc<FreeIndex>>>,
     /// Selected clips.
     pub clips: BTreeSet<String>,
     /// The track in focus: highlighted, shown by the inspector when no clip is selected,
@@ -404,6 +507,15 @@ pub(in crate::studio) struct FreeView {
     /// The clip the last press was on when that press itself moved it, and how far.
     pub pressed: Option<(String, Vec2)>,
     pub lanes: Vec<(String, Rect)>,
+}
+
+/// Scene-relative indices of clips on the timeline. Trash stays in the document
+/// but is excluded from selection, painting and the content end.
+pub(in crate::studio) struct FreeIndex {
+    generation: u64,
+    pub end: f64,
+    pub rows: Vec<Vec<usize>>,
+    pub by_id: BTreeMap<String, usize>,
 }
 
 /// Rows of the Free timeline this frame, in screen coordinates.
@@ -463,6 +575,35 @@ enum Do {
 }
 
 impl Studio {
+    /// All document replacements advance scene_generation, including changes to
+    /// track effects, presets and the trash. Video and recording clocks stay live.
+    pub(in crate::studio) fn free_index(&self) -> std::rc::Rc<FreeIndex> {
+        let mut slot = self.free_view.index.borrow_mut();
+        if let Some(index) = slot.as_ref().filter(|index| index.generation == self.scene_generation) {
+            return index.clone();
+        }
+        let tracks: BTreeMap<&str, usize> = free::live_tracks(&self.scene)
+            .enumerate()
+            .map(|(row, track)| (track.id.as_str(), row))
+            .collect();
+        let mut rows = vec![Vec::new(); tracks.len()];
+        let mut by_id = BTreeMap::new();
+        for (i, clip) in self.scene.clips.iter().enumerate() {
+            if let Some(&row) = tracks.get(clip.track.as_str()) {
+                rows[row].push(i);
+                by_id.insert(clip.id.clone(), i);
+            }
+        }
+        let index = std::rc::Rc::new(FreeIndex {
+            generation: self.scene_generation,
+            end: free::content_end(&self.scene),
+            rows,
+            by_id,
+        });
+        *slot = Some(index.clone());
+        index
+    }
+
     /// The tracks on the timeline, top to bottom.
     pub(in crate::studio) fn track_ids(&self) -> Vec<String> {
         free::live_tracks(&self.scene).map(|track| track.id.clone()).collect()
@@ -543,16 +684,26 @@ impl Studio {
             .or_else(|| free::live_tracks(&self.scene).find(|track| usable(&track.id)).map(|track| track.id.clone()))
     }
 
-    /// Keeps the Free selection to clips and tracks that still exist.
-    fn tidy_free_view(&mut self) {
-        let scene = &self.scene;
-        if !self.free_view.clips.is_empty() {
-            let present: BTreeSet<&str> = scene.clips.iter().map(|clip| clip.id.as_str()).collect();
-            self.free_view.clips.retain(|id| present.contains(id.as_str()));
+    /// Drop stale selection and gain changes before the next keyboard command,
+    /// including when the timeline is hidden or too small to draw.
+    pub(in crate::studio) fn reconcile_free_selection(&mut self) {
+        if !self.free_view.clips.is_empty() || self.free_view.wheel_gain.is_some() || self.free_view.gain_draft.is_some() {
+            let index = self.free_index();
+            self.free_view.clips.retain(|id| index.by_id.contains_key(id));
+            if self.free_view.wheel_gain.as_ref().is_some_and(|(ids, ..)| ids.iter().any(|id| !index.by_id.contains_key(id))) {
+                self.free_view.wheel_gain = None;
+            }
+            if self.free_view.gain_draft.as_ref().is_some_and(|(ids, _)| ids.iter().any(|id| !index.by_id.contains_key(id))) {
+                self.free_view.gain_draft = None;
+            }
         }
-        if self.free_view.track.as_ref().is_some_and(|id| free::track(scene, id).is_none_or(|track| track.deleted.is_some())) {
+        if self.free_view.track.as_ref().is_some_and(|id| free::track(&self.scene, id).is_none_or(|track| track.deleted.is_some())) {
             self.free_view.track = None;
         }
+        self.update_clip_leases();
+    }
+
+    fn update_clip_leases(&mut self) {
         // The edit lease covers what this participant is changing right now.
         let mut leases: Vec<String> = Vec::new();
         if let Some(gesture) = &self.free_view.gesture {
@@ -645,10 +796,10 @@ impl Studio {
             {
                 self.window = Window::Trash;
             }
-            let length = free::content_end(&self.scene);
+            let index = self.free_index();
             let summary = lang.tf(
                 "free.summary",
-                &[("clips", &self.scene.clips.iter().filter(|clip| free::track(&self.scene, &clip.track).is_some_and(|track| track.deleted.is_none())).count()), ("tracks", &tracks), ("length", &viewer::short_clock(length))],
+                &[("clips", &index.by_id.len()), ("tracks", &tracks), ("length", &viewer::short_clock(index.end))],
             );
             ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(palette.secondary)).truncate());
         });
@@ -667,7 +818,7 @@ impl Studio {
     /// The Free timeline body: tracks with their headers, clips, live recordings and the
     /// gestures on them.
     pub(super) fn free_body(&mut self, ui: &mut Ui, container: Rect) {
-        self.tidy_free_view();
+        self.update_clip_leases();
         let palette = self.prefs.theme.palette();
         let lang = self.prefs.locale;
         let label_w = self.prefs.layout.role_column(container.width());
@@ -836,13 +987,14 @@ impl Studio {
             .unwrap_or_default();
         let mut wanted = Vec::new();
         let mut drawn = Vec::new();
+        let index = self.free_index();
         for (row, track) in tracks.iter().enumerate() {
             let (_, top, height) = layout.rows[row];
             if top > view.bottom() || top + height < body_top {
                 continue;
             }
             // An empty track says how to fill it.
-            if free::clips_on(&self.scene, &track.id).next().is_none() && self.track_recorder(&track.id).is_none() {
+            if index.rows[row].is_empty() && self.track_recorder(&track.id).is_none() {
                 let hint = if track.claimed_by.as_deref().is_none_or(|holder| holder == self.prefs.name) { "free.emptyTrack" } else { "free.emptyHeld" };
                 tracks_painter.text(
                     Pos2::new(tracks_area.left() + 14.0, top + height / 2.0),
@@ -852,7 +1004,8 @@ impl Studio {
                     palette.muted,
                 );
             }
-            for clip in free::clips_on(&self.scene, &track.id) {
+            for &i in &index.rows[row] {
+                let clip = &self.scene.clips[i];
                 let rect = layout.clip_rect(row, clip);
                 if !rect.intersects(tracks_area) || moving.contains(&clip.id) {
                     continue;
@@ -1529,13 +1682,14 @@ impl Studio {
     /// The "Dub" source lane of a Free scene: where clips play, across all tracks.
     fn free_coverage(&self, painter: &egui::Painter, lane: Rect, layout: &Rows) {
         let palette = self.prefs.theme.palette();
-        for clip in &self.scene.clips {
-            if free::track(&self.scene, &clip.track).is_none_or(|track| track.deleted.is_some()) {
-                continue;
-            }
+        for &i in self.free_index().rows.iter().flatten() {
+            let clip = &self.scene.clips[i];
             let left = layout.x(clip.start);
             let width = (clip.length() as f32 * layout.zoom).max(2.0);
             let block = Rect::from_min_size(Pos2::new(left, lane.top() + 35.0), Vec2::new(width, 18.0));
+            if !block.intersects(painter.clip_rect()) {
+                continue;
+            }
             painter.rect_filled(block, 4, palette.success.gamma_multiply(0.25));
             painter.rect_filled(Rect::from_min_size(block.min, Vec2::new(width.min(3.0), 18.0)), 0, palette.success);
         }
@@ -2336,6 +2490,78 @@ mod tests {
         assert!(near(free_shift(&group, 1.5), 1.0));
         assert!(near(free_shift(&group, -2.0), -1.0), "The second clip stops at its neighbour's end");
         assert!(near(free_shift(&[(1.0, 1.0, Vec::new())], -5.0), -1.0), "Never before the timeline");
+    }
+
+    #[test]
+    fn grouped_shifts_match_individual_spans_at_exact_and_near_gaps() {
+        let moving = [(2.0, 1.0, "a"), (0.0, 0.5, "b"), (6.0, 0.5, "a")];
+        let mut scene = Scene::with_kind("Free".into(), SceneKind::Free);
+        for gap in [0.0, 0.25, 0.5 - 1.5 * EPSILON, 0.5 - EPSILON, 0.5, 0.5 + EPSILON, 1.0, 2.0] {
+            scene.clips = vec![
+                clip("late", "a", 7.0 + gap, 1.0),
+                clip("early", "a", 6.0, 1.0),
+                clip("other", "b", 2.0, 1.0),
+                clip("skip", "a", 0.0, 2.0),
+            ];
+            for skip in [BTreeSet::new(), BTreeSet::from(["skip"])] {
+                let reference: Vec<_> = moving.iter().map(|&(start, length, track)| (start, length, spans_on(&scene, track, &skip))).collect();
+                for wanted in [-2.0, 0.0, 0.9, 1.0 - EPSILON, 1.0, 1.0 + EPSILON, 1.1, 2.0, 3.0, 4.0, 6.0] {
+                    assert_eq!(group_shift(&scene, &moving, &skip, wanted), free_shift(&reference, wanted), "gap {gap}, wanted {wanted}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_groups_stop_at_the_same_gaps_as_pairwise_search() {
+        let mut scene = Scene::with_kind("Free".into(), SceneKind::Free);
+        let skip = BTreeSet::new();
+        let mut seed = 193u32;
+        let mut pick = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        for _ in 0..50 {
+            scene.clips = (0..18).rev().map(|i| {
+                let start = 2.0 * i as f64 + pick(6) as f64 / 8.0;
+                clip(&i.to_string(), if pick(2) == 1 { "a" } else { "b" }, start, (pick(8) + 1) as f64 / 8.0)
+            }).collect();
+            let moving: Vec<_> = (0..9).map(|i| {
+                let start = 2.0 * i as f64 + pick(4) as f64 * EPSILON / 2.0;
+                (start, (pick(8) + 1) as f64 / 8.0, if pick(2) == 1 { "a" } else { "b" })
+            }).collect();
+            let reference: Vec<_> = moving.iter().map(|&(start, length, track)| (start, length, spans_on(&scene, track, &skip))).collect();
+            for i in -5..70 {
+                let wanted = i as f64 * 0.5 + pick(4) as f64 * EPSILON / 2.0;
+                assert_eq!(group_shift(&scene, &moving, &skip, wanted), free_shift(&reference, wanted), "wanted {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_snap_groups_preserve_the_first_target_and_grid_priority() {
+        let mut targets = vec![1.25, 0.75, 1.25, 0.75];
+        targets.extend((10..50).map(f64::from));
+        for shift in [0.0, 0.1, -0.1, 0.25, -0.25] {
+            for grid in [0.0, 1.0, 1.25] {
+                let one = snap_shift(&[1.0], &targets, grid, shift, 0.5);
+                assert_eq!(snap_shift(&[1.0; 40], &targets, grid, shift, 0.5), one);
+            }
+        }
+        assert_eq!(snap_shift(&[1.0; 40], &targets, 0.0, 0.0, 0.5), 0.25);
+        targets.swap(0, 1);
+        assert_eq!(snap_shift(&[1.0; 40], &targets, 0.0, 0.0, 0.5), -0.25);
+    }
+
+    #[test]
+    fn a_dense_group_can_land_after_a_full_track_or_slide_to_its_edge() {
+        let n = free::MAX_CLIPS / 2;
+        let mut scene = Scene::with_kind("Free".into(), SceneKind::Free);
+        scene.clips = (0..n).map(|i| clip(&i.to_string(), "a", i as f64, 1.0)).collect();
+        let moving: Vec<_> = (0..n).map(|i| (i as f64, 1.0, "a")).collect();
+        let skip = BTreeSet::new();
+        assert_eq!(group_shift(&scene, &moving, &skip, n as f64 + 1.0), n as f64 + 1.0);
+        assert_eq!(group_shift(&scene, &moving, &skip, 0.0), n as f64);
     }
 
     #[test]

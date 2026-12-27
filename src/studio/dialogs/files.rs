@@ -210,9 +210,7 @@ impl Studio {
         let cancel = self.begin("task.importingScene");
         let store = self.store.clone();
         self.job(move || {
-            Event::NewScene((|| {
-                let scene = voxalike::import(&path, &store)?;
-                validate_scene_video(&scene, &store)?;
+            Event::NewScene(voxalike::import_checked(&path, &store, &cancel, || {
                 let name = path.file_name().context("Invalid pack filename")?;
                 let mut destination = store.root().join("packs");
                 fs::create_dir_all(&destination)?;
@@ -226,8 +224,8 @@ impl Studio {
                 }
                 copy_pack(&path, &destination, &cancel)?;
                 archive::register_path(&destination);
-                Ok(scene)
-            })())
+                Ok(())
+            }))
         });
     }
 
@@ -251,13 +249,14 @@ impl Studio {
                     .map_err(|error| anyhow::anyhow!(unwritable.replace("{message}", &format!("{error:#}"))))?;
                 let mut file = crate::archive::temp_in(&dir)?;
                 workshop::download(&pack, file.as_file_mut(), &cancel)?;
-                let scene = voxalike::import(file.path(), &store)?;
-                validate_scene_video(&scene, &store)?;
-                file.as_file().sync_all()?;
-                let target = dir.join(pack.filename());
-                file.persist(crate::archive::long(&target)).map_err(|failed| failed.error)?;
-                archive::register_path(&target);
-                Ok(scene)
+                let path = file.path().to_owned();
+                voxalike::import_checked(&path, &store, &cancel, || {
+                    file.as_file().sync_all()?;
+                    let target = dir.join(pack.filename());
+                    file.persist(crate::archive::long(&target)).map_err(|failed| failed.error)?;
+                    archive::register_path(&target);
+                    Ok(())
+                })
             })())
         });
     }
@@ -371,21 +370,17 @@ impl Studio {
                         filters.push("zip");
                         if let Some(path) = pick("Video or ZIP", &filters) {
                             let store = self.store.clone();
-                            self.begin("task.preparingVideo");
+                            let cancel = self.begin("task.preparingVideo");
                             self.job(move || {
                                 Event::LocalVideo((|| {
-                                    let path =
-                                        if archive::extension(&path).as_deref() == Some("zip") {
-                                            let pack = voxalike::import(&path, &store)?;
-                                            store.path(
-                                                pack.media
-                                                    .video
-                                                    .as_deref()
-                                                    .context("Pack has no video")?,
-                                            )?
-                                        } else {
-                                            path
-                                        };
+                                    if archive::extension(&path).as_deref() == Some("zip") {
+                                        return voxalike::import_with(&path, &store, &cancel, |pack| {
+                                            let video = store.path(pack.media.video.as_deref().context("Pack has no video")?)?;
+                                            media::probe(&video)?;
+                                            ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+                                            Ok(video)
+                                        });
+                                    }
                                     media::probe(&path)?;
                                     Ok(path)
                                 })())
@@ -974,20 +969,6 @@ fn copy_pack(source: &Path, destination: &Path, cancel: &AtomicBool) -> Result<(
         io::copy(&mut archive::Cancellable(fs::File::open(source)?, cancel), file)?;
         Ok(())
     })
-}
-
-fn validate_scene_video(scene: &Scene, store: &Store) -> Result<()> {
-    if let Some(video) = &scene.media.video {
-        let info = media::probe(&store.path(video)?)?;
-        ensure!(
-            scene
-                .lines
-                .iter()
-                .all(|line| line.end <= info.duration + 0.25),
-            "A subtitle extends past the scene video"
-        );
-    }
-    Ok(())
 }
 
 fn build_scene(

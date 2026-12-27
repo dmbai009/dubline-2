@@ -101,6 +101,15 @@ fn cues_without_an_empty_row_between_them_do_not_take_the_next_number() -> Resul
 }
 
 #[test]
+fn srt_keeps_role_qualifiers_and_arrows_in_dialogue() -> Result<()> {
+    let cue = line(1.0, 2.0, "Анна (за кадром)", "Смотри направо");
+    assert_eq!(there_and_back(&cue, Format::Srt)?, cue);
+    let script = "1\n00:00:01,000 --> 00:00:02,000\nHere --> there\nThen back\n\n2\n00:00:03,000 --> 00:00:04,000\nBye";
+    assert_eq!(captions(script, Format::Srt)?, ["Here --> there\nThen back", "Bye"]);
+    Ok(())
+}
+
+#[test]
 fn numbers_inside_a_caption_stay() -> Result<()> {
     let srt = "1\n00:00:01,000 --> 00:00:02,000\nThe answer is\n42\n\n2\n00:00:03,000 --> 00:00:04,000\n7\n";
     assert_eq!(captions(srt, Format::Srt)?, ["The answer is\n42", "7"]);
@@ -174,6 +183,21 @@ fn a_pack_opens_with_line_files_numbered_by_time() -> Result<()> {
     let (store, path) = pack(dir.path(), &[("20251231235959123.ini", b"caption=Late\ndub_timestamps=[3.0, 4.0]\n")])?;
     let scene = voxalike::import(&path, &store)?;
     assert_eq!(scene.lines.iter().map(|line| line.caption.as_str()).collect::<Vec<_>>(), ["Hi", "Late"]);
+    Ok(())
+}
+
+#[test]
+fn pack_ids_at_the_limit_leave_room_for_unnumbered_lines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = pack(dir.path(), &[
+        ("9007199254740989.ini", PACK_LINE.1),
+        ("9007199254740990.ini", PACK_LINE.1),
+        ("intro.ini", PACK_LINE.1),
+    ])?;
+    let scene = voxalike::import(&path, &store)?;
+    scene.validate()?;
+    assert_eq!(scene.lines.len(), 4);
+    assert_eq!(scene.lines[2].id, crate::model::MAX_LINE_ID);
     Ok(())
 }
 

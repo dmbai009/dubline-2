@@ -50,6 +50,7 @@ pub(super) struct Overlays {
     pub toast: Option<Toast>,
     pub operations: Vec<Operation>,
     next: u64,
+    installed: Option<bool>,
 }
 
 impl Overlays {
@@ -307,6 +308,7 @@ impl Studio {
                 self.overlays.operations.retain(|operation| operation.id != id);
             }
             if abandon {
+                self.diagnostic_log.finish("cancelled");
                 self.task = None;
                 if let Some(id) = self.operation.take() {
                     self.overlays.finish(id, false, lang.tr("background.cancelled").to_owned());
@@ -327,9 +329,11 @@ impl Studio {
 
         if let Some(release) = self.release.clone() {
             let version = release.version.clone();
-            // Installed copies update themselves; portable ones open the release page.
+            // Read the setup manifest once per studio, not once per frame.
             let installable = release.setup.is_some()
-                && std::env::current_exe().is_ok_and(|exe| crate::install::is_installed(&exe));
+                && *self.overlays.installed.get_or_insert_with(|| {
+                    std::env::current_exe().is_ok_and(|exe| crate::install::is_installed(&exe))
+                });
             let mut install = false;
             let mut close = false;
             egui::Area::new(egui::Id::unique("app-update-banner"))

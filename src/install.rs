@@ -45,10 +45,18 @@ pub enum Target {
 /// What `dir` holds, before installing into it. An `uninstall.exe` alone proves nothing: many
 /// programs have one.
 pub fn target(dir: &Path) -> Target {
-    if [APP_EXE, MANIFEST].iter().any(|name| dir.join(name).is_file()) {
+    let Ok(mut entries) = fs::read_dir(dir) else { return Target::Empty };
+    if entries.next().is_none() {
+        return Target::Empty;
+    }
+    // A lone program or manifest may be all that is left after an interrupted
+    // repair. In a shared folder a portable dubline.exe proves no ownership.
+    if [APP_EXE, MANIFEST].iter().any(|name| dir.join(name).is_file())
+        && (entries.next().is_none() || registered(dir) || Manifest::installation(dir).is_some())
+    {
         return Target::Installation;
     }
-    if fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) { Target::Occupied } else { Target::Empty }
+    Target::Occupied
 }
 
 /// `%LOCALAPPDATA%\Programs\Dubline 2`, the per-user default.
@@ -63,6 +71,10 @@ pub fn default_dir() -> PathBuf {
 /// Where Dubline 2 is installed, from its Apps & features entry.
 pub fn installed_dir() -> Option<PathBuf> {
     crate::desktop::registry_text(UNINSTALL_KEY, "InstallLocation").map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn registered(dir: &Path) -> bool {
+    installed_dir().is_some_and(|installed| same(&installed, dir))
 }
 
 /// Whether `exe` is the uninstaller of an installation: the setup program without its payload.
@@ -299,14 +311,18 @@ fn unpack(setup: &Path, dir: &Path, made: &mut Vec<PathBuf>, progress: &dyn Fn(f
     }
     crate::workspace::ensure_space(dir, size)?;
     // An update keeps what earlier installs recorded, so that removal still finds it.
-    let recorded = Manifest::read(dir);
+    let recorded = Manifest::installation(dir);
+    let legacy = recorded.is_none() && registered(dir);
     let ours = match &recorded {
         Some(manifest) => manifest.files.clone(),
-        None if target(dir) == Target::Installation => Manifest::legacy(dir).files,
+        None if legacy => Manifest::legacy(dir).files,
+        // A stand-alone app can be repaired, but must not claim a neighbour's
+        // uninstaller, README, licenses or .old backups as files of its own.
+        None if dir.join(APP_EXE).is_file() && target(dir) == Target::Installation => [APP_EXE.to_owned()].into(),
         None => Default::default(),
     };
     let mut manifest = recorded.unwrap_or_else(|| Manifest {
-        aside: if ours.is_empty() { Default::default() } else { programs_aside() },
+        aside: if legacy { programs_aside() } else { Default::default() },
         ..Default::default()
     });
     if !dir.exists() {
@@ -341,6 +357,11 @@ fn unpack(setup: &Path, dir: &Path, made: &mut Vec<PathBuf>, progress: &dyn Fn(f
     // The uninstaller is the setup program without its payload.
     let mut stub = File::open(setup)?.take(start);
     staged.push(stage(dir.join(UNINSTALLER), &mut stub, ours.contains(UNINSTALLER))?);
+    // A generic install-manifest.json may belong to the other program too.
+    let previous = dir.join(MANIFEST);
+    if !legacy && !ours.contains(UNINSTALLER) && previous.is_file() {
+        staged.push(stage(spare(&previous, "bak"), &mut File::open(&previous)?, false)?);
+    }
     manifest.clean(dir);
     let aside = replace(staged)?;
     manifest.aside.extend(aside.iter().filter_map(|path| path.strip_prefix(dir).ok()).map(Manifest::key));
@@ -379,6 +400,10 @@ impl Manifest {
         serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
     }
 
+    fn installation(dir: &Path) -> Option<Self> {
+        Self::read(dir).filter(|manifest| manifest.files.contains(APP_EXE) && manifest.files.contains(UNINSTALLER))
+    }
+
     fn write(&self, dir: &Path) -> Result<()> {
         crate::archive::atomic_write(&dir.join(MANIFEST), |file| {
             serde_json::to_writer_pretty(&mut *file, self)?;
@@ -392,7 +417,9 @@ impl Manifest {
         let mut manifest = Self { aside: programs_aside(), ..Self::default() };
         manifest.files.extend(LEGACY_FILES.iter().map(|name| (*name).to_owned()));
         fn walk(dir: &Path, relative: &Path, manifest: &mut Manifest) {
-            let Ok(entries) = fs::read_dir(dir.join(relative)) else { return };
+            let folder = dir.join(relative);
+            if !crate::archive::plain_dir(&folder) { return; }
+            let Ok(entries) = fs::read_dir(folder) else { return };
             manifest.dirs.insert(Manifest::key(relative));
             for entry in entries.flatten() {
                 let inner = relative.join(entry.file_name());
@@ -431,14 +458,14 @@ impl Manifest {
 
 fn size_kb(dir: &Path) -> u64 {
     fn walk(dir: &Path) -> u64 {
-        fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| if entry.path().is_dir() { walk(&entry.path()) } else { entry.metadata().map_or(0, |meta| meta.len()) })
-                    .sum()
-            })
-            .unwrap_or(0)
+        // An occupied folder can contain links back to itself or to a
+        // different drive. Don't follow those while registering the app.
+        if !crate::archive::plain_dir(dir) { return 0; }
+        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+        entries.flatten().filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if meta.is_dir() { Some(walk(&entry.path())) } else { meta.is_file().then_some(meta.len()) }
+        }).fold(0, u64::saturating_add)
     }
     walk(dir) / 1024
 }
@@ -552,7 +579,7 @@ pub struct Removal {
 /// Removes the installation in `dir`: the files and folders its manifest lists, never
 /// anything else in the folder, nor the projects and settings of Dubline 2.
 pub fn uninstall(dir: &Path) -> Result<Removal> {
-    let registered = installed_dir().is_some_and(|installed| same(&installed, dir));
+    let registered = registered(dir);
     // The registered folder is Dubline 2's own even when only its uninstaller is left there.
     if !registered {
         ensure_installation(dir)?;
@@ -662,7 +689,7 @@ fn same(a: &Path, b: &Path) -> bool {
 /// set files aside: next to a portable copy, `.old` files are the person's own.
 pub fn clean_old_files(exe: &Path) {
     let Some(dir) = exe.parent().filter(|_| is_installed(exe)) else { return };
-    let Some(mut manifest) = Manifest::read(dir) else {
+    let Some(mut manifest) = Manifest::installation(dir) else {
         Manifest::legacy(dir).clean(dir);
         return;
     };
@@ -674,7 +701,11 @@ pub fn clean_old_files(exe: &Path) {
 
 /// Whether `exe` runs from an installation made by the setup (not a portable copy).
 pub fn is_installed(exe: &Path) -> bool {
-    exe.parent().is_some_and(|dir| dir.join(UNINSTALLER).is_file())
+    let Some(dir) = exe.parent() else { return false };
+    exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(APP_EXE))
+        && exe.is_file()
+        && dir.join(UNINSTALLER).is_file()
+        && (Manifest::installation(dir).is_some() || registered(dir))
 }
 
 #[cfg(test)]
@@ -1255,6 +1286,65 @@ mod tests {
         assert!(!target.join(APP_EXE).exists());
         assert_eq!(fs::read(storage.join("media").join("clip.mp4"))?, b"video");
         assert!(storage.join("recordings").is_dir(), "Even an empty project folder stays");
+        Ok(())
+    }
+
+    #[test]
+    fn a_portable_exe_next_to_another_uninstaller_does_not_own_the_folder() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("Tools");
+        fs::create_dir(&dir)?;
+        let app = dir.join(APP_EXE);
+        fs::write(&app, b"portable")?;
+        let foreign = [UNINSTALLER, "README.md", "LICENSE", "dubline.exe.old", "cloudflared.exe.old"];
+        for name in foreign {
+            fs::write(dir.join(name), b"mine")?;
+        }
+        assert!(!is_installed(&app));
+        assert_eq!(target(&dir), Target::Occupied);
+        clean_old_files(&app);
+        // A manifest for a different application doesn't change that.
+        let other = br#"{"files":["uninstall.exe","other.exe"],"dirs":[]}"#;
+        fs::write(dir.join(MANIFEST), other)?;
+        assert!(!is_installed(&app));
+        assert_eq!(target(&dir), Target::Occupied);
+        clean_old_files(&app);
+        for name in foreign {
+            assert_eq!(fs::read(dir.join(name))?, b"mine");
+        }
+        // After a confirmed install even colliding files must be recoverable.
+        let payload = setup(root.path(), b"MZ", &[(APP_EXE, b"app"), ("README.md", b"readme"), ("LICENSE", b"license")])?;
+        extract(&payload, &dir, &|_| {})?;
+        assert!(is_installed(&app));
+        assert_eq!(target(&dir), Target::Installation);
+        clean_old_files(&app);
+        remove_files(&dir, &[]);
+        for name in ["uninstall.exe.bak", "README.md.bak", "LICENSE.bak", "dubline.exe.old", "cloudflared.exe.old"] {
+            assert_eq!(fs::read(dir.join(name))?, b"mine");
+        }
+        assert_eq!(fs::read(dir.join("install-manifest.json.bak"))?, other);
+        assert_eq!(fs::read(dir.join("dubline.exe.bak"))?, b"portable");
+        Ok(())
+    }
+
+    #[test]
+    fn install_size_does_not_follow_directory_links() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = root.path().join("App");
+        let other = root.path().join("Other");
+        fs::create_dir_all(app.join("files"))?;
+        fs::create_dir(&other)?;
+        fs::write(app.join("files/app.bin"), [0u8; 2048])?;
+        fs::write(other.join("video.bin"), [0u8; 4096])?;
+        assert_eq!(size_kb(&app), 2);
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&other, app.join("link")).is_err() {
+            // Creating a symlink may require developer mode on Windows.
+            return Ok(());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, app.join("link"))?;
+        assert_eq!(size_kb(&app), 2);
         Ok(())
     }
 

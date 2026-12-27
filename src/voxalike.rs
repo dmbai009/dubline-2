@@ -1,17 +1,15 @@
 use crate::{
     archive::{self, Store},
-    model::{Line, MAX_LINES, Scene},
+    model::{Line, MAX_LINE_ID, MAX_LINES, Scene},
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zip::{ZipArchive, ZipWriter};
 
-/// Line numbers stay below this; a date used as a name can be larger.
-const LINE_ID_LIMIT: u64 = 9_007_199_254_740_990;
 const PACK_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
 
 fn unquote(value: &str) -> String {
@@ -38,13 +36,44 @@ fn numeric_id(name: &str) -> Option<u64> {
 }
 
 pub fn import(path: &Path, store: &Store) -> Result<Scene> {
-    let mut zip = ZipArchive::new(File::open(path)?)?;
+    import_with(path, store, &AtomicBool::new(false), Ok)
+}
+
+pub(crate) fn import_checked(
+    path: &Path, store: &Store, cancel: &AtomicBool, save_pack: impl FnOnce() -> Result<()>,
+) -> Result<Scene> {
+    import_with(path, store, cancel, |mut scene| {
+        let video = scene.media.video.as_deref().context("Pack has no video")?;
+        let info = crate::media::probe(&store.path(video)?)?;
+        ensure!(scene.lines.iter().all(|line| line.end <= info.duration + 0.25),
+            "A subtitle extends past the scene video");
+        scene.media.video_has_audio = Some(info.has_audio);
+        ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+        save_pack()?;
+        Ok(scene)
+    })
+}
+
+/// Keep extraction, checking the video and saving the pack in one operation.
+/// A failed final step must also roll back the files already installed.
+pub(crate) fn import_with<T>(
+    path: &Path, store: &Store, cancel: &AtomicBool, finish: impl FnOnce(Scene) -> Result<T>,
+) -> Result<T> {
+    let check = || -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+        Ok(())
+    };
+    check()?;
+    let source = File::open(path)?;
+    let mut zip = ZipArchive::new(source.try_clone()?)?;
     ensure!(zip.len() <= 10_000, "Too many Voxalike files");
+    ensure!(archive::central_records(&source, zip.central_directory_start())? == zip.len(), "Duplicate pack entry");
     let mut text_files = BTreeMap::new();
     let mut media = BTreeMap::new();
     let mut staged = Vec::new();
     let mut total = 0u64;
     for index in 0..zip.len() {
+        check()?;
         let mut file = zip.by_index(index)?;
         if !file.is_file() || file.is_symlink() {
             continue;
@@ -76,13 +105,13 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
                 bytes.len() as u64 == size && (!used || text_files.insert(stem.to_owned(), text).is_none()),
                 "Invalid pack text"
             );
-        } else if archive::AUDIO_EXTENSIONS.contains(&ext)
+        } else if stem != "dub_video" && archive::AUDIO_EXTENSIONS.contains(&ext)
             || matches!(name.as_str(), "dub_video.mp4" | "dub_video.webm")
         {
             let size = file.size();
             let (asset, mut temp) = store.allocate(ext, false)?;
             ensure!(
-                size > 0 && io::copy(&mut file.by_ref().take(size + 1), &mut temp)? == size,
+                size > 0 && io::copy(&mut archive::Cancellable(file.by_ref().take(size + 1), cancel), &mut temp)? == size,
                 "Invalid pack media"
             );
             ensure!(
@@ -92,6 +121,8 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
             staged.push((asset, temp));
         }
     }
+    drop(zip);
+    drop(source);
     let title = text_files
         .remove("_pack_info")
         .and_then(|text| properties(&text).get("title").map(|title| unquote(title)))
@@ -116,9 +147,19 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
         scene.mix.original.volume = 0.0;
     }
     let mut open_ended = Vec::new();
+    let mut by_number = BTreeMap::new();
+    for (stem, asset) in &media {
+        if !stem.starts_with('_') && let Some(number) = numeric_id(stem) {
+            by_number.entry(number).or_insert(asset);
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut next = 1;
+    let mut roles = BTreeSet::new();
     let mut entries: Vec<_> = text_files.into_iter().collect();
-    entries.sort_by_key(|(stem, _)| numeric_id(stem).unwrap_or(u64::MAX));
+    entries.sort_by_cached_key(|(stem, _)| numeric_id(stem).unwrap_or(u64::MAX));
     for (stem, raw) in entries {
+        check()?;
         let fields = properties(&raw);
         let Some(timing) = fields.get("dub_timestamps") else {
             continue;
@@ -149,24 +190,21 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
             .get("caption")
             .map(|caption| unquote(caption))
             .unwrap_or_default();
-        let reference = media
-            .get(&stem)
-            .or_else(|| {
-                let id = numeric_id(&stem)?;
-                media
-                    .iter()
-                    .find(|(name, _)| !name.starts_with('_') && numeric_id(name) == Some(id))
-                    .map(|(_, file)| file)
-            })
-            .cloned();
-        let id = numeric_id(&stem)
-            .filter(|id| (1..LINE_ID_LIMIT).contains(id) && !scene.lines.iter().any(|line| line.id == *id))
-            .unwrap_or_else(|| scene.next_id());
-        if !scene.roles.contains(&character) {
+        let number = numeric_id(&stem);
+        let reference = media.get(&stem).or_else(|| by_number.get(&number?).copied()).cloned();
+        let id = number.filter(|id| (1..=MAX_LINE_ID).contains(id) && !used.contains(id)).unwrap_or_else(|| {
+            while next > MAX_LINE_ID || used.contains(&next) {
+                next = if next > MAX_LINE_ID { 1 } else { next + 1 };
+            }
+            next
+        });
+        used.insert(id);
+        next = next.max(id + 1);
+        if roles.insert(character.clone()) {
             scene.roles.push(character.clone());
         }
         if given_end.is_none() && reference.is_some() {
-            open_ended.push(id);
+            open_ended.push(scene.lines.len());
         }
         ensure!(scene.lines.len() < MAX_LINES, "Too many Voxalike lines");
         scene.lines.push(Line {
@@ -181,34 +219,26 @@ pub fn import(path: &Path, store: &Store) -> Result<Scene> {
     }
     scene.validate()?;
     let referenced = scene.asset_refs();
-    let mut committed: Vec<PathBuf> = Vec::new();
-    for (asset, temp) in staged {
-        if referenced.contains(asset.as_str()) {
-            if let Err(error) = store.commit(&asset, temp) {
-                for path in committed {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(error);
+    staged.retain(|(asset, _)| referenced.contains(asset.as_str()));
+    archive::publish_assets(store, staged, cancel, || {
+        // A line given only a start lasts as long as its original voice (`readPack`).
+        for index in open_ended {
+            check()?;
+            let line = &mut scene.lines[index];
+            let seconds = line.reference.as_deref()
+                .and_then(|asset| store.path(asset).ok())
+                .and_then(|path| crate::audio::decode(&path, |_| check()).ok())
+                .map(|frames| frames as f64 / f64::from(crate::audio::RATE));
+            if let Some(end) = seconds.map(|seconds| ((line.start + seconds) * 1000.0).round() / 1000.0)
+                && end > line.start
+                && end <= crate::model::MAX_DURATION
+            {
+                line.end = end;
             }
-            committed.push(store.path(&asset)?);
         }
-    }
-    // A line given only a start lasts as long as its original voice (`readPack`).
-    for line in scene.lines.iter_mut().filter(|line| open_ended.contains(&line.id)) {
-        let seconds = line
-            .reference
-            .as_deref()
-            .and_then(|asset| store.path(asset).ok())
-            .and_then(|path| crate::audio::decode(&path, |_| Ok(())).ok())
-            .map(|frames| frames as f64 / f64::from(crate::audio::RATE));
-        if let Some(end) = seconds.map(|seconds| ((line.start + seconds) * 1000.0).round() / 1000.0)
-            && end > line.start
-            && end <= crate::model::MAX_DURATION
-        {
-            line.end = end;
-        }
-    }
-    Ok(scene)
+        check()?;
+        finish(scene)
+    })
 }
 
 pub fn export(path: &Path, store: &Store, scene: &Scene) -> Result<()> {

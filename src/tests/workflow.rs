@@ -592,6 +592,28 @@ fn subtitles_read_bom_line_endings_voices_and_ass_markup() -> Result<()> {
 }
 
 #[test]
+fn overlapping_deletions_preserve_the_first_lines_take_in_the_trash() -> Result<()> {
+    use crate::editor::{SceneOp, apply_op};
+    let mut scene = Scene::new("Room".into());
+    scene.roles.push("Ann".into());
+    scene.lines = (1..=2).map(|id| Line {
+        id, character: "Ann".into(), start: id as f64, end: id as f64 + 1.0,
+        ..Line::default()
+    }).collect();
+    scene.lines[0].take = crate::model::Take {
+        id: Some("only".into()), asset: Some("recordings/only.wav".into()), ..Default::default()
+    };
+    let original = scene.clone();
+    let mut trash = Vec::new();
+    apply_op(&mut scene, &mut trash, SceneOp::DeleteLines(vec![1]))?;
+    apply_op(&mut scene, &mut trash, SceneOp::DeleteLines(vec![2, 1, 2]))?;
+    assert_eq!(trash, original.lines);
+    apply_op(&mut scene, &mut trash, SceneOp::RestoreLines(vec![2, 1]))?;
+    assert_eq!(scene, original);
+    Ok(())
+}
+
+#[test]
 fn subtitles_written_by_dubline_read_back_unchanged() -> Result<()> {
     use crate::subtitles::{Format, parse, serialize};
     let line = |id, start, end, character: &str, caption: &str| Line { id, start, end, character: character.into(), caption: caption.into(), ..Line::default() };

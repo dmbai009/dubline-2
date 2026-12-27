@@ -96,7 +96,10 @@ fn free_clips_are_processed_again_only_when_their_sound_changes() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let store = Store::new(dir.path().to_owned())?;
     let base = free_scene(&recorded(&store, &tone(440.0, 48_000))?, 1.0);
-    let key = |scene: &Scene| clip_key(scene, &store, &scene.clips[0], &scene.tracks[0], scene.mix.normalize_voices).expect("key");
+    let key = |scene: &Scene| {
+        let clip = &scene.clips[0];
+        clip_key(scene, &store, clip, &scene.tracks[0], scene.mix.normalize_voices, crate::free::edge_fades(scene, clip)).expect("key")
+    };
     let plain = key(&base);
     let changed = |edit: fn(&mut Scene)| {
         let mut scene = base.clone();
@@ -139,6 +142,33 @@ fn free_clips_are_processed_again_only_when_their_sound_changes() -> Result<()> 
     for (name, edit) in processed {
         assert!(keys.insert(changed(edit)), "{name} must be processed");
     }
+    Ok(())
+}
+
+#[test]
+fn cold_mix_processes_each_distinct_clip_once_even_with_many_copies() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(dir.path().to_owned())?;
+    let mut scene = free_scene(&recorded(&store, &tone(440.0, 24_000))?, 0.5);
+    for i in 1..64 {
+        scene.clips.push(Clip {
+            id: format!("copy{i}"), start: i as f64, gain: 0.5,
+            fade_in: if i % 2 == 0 { 0.0 } else { 0.1 },
+            ..scene.clips[0].clone()
+        });
+    }
+    let mut mixer = Mixer::prepare(&scene, &store, None, None)?;
+    assert_eq!(mixer.sources.len(), 64);
+    assert!(!Arc::ptr_eq(&mixer.sources[0].file, &mixer.sources[1].file));
+    for (i, source) in mixer.sources.iter().enumerate() {
+        assert!(Arc::ptr_eq(&source.file, &mixer.sources[i % 2].file), "duplicate temporary file for clip {i}");
+    }
+    let mut a = [[0.0; 2]; 128];
+    let mut b = a;
+    mixer.render(1_000, &mut a)?;
+    mixer.render(62 * u64::from(RATE) + 1_000, &mut b)?;
+    assert!(a.iter().any(|sample| sample[0] != 0.0));
+    assert_eq!(a.map(|frame| frame.map(|v| v * 0.5)), b);
     Ok(())
 }
 
@@ -188,7 +218,8 @@ fn a_decode_stops_soon_after_it_is_cancelled() -> Result<()> {
     let cache = MixCache::default();
     assert_eq!(failure(cache.source(&path, &cancel)), PREPARATION_CANCELED);
     assert!(cache.state().entries.is_empty());
-    assert_eq!(cache.source(&path, &AtomicBool::new(false))?.frames, 60 * u64::from(RATE));
+    let (_, cached) = cache.source(&path, &AtomicBool::new(false))?;
+    assert_eq!(cached.frames, 60 * u64::from(RATE));
     assert_eq!(cache.state().entries.len(), 1);
     Ok(())
 }

@@ -39,7 +39,7 @@ const FIRST_HALF: [[f64; 4]; 6] = [
     [0.1373291015625, 0.465087890625, 0.77978515625, 0.97216796875],
 ];
 
-fn phases() -> [[f64; 12]; 4] {
+fn taps() -> [[f64; 4]; 12] {
     let mut rows = [[0.0; 4]; 12];
     for (index, row) in FIRST_HALF.iter().enumerate() {
         rows[index] = *row;
@@ -47,18 +47,12 @@ fn phases() -> [[f64; 12]; 4] {
         mirrored.reverse();
         rows[11 - index] = mirrored;
     }
-    let mut phases = [[0.0; 12]; 4];
-    for (phase, taps) in phases.iter_mut().enumerate() {
-        for (tap, row) in rows.iter().enumerate() {
-            taps[tap] = row[phase];
-        }
-    }
-    phases
+    rows
 }
 
 /// Never boosts unvoiced or ambiguous material; this is not speech recognition.
-fn voiced(channels: &[Vec<f32>], rate: f64) -> bool {
-    let (from, to) = (0usize, channels[0].len());
+fn voiced(audio: &[[f32; 2]], rate: f64) -> bool {
+    let (from, to) = (0usize, audio.len());
     let step = ((rate / 12000.0).round() as usize).max(1);
     let effective = rate / step as f64;
     let size = ((to - from) / step).min((effective * 0.04).round() as usize);
@@ -69,7 +63,10 @@ fn voiced(channels: &[Vec<f32>], rate: f64) -> bool {
     for frame in 0..frames {
         let begin = from + (to - from - size * step) * frame / (frames - 1).max(1);
         let mut samples: Vec<f64> = (0..size)
-            .map(|i| channels.iter().map(|channel| f64::from(channel[begin + i * step])).sum::<f64>() / channels.len() as f64)
+            .map(|i| {
+                let [left, right] = audio[begin + i * step];
+                (f64::from(left) + f64::from(right)) * 0.5
+            })
             .collect();
         let mean = samples.iter().sum::<f64>() / size as f64;
         let mut energy = 0.0;
@@ -103,21 +100,22 @@ fn voiced(channels: &[Vec<f32>], rate: f64) -> bool {
 
 /// Measures interleaved stereo frames at `rate`.
 pub fn level(frames: &[[f32; 2]], rate: u32) -> Option<Level> {
-    if frames.is_empty() {
+    if frames.is_empty() || rate == 0 {
         return None;
     }
     let rate = f64::from(rate);
-    let channels: Vec<Vec<f32>> = (0..2).map(|c| frames.iter().map(|frame| frame[c]).collect()).collect();
     let length = frames.len();
     let filters = coefficients(rate);
     let mut states = [[[0.0f64; 2]; 2]; 2];
-    let hop = (rate * 0.1).round() as usize;
+    let hop = ((rate * 0.1).round() as usize).max(1);
     let mut blocks = Vec::new();
     let (mut part, mut count, mut total, mut peak) = (0.0, 0usize, 0.0, 0.0f64);
-    for i in 0..length {
+    let mut mono = true;
+    for frame in frames {
+        mono &= frame[0] == frame[1];
         let mut energy = 0.0;
-        for (c, channel) in channels.iter().enumerate() {
-            let mut value = f64::from(channel[i]);
+        for (c, &sample) in frame.iter().enumerate() {
+            let mut value = f64::from(sample);
             if !value.is_finite() {
                 return None;
             }
@@ -151,24 +149,27 @@ pub fn level(frames: &[[f32; 2]], rate: u32) -> Option<Level> {
     let gated: Vec<f64> = absolute.into_iter().filter(|energy| loudness(*energy) > preliminary - 10.0).collect();
     let lufs = (!gated.is_empty()).then(|| loudness(gated.iter().sum::<f64>() / gated.len() as f64));
     let mut true_peak = peak;
-    let phases = phases();
-    // Takes are mono rendered to both channels: one channel gives the same estimate.
-    let distinct = if channels[0] == channels[1] { &channels[..1] } else { &channels[..] };
-    for channel in distinct {
-        for i in 0..length + 12 {
-            // Only taps that fall inside the signal contribute, in the same order as before.
+    let taps = taps();
+    // Read one interleaved frame for all four phases. A long recording
+    // needs no extra full-length channel buffers, and mono only one pass.
+    let channels: &[usize] = if mono { &[0] } else { &[0, 1] };
+    for &channel in channels {
+        for i in 0..length + 11 {
             let first = (i + 1).saturating_sub(length);
             let last = i.min(11);
-            for taps in &phases {
-                let mut value = 0.0;
-                for tap in first..=last {
-                    value += f64::from(channel[i - tap]) * taps[tap];
+            let mut values = [0.0f64; 4];
+            for tap in first..=last {
+                let sample = f64::from(frames[i - tap][channel]);
+                for phase in 0..4 {
+                    values[phase] += sample * taps[tap][phase];
                 }
+            }
+            for value in values {
                 true_peak = true_peak.max(value.abs());
             }
         }
     }
-    Some(Level { lufs, peak, true_peak, duration: length as f64 / rate, voiced: voiced(&channels, rate) })
+    Some(Level { lufs, peak, true_peak, duration: length as f64 / rate, voiced: voiced(frames, rate) })
 }
 
 /// The leveling gain: −20 LUFS within ±6 dB, never above −2 dBTP-ish 0.8 true peak.
@@ -197,6 +198,36 @@ mod tests {
                 [value, value]
             })
             .collect()
+    }
+
+    #[test]
+    fn interleaved_peaks_match_separate_channels_including_short_tails() {
+        assert!(level(&[[0.1, -0.3]], 0).is_none());
+        let taps = taps();
+        for length in [1, 2, 11, 12, 13, 777, 19_200] {
+            let mut frames = tone(0.125, 330.0, 0.5);
+            frames.truncate(length);
+            frames[length - 1][1] = 0.85;
+            if length > 1 {
+                frames[length - 2][1] = 0.8;
+            }
+            let measured = level(&frames, 48_000).unwrap();
+            let mut peak = measured.peak;
+            for channel in 0..2 {
+                for phase in 0..4 {
+                    for i in 0..length + 11 {
+                        let mut value = 0.0;
+                        for (tap, row) in taps.iter().enumerate() {
+                            if let Some(frame) = i.checked_sub(tap).and_then(|index| frames.get(index)) {
+                                value += f64::from(frame[channel]) * row[phase];
+                            }
+                        }
+                        peak = peak.max(value.abs());
+                    }
+                }
+            }
+            assert_eq!(measured.true_peak, peak);
+        }
     }
 
     #[test]

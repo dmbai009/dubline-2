@@ -140,6 +140,8 @@ impl PendingTake {
 pub struct PendingTakes {
     dir: PathBuf,
     items: Vec<PendingTake>,
+    /// An unreadable queue file may be the only reference to a recording.
+    inventory_complete: bool,
     /// Takes whose recording is in a folder that is away now: the others go first.
     away: std::collections::HashSet<String>,
 }
@@ -148,24 +150,44 @@ impl PendingTakes {
     /// Loads the queue of `data_dir`, taking over the single take older versions kept.
     pub fn open(data_dir: &Path) -> Self {
         let dir = data_dir.join(PENDING_DIR);
-        let mut queue = Self { dir, items: Vec::new(), away: Default::default() };
-        if let Ok(files) = fs::read_dir(&queue.dir) {
-            for file in files.flatten() {
+        let mut queue = Self { dir, items: Vec::new(), inventory_complete: true, away: Default::default() };
+        match fs::read_dir(&queue.dir) {
+            Err(error) => queue.inventory_complete = error.kind() == std::io::ErrorKind::NotFound,
+            Ok(files) => for file in files {
+                let Ok(file) = file else {
+                    queue.inventory_complete = false;
+                    continue;
+                };
                 let path = file.path();
-                if path.extension().is_none_or(|ext| ext != "json") {
+                let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).filter(|id| Uuid::parse_str(id).is_ok()) else {
+                    continue;
+                };
+                if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+                    ext == "json" || cfg!(windows) && ext.eq_ignore_ascii_case("json")
+                }) {
                     continue;
                 }
-                if let Some(entry) = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<PendingTake>(&bytes).ok())
-                    && Uuid::parse_str(&entry.upload_id).is_ok()
+                if file.file_type().is_ok_and(|kind| kind.is_file())
+                    && let Some(entry) = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<PendingTake>(&bytes).ok())
+                    && (entry.upload_id == id || cfg!(windows) && entry.upload_id.eq_ignore_ascii_case(id))
                 {
+                    // Keep readable entries visible. The studio can show the
+                    // original line and its "missing recording" state.
+                    if !entry.take.asset.as_deref().is_some_and(archive::safe_asset) {
+                        queue.inventory_complete = false;
+                    }
                     queue.items.push(entry);
+                } else {
+                    queue.inventory_complete = false;
                 }
             }
         }
         queue.items.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.upload_id.cmp(&b.upload_id)));
         let legacy = data_dir.join(LEGACY_PENDING);
-        if let Ok(bytes) = fs::read(&legacy) {
-            if let Some(entry) = legacy_entry(&bytes) {
+        match fs::read(&legacy) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => queue.inventory_complete = false,
+            Ok(bytes) => if let Some(entry) = legacy_entry(&bytes) {
                 // A crash can leave both files after the queue commit. Early
                 // records lack upload IDs, so also recognize the original WAV.
                 let imported = queue.items.iter().any(|item| {
@@ -179,12 +201,25 @@ impl PendingTakes {
                 } else if queue.save(&entry).is_ok() {
                     queue.items.push(entry);
                     let _ = fs::remove_file(&legacy);
+                } else {
+                    queue.inventory_complete = false;
                 }
-            } else {
+            } else if serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                .is_some_and(|record| record["take"].is_object() && record["take"]["asset"].is_null())
+            {
+                // Empty legacy placeholder, no recording attached.
                 let _ = fs::remove_file(&legacy);
+            } else {
+                // Leave a damaged record available for recovery, just like the
+                // individual files in pending-takes.
+                queue.inventory_complete = false;
             }
         }
         queue
+    }
+
+    pub(crate) fn inventory_complete(&self) -> bool {
+        self.inventory_complete
     }
 
     pub fn items(&self) -> &[PendingTake] {
@@ -310,7 +345,7 @@ fn legacy_entry(bytes: &[u8]) -> Option<PendingTake> {
     let record: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let line = record["line"].as_u64()?;
     let take: Take = serde_json::from_value(record["take"].clone()).ok()?;
-    take.asset.as_ref()?;
+    take.asset.as_deref().filter(|name| archive::safe_asset(name))?;
     let upload_id = take
         .upload_id
         .clone()

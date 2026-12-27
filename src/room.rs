@@ -1802,13 +1802,26 @@ impl std::fmt::Display for MissingMedia {
 
 impl std::error::Error for MissingMedia {}
 
+/// An unsuccessful address lookup is not the same thing as an unavailable socket.
+/// Keep the last socket error so a download that lost its route can resume.
+pub(crate) fn connect_tcp(addresses: &[SocketAddr], timeout: Duration) -> std::io::Result<TcpStream> {
+    let mut last = std::io::ErrorKind::InvalidInput.into();
+    for address in addresses {
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 fn transient_download(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
     error.downcast_ref::<std::io::Error>().is_some_and(|e| {
         // WinHTTP WebSockets report native codes even when FormatMessage fails.
         matches!(e.raw_os_error(), Some(12002 | 12029 | 12030 | 12032))
             || matches!(e.kind(), TimedOut | UnexpectedEof | ConnectionReset | ConnectionAborted
-                | ConnectionRefused | BrokenPipe | NotConnected | WouldBlock)
+                | ConnectionRefused | BrokenPipe | NotConnected | WouldBlock | NetworkUnreachable | HostUnreachable)
     })
 }
 
@@ -2050,7 +2063,24 @@ impl Guest {
         }
     }
 
+    /// Only retry a dropped channel before the first application request. In
+    /// particular, never replay a join, edit or upload after sending it.
     fn connect(&self) -> Result<Wire> {
+        use std::io::ErrorKind::*;
+        match self.connect_once() {
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+                matches!(cause.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe)
+                    || matches!(cause.raw_os_error(), Some(12030 | 12032))
+            }) => {
+                std::thread::sleep(Duration::from_millis(100));
+                self.connect_once()
+            }
+            result => result,
+        }
+    }
+
+    /// Live sessions and downloads already have their own retry loops.
+    fn connect_once(&self) -> Result<Wire> {
         if let Some(url) = &self.tunnel {
             let (reader, writer) = crate::tunnel::WsStream::connect(url).context("Could not reach the Dubline host")?.split();
             return Wire::over(Box::new(reader), Box::new(writer), Control::Detached, &self.key, false);
@@ -2058,12 +2088,7 @@ impl Guest {
         let socket = if let Some(room) = self.relay_room {
             relay::connect(&self.addresses, room)?
         } else {
-            self.addresses
-                .iter()
-                .find_map(|address| {
-                    TcpStream::connect_timeout(address, Duration::from_secs(3)).ok()
-                })
-                .context("Could not reach the Dubline host")?
+            connect_tcp(&self.addresses, Duration::from_secs(3)).context("Could not reach the Dubline host")?
         };
         Wire::connect(socket, &self.key, false)
     }
@@ -2251,12 +2276,13 @@ impl Guest {
             }
             let target = store.path(name)?;
             let mut file = archive::temp_in(archive::parent(&target))?;
-            // Another participant who already has the file saves the host's upload.
-            let located = self.locate(name).ok();
-            if let Some((info, peers)) = &located
+            // Direct downloads already return the file metadata. Only open a
+            // separate connection to ask for peers when the guest opted in.
+            if self.peer_sharing()
+                && let Ok((info, peers)) = &self.locate(name)
                 && peers.iter().any(|peer| {
                     let id = (peer.address.clone(), peer.key.clone());
-                    if failed.contains(&id) || cancel.load(Ordering::Relaxed) {
+                    if !self.peer_sharing() || failed.contains(&id) || cancel.load(Ordering::Relaxed) {
                         return false;
                     }
                     let pace = std::cell::Cell::new((Instant::now(), 0));
@@ -2284,7 +2310,7 @@ impl Guest {
                 self.install_media(store, info, file, stale.get(name))?;
                 continue;
             }
-            let info = download_media(|| self.connect(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
+            let info = download_media(|| self.connect_once(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
                 progress(((index as f64 + fraction) / f64::from(count)) as f32);
             }).with_context(|| format!("Downloading {name} from the host"));
             let info = match info {

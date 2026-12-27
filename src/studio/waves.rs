@@ -13,7 +13,7 @@ pub(super) struct Wave {
 }
 
 pub(super) enum WaveState {
-    Loading,
+    Loading { request: u64, retry_on_error: bool },
     Ready(Arc<Wave>),
     Failed,
 }
@@ -23,13 +23,14 @@ pub(super) struct Waves {
     pub states: HashMap<String, WaveState>,
     /// The pass each finished waveform was last asked for in.
     used: std::cell::RefCell<HashMap<String, u64>>,
+    last_trim: Option<u64>,
     queue: Option<Arc<Queue>>,
 }
 
 /// Decodes waiting for a worker, the most recently requested first.
 #[derive(Default)]
 struct Queue {
-    waiting: std::sync::Mutex<std::collections::VecDeque<(String, PathBuf)>>,
+    waiting: std::sync::Mutex<std::collections::VecDeque<(String, PathBuf, u64)>>,
     closed: AtomicBool,
     ready: std::sync::Condvar,
 }
@@ -54,8 +55,35 @@ impl Waves {
         self.used.get_mut().retain(|key, _| assets.contains(key.as_str()));
         if let Some(queue) = &self.queue {
             queue.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|(key, _)| assets.contains(key.as_str()));
+                .retain(|(key, _, _)| assets.contains(key.as_str()));
         }
+    }
+
+    pub(super) fn media_arrived(&mut self) {
+        self.states.retain(|_, state| match state {
+            WaveState::Failed => false,
+            WaveState::Ready(_) => true,
+            WaveState::Loading { retry_on_error, .. } => {
+                // The worker may already have tried opening the missing file.
+                *retry_on_error = true;
+                true
+            }
+        });
+    }
+
+    pub(super) fn finish(&mut self, key: String, request: u64, result: Result<Wave>) {
+        // Another scene or workspace may have queued the same relative path again.
+        let Some(WaveState::Loading { request: current, retry_on_error }) = self.states.get(&key) else { return };
+        if request != *current { return; }
+        let state = match result {
+            Ok(wave) => WaveState::Ready(Arc::new(wave)),
+            Err(_) if *retry_on_error => {
+                self.states.remove(&key);
+                return;
+            }
+            Err(_) => WaveState::Failed,
+        };
+        self.states.insert(key, state);
     }
 }
 
@@ -76,13 +104,18 @@ impl Waves {
     /// Makes room for new waveforms: forgets finished ones that are off screen, the least
     /// recently used first. Waiting and failed entries stay, since they are not asked for again.
     fn trim(&mut self, pass: u64) {
+        // A zoom-out can request hundreds of assets in one pass. If most entries
+        // are visible or still loading, scanning the cache for each one is quadratic.
+        if self.last_trim == Some(pass) { return; }
+        self.last_trim = Some(pass);
         let used = self.used.get_mut();
         let mut old: Vec<(Option<u64>, String)> = self
             .states
             .iter()
             .filter(|(_, state)| matches!(state, WaveState::Ready(_)))
-            .map(|(key, _)| (used.get(key).copied(), key.clone()))
+            .map(|(key, _)| (used.get(key).copied(), key))
             .filter(|(last, _)| last.is_none_or(|last| last + 1 < pass))
+            .map(|(last, key)| (last, key.clone()))
             .collect();
         old.sort();
         // A few more than needed, so that this does not run for every new waveform.
@@ -113,9 +146,10 @@ impl Queue {
                         if shared.closed.load(Ordering::Acquire) { return; }
                         waiting.pop_back()
                     };
-                    if let Some((key, path)) = next {
+                    if let Some((key, path, request)) = next {
                         if events.send(Event::Wave(
                             key,
+                            request,
                             // A decoder that panics must not take the worker (and every later waveform) down.
                             std::panic::catch_unwind(|| compute_until(&path, &shared.closed))
                                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Waveform decoding failed"))),
@@ -130,11 +164,11 @@ impl Queue {
         queue
     }
 
-    fn push(&self, key: String, path: PathBuf) {
+    fn push(&self, key: String, path: PathBuf, request: u64) {
         self.waiting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back((key, path));
+            .push_back((key, path, request));
         self.ready.notify_one();
     }
 }
@@ -211,12 +245,15 @@ impl Studio {
                 return None;
             }
         };
-        self.waves.states.insert(asset.to_owned(), WaveState::Loading);
+        // Keep identifiers distinct even when changing workspace replaces Waves.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.waves.states.insert(asset.to_owned(), WaveState::Loading { request, retry_on_error: false });
         let (events, ctx) = (self.events.clone(), self.ctx.clone());
         self.waves
             .queue
             .get_or_insert_with(|| Queue::start(events, ctx))
-            .push(asset.to_owned(), path);
+            .push(asset.to_owned(), path, request);
         None
     }
 
@@ -289,7 +326,7 @@ mod tests {
     fn changing_scenes_frees_peaks_and_closing_stops_idle_workers() {
         let (send, events) = crossbeam_channel::unbounded();
         let queue = Queue::start(send, Context::default());
-        let mut waves = Waves { queue: Some(queue), states: HashMap::new(), used: Default::default() };
+        let mut waves = Waves { queue: Some(queue), states: HashMap::new(), used: Default::default(), last_trim: None };
         let data = Arc::new(Wave { peaks: vec![0.1; 100_000], rms: vec![], duration: 1000.0 });
         for i in 0..1000 {
             waves.states.insert(format!("recordings/{i}.wav"), WaveState::Ready(data.clone()));
@@ -311,6 +348,60 @@ mod tests {
             app.waves.states.insert(format!("recordings/{i}.wav"), WaveState::Ready(data.clone()));
         }
         Ok(app)
+    }
+
+    #[test]
+    fn a_late_waveform_cannot_replace_a_new_request_for_the_same_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = many(dir.path(), 0)?;
+        let key = "recordings/reused.wav";
+        let request = |app: &mut Studio| {
+            app.wave(key);
+            let Some(WaveState::Loading { request, .. }) = app.wave_state(key) else { panic!("expected a decode") };
+            *request
+        };
+        let old = request(&mut app);
+        app.waves = Waves::default();
+        let new = request(&mut app);
+        app.waves.finish(key.into(), old, Ok(Wave { duration: 1.0, peaks: vec![0.8], rms: vec![0.6] }));
+        assert!(matches!(app.wave_state(key), Some(WaveState::Loading { .. })));
+        app.waves.finish(key.into(), new, Ok(Wave { duration: 2.0, peaks: vec![0.4], rms: vec![0.3] }));
+        assert_eq!(app.wave(key).unwrap().duration, 2.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_waveform_retries_once_when_media_arrives_before_or_after_the_failure() {
+        let key = "recordings/download.wav";
+        for arrival_first in [true, false] {
+            let mut waves = Waves::default();
+            let loading = |request| WaveState::Loading { request, retry_on_error: false };
+            waves.states.insert(key.into(), loading(1));
+            if arrival_first { waves.media_arrived(); }
+            waves.finish(key.into(), 1, Err(anyhow::anyhow!("missing file")));
+            if !arrival_first { waves.media_arrived(); }
+            assert!(!waves.states.contains_key(key));
+            waves.states.insert(key.into(), loading(2));
+            waves.finish(key.into(), 2, Err(anyhow::anyhow!("broken file")));
+            assert!(matches!(waves.states.get(key), Some(WaveState::Failed)));
+        }
+    }
+
+    #[test]
+    fn a_burst_of_waveforms_trims_at_most_once_per_pass() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = many(dir.path(), KEPT + 1)?;
+        app.waves.trim(1);
+        let ready = app.wave("recordings/99.wav").unwrap();
+        for i in 0..KEPT {
+            app.waves.states.insert(format!("recordings/added-{i}.wav"), WaveState::Ready(ready.clone()));
+        }
+        let before = app.waves.states.len();
+        app.waves.trim(1);
+        assert_eq!(app.waves.states.len(), before);
+        app.waves.trim(2);
+        assert!(app.waves.states.len() <= KEPT);
+        Ok(())
     }
 
     #[test]

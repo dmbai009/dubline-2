@@ -96,6 +96,34 @@ fn synthetic(format: PixelFormat, color: ColorInfo, width: usize, height: usize)
     VideoFrame { width, height, format, planes, pts: 0.0, duration: 0.04, color, shown: None }
 }
 
+#[test]
+fn incomplete_picture_planes_are_refused_before_conversion_or_upload() {
+    for format in [
+        PixelFormat::Yuv { chroma: Chroma::C420, bits: 8 },
+        PixelFormat::Yuv { chroma: Chroma::C422, bits: 10 },
+        PixelFormat::Yuv { chroma: Chroma::C444, bits: 8 },
+        PixelFormat::Nv12,
+        PixelFormat::P010,
+        PixelFormat::Rgba8,
+    ] {
+        let frame = synthetic(format, ColorInfo::default(), 35, 21);
+        assert!(frame.is_valid());
+        for index in 0..frame.planes.len() {
+            for damage in [
+                |plane: &mut Plane| plane.width -= 1,
+                |plane: &mut Plane| plane.height -= 1,
+                |plane: &mut Plane| plane.stride -= 1,
+                |plane: &mut Plane| plane.offset = usize::MAX,
+                |plane: &mut Plane| plane.stride = usize::MAX,
+            ] {
+                let mut broken = frame.clone();
+                damage(&mut broken.planes[index]);
+                assert!(!broken.is_valid(), "{format:?} accepted damaged plane {index}");
+            }
+        }
+    }
+}
+
 fn compare(gpu: &mut Offscreen, frame: &VideoFrame, width: usize, height: usize, dither: bool) -> (u8, f64) {
     gpu.dither = Some(dither);
     let cpu = convert::to_rgba(frame, width, height);

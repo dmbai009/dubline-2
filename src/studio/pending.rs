@@ -74,7 +74,20 @@ impl Studio {
     }
 
     pub(super) fn newest_clips(&self, ids: &BTreeSet<String>) -> Vec<crate::model::Clip> {
-        self.with_newest(|scene| scene.clips.iter().filter(|clip| ids.contains(&clip.id)).cloned().collect())
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        self.with_newest(|scene| {
+            if std::ptr::eq(scene, &self.scene) {
+                let index = self.free_index();
+                let mut selected: Vec<usize> = ids.iter().filter_map(|id| index.by_id.get(id).copied()).collect();
+                selected.sort_unstable();
+                selected.into_iter().map(|i| scene.clips[i].clone()).collect()
+            } else {
+                // Outstanding guest edits have their own clip positions and track state.
+                crate::free::live_clips(scene).filter(|clip| ids.contains(&clip.id)).cloned().collect()
+            }
+        })
     }
 
     /// Moves an edit made against the lines on screen onto the newest ones, keeping what the

@@ -155,10 +155,7 @@ fn request(mut socket: TcpStream, rooms: &Mutex<BTreeMap<[u8; 16], Waiting>>, ti
 }
 
 fn socket(addrs: &[SocketAddr]) -> Result<TcpStream> {
-    let socket = addrs
-        .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, Duration::from_secs(2)).ok())
-        .context("Could not reach the relay")?;
+    let socket = crate::room::connect_tcp(addrs, Duration::from_secs(2)).context("Could not reach the relay")?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     socket.set_nodelay(true)?;

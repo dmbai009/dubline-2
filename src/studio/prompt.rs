@@ -77,6 +77,8 @@ pub(super) struct Prompt {
     pub title: String,
     /// `None` asks for confirmation, `Some` edits text.
     pub text: Option<String>,
+    /// Give a newly shown field the focus once, then let Tab reach the buttons.
+    pub(super) focus_text: bool,
     pub max: usize,
     pub danger: bool,
     pub confirm_key: &'static str,
@@ -93,6 +95,7 @@ impl Prompt {
         Self {
             title,
             text: None,
+            focus_text: true,
             max: 40,
             danger: false,
             confirm_key: "dialog.confirm",
@@ -141,6 +144,7 @@ impl Studio {
                 );
                 let mut submit = false;
                 let mut new_track = true;
+                let optional = matches!(prompt.action, PromptAction::RetakeNote(..));
                 if let Some((choices, chosen)) = &mut prompt.choices {
                     ui.label(RichText::new(lang.tr("track.destination")).size(12.0).color(palette.secondary));
                     if let Some(index) = widgets::select(ui, "track-destination", lang.tr("track.destination"), *chosen, choices, Some(ui.available_width())) {
@@ -156,11 +160,14 @@ impl Studio {
                             .margin(Vec2::new(10.0, 8.0))
                             .font(semibold(12.0)),
                     );
-                    if !response.has_focus() && !response.lost_focus() {
-                        response.request_focus();
-                    }
                     submit |= response.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if prompt.focus_text || (submit && !optional && text.trim().is_empty()) {
+                        response.request_focus();
+                    }
+                    prompt.focus_text = false;
+                } else {
+                    prompt.focus_text = true;
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -179,7 +186,6 @@ impl Studio {
                     } else {
                         prompt.confirm_key
                     };
-                    let optional = matches!(prompt.action, PromptAction::RetakeNote(..));
                     let valid = !new_track || optional || prompt.text.as_ref().is_none_or(|text| !text.trim().is_empty());
                     if ui.add_enabled(valid, CssButton::new(kind, lang.tr(key))).clicked() || submit && valid {
                         result = Some(true);

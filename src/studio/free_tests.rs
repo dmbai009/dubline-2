@@ -96,6 +96,44 @@ fn labels(output: &egui::FullOutput) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Complete headless frames, including tessellation, on a full Free timeline.
+/// Run with `cargo test --locked --lib free_frame_time -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn free_frame_time() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = studio(dir.path())?;
+    let mut scene = Scene::with_kind("Benchmark".into(), SceneKind::Free);
+    scene.tracks = (0..free::MAX_TRACKS).map(|i| FreeTrack::new(format!("track{i}"), format!("Track {i}"))).collect();
+    scene.clips = (0..free::MAX_CLIPS).map(|i| {
+        let track = &scene.tracks[i % scene.tracks.len()].id;
+        let mut clip = clip(&format!("clip{i}"), track, i as f64 * 0.2, 0.0, 1.0);
+        clip.asset = "recordings/one.wav".into();
+        clip
+    }).collect();
+    scene.validate()?;
+    app.adopt(scene, Vec::new());
+    app.prefs.zoom = 60.0;
+    app.tl.fit = false;
+    for selected in [false, true] {
+        if selected {
+            app.free_view.clips.insert("clip0".into());
+        }
+        let mut times = Vec::new();
+        for i in 0..110 {
+            let started = Instant::now();
+            let output = frame(&mut app, &ctx, Vec::new(), egui::Modifiers::NONE);
+            ctx.tessellate(output.shapes, output.pixels_per_point);
+            if i >= 10 {
+                times.push(started.elapsed());
+            }
+        }
+        times.sort();
+        println!("Free, {} tracks, {} clips, selected={selected}: median {:?}, fastest {:?}", app.scene.tracks.len(), app.scene.clips.len(), times[times.len() / 2], times[0]);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_new_scene_is_dub_or_free_as_chosen_and_stays_so() -> Result<()> {
     let dir = tempfile::tempdir()?;

@@ -61,6 +61,71 @@ fn shows(output: &egui::FullOutput, text: &str) -> bool {
     texts(output).iter().any(|(shown, _)| shown == text)
 }
 
+/// A 1600x800 window at 200% UI zoom.
+fn compact_frame(app: &mut Studio, ctx: &Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+        events,
+        predicted_dt: 0.1,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| app.dialogs(ui.ctx()));
+    output.textures_delta.clear();
+    output
+}
+
+#[test]
+fn compact_dialog_keeps_close_visible_with_a_long_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = studio(dir.path())?;
+    let lang = app.prefs.locale;
+    app.window = Window::Files;
+    app.dialogs.files = FilesTab::Video;
+    app.error = true;
+    app.status = "Import failed\n".repeat(25);
+    for _ in 0..6 {
+        compact_frame(&mut app, &ctx, Vec::new());
+    }
+    let output = compact_frame(&mut app, &ctx, Vec::new());
+    for label in [lang.tr("files.title"), lang.tr(CLOSE)] {
+        let (_, rect) = texts(&output).into_iter().find(|(text, _)| text == label)
+            .with_context(|| format!("missing {label}"))?;
+        assert!(ctx.content_rect().contains_rect(rect), "{label} at {rect:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_dialog_tabs_keep_independent_scroll_positions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app, ctx) = studio(dir.path())?;
+    let lang = app.prefs.locale;
+    app.window = Window::Help;
+    app.dialogs.help = HelpTab::Guide;
+    let settle = |app: &mut Studio| {
+        for _ in 0..12 {
+            compact_frame(app, &ctx, Vec::new());
+        }
+        compact_frame(app, &ctx, Vec::new())
+    };
+    assert!(shows(&settle(&mut app), lang.tr("help.intro")));
+    let cursor = egui::Event::PointerMoved(Pos2::new(400.0, 200.0));
+    compact_frame(&mut app, &ctx, vec![cursor]);
+    compact_frame(&mut app, &ctx, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, -400.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(!shows(&settle(&mut app), lang.tr("help.intro")));
+    app.dialogs.help = HelpTab::Keys;
+    assert!(shows(&settle(&mut app), lang.tr("keys.playPause")));
+    app.dialogs.help = HelpTab::Guide;
+    assert!(!shows(&settle(&mut app), lang.tr("help.intro")));
+    Ok(())
+}
+
 /// Clicks the control with this text; returns what was copied to the clipboard.
 fn click(app: &mut Studio, ctx: &Context, text: &str) -> Result<Vec<String>> {
     let output = settled(app, ctx);

@@ -53,6 +53,9 @@ impl<T: Keyed> Item<T> {
 /// The rows of `after` that differ from `before`, matched by key. A row that only moved
 /// is not among them: orders are kept apart.
 fn items<T: Keyed>(before: &[T], after: &[T]) -> Vec<Item<T>> {
+    if before == after {
+        return Vec::new();
+    }
     let old: BTreeMap<T::Key, (usize, &T)> = before.iter().enumerate().map(|(index, row)| (row.key(), (index, row))).collect();
     let new: BTreeMap<T::Key, (usize, &T)> = after.iter().enumerate().map(|(index, row)| (row.key(), (index, row))).collect();
     let keys: BTreeSet<&T::Key> = old.keys().chain(new.keys()).collect();
@@ -72,10 +75,20 @@ fn items<T: Keyed>(before: &[T], after: &[T]) -> Vec<Item<T>> {
 /// Puts back the rows the items replaced, field by field; fails when any of them changed
 /// since.
 fn revert_items<T: Keyed>(list: &mut Vec<T>, items: &[Item<T>]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    // Positions stay valid until all replacements have passed the conflict checks.
+    let positions = (items.len() > 1).then(|| {
+        list.iter().enumerate().map(|(index, row)| (row.key(), index)).collect::<BTreeMap<_, _>>()
+    });
     let mut leaving: BTreeSet<T::Key> = BTreeSet::new();
     let mut arrivals: Vec<(usize, T)> = Vec::new();
     for item in items {
-        let now = list.iter().position(|row| row.key() == item.key);
+        let now = match &positions {
+            Some(positions) => positions.get(&item.key).copied(),
+            None => list.iter().position(|row| row.key() == item.key),
+        };
         match (&item.before, &item.after) {
             (before, None) => {
                 ensure!(now.is_none(), Error::Conflict);
@@ -92,7 +105,9 @@ fn revert_items<T: Keyed>(list: &mut Vec<T>, items: &[Item<T>]) -> Result<()> {
             }
         }
     }
-    list.retain(|row| !leaving.contains(&row.key()));
+    if !leaving.is_empty() {
+        list.retain(|row| !leaving.contains(&row.key()));
+    }
     arrivals.sort_by_key(|(index, _)| *index);
     for (index, row) in arrivals {
         list.insert(index.min(list.len()), row);
@@ -195,6 +210,19 @@ impl Change {
         }
     }
 
+    /// A batch of in-place replacements, without a comparison of the whole scene.
+    pub(super) fn line_updates(before: BTreeMap<usize, Line>, after: &[Line]) -> Self {
+        let rows = before.into_iter().filter_map(|(index, old)| {
+            let new = &after[index];
+            (old != *new).then(|| Row {
+                id: old.id,
+                before: Some((Place::Scene(index), old)),
+                after: Some((Place::Scene(index), new.clone())),
+            })
+        }).collect();
+        Self { rows, ..Self::default() }
+    }
+
     /// The change from one state of the scene and trash to another.
     pub fn between(before: &Scene, before_trash: &[Line], after: &Scene, after_trash: &[Line]) -> Result<Self> {
         let old = object(&scene_head(before))?;
@@ -252,9 +280,9 @@ impl Change {
 
     /// Puts back what the change replaced, all or nothing, and returns the step that
     /// redoes it. Fails when anything the change touched has changed since.
-    pub fn revert(&self, scene: &mut Scene, trash: &mut Vec<Line>) -> Result<Self> {
+    pub fn reverted(&self, scene: &Scene, trash: &[Line]) -> Result<(Scene, Vec<Line>, Self)> {
         let mut staged = scene.clone();
-        let mut bin = trash.clone();
+        let mut bin = trash.to_vec();
         revert_items(&mut staged.tracks, &self.tracks)?;
         revert_items(&mut staged.clips, &self.clips)?;
         if let Some((before, after)) = &self.order {
@@ -272,6 +300,8 @@ impl Change {
         }
         if !self.fields.is_empty() {
             let lines = std::mem::take(&mut staged.lines);
+            let tracks = std::mem::take(&mut staged.tracks);
+            let clips = std::mem::take(&mut staged.clips);
             let mut map = object(&staged)?;
             for (name, before, after) in &self.fields {
                 // A claim or a voice change on one role must not prevent another
@@ -289,7 +319,7 @@ impl Change {
                 }
             }
             staged = serde_json::from_value(Value::Object(map))?;
-            staged.lines = lines;
+            (staged.lines, staged.tracks, staged.clips) = (lines, tracks, clips);
         }
         // Lines that stay where they are change in place; the others leave their list and
         // arrive in the other one at their earlier position.
@@ -349,9 +379,11 @@ impl Change {
             let excess = bin.len() - MAX_LINES;
             bin.drain(..excess);
         }
-        *scene = staged;
-        *trash = bin;
-        Ok(self.reversed())
+        Ok((staged, bin, self.reversed()))
+    }
+
+    pub(super) fn clips(&self) -> impl Iterator<Item = &Clip> {
+        self.clips.iter().flat_map(|item| item.before.iter().chain(&item.after)).map(|(_, clip)| clip)
     }
 
     /// Media the change refers to, which undo or redo can bring back.
@@ -365,9 +397,7 @@ impl Change {
             found.extend(line.reference.iter().cloned());
             found.extend(std::iter::once(&line.take).chain(&line.take_history).filter_map(|take| take.asset.clone()));
         }
-        for (_, clip) in self.clips.iter().flat_map(|item| item.before.iter().chain(&item.after)) {
-            found.push(clip.asset.clone());
-        }
+        found.extend(self.clips().map(|clip| clip.asset.clone()));
         found
     }
 }

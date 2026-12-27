@@ -160,7 +160,11 @@ impl Plane {
 
     /// Whether the buffer holds every row.
     pub fn is_complete(&self) -> bool {
-        self.height == 0 || self.width == 0 || self.offset + (self.height - 1) * self.stride + self.width <= self.samples.len()
+        self.width > 0 && self.height > 0 && self.stride >= self.width
+            && (self.height - 1).checked_mul(self.stride)
+                .and_then(|rows| self.offset.checked_add(rows))
+                .and_then(|last| last.checked_add(self.width))
+                .is_some_and(|end| end <= self.samples.len())
     }
 }
 
@@ -191,17 +195,23 @@ impl VideoFrame {
 
     /// Whether the planes hold the frame the format and size describe.
     pub fn is_valid(&self) -> bool {
-        let planes = match self.format {
-            PixelFormat::Yuv { .. } => 3,
-            PixelFormat::Nv12 | PixelFormat::P010 => 2,
-            PixelFormat::Rgba8 => 1,
-        };
-        self.width > 0 && self.height > 0 && self.planes.len() == planes && self.planes.iter().all(Plane::is_complete) && {
-            let (luma_width, luma_height) = match self.format {
-                PixelFormat::Rgba8 => (self.width * 4, self.height),
-                _ => (self.width, self.height),
-            };
-            self.planes[0].width >= luma_width && self.planes[0].height >= luma_height
+        if self.width == 0 || self.height == 0 || !self.planes.iter().all(Plane::is_complete) {
+            return false;
+        }
+        // Converters derive the chroma extent from the picture, even when
+        // a decoder reports a smaller (but otherwise complete) plane.
+        let luma = |plane: &Plane| plane.width >= self.width && plane.height >= self.height;
+        match (self.format, self.planes.as_slice()) {
+            (PixelFormat::Rgba8, [rgba]) => rgba.width / 4 >= self.width && rgba.height >= self.height,
+            (PixelFormat::Nv12 | PixelFormat::P010, [y, uv]) => {
+                luma(y) && uv.width / 2 >= self.width.div_ceil(2) && uv.height >= self.height.div_ceil(2)
+            }
+            (PixelFormat::Yuv { chroma, .. }, [y, u, v]) => {
+                let (sx, sy) = chroma.shifts();
+                let (width, height) = (self.width.div_ceil(1 << sx), self.height.div_ceil(1 << sy));
+                luma(y) && u.width >= width && v.width >= width && u.height >= height && v.height >= height
+            }
+            _ => false,
         }
     }
 

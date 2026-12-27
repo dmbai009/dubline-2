@@ -79,7 +79,16 @@ impl Studio {
 
     /// F1 opens the keyboard shortcut sheet, or closes it again.
     pub(super) fn shortcut_key(&mut self, ctx: &Context) {
-        if self.launching || !ctx.input(|input| input.key_pressed(egui::Key::F1)) {
+        if self.launching
+            || self.workspace_moving
+            || !ctx.input(|input| input.key_pressed(egui::Key::F1))
+            || egui::Popup::is_any_open(ctx)
+            || self.prompt.is_some()
+            || self.setup.wizard.is_some()
+            || self.removed
+            || self.dialogs.new_scene.is_some()
+            || self.consent.is_some()
+        {
             return;
         }
         match self.window {
@@ -312,6 +321,32 @@ mod tests {
         app.launching = true;
         f1(&mut app);
         assert!(app.window == Window::None);
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_help_and_prompt_close_one_layer_at_a_time() -> Result<()> {
+        use crate::studio::prompt::{Prompt, PromptAction};
+        use crate::studio::widgets::bench::{Bench, dub};
+        let mut bench = Bench::new(dub(), 20.0)?;
+        bench.press(egui::Key::F);
+        assert!(bench.app.fullscreen);
+        bench.press(egui::Key::F1);
+        bench.rest();
+        assert!(bench.shown(egui::Role::Label, bench.tr("help.title")));
+        bench.app.ask(Prompt::confirm("Close?".into(), PromptAction::CloseAnyway));
+        bench.rest();
+        assert!(bench.shown(egui::Role::Label, "Close?"));
+        bench.press(egui::Key::F1);
+        assert!(bench.app.window == Window::Help && bench.app.prompt.is_some());
+        bench.press(egui::Key::Escape);
+        assert!(bench.app.window == Window::Help && bench.app.prompt.is_none());
+        assert!(!bench.app.close_confirmed);
+        bench.rest();
+        bench.press(egui::Key::Escape);
+        assert!(bench.app.window == Window::None && bench.app.fullscreen);
+        bench.press(egui::Key::Escape);
+        assert!(!bench.app.fullscreen);
         Ok(())
     }
 

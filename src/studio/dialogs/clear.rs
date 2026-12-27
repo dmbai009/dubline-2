@@ -67,7 +67,11 @@ pub(super) fn clear(store: &Path, data: &Path) -> Result<()> {
         name.strip_suffix(".json").is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok())
     });
     folders.push(data.join("pending-takes"));
-    collect(data, &mut files, |name| DATA_FILES.contains(&name));
+    collect(data, &mut files, |name| {
+        DATA_FILES.contains(&name)
+            || name.strip_prefix("edit-queue.").and_then(|rest| rest.strip_suffix(".json.bak"))
+                .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok())
+    });
     folders.push(data.to_owned());
     super::super::setup::clean_leftovers(data);
     let mut failed = None;
@@ -131,6 +135,7 @@ mod tests {
             managed(projects.join("recycle").join(format!("1700000000000-{}.wav", id())))?,
             pack(projects.join("packs").join("voxalike-episode.zip"), "Episode/dub_video.mp4")?,
             write(data.join("pending-takes").join(format!("{}.json", id())))?,
+            write(data.join(format!("edit-queue.{}.json.bak", id())))?,
             write(data.join("audio-check").join("check-1.wav"))?,
             // Projects left in the default folder.
             managed(data.join("workspace").join("media").join(format!("{}.mp4", id())))?,
@@ -150,6 +155,7 @@ mod tests {
             write(projects.join("recycle").join("old photo.png"))?,
             pack(projects.join("packs").join("photos.zip"), "beach.jpg")?,
             write(data.join("notes.txt"))?,
+            write(data.join("edit-queue.personal.json.bak"))?,
         ];
         clear(&projects, &data)?;
         for path in ours {

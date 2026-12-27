@@ -2,7 +2,7 @@ use crate::model::{Chain, EditorMode, Effect, Line, MAX_LINE_ID, Mix, Preset, Sc
 use crate::voice;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fields {
@@ -50,17 +50,20 @@ pub fn apply(scene: &mut Scene, patches: &[Patch]) -> Result<()> {
         "Invalid edit batch"
     );
     let mut staged = scene.clone();
+    let positions = (patches.len() > 1).then(|| {
+        staged.lines.iter().enumerate().map(|(i, line)| (line.id, i)).collect::<BTreeMap<_, _>>()
+    });
     let mut seen = BTreeSet::new();
     for patch in patches {
         ensure!(
             seen.insert(patch.id),
             "A line can appear only once in the edit"
         );
-        let line = staged
-            .lines
-            .iter_mut()
-            .find(|line| line.id == patch.id)
-            .context("The line is unavailable")?;
+        let index = match &positions {
+            Some(positions) => positions.get(&patch.id).copied(),
+            None => staged.lines.iter().position(|line| line.id == patch.id),
+        }.context("The line is unavailable")?;
+        let line = &mut staged.lines[index];
         // A caption and the pair of time boundaries can be edited independently.
         // Reassigning a character also changes claims, so require the full base.
         let text = patch.value.caption != patch.expected.caption;
@@ -233,7 +236,7 @@ fn apply_preset(staged: &mut Scene, bin: &mut [Line], op: PresetOp) -> Result<()
             let preset = staged.voice_presets.get_mut(&id).context("preset.missing")?;
             ensure!(preset.role.is_none(), "preset.roleOnly");
             preset.name = name;
-            preset.revision += 1;
+            preset.revision = preset.revision.checked_add(1).context("preset.limit")?;
         }
         PresetOp::Update { id, icon, effects, pitch } => {
             preset_settings(&effects, pitch)?;
@@ -245,7 +248,7 @@ fn apply_preset(staged: &mut Scene, bin: &mut [Line], op: PresetOp) -> Result<()
             if let Some(icon) = icon {
                 preset.icon = (icon != "voice").then_some(icon);
             }
-            preset.revision += 1;
+            preset.revision = preset.revision.checked_add(1).context("preset.limit")?;
         }
         PresetOp::Delete { id } => {
             let preset = staged.voice_presets.get(&id).context("preset.missing")?;
@@ -292,7 +295,7 @@ fn apply_role_voice(staged: &mut Scene, role: String, effects: Vec<Effect>, pitc
     if let Some(icon) = icon {
         preset.icon = (icon != "voice").then_some(icon);
     }
-    preset.revision += 1;
+    preset.revision = preset.revision.checked_add(1).context("preset.limit")?;
     staged.voice_presets.insert(id.clone(), preset);
     staged.role_effects.insert(
         role,
@@ -309,8 +312,9 @@ fn drop_role_preset(scene: &mut Scene, role: &str) {
 /// Track order: declared roles first, then characters that only appear on lines.
 pub fn track_order(scene: &Scene) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
     for name in scene.roles.iter().chain(scene.lines.iter().map(|line| &line.character)) {
-        if !name.is_empty() && !names.contains(name) {
+        if !name.is_empty() && seen.insert(name) {
             names.push(name.clone());
         }
     }
@@ -373,27 +377,30 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         }
         SceneOp::DeleteLines(ids) => {
             ensure!(!staged.protect_timings, "Timings are protected");
-            let removed: Vec<Line> = staged.lines.iter().filter(|line| ids.contains(&line.id)).cloned().collect();
-            ensure!(!removed.is_empty(), "The lines are unavailable");
-            staged.lines.retain(|line| !ids.contains(&line.id));
-            bin.retain(|line| !ids.contains(&line.id));
-            bin.extend(removed);
+            // Two participants can delete overlapping selections. A line already
+            // in the trash must stay there with all its takes.
+            let ids: BTreeSet<_> = ids.into_iter().collect();
+            let before = bin.len();
+            bin.extend(staged.lines.extract_if(.., |line| ids.contains(&line.id)));
+            ensure!(bin.len() > before, "The lines are unavailable");
         }
         SceneOp::RestoreLines(ids) => {
             ensure!(!staged.protect_timings, "Timings are protected");
-            let restored: Vec<Line> = bin.iter().filter(|line| ids.contains(&line.id)).cloned().collect();
-            ensure!(!restored.is_empty(), "The lines are no longer in the trash");
-            bin.retain(|line| !ids.contains(&line.id));
-            for line in restored {
-                if !staged.roles.contains(&line.character) {
+            let ids: BTreeSet<_> = ids.into_iter().collect();
+            let mut active: BTreeSet<_> = staged.lines.iter().map(|line| line.id).collect();
+            let mut roles: BTreeSet<_> = staged.roles.iter().cloned().collect();
+            let before = staged.lines.len();
+            for line in bin.extract_if(.., |line| ids.contains(&line.id)) {
+                ensure!(active.insert(line.id), "A line with this id already exists");
+                if roles.insert(line.character.clone()) {
                     staged.roles.push(line.character.clone());
                 }
-                if !staged.lines.iter().any(|existing| existing.id == line.id) {
-                    staged.lines.push(line);
-                }
+                staged.lines.push(line);
             }
+            ensure!(staged.lines.len() > before, "The lines are no longer in the trash");
         }
         SceneOp::PurgeLines(ids) => {
+            let ids: BTreeSet<_> = ids.into_iter().collect();
             bin.retain(|line| !ids.contains(&line.id));
         }
         SceneOp::AddTrack(name) => {
@@ -413,7 +420,6 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         }
         SceneOp::DeleteTrack { role, transfer } => {
             ensure!(track_order(&staged).contains(&role), "Role not found");
-            let lines: Vec<u64> = staged.lines.iter().filter(|line| line.character == role).map(|line| line.id).collect();
             match transfer {
                 Some(target) => {
                     valid_role(&staged, &target)?;
@@ -426,11 +432,9 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
                         staged.roles.push(target);
                     }
                 }
-                None if !lines.is_empty() => {
+                None if staged.lines.iter().any(|line| line.character == role) => {
                     ensure!(!staged.protect_timings, "Timings are protected");
-                    let removed: Vec<Line> = staged.lines.iter().filter(|line| line.character == role).cloned().collect();
-                    staged.lines.retain(|line| line.character != role);
-                    bin.extend(removed);
+                    bin.extend(staged.lines.extract_if(.., |line| line.character == role));
                 }
                 None => {}
             }
@@ -468,6 +472,7 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
         }
         SceneOp::SetCharacter { ids, character } => {
             valid_role(&staged, &character)?;
+            let ids: BTreeSet<_> = ids.into_iter().collect();
             let mut moved = 0;
             for line in staged.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
                 if line.character != character {

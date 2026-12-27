@@ -19,6 +19,20 @@ pub const RATE: u32 = 48_000;
 pub const BLOCK: usize = 4096;
 pub type Stereo = [f32; 2];
 
+/// The last stream formats opened by the app. Diagnostics never need to open
+/// a device, query a driver or retain a device name.
+static LAST_FORMAT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn remember_format(input: bool, config: &cpal::StreamConfig) {
+    let value = u64::from(config.sample_rate.0) << 16 | u64::from(config.channels);
+    LAST_FORMAT[usize::from(input)].store(value, Ordering::Relaxed);
+}
+
+pub(crate) fn last_format(input: bool) -> Option<(u32, u16)> {
+    let value = LAST_FORMAT[usize::from(input)].load(Ordering::Relaxed);
+    (value != 0).then_some(((value >> 16) as u32, value as u16))
+}
+
 /// Decodes the first audio track of a file (see [`crate::media::decode`]).
 pub fn decode(path: &Path, consume: impl FnMut(Stereo) -> Result<()>) -> Result<u64> {
     crate::media::decode::decode(path, crate::media::Pick::First, consume)
@@ -165,24 +179,40 @@ pub struct Recovered {
 /// committed. The studio retires the note after the scene or queue is durable.
 pub fn recover_partials(store: &Store) -> Vec<Recovered> {
     let mut found = Vec::new();
-    let Ok(files) = std::fs::read_dir(store.root().join("recordings")) else {
+    let dir = store.root().join("recordings");
+    if !crate::archive::plain_dir(&dir) {
+        return found;
+    }
+    let Ok(files) = std::fs::read_dir(dir) else {
         return found;
     };
     // Take a single inventory: renaming partials during enumeration can yield
     // both the note and the new WAV for the same recording.
     let ids: std::collections::BTreeSet<_> = files.flatten().filter_map(|file| {
+        if !file.file_type().ok()?.is_file() { return None; }
         let name = file.file_name().to_string_lossy().into_owned();
-        name.strip_suffix(PARTIAL).or_else(|| name.strip_suffix(PARTIAL_NOTE)).map(str::to_owned)
+        let id = name.strip_suffix(PARTIAL).or_else(|| name.strip_suffix(PARTIAL_NOTE))?;
+        // The recorder always uses hyphenated UUIDs. A person's song.partial.wav
+        // must never be rewritten, renamed or deleted when the studio starts.
+        (id.len() == 36 && Uuid::parse_str(id).is_ok()).then(|| id.to_owned())
     }).collect();
     for id in ids {
         let key = format!("recordings/{id}.wav");
         let (Ok(target), Ok(path), Ok(note_path)) = (store.path(&key), partial_path(store, &key), partial_note(store, &key)) else {
             continue;
         };
-        if target.exists() {
+        let regular = |file: &Path| match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            _ => None,
+        };
+        let (Some(finished), Some(partial), Some(annotated)) = (regular(&target), regular(&path), regular(&note_path)) else {
+            continue;
+        };
+        if finished {
             // A crash can occur after the WAV rename but before the queue write.
             // Never repair or replace an existing finalized file.
-            if !path.exists() && let Ok(note) = std::fs::read(&note_path)
+            if !partial && let Ok(note) = std::fs::read(&note_path)
                 && let Ok(reader) = hound::WavReader::open(&target)
             {
                 let duration = f64::from(reader.duration()) / f64::from(reader.spec().sample_rate.max(1));
@@ -191,12 +221,23 @@ pub fn recover_partials(store: &Store) -> Vec<Recovered> {
             continue;
         }
         // Files that cannot be read now are left for a later start.
+        if !partial { continue; }
+        let note = if annotated {
+            let Ok(note) = std::fs::read(&note_path) else { continue };
+            Some(note)
+        } else { None };
         let Ok(frames) = repair_wav(&path) else { continue };
         let rate = hound::WavReader::open(&path).map(|reader| reader.spec().sample_rate).unwrap_or(RATE).max(1);
-        let note = std::fs::read(&note_path).ok();
         if frames == 0 {
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&note_path);
+            if annotated { let _ = std::fs::remove_file(&note_path); }
+            continue;
+        }
+        // A second crash between rename and queue commit must be recoverable
+        // even if the original crash preceded the studio's first note.
+        if !annotated && File::create_new(&note_path)
+            .and_then(|mut file| { file.write_all(b"{}")?; file.sync_all() }).is_err()
+        {
             continue;
         }
         if std::fs::rename(&path, &target).is_err() {
@@ -475,6 +516,7 @@ impl Capture {
         };
         let started = Instant::now();
         stream.play()?;
+        remember_format(true, &config);
         Ok((name, Self { started, ..Self::write(Some(stream), rx, file, rate, seconds, timing, signals) }))
     }
 
@@ -619,6 +661,7 @@ impl Listen {
             format => bail!("Unsupported microphone format {format:?}"),
         };
         stream.play()?;
+        remember_format(true, &config);
         Ok(Self { _stream: stream, rx, rate: config.sample_rate.0, first, error })
     }
 
@@ -825,13 +868,13 @@ impl MixCache {
 
     /// A decoded file, from the cache when it was decoded before. A canceled decode
     /// leaves no entry.
-    fn source(&self, path: &Path, cancel: &AtomicBool) -> Result<Cached> {
-        let key = format!("source|{}", path.display());
+    fn source(&self, path: &Path, cancel: &AtomicBool) -> Result<(String, Cached)> {
+        let key = format!("source|{}", recording_source(path));
         if let Some(entry) = self.get(&key) {
-            return Ok(entry);
+            return Ok((key, entry));
         }
         let source = source_from_file(path, crate::media::Pick::First, 0.0, [1.0; 2], cancel)?;
-        Ok(self.insert(key, source.file, source.frames, 1.0))
+        Ok((key.clone(), self.insert(key, source.file, source.frames, 1.0)))
     }
 }
 
@@ -932,13 +975,12 @@ impl Mixer {
                 mix.dub.volume * track.volume
             }
         };
-        let clips: Vec<(&Clip, &FreeTrack)> = scene
-            .clips
-            .iter()
-            .filter_map(|clip| tracks.get(clip.track.as_str()).map(|track| (clip, *track)))
-            .filter(|(clip, track)| clip.gain > 0.0 && role.is_none_or(|role| clip.track == role) && track_gain(track) > 0.0)
-            .collect();
-        let voices: Vec<Voice> = lines.iter().map(|line| Voice::Take(line)).chain(clips.iter().map(|(clip, track)| Voice::Clip(clip, track))).collect();
+        let clips = scene.clips.iter().zip(crate::free::mix_fades(scene)).filter_map(|(clip, fades)| {
+            let track = *tracks.get(clip.track.as_str())?;
+            (clip.gain > 0.0 && role.is_none_or(|role| clip.track == role) && track_gain(track) > 0.0)
+                .then_some(Voice::Clip(clip, track, fades))
+        });
+        let voices: Vec<Voice> = lines.into_iter().map(Voice::Take).chain(clips).collect();
         let keys = voices
             .iter()
             .map(|voice| voice.key(scene, store, mix.normalize_voices))
@@ -947,15 +989,22 @@ impl Mixer {
         // the original and backing tracks on their own threads, takes and clips on a small
         // pool. The recordings of Free clips are prepared first, each once, however many
         // clips share them.
-        let missing: Vec<usize> = (0..voices.len())
-            .filter(|&index| keys[index].as_ref().is_some_and(|key| cache.get(key).is_none()))
-            .collect();
+        // Schedule one job per sound. On a cold cache the workers would
+        // otherwise all miss and keep a separate temporary file per copy.
+        // Later placements use the same cached file with their own gains.
+        let missing: Vec<usize> = {
+            let mut scheduled = std::collections::HashSet::new();
+            keys.iter().enumerate().filter_map(|(index, key)| {
+                let key = key.as_deref()?;
+                (scheduled.insert(key) && cache.get(key).is_none()).then_some(index)
+            }).collect()
+        };
         let recordings: Vec<(String, std::path::PathBuf, Option<f32>)> = {
             let mut seen = std::collections::BTreeSet::new();
             missing
                 .iter()
                 .filter_map(|&index| match voices[index] {
-                    Voice::Clip(clip, _) => {
+                    Voice::Clip(clip, ..) => {
                         let path = store.path(&clip.asset).ok()?;
                         let noise = clip_noise(scene, clip);
                         let key = recording_key(&path, noise, mix.normalize_voices);
@@ -995,7 +1044,7 @@ impl Mixer {
                 .map(|(slot, result)| (missing[slot], result))
                 .collect(),
             };
-            let decoded: Vec<Result<Cached>> = decoding
+            let decoded: Vec<Result<(String, Cached)>> = decoding
                 .into_iter()
                 .map(|handle| handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Audio decoder failed"))))
                 .collect();
@@ -1003,10 +1052,10 @@ impl Mixer {
         });
         ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
         let mut sources = Vec::new();
-        for ((asset, path, channel, tolerated), result) in plain.into_iter().zip(decoded) {
+        for ((asset, _, channel, tolerated), result) in plain.into_iter().zip(decoded) {
             match result {
-                Ok(entry) => {
-                    batch.keep.insert(format!("source|{}", path.display()));
+                Ok((key, entry)) => {
+                    batch.keep.insert(key);
                     sources.push(Source {
                         file: entry.file,
                         frames: entry.frames,
@@ -1035,14 +1084,14 @@ impl Mixer {
                 },
             };
             batch.keep.insert(key);
-            if let Voice::Clip(clip, _) = voice
+            if let Voice::Clip(clip, ..) = voice
                 && let Ok(path) = store.path(&clip.asset)
             {
                 batch.keep.insert(recording_key(&path, clip_noise(scene, clip), mix.normalize_voices));
             }
             let source = match voice {
                 Voice::Take(line) => place_take(scene, line, &line.take, &entry, dub_gain),
-                Voice::Clip(clip, track) => place_clip(clip, track, &entry, track_gain(track)),
+                Voice::Clip(clip, track, _) => place_clip(clip, track, &entry, track_gain(track)),
             };
             // Latency correction can place the entire take before the first audible frame.
             let end = source.offset + source.frames as i64;
@@ -1101,8 +1150,8 @@ impl Mixer {
     /// [`Self::reference`] that decodes the file once per cache.
     pub fn reference_cached(path: &Path, offset: f64, cache: &MixCache) -> Result<Self> {
         let mut batch = cache.batch();
-        let entry = cache.source(path, &AtomicBool::new(false))?;
-        batch.keep.insert(format!("source|{}", path.display()));
+        let (key, entry) = cache.source(path, &AtomicBool::new(false))?;
+        batch.keep.insert(key);
         Ok(Self {
             sources: vec![Source {
                 file: entry.file,
@@ -1178,7 +1227,7 @@ impl Mixer {
         let mut batch = cache.batch();
         let track = crate::free::track(scene, &clip.track).context("Track is unavailable")?;
         let normalize = scene.mix.normalize_voices;
-        let voice = Voice::Clip(clip, track);
+        let voice = Voice::Clip(clip, track, crate::free::edge_fades(scene, clip));
         let key = voice.key(scene, store, normalize)?.context("No clip")?;
         let entry = match cache.get(&key) {
             Some(entry) => entry,
@@ -1391,6 +1440,69 @@ mod cache_tests {
         assert!(Mixer::prepare_cached(&scene, &store, None, None, &cache).is_err());
         assert!(cache.bytes() <= CACHE_BYTES, "Failed preparation left the cache over budget");
         assert!(render(&mut preview)?.iter().any(|sample| sample[0] != 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_or_missing_backing_does_not_play_from_the_old_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("workspace"))?;
+        let mut scene = Scene::new("Backing".into());
+        let asset = "media/backing.wav";
+        scene.media.backing = Some(asset.into());
+        let path = store.path(asset)?;
+        let cache = MixCache::default();
+        let play = || Mixer::prepare_cached(&scene, &store, None, None, &cache);
+        let write = |samples: usize, amplitude| -> Result<()> {
+            let mut wav = PartialWriter::create(&path, RATE)?;
+            wav.write(&vec![amplitude; samples])?;
+            wav.finalize()
+        };
+        write(9600, 0.3)?;
+        let old = render(&mut play()?)?;
+        assert_eq!(old.len(), 9600);
+        assert!(old[100][0] > 0.1);
+        std::fs::remove_file(&path)?;
+        assert!(play().is_err(), "The backing is gone");
+        write(4800, -0.4)?;
+        let new = render(&mut play()?)?;
+        assert_eq!(new.len(), 4800);
+        assert!(new[100][0] < -0.1);
+        assert_eq!(render(&mut Mixer::reference_cached(&path, 0.0, &cache)?)?.len(), 4800);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_a_trimmed_free_clip_keeps_fades_and_observes_cancel_between_blocks() -> Result<()> {
+        let first = 37;
+        let count = 3 * BLOCK + 129;
+        let samples: Vec<_> = (0..first + count + 10).map(|i| {
+            let x = i as f32 / count as f32;
+            [x, -x * 0.5]
+        }).collect();
+        let mixer = Mixer::samples(samples.clone())?;
+        let src = &mixer.sources[0];
+        let recording = Cached { file: src.file.clone(), frames: src.frames, level: 1.0, used: 0 };
+        let (start, end) = (first as u64, (first + count) as u64);
+        let cancel = AtomicBool::new(false);
+        let mut actual = Vec::new();
+        stream_clip(&recording, start, end, (0.1, 0.12), &cancel, |sample| {
+            actual.push(sample);
+            Ok(())
+        })?;
+        assert_eq!(actual.len(), count);
+        for (i, sample) in actual.iter().enumerate() {
+            let gain = crate::free::envelope(i as f64 / RATE as f64, count as f64 / RATE as f64, 0.1, 0.12) as f32;
+            assert_eq!(*sample, samples[first + i].map(|x| x * gain));
+        }
+        let mut read = 0;
+        let error = stream_clip(&recording, start, end, (0.0, 0.0), &cancel, |_| {
+            read += 1;
+            if read == BLOCK { cancel.store(true, Ordering::Relaxed); }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(read, BLOCK);
+        assert_eq!(error.to_string(), PREPARATION_CANCELED);
         Ok(())
     }
 
@@ -1621,24 +1733,32 @@ fn decode_guard(cancel: &AtomicBool) -> impl FnMut() -> Result<()> + '_ {
 
 /// Decodes a file into an anonymous temporary file, removed with its last handle.
 fn source_from_file(path: &Path, track: crate::media::Pick, offset: f64, gain: Stereo, cancel: &AtomicBool) -> Result<Source> {
-    let mut file = tempfile::tempfile()?;
-    let mut guard = decode_guard(cancel);
-    let frames = {
-        let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
-        let frames = crate::media::decode::decode(path, track, |sample| {
-            guard()?;
-            Ok(write_frame(&mut stream, sample)?)
-        })?;
-        stream.flush()?;
-        frames
-    };
+    let (file, frames) = decode_to_file(path, track, u64::MAX, cancel)?;
     Ok(Source {
-        file: Arc::new(Mutex::new(file)),
+        file,
         frames,
         offset: (offset * f64::from(RATE)).round() as i64,
         gain,
         role: None,
     })
+}
+
+fn decode_to_file(path: &Path, track: crate::media::Pick, limit: u64, cancel: &AtomicBool) -> Result<(Arc<Mutex<File>>, u64)> {
+    let mut file = tempfile::tempfile()?;
+    let mut guard = decode_guard(cancel);
+    let frames = {
+        let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
+        let mut remaining = limit;
+        let frames = crate::media::decode::decode(path, track, |sample| {
+            guard()?;
+            ensure!(remaining > 0, "A recording exceeds the length limit");
+            remaining -= 1;
+            Ok(write_frame(&mut stream, sample)?)
+        })?;
+        stream.flush()?;
+        frames
+    };
+    Ok((Arc::new(Mutex::new(file)), frames))
 }
 
 /// The noise reduction applied to a take of its recording actor, if any.
@@ -1699,7 +1819,8 @@ fn process_take(
     })?;
     // The original denoises the whole decoded take, before trimming.
     if let Some(strength) = noise_strength(scene, take) {
-        denoise(&mut audio, strength);
+        denoise_cancellable(&mut audio, strength, cancel);
+        ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
     }
     if let Some((from, to)) = trim_span(take) {
         let lo = ((from * f64::from(RATE)) as usize).min(audio.len());
@@ -1735,7 +1856,7 @@ fn process_take(
 #[derive(Clone, Copy)]
 enum Voice<'a> {
     Take(&'a Line),
-    Clip(&'a Clip, &'a FreeTrack),
+    Clip(&'a Clip, &'a FreeTrack, (f64, f64)),
 }
 
 impl Voice<'_> {
@@ -1743,14 +1864,14 @@ impl Voice<'_> {
     fn key(&self, scene: &Scene, store: &Store, normalize: bool) -> Result<Option<String>> {
         match *self {
             Voice::Take(line) => take_key(scene, store, line, &line.take, normalize),
-            Voice::Clip(clip, track) => clip_key(scene, store, clip, track, normalize).map(Some),
+            Voice::Clip(clip, track, fades) => clip_key(scene, store, clip, track, normalize, fades).map(Some),
         }
     }
 
     fn process(&self, scene: &Scene, store: &Store, normalize: bool, cache: &MixCache, cancel: &AtomicBool) -> Result<(Arc<Mutex<File>>, u64, f32)> {
         match *self {
             Voice::Take(line) => process_take(scene, store, line, &line.take, normalize, cancel),
-            Voice::Clip(clip, track) => process_clip(scene, store, clip, track, normalize, cache, cancel),
+            Voice::Clip(clip, track, fades) => process_clip(scene, store, clip, track, normalize, cache, cancel, fades),
         }
     }
 }
@@ -1825,11 +1946,10 @@ fn clip_frames(clip: &Clip) -> (u64, u64) {
 /// Identifies everything [`process_clip`] depends on. The clip gain, the track's volume and
 /// pan apply when the clip is placed, so they are not part of it: copies and gain changes
 /// reuse the processed audio.
-fn clip_key(scene: &Scene, store: &Store, clip: &Clip, track: &FreeTrack, normalize: bool) -> Result<String> {
+fn clip_key(scene: &Scene, store: &Store, clip: &Clip, track: &FreeTrack, normalize: bool, (fade_in, fade_out): (f64, f64)) -> Result<String> {
     let path = store.path(&clip.asset)?;
     let (pitch, chain) = crate::free::track_voice(scene, track);
     let active = crate::voice::active(&chain);
-    let (fade_in, fade_out) = crate::free::edge_fades(scene, clip);
     Ok(format!(
         "clip|{}|{:?}|{fade_in:?}|{fade_out:?}|{pitch}|{}",
         recording_key(&path, clip_noise(scene, clip), normalize),
@@ -1842,17 +1962,24 @@ fn clip_key(scene: &Scene, store: &Store, clip: &Clip, track: &FreeTrack, normal
 /// leveling gain is measured on the whole recording, so that every piece cut from it plays
 /// at the same level.
 fn prepare_recording(path: &Path, noise: Option<f32>, normalize: bool, cancel: &AtomicBool) -> Result<(Arc<Mutex<File>>, u64, f32)> {
+    let limit = RATE as usize * (crate::free::MAX_RECORDING as usize + 60);
+    if noise.is_none() && !normalize {
+        let (file, frames) = decode_to_file(path, crate::media::Pick::First, limit as u64, cancel)?;
+        ensure!(frames > 0, "The recording is empty");
+        return Ok((file, frames, 1.0));
+    }
     let mut audio = Vec::new();
     let mut guard = decode_guard(cancel);
     decode(path, |sample: Stereo| {
         guard()?;
-        ensure!(audio.len() < RATE as usize * (crate::free::MAX_RECORDING as usize + 60), "A recording exceeds the length limit");
+        ensure!(audio.len() < limit, "A recording exceeds the length limit");
         audio.push(sample);
         Ok(())
     })?;
     ensure!(!audio.is_empty(), "The recording is empty");
     if let Some(strength) = noise {
-        denoise(&mut audio, strength);
+        denoise_cancellable(&mut audio, strength, cancel);
+        ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
     }
     let level = if normalize { crate::loudness::gain(crate::loudness::level(&audio, RATE)) } else { 1.0 };
     let frames = audio.len() as u64;
@@ -1870,6 +1997,7 @@ fn prepare_recording(path: &Path, noise: Option<f32>, normalize: bool, cancel: &
 /// Cuts a clip from its prepared recording, fades it and runs it through its track's
 /// voice. Fades shape the voice before the effects, as clip fades do in a studio, so that
 /// an echo or a room rings on past the clip's end instead of being cut off by its fade.
+#[allow(clippy::too_many_arguments)]
 fn process_clip(
     scene: &Scene,
     store: &Store,
@@ -1878,6 +2006,7 @@ fn process_clip(
     normalize: bool,
     cache: &MixCache,
     cancel: &AtomicBool,
+    fades: (f64, f64),
 ) -> Result<(Arc<Mutex<File>>, u64, f32)> {
     let path = store.path(&clip.asset)?;
     let noise = clip_noise(scene, clip);
@@ -1892,42 +2021,66 @@ fn process_clip(
     let (first, end) = clip_frames(clip);
     let (first, end) = (first.min(recording.frames), end.min(recording.frames));
     ensure!(end > first, "The clip lies outside its recording");
-    let count = (end - first) as usize;
-    let mut bytes = vec![0u8; count * 8];
-    {
-        let mut file = recording.file.lock().map_err(|_| anyhow::anyhow!("Audio source lock failed"))?;
-        file.seek(SeekFrom::Start(first * 8))?;
-        file.read_exact(&mut bytes)?;
-    }
-    ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
-    let (fade_in, fade_out) = crate::free::edge_fades(scene, clip);
-    let length = count as f64 / f64::from(RATE);
-    let mut audio: Vec<Stereo> = bytes
-        .chunks_exact(8)
-        .enumerate()
-        .map(|(index, frame)| {
-            let gain = crate::free::envelope(index as f64 / f64::from(RATE), length, fade_in, fade_out) as f32;
-            let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-            let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-            [left * gain, right * gain]
-        })
-        .collect();
     let (pitch, chain) = crate::free::track_voice(scene, track);
     let active = crate::voice::active(&chain);
-    if pitch != 0.0 || !active.is_empty() {
-        let mono: Vec<f32> = audio.iter().map(|[left, right]| (left + right) * 0.5).collect();
-        audio = crate::fx::render_chain(&mono, pitch, &active, RATE as f32).into_iter().map(|sample| [sample, sample]).collect();
-    }
-    let frames = audio.len() as u64;
     let mut file = tempfile::tempfile()?;
-    {
+    let frames = {
         let mut stream = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
-        for frame in audio {
-            write_frame(&mut stream, frame)?;
-        }
+        let frames = if pitch == 0.0 && active.is_empty() {
+            stream_clip(&recording, first, end, fades, cancel, |sample| write_frame(&mut stream, sample))?;
+            end - first
+        } else {
+            let mut mono = Vec::with_capacity((end - first) as usize);
+            stream_clip(&recording, first, end, fades, cancel, |[left, right]| {
+                mono.push((left + right) * 0.5);
+                Ok(())
+            })?;
+            let audio = crate::fx::render_chain(&mono, pitch, &active, RATE as f32);
+            let mut guard = decode_guard(cancel);
+            for &sample in &audio {
+                guard()?;
+                write_frame(&mut stream, [sample, sample])?;
+            }
+            audio.len() as u64
+        };
         stream.flush()?;
-    }
+        frames
+    };
     Ok((Arc::new(Mutex::new(file)), frames, recording.level))
+}
+
+/// Fade in clip time across blocks. Release the shared recording while
+/// writing the output so another piece of the same take can run in parallel.
+fn stream_clip(
+    recording: &Cached,
+    first: u64,
+    end: u64,
+    (fade_in, fade_out): (f64, f64),
+    cancel: &AtomicBool,
+    mut consume: impl FnMut(Stereo) -> std::io::Result<()>,
+) -> Result<()> {
+    let length = (end - first) as f64 / f64::from(RATE);
+    let mut bytes = [0u8; BLOCK * 8];
+    let mut pos = first;
+    while pos < end {
+        ensure!(!cancel.load(Ordering::Relaxed), PREPARATION_CANCELED);
+        let frames = (end - pos).min(BLOCK as u64) as usize;
+        let block = &mut bytes[..frames * 8];
+        {
+            let mut file = recording.file.lock().map_err(|_| anyhow::anyhow!("Audio source lock failed"))?;
+            file.seek(SeekFrom::Start(pos * 8))?;
+            file.read_exact(block)?;
+        }
+        for (i, frame) in block.chunks_exact(8).enumerate() {
+            let time = (pos - first + i as u64) as f64 / f64::from(RATE);
+            let gain = crate::free::envelope(time, length, fade_in, fade_out) as f32;
+            let left = f32::from_le_bytes(frame[..4].try_into()?);
+            let right = f32::from_le_bytes(frame[4..].try_into()?);
+            consume([left * gain, right * gain])?;
+        }
+        pos += frames as u64;
+    }
+    Ok(())
 }
 
 /// Places a processed clip on the timeline with its gain and its track's pan; `track_gain`
@@ -1975,26 +2128,31 @@ fn place_take(scene: &Scene, line: &Line, take: &Take, processed: &Cached, chann
 /// network's 960-sample delay removed, and a per-channel dry/wet blend.
 /// Non-finite input or output leaves the take dry, like the original's fallback.
 pub fn denoise(audio: &mut [Stereo], strength: f32) {
-    if audio.is_empty() || audio.iter().flatten().any(|sample| !sample.is_finite()) {
+    denoise_cancellable(audio, strength, &AtomicBool::new(false));
+}
+
+fn denoise_cancellable(audio: &mut [Stereo], strength: f32, cancel: &AtomicBool) {
+    if audio.is_empty() || !strength.is_finite() || strength <= 0.0 || cancel.load(Ordering::Relaxed)
+        || audio.iter().flatten().any(|sample| !sample.is_finite())
+    {
         return;
     }
-    let channel = |index: usize| -> Vec<f32> { audio.iter().map(|frame| frame[index]).collect() };
-    let left = channel(0);
-    let wet = if audio.iter().all(|[l, r]| l.to_bits() == r.to_bits()) {
-        // A mono take: the original would hold one channel.
-        let wet = rnnoise_channel(&left);
-        [wet.clone(), wet]
+    // Read both channels straight from the dry audio. Keep only the wet
+    // samples until we know every frame is usable, once for a mono take.
+    let (left, right) = if audio.iter().all(|[l, r]| l.to_bits() == r.to_bits()) {
+        (rnnoise_channel(audio, 0, cancel), None)
     } else {
-        let right = channel(1);
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| rnnoise_channel(&right));
-            let left = rnnoise_channel(&left);
-            [left, worker.join().expect("denoise worker panicked")]
+            let worker = scope.spawn(|| rnnoise_channel(audio, 1, cancel));
+            let left = rnnoise_channel(audio, 0, cancel);
+            (left, Some(worker.join().expect("denoise worker panicked")))
         })
     };
-    if wet.iter().flatten().any(|sample| !sample.is_finite()) {
+    let incomplete = |samples: &[f32]| samples.len() != audio.len() || samples.iter().any(|v| !v.is_finite());
+    if cancel.load(Ordering::Relaxed) || incomplete(&left) || right.as_deref().is_some_and(incomplete) {
         return;
     }
+    let wet = [&left, right.as_ref().unwrap_or(&left)];
     let strength = f64::from(strength.clamp(0.0, 1.0));
     for (index, frame) in audio.iter_mut().enumerate() {
         for (sample, wet) in frame.iter_mut().zip(&wet) {
@@ -2008,7 +2166,7 @@ pub fn denoise(audio: &mut [Stereo], strength: f32) {
 }
 
 /// Fully wet RNNoise output for one channel, aligned with its input.
-fn rnnoise_channel(input: &[f32]) -> Vec<f32> {
+fn rnnoise_channel(input: &[Stereo], channel: usize, cancel: &AtomicBool) -> Vec<f32> {
     use crate::rnnoise::{Denoiser, FRAME};
     const DELAY: usize = 960;
     let mut state = Denoiser::new();
@@ -2018,18 +2176,21 @@ fn rnnoise_channel(input: &[f32]) -> Vec<f32> {
     // `ceil((n + DELAY + 64) / FRAME)` frames, zero-padded past the end.
     let frames = (input.len() + DELAY + 64).div_ceil(FRAME);
     for index in 0..frames {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let at = index * FRAME;
         for (offset, sample) in frame.iter_mut().enumerate() {
-            *sample = input.get(at + offset).map_or(0.0, |value| value * 32768.0);
+            *sample = input.get(at + offset).map_or(0.0, |value| value[channel] * 32768.0);
         }
         state.process(&mut processed, &frame);
         let skip = DELAY.saturating_sub(at).min(FRAME);
-        output.extend(processed[skip..].iter().map(|sample| sample / 32768.0));
+        let remaining = input.len() - output.len();
+        output.extend(processed[skip..].iter().take(remaining).map(|sample| sample / 32768.0));
         if output.len() >= input.len() {
             break;
         }
     }
-    output.truncate(input.len());
     output
 }
 
@@ -2139,6 +2300,18 @@ mod denoise_tests {
         let mut audio = vec![[0.0; 2]; 12_345];
         denoise(&mut audio, 1.0);
         assert!(audio.iter().flatten().all(|sample| sample.abs() < 1e-6));
+    }
+
+    #[test]
+    fn cancelled_or_invalid_denoising_keeps_the_original_samples() {
+        let dry = vec![[0.1, -0.7]; 12_345];
+        let mut audio = dry.clone();
+        denoise(&mut audio, f32::NAN);
+        assert_eq!(audio, dry);
+        let stop = AtomicBool::new(true);
+        assert!(rnnoise_channel(&audio, 0, &stop).is_empty());
+        denoise_cancellable(&mut audio, 1.0, &stop);
+        assert_eq!(audio, dry);
     }
 
     #[test]
@@ -2313,19 +2486,59 @@ fn render_feed(mixer: &mut Mixer, from: f64, to: f64, speed: f64, rate: u32, mut
     Ok(rest.is_empty() || send(rest))
 }
 
+/// A seek replaces the clock together with the samples. A callback already
+/// running on the device can only advance or finish its own clock.
+#[derive(Default)]
+struct PlaybackFeed {
+    frames: AtomicU64,
+    done: AtomicBool,
+    cancelled: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+type DeviceBlock = (Arc<PlaybackFeed>, Option<Vec<Stereo>>);
+
+impl PlaybackFeed {
+    fn send(self: &Arc<Self>, tx: &Sender<DeviceBlock>, block: Option<Vec<Stereo>>) -> bool {
+        let mut message = (self.clone(), block);
+        while !self.cancelled.load(Ordering::Acquire) {
+            match tx.send_timeout(message, Duration::from_millis(100)) {
+                Ok(()) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => break,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => message = back,
+            }
+        }
+        false
+    }
+}
+
+fn device_samples(rx: Receiver<DeviceBlock>) -> impl FnMut() -> Stereo {
+    let mut current: Option<(Arc<PlaybackFeed>, std::vec::IntoIter<Stereo>)> = None;
+    move || loop {
+        if let Some((feed, samples)) = &mut current
+            && !feed.cancelled.load(Ordering::Acquire)
+            && let Some(frame) = samples.next()
+        {
+            feed.frames.fetch_add(1, Ordering::Relaxed);
+            return frame;
+        }
+        current = None;
+        match rx.try_recv() {
+            Ok((feed, Some(block))) => current = Some((feed, block.into_iter())),
+            Ok((feed, None)) => feed.done.store(true, Ordering::Release),
+            Err(_) => return [0.0; 2],
+        }
+    }
+}
+
 pub struct Output {
     _stream: cpal::Stream,
-    frames: Arc<AtomicU64>,
-    done: Arc<AtomicBool>,
+    feed: Arc<PlaybackFeed>,
     rx_error: Receiver<String>,
-    tx_error: Sender<String>,
     rate: u32,
     volume: Arc<AtomicU32>,
     speed: f64,
-    /// Blocks for the device, tagged with the feed they belong to; `None` ends a feed.
-    tx: Sender<(u64, Option<Vec<Stereo>>)>,
-    /// The current feed: blocks of earlier feeds are dropped unplayed.
-    feed: Arc<AtomicU64>,
+    tx: Sender<DeviceBlock>,
     mixer: Mixer,
 }
 
@@ -2343,7 +2556,7 @@ impl Output {
         speed: f64,
     ) -> Result<Self> {
         let output = Self::open(mixer, destination, speed)?;
-        output.spawn_feed(0, from, to);
+        output.spawn_feed(from, to);
         output._stream.play()?;
         Ok(output)
     }
@@ -2367,45 +2580,11 @@ impl Output {
         let config = supported.config();
         let channels = usize::from(config.channels);
         let rate = config.sample_rate.0;
-        let (tx, rx) = bounded::<(u64, Option<Vec<Stereo>>)>(6);
-        let (tx_error, rx_error) = bounded(4);
-        let frames = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        let feed = Arc::new(AtomicU64::new(0));
-        let callback_frames = frames.clone();
-        let callback_done = done.clone();
-        let callback_feed = feed.clone();
+        let (tx, rx) = bounded(6);
+        let (errors, rx_error) = bounded(4);
         let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let callback_volume = volume.clone();
-        let errors = tx_error.clone();
-        let mut block = Vec::new();
-        let mut block_feed = 0;
-        let mut cursor = 0;
-        let mut provide = move || {
-            let current = callback_feed.load(Ordering::Acquire);
-            loop {
-                if block_feed == current && cursor < block.len() {
-                    break;
-                }
-                match rx.try_recv() {
-                    Ok((from, Some(next))) => {
-                        block = next;
-                        block_feed = from;
-                        cursor = 0;
-                    }
-                    Ok((from, None)) => {
-                        if from == current {
-                            callback_done.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    Err(_) => return [0.0; 2],
-                }
-            }
-            let frame = block[cursor];
-            cursor += 1;
-            callback_frames.fetch_add(1, Ordering::Relaxed);
-            frame
-        };
+        let mut provide = device_samples(rx);
         macro_rules! output {
             ($ty:ty, $convert:expr) => {
                 device.build_output_stream(
@@ -2439,44 +2618,39 @@ impl Output {
             }
             format => bail!("Unsupported output format {format:?}"),
         };
+        remember_format(false, &config);
         let output = Self {
             _stream: stream,
-            frames,
-            done,
+            feed: Arc::default(),
             rx_error,
-            tx_error,
             rate,
             volume,
             speed,
             tx,
-            feed,
             mixer,
         };
         Ok(output)
     }
 
     /// Continues from `from` until `to` on the open device, without reopening it.
-    pub fn seek(&self, from: f64, to: f64) {
-        let feed = self.feed.fetch_add(1, Ordering::AcqRel) + 1;
-        self.frames.store(0, Ordering::Relaxed);
-        self.done.store(false, Ordering::Relaxed);
-        self.spawn_feed(feed, from, to);
+    pub fn seek(&mut self, from: f64, to: f64) {
+        self.feed.cancelled.store(true, Ordering::Release);
+        self.feed = Arc::default();
+        self.spawn_feed(from, to);
     }
 
-    /// Renders `from..to` for the device on a thread of its own, as feed number `feed`.
-    fn spawn_feed(&self, feed: u64, from: f64, to: f64) {
-        let (tx, tx_error, current) = (self.tx.clone(), self.tx_error.clone(), self.feed.clone());
+    fn spawn_feed(&self, from: f64, to: f64) {
+        let (tx, feed) = (self.tx.clone(), self.feed.clone());
         let (mut mixer, rate, speed) = (self.mixer.clone(), self.rate, self.speed);
         std::thread::spawn(move || {
-            // A seek replaces this feed.
-            let send = |block| current.load(Ordering::Acquire) == feed && tx.send((feed, Some(block))).is_ok();
+            let send = |block| feed.send(&tx, Some(block));
             match render_feed(&mut mixer, from, to, speed, rate, send) {
                 Ok(true) => {
-                    let _ = tx.send((feed, None));
+                    feed.send(&tx, None);
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    let _ = tx_error.try_send(format!("{error:#}"));
+                    *feed.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{error:#}"));
                 }
             }
         });
@@ -2489,20 +2663,57 @@ impl Output {
     /// Media time played so far, scaled by the playback speed.
     pub fn elapsed(&self) -> Duration {
         Duration::from_secs_f64(
-            self.frames.load(Ordering::Relaxed) as f64 / f64::from(self.rate) * self.speed,
+            self.feed.frames.load(Ordering::Relaxed) as f64 / f64::from(self.rate) * self.speed,
         )
     }
     pub fn done(&self) -> bool {
-        self.done.load(Ordering::Relaxed)
+        self.feed.done.load(Ordering::Acquire)
     }
     pub fn error(&self) -> Option<String> {
-        self.rx_error.try_recv().ok()
+        self.rx_error.try_recv().ok().or_else(|| {
+            self.feed.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        })
     }
 }
 
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn a_seek_discards_old_samples_and_late_end_markers_without_resetting_the_new_clock() {
+        let (tx, rx) = bounded(6);
+        let mut sample = device_samples(rx);
+        let old = Arc::new(PlaybackFeed::default());
+        let new = Arc::new(PlaybackFeed::default());
+        assert!(old.send(&tx, Some(vec![[0.1; 2]; 2])));
+        assert_eq!(sample(), [0.1; 2]);
+        old.cancelled.store(true, Ordering::Release);
+        assert!(new.send(&tx, Some(vec![[0.2; 2]])));
+        // The old producer was blocked when the UI sought to another position.
+        tx.send((old.clone(), Some(vec![[0.3; 2]]))).unwrap();
+        tx.send((old.clone(), None)).unwrap();
+        assert_eq!(sample(), [0.2; 2]);
+        assert_eq!(sample(), [0.0; 2]);
+        assert!(old.done.load(Ordering::Acquire));
+        assert!(!new.done.load(Ordering::Acquire));
+        assert_eq!(new.frames.load(Ordering::Relaxed), 1);
+        assert!(new.send(&tx, None));
+        assert_eq!(sample(), [0.0; 2]);
+        assert!(new.done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelled_seek_releases_a_producer_blocked_on_a_stalled_device() {
+        let (tx, _rx) = bounded(0);
+        let feed = Arc::new(PlaybackFeed::default());
+        let writer = feed.clone();
+        let (result, wait) = bounded(1);
+        let worker = std::thread::spawn(move || result.send(writer.send(&tx, None)).unwrap());
+        feed.cancelled.store(true, Ordering::Release);
+        assert_eq!(wait.recv_timeout(Duration::from_secs(2)), Ok(false));
+        worker.join().unwrap();
+    }
 
     #[test]
     fn line_recording_waits_for_a_full_pause_even_after_a_retake() {

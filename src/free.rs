@@ -198,7 +198,12 @@ pub fn content_end(scene: &Scene) -> f64 {
 /// later, plus [`HEADROOM`]; while recording it reaches past `recording_at` as well, so
 /// that the timeline grows as the recording does.
 pub fn timeline_length(scene: &Scene, video: Option<f64>, recording_at: Option<f64>) -> f64 {
-    let end = content_end(scene).max(recording_at.unwrap_or(0.0));
+    timeline_length_for_end(content_end(scene), video, recording_at)
+}
+
+/// The studio can reuse the content end while the playhead and recording advance.
+pub(crate) fn timeline_length_for_end(content_end: f64, video: Option<f64>, recording_at: Option<f64>) -> f64 {
+    let end = content_end.max(recording_at.unwrap_or(0.0));
     video.unwrap_or(0.0).max(end + HEADROOM)
 }
 
@@ -263,6 +268,28 @@ pub fn continues(left: &Clip, right: &Clip) -> bool {
 pub fn edge_fades(scene: &Scene, clip: &Clip) -> (f64, f64) {
     let joined_before = clips_on(scene, &clip.track).any(|other| other.id != clip.id && continues(other, clip));
     let joined_after = clips_on(scene, &clip.track).any(|other| other.id != clip.id && continues(clip, other));
+    fades(clip, joined_before, joined_after)
+}
+
+/// A validated track has no overlapping clips. Only adjacent clips can continue a
+/// recording. Find these neighbours once per mix, keeping the original mix order.
+pub(crate) fn mix_fades(scene: &Scene) -> Vec<(f64, f64)> {
+    let clips = &scene.clips;
+    let mut order: Vec<_> = (0..clips.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        clips[a].track.cmp(&clips[b].track).then_with(|| clips[a].start.total_cmp(&clips[b].start))
+    });
+    let mut result = vec![(0.0, 0.0); clips.len()];
+    let mut before = false;
+    for (i, &index) in order.iter().enumerate() {
+        let after = order.get(i + 1).is_some_and(|&next| continues(&clips[index], &clips[next]));
+        result[index] = fades(&clips[index], before, after);
+        before = after;
+    }
+    result
+}
+
+fn fades(clip: &Clip, joined_before: bool, joined_after: bool) -> (f64, f64) {
     let edge = EDGE_FADE.min(clip.length() / 2.0);
     let fade_in = if clip.fade_in > 0.0 || joined_before || clip.source_in <= EPSILON { clip.fade_in } else { edge };
     let fade_out = if clip.fade_out > 0.0 || joined_after || clip.source_out >= clip.duration - EPSILON { clip.fade_out } else { edge };
@@ -369,7 +396,7 @@ pub(crate) struct Actor<'a> {
     pub recording: &'a BTreeMap<String, String>,
     /// Recordings that copies may use besides those of the scene's clips: what undo can
     /// bring back (asked for pastes only).
-    pub known: &'a dyn Fn() -> BTreeSet<String>,
+    pub known: &'a dyn Fn() -> BTreeMap<&'a str, &'a Clip>,
 }
 
 impl Actor<'_> {
@@ -413,6 +440,20 @@ fn editable(scene: &Scene, actor: &Actor, id: &str) -> Result<usize> {
     Ok(index)
 }
 
+/// Resolve a selection once, in request order, before changing any tracks or positions.
+fn selection<'a>(scene: &Scene, actor: &Actor, mut ids: impl ExactSizeIterator<Item = &'a String>) -> Result<Vec<usize>> {
+    ensure!((1..=MAX_CLIPS).contains(&ids.len()), "Invalid edit batch");
+    if ids.len() == 1 {
+        return Ok(vec![editable(scene, actor, ids.next().unwrap())?]);
+    }
+    let positions: BTreeMap<_, _> = scene.clips.iter().enumerate().map(|(i, clip)| (&clip.id, i)).collect();
+    ids.map(|id| {
+        let &index = positions.get(id).ok_or(Error::ClipUnavailable)?;
+        ensure!(can_edit_clip(scene, &scene.clips[index], actor.name, actor.moderator), Error::NotYours);
+        Ok(index)
+    }).collect()
+}
+
 fn placeable(scene: &Scene, actor: &Actor, track: &str) -> Result<()> {
     let row = self::track(scene, track).filter(|track| track.deleted.is_none()).ok_or(Error::TrackUnavailable)?;
     if let Some(by) = actor.recorder(track) {
@@ -451,15 +492,20 @@ pub(crate) fn normalize(scene: &mut Scene) {
     scene.clips.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
 }
 
-/// Applies `op` with the rules of the room, all or nothing.
-pub(crate) fn apply(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
+#[cfg(test)]
+fn apply(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
+    *scene = edited(scene, actor, op)?;
+    Ok(())
+}
+
+/// The validated candidate can be saved before it replaces the current scene.
+pub(crate) fn edited(scene: &Scene, actor: &Actor, op: FreeOp) -> Result<Scene> {
     ensure!(scene.free(), "This change needs a Free scene");
     let mut staged = scene.clone();
     apply_staged(&mut staged, actor, op)?;
     normalize(&mut staged);
     staged.validate()?;
-    *scene = staged;
-    Ok(())
+    Ok(staged)
 }
 
 fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
@@ -581,80 +627,83 @@ fn apply_staged(scene: &mut Scene, actor: &Actor, op: FreeOp) -> Result<()> {
             fit_fades(row);
         }
         FreeOp::MoveClips(moves) => {
-            ensure!(!moves.is_empty() && moves.len() <= MAX_CLIPS, "Invalid edit batch");
+            let indices = selection(scene, actor, moves.iter().map(|item| &item.clip))?;
             let mut seen = BTreeSet::new();
             for item in &moves {
                 ensure!(seen.insert(item.clip.as_str()), "A clip can appear only once in the edit");
                 ensure!(item.start.is_finite() && item.start >= 0.0, "Invalid clip position");
-                editable(scene, actor, &item.clip)?;
                 placeable(scene, actor, &item.track)?;
             }
-            for item in moves {
-                let index = clip_index(scene, &item.clip)?;
+            for (item, index) in moves.into_iter().zip(indices) {
                 let row = &mut scene.clips[index];
                 row.track = item.track;
                 row.start = item.start;
             }
         }
-        FreeOp::PasteClips(clips) => {
+        FreeOp::PasteClips(mut clips) => {
             ensure!(!clips.is_empty() && clips.len() <= MAX_CLIPS, "Invalid edit batch");
-            let mut known: Option<BTreeSet<String>> = None;
-            for mut copy in clips {
+            ensure!(scene.clips.len() + clips.len() <= MAX_CLIPS, "Too many tracks or clips");
+            let mut sources = BTreeMap::new();
+            let mut ids: BTreeSet<_> = scene.tracks.iter().map(|track| track.id.as_str()).collect();
+            for clip in &scene.clips {
+                sources.entry(clip.asset.as_str()).or_insert(clip);
+                ids.insert(clip.id.as_str());
+            }
+            let mut known = None;
+            for copy in &mut clips {
                 placeable(scene, actor, &copy.track)?;
-                ensure!(actor.moderator || copy.recorded_by == name, Error::NotYours);
-                // Copies reuse recordings of the room only, with the length they really have.
-                match scene.clips.iter().find(|other| other.asset == copy.asset) {
-                    Some(other) => copy.duration = other.duration,
-                    None => ensure!(known.get_or_insert_with(|| (actor.known)()).contains(&copy.asset), Error::ClipUnavailable),
+                // A clipboard may predate a rename or deletion. Ownership and
+                // length come from the recording in the room or its history.
+                let source = sources.get(copy.asset.as_str())
+                    .or_else(|| known.get_or_insert_with(actor.known).get(copy.asset.as_str()))
+                    .ok_or(Error::ClipUnavailable)?;
+                ensure!(actor.moderator || source.recorded_by == name, Error::NotYours);
+                copy.recorded_by.clone_from(&source.recorded_by);
+                copy.duration = source.duration;
+                copy.created = source.created;
+                copy.quality.clone_from(&source.quality);
+                if !valid_id(&copy.id) || ids.contains(copy.id.as_str()) {
+                    copy.id = new_id();
                 }
-                copy.id = fresh_id(scene, &copy.id);
+                ids.insert(copy.id.as_str());
                 copy.upload_id = None;
                 copy.revealed = false;
                 ensure!(copy.start.is_finite() && copy.start >= 0.0, "Invalid clip position");
-                scene.clips.push(copy);
             }
+            scene.clips.extend(clips);
         }
         FreeOp::DeleteClips(ids) => {
-            ensure!(!ids.is_empty() && ids.len() <= MAX_CLIPS, "Invalid edit batch");
-            for id in &ids {
-                editable(scene, actor, id)?;
-            }
+            selection(scene, actor, ids.iter())?;
+            let ids: BTreeSet<_> = ids.into_iter().collect();
             scene.clips.retain(|clip| !ids.contains(&clip.id));
         }
         FreeOp::RippleDelete(ids) => {
-            ensure!(!ids.is_empty() && ids.len() <= MAX_CLIPS, "Invalid edit batch");
-            // A clip named twice leaves the track once.
-            let ids: BTreeSet<String> = ids.into_iter().collect();
-            let mut removed: BTreeMap<String, Vec<(f64, f64)>> = BTreeMap::new();
-            for id in &ids {
-                let index = editable(scene, actor, id)?;
-                let row = &scene.clips[index];
-                // Pulling clips left could move them into a recording under way.
-                if let Some(by) = actor.recorder(&row.track) {
-                    bail!(Error::Locked { by: by.to_owned() });
+            // Imported scenes may be out of order. Accumulate the removed length
+            // per track as we go, counting each selected clip only once.
+            normalize(scene);
+            let removed: BTreeSet<_> = selection(scene, actor, ids.iter())?.into_iter().collect();
+            let mut shifts = BTreeMap::<String, f64>::new();
+            let clips = std::mem::take(&mut scene.clips);
+            scene.clips.reserve(clips.len() - removed.len());
+            for (index, mut clip) in clips.into_iter().enumerate() {
+                if removed.contains(&index) {
+                    if let Some(by) = actor.recorder(&clip.track) {
+                        bail!(Error::Locked { by: by.to_owned() });
+                    }
+                    let length = clip.length();
+                    *shifts.entry(clip.track).or_default() += length;
+                } else {
+                    if let Some(shift) = shifts.get(&clip.track) {
+                        ensure!(can_edit_clip(scene, &clip, name, actor.moderator), Error::NotYours);
+                        clip.start = (clip.start - shift).max(0.0);
+                    }
+                    scene.clips.push(clip);
                 }
-                removed.entry(row.track.clone()).or_default().push((row.start, row.length()));
-            }
-            scene.clips.retain(|clip| !ids.contains(&clip.id));
-            let mut shifts = Vec::new();
-            for (index, clip) in scene.clips.iter().enumerate() {
-                let Some(gone) = removed.get(&clip.track) else { continue };
-                let shift: f64 = gone.iter().filter(|(start, _)| *start < clip.start).map(|(_, length)| length).sum();
-                if shift > 0.0 {
-                    ensure!(can_edit_clip(scene, clip, name, actor.moderator), Error::NotYours);
-                    shifts.push((index, shift));
-                }
-            }
-            for (index, shift) in shifts {
-                let clip = &mut scene.clips[index];
-                clip.start = (clip.start - shift).max(0.0);
             }
         }
         FreeOp::ClipGain { clips, gain } => {
-            ensure!(!clips.is_empty() && clips.len() <= MAX_CLIPS, "Invalid edit batch");
             ensure!(gain.is_finite() && (0.0..=MAX_GAIN).contains(&gain), "Invalid clip gain");
-            for id in &clips {
-                let index = editable(scene, actor, id)?;
+            for index in selection(scene, actor, clips.iter())? {
                 scene.clips[index].gain = gain;
             }
         }
@@ -831,12 +880,50 @@ mod tests {
     }
 
     fn run_with(scene: &mut Scene, name: &str, moderator: bool, recording: &BTreeMap<String, String>, op: FreeOp) -> Result<()> {
-        let known = || BTreeSet::from(["recordings/undone.wav".to_owned()]);
+        let undone = clip("undone", "a", "Bob", 0.0, 3.0);
+        let known = || BTreeMap::from([(undone.asset.as_str(), &undone)]);
         apply(scene, &Actor { name, moderator, recording, known: &known }, op)
     }
 
     fn run(scene: &mut Scene, name: &str, op: FreeOp) -> Result<()> {
         run_with(scene, name, name == "Host", &BTreeMap::new(), op)
+    }
+
+    #[test]
+    fn a_full_free_timeline_fades_only_the_outer_edges_of_each_recording() -> Result<()> {
+        let mut scene = scene();
+        // Fifty hundred-piece recordings, stored in a different order from playback.
+        scene.clips = (0..MAX_CLIPS).rev().map(|i| {
+            let mut cut = clip(&format!("part{i}"), "a", "Ann", i as f64, 1.0);
+            cut.asset = format!("recordings/take{}.wav", i / 100);
+            cut.source_in = 1.0 + (i % 100) as f64;
+            cut.source_out = cut.source_in + 1.0;
+            cut.duration = 102.0;
+            cut
+        }).collect();
+        scene.validate()?;
+        let fades = mix_fades(&scene);
+        assert_eq!(fades.len(), MAX_CLIPS);
+        for (i, pair) in fades.into_iter().rev().enumerate() {
+            let left = if i % 100 == 0 { EDGE_FADE } else { 0.0 };
+            let right = if i % 100 == 99 || i + 1 == MAX_CLIPS { EDGE_FADE } else { 0.0 };
+            assert_eq!(pair, (left, right), "piece {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mix_fades_match_audition_even_with_interleaved_tracks_and_split_clips() -> Result<()> {
+        let mut scene = scene();
+        run(&mut scene, "Ann", FreeOp::SplitClip { clip: "one".into(), at: 1.0, id: "tail".into() })?;
+        scene.clips.reverse();
+        for index in 0..scene.clips.len() {
+            scene.clips.rotate_left(1);
+            scene.clips[index].fade_in = 0.01;
+            let expected: Vec<_> = scene.clips.iter().map(|clip| edge_fades(&scene, clip)).collect();
+            assert_eq!(mix_fades(&scene), expected);
+        }
+        Ok(())
     }
 
     fn reason(result: Result<()>) -> Option<Error> {
@@ -1000,7 +1087,7 @@ mod tests {
         assert_eq!(recording_limit(&scene, "a", 11.0, "Ann"), 11.0 + MAX_RECORDING);
         // One recording per participant: a second track is refused, the same one is fine.
         let mut recording = BTreeMap::from([("Ann".to_owned(), "a".to_owned())]);
-        let known = BTreeSet::new;
+        let known = BTreeMap::new;
         let ann = Actor { name: "Ann", moderator: false, recording: &recording, known: &known };
         assert_eq!(reason(start_recording(&mut scene, &ann, &FreeRecording { track: "c".into(), start: 0.0 })), Some(Error::AlreadyRecording));
         start_recording(&mut scene, &ann, &FreeRecording { track: "a".into(), start: 3.0 })?;

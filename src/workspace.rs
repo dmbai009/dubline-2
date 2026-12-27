@@ -180,11 +180,18 @@ impl Library {
     /// nothing is collected on the strength of a partial picture.
     pub fn all_references(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut referenced = std::collections::BTreeSet::new();
+        if let Some(root) = self.root.parent()
+            && let Some(scene) = legacy_for_inventory(root)?
+        {
+            referenced.extend(references(&scene, &[]));
+        }
         for file in fs::read_dir(&self.root)? {
-            let path = file?.path();
-            let Some(id) = scene_id(&path).filter(|_| path.is_file()) else {
+            let file = file?;
+            let path = file.path();
+            let Some(id) = scene_id(&path) else {
                 continue;
             };
+            if file.file_type()?.is_dir() { continue; }
             let document = self.read(id).with_context(|| format!("Reading {}", path.display()))?;
             referenced.extend(references(&document.scene, &document.trash));
         }
@@ -248,7 +255,7 @@ fn scene_id(path: &Path) -> Option<&str> {
 pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<String> {
     let mut refs: std::collections::BTreeSet<String> =
         scene.asset_refs().into_iter().map(str::to_owned).collect();
-    for line in trash.iter().chain(&scene.lines) {
+    for line in trash {
         refs.extend(line.reference.iter().cloned());
         for take in std::iter::once(&line.take).chain(&line.take_history) {
             refs.extend(take.asset.iter().cloned());
@@ -262,14 +269,9 @@ pub fn references(scene: &Scene, trash: &[Line]) -> std::collections::BTreeSet<S
 pub(crate) fn project_files(root: &Path) -> std::collections::BTreeSet<PathBuf> {
     let mut owned = std::collections::BTreeSet::new();
     let mut used = std::collections::BTreeSet::new();
-    let legacy = root.join("scene.json");
-    if legacy.symlink_metadata().is_ok_and(|meta| meta.is_file())
-        && let Ok(file) = File::open(&legacy)
-        && let Ok(scene) = serde_json::from_reader::<_, Scene>(BufReader::new(file))
-        && validate(&scene, &[]).is_ok()
-    {
+    if let Ok(scene) = legacy_scene(root) {
         used.extend(references(&scene, &[]));
-        owned.insert(legacy);
+        owned.insert(root.join("scene.json"));
     }
     for folder in [LIBRARY, "media", "recordings", "packs", RECYCLE] {
         let dir = root.join(folder);
@@ -310,17 +312,22 @@ pub(crate) fn project_files(root: &Path) -> std::collections::BTreeSet<PathBuf> 
     owned
 }
 
-/// Files no saved scene (nor `keep`) refers to: the media cache of rooms and leftovers,
-/// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped,
-/// so imports and uploads in progress survive, and so are recordings still being captured.
-fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+fn protected_assets(library: &Library, keep: &std::collections::BTreeSet<String>) -> Result<std::collections::BTreeSet<String>> {
     let mut referenced = keep.clone();
     referenced.extend(library.all_references()?);
     // NTFS can return another spelling of the same file (e.g. TAKE.WAV).
     #[cfg(windows)]
     let referenced: std::collections::BTreeSet<_> = referenced.into_iter().map(|name| name.to_ascii_lowercase()).collect();
+    Ok(referenced)
+}
+
+/// Files no saved scene or active session refers to: the media cache of rooms and leftovers,
+/// as (path, bytes, last change), newest first. Files younger than ten minutes are skipped,
+/// so imports and uploads in progress survive, and so are recordings still being captured.
+fn unreferenced(store: &Store, referenced: &std::collections::BTreeSet<String>, include_recordings: bool) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
     let mut found = Vec::new();
     for folder in ["media", "recordings"] {
+        if folder == "recordings" && !include_recordings { continue; }
         if !archive::plain_dir(&store.root().join(folder)) { continue; }
         let Ok(files) = fs::read_dir(store.root().join(folder)) else {
             continue;
@@ -352,7 +359,13 @@ fn unreferenced(store: &Store, library: &Library, keep: &std::collections::BTree
 
 /// Bytes held by the media cache (`cache.usage`).
 pub fn cache_usage(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>) -> u64 {
-    unreferenced(store, library, keep).map(|files| files.iter().map(|(_, size, _)| size).sum()).unwrap_or(0)
+    cache_usage_checked(store, library, keep, true)
+}
+
+pub(crate) fn cache_usage_checked(store: &Store, library: &Library, keep: &std::collections::BTreeSet<String>, queue_complete: bool) -> u64 {
+    protected_assets(library, keep)
+        .and_then(|referenced| unreferenced(store, &referenced, queue_complete))
+        .map(|files| files.iter().map(|(_, size, _)| size).sum()).unwrap_or(0)
 }
 
 /// Deleted recordings wait here before they are gone for good.
@@ -369,10 +382,23 @@ pub fn collect_garbage(
     keep: &std::collections::BTreeSet<String>,
     limit: u64,
 ) -> Result<usize> {
+    collect_garbage_checked(store, library, keep, limit, true)
+}
+
+/// When the list of pending takes is incomplete, media can still be trimmed,
+/// but a WAV (or a previously recycled one) may be somebody's only copy.
+pub(crate) fn collect_garbage_checked(
+    store: &Store,
+    library: &Library,
+    keep: &std::collections::BTreeSet<String>,
+    limit: u64,
+    queue_complete: bool,
+) -> Result<usize> {
     let mut kept = 0u64;
     let mut removed = 0;
     let recycle = store.root().join(RECYCLE);
-    for (path, size, _) in unreferenced(store, library, keep)? {
+    let referenced = protected_assets(library, keep)?;
+    for (path, size, _) in unreferenced(store, &referenced, queue_complete)? {
         if kept + size <= limit {
             kept += size;
             continue;
@@ -399,12 +425,14 @@ pub fn collect_garbage(
             removed += 1;
         }
     }
-    purge_recycled(store, RECYCLE_DAYS * 86_400_000);
+    if queue_complete {
+        purge_recycled(store, RECYCLE_DAYS * 86_400_000, &referenced);
+    }
     Ok(removed)
 }
 
-/// Deletes recycled recordings older than `age` milliseconds.
-fn purge_recycled(store: &Store, age: u64) {
+/// A restored queue or scene can once again need a recording already in the recycle folder.
+fn purge_recycled(store: &Store, age: u64, referenced: &std::collections::BTreeSet<String>) {
     if !archive::plain_dir(&store.root().join(RECYCLE)) { return; }
     let Ok(files) = fs::read_dir(store.root().join(RECYCLE)) else { return };
     let now = timestamp_ms();
@@ -412,7 +440,10 @@ fn purge_recycled(store: &Store, age: u64) {
         let name = file.file_name().to_string_lossy().into_owned();
         let Some((stamp, original)) = name.split_once('-') else { continue };
         let Ok(recycled) = stamp.parse::<u64>() else { continue };
-        if now.saturating_sub(recycled) > age && archive::safe_asset(&format!("recordings/{original}"))
+        let asset = format!("recordings/{original}");
+        #[cfg(windows)]
+        let asset = asset.to_ascii_lowercase();
+        if now.saturating_sub(recycled) > age && archive::safe_asset(&asset) && !referenced.contains(&asset)
             && archive::owns_path(&file.path()) && fs::remove_file(file.path()).is_ok()
         {
             archive::forget_path(&file.path());
@@ -467,10 +498,39 @@ fn validate(scene: &Scene, trash: &[Line]) -> Result<()> {
 }
 
 pub fn read_legacy(store: &Store) -> Result<Scene> {
-    let scene: Scene =
-        serde_json::from_reader(BufReader::new(File::open(store.root().join("scene.json"))?))?;
+    legacy_scene(store.root())
+}
+
+fn legacy_scene(root: &Path) -> Result<Scene> {
+    let path = root.join("scene.json");
+    ensure!(path.symlink_metadata()?.is_file(), "Expected a regular scene file");
+    let scene: Scene = serde_json::from_reader(BufReader::new(File::open(path)?))?;
     validate(&scene, &[])?;
     Ok(scene)
+}
+
+/// An unreadable early project may still be the only record of its media.
+/// A different application's JSON with the same filename is not a project.
+fn legacy_for_inventory(root: &Path) -> Result<Option<Scene>> {
+    let path = root.join("scene.json");
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        meta => ensure!(meta?.is_file(), "Expected a regular scene file: {}", path.display()),
+    }
+    let bytes = fs::read(&path).with_context(|| format!("Reading {}", path.display()))?;
+    let scene = match serde_json::from_slice::<Scene>(&bytes) {
+        Ok(scene) => scene,
+        Err(error) => {
+            if let Ok(other) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && ["lines", "roles", "media"].iter().all(|key| other.get(key).is_none())
+            {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| format!("Reading {}", path.display()));
+        }
+    };
+    validate(&scene, &[]).with_context(|| format!("Reading {}", path.display()))?;
+    Ok(Some(scene))
 }
 
 /// Bytes free for this user on the drive holding `path`.
@@ -551,6 +611,13 @@ fn workspace_files(
     #[cfg(windows)]
     let active: std::collections::BTreeSet<_> = active.iter().map(|name| name.to_ascii_lowercase()).collect();
     let mut files = Vec::new();
+    // Early versions kept their one scene at the root. Taking its media
+    // along without this document leaves both folders unusable.
+    let legacy = root.join("scene.json");
+    if owned.contains(&legacy) {
+        let size = legacy.metadata()?.len();
+        files.push((legacy, String::new(), size));
+    }
     for subdir in FOLDERS {
         let from = root.join(subdir);
         if !from.is_dir() {
@@ -640,6 +707,8 @@ pub(crate) fn copy_workspace_with_active(
     let library = Library { root: source_root.join(LIBRARY) };
     if archive::plain_dir(&library.root) {
         needed.extend(library.all_references()?);
+    } else if let Some(scene) = legacy_for_inventory(&source_root)? {
+        needed.extend(references(&scene, &[]));
     }
     let files = workspace_files(&source_root, &needed, |_, _| {})?;
     let total: u64 = files.iter().map(|(_, _, size)| size).sum();
@@ -673,7 +742,10 @@ pub(crate) fn copy_workspace_with_active(
     if let Err(error) = result {
         for path in written {
             // An unrelated replacement created while the copy ran must survive cancellation.
-            if archive::owns_path(&path) && fs::remove_file(&path).is_ok() {
+            if path == destination.join("scene.json") {
+                // Root-level legacy scenes do not have ownership receipts.
+                let _ = remove_verified_copy(&path, &source_root.join("scene.json"));
+            } else if archive::owns_path(&path) && fs::remove_file(&path).is_ok() {
                 archive::forget_path(&path);
             }
         }
@@ -689,12 +761,12 @@ pub(crate) fn copy_workspace_with_active(
     Ok(crate::archive::simplified(&destination))
 }
 
-/// Whether `dir` already holds Dubline project data (a scene library), so that it can be
+/// Whether `dir` already holds a scene library or an early single scene, so that it can be
 /// used as it is instead of receiving a copy.
 pub fn is_workspace(dir: &Path) -> bool {
     fs::read_dir(dir.join(LIBRARY)).is_ok_and(|mut files| {
         files.any(|file| file.is_ok_and(|file| scene_id(&file.path()).is_some()))
-    })
+    }) || legacy_scene(dir).is_ok()
 }
 
 /// Checks that a folder can hold project data: it exists or can be created, and accepts a
@@ -779,6 +851,9 @@ pub(crate) fn finish_move_with_progress(
     mut progress: impl FnMut(u64, u64),
 ) -> Vec<PathBuf> {
     let mut leftovers = Vec::new();
+    if legacy_for_inventory(old).is_err() {
+        return vec![old.to_owned()];
+    }
     // A reference allows a copy, but cannot authorize deletion of a file
     // that was replaced outside Dubline, even in the currently open scene.
     let legacy = active.iter().filter(|name| archive::safe_asset(name)

@@ -52,8 +52,6 @@ pub struct Player {
     sought: f64,
     /// After a fallback: frames up to this time were handed out already.
     skip_until: Option<f64>,
-    /// The time of the last frame [`Player::next_frame`] handed out.
-    delivered: Option<f64>,
     interrupt: Option<Box<dyn Fn() -> bool + Send>>,
     /// The last RGBA conversion, handed out again for the same frame and size.
     last_rgba: Option<(f64, (usize, usize), Frame)>,
@@ -91,7 +89,6 @@ impl Player {
             started_at: 0.0,
             sought: 0.0,
             skip_until: None,
-            delivered: None,
             interrupt: None,
             last_rgba: None,
             last_turned: None,
@@ -129,7 +126,6 @@ impl Player {
         self.current = None;
         // Delivery and fallback bookkeeping describe the previous decoding
         // run. The first packet after a rewind may itself require a fallback.
-        self.delivered = None;
         self.skip_until = None;
         self.ended = false;
         self.in_sync = false;
@@ -145,17 +141,8 @@ impl Player {
             return true;
         }
         let from = match &self.current {
-            Some(current) => {
-                // `next_frame` may have read past the frame reached last: what lies between, and
-                // at the end everything, only comes again from a keyframe.
-                let passed = self.delivered.is_some_and(|delivered| delivered > current.pts + 1e-6 && (self.ended || target + 1e-6 < delivered));
-                if passed {
-                    return true;
-                }
-                current.pts
-            }
-            // Freshly sought or interrupted: decoding goes on from the keyframe, unless
-            // `next_frame` read to the end since.
+            Some(current) => current.pts,
+            // Freshly sought or interrupted: decoding goes on from the keyframe.
             None if self.ended => return true,
             None => self.started_at,
         };
@@ -163,7 +150,15 @@ impl Player {
             return true;
         }
         match &self.keyframes {
-            Some(keyframes) => keyframes.iter().any(|&key| key > from + KEYFRAME_GAIN && key <= target + 1e-6),
+            // Normal playback advances less than KEYFRAME_GAIN, so it
+            // needn't touch the index. For a jump look up the first
+            // potentially useful keyframe in the demuxer's sorted list.
+            Some(keyframes) => {
+                let threshold = from + KEYFRAME_GAIN;
+                target + 1e-6 > threshold && keyframes
+                    .get(keyframes.partition_point(|&key| key <= threshold))
+                    .is_some_and(|&key| key <= target + 1e-6)
+            }
             // Asking again for the same time would only start over.
             None => target - from.max(self.sought) > FORWARD_LIMIT,
         }
@@ -217,7 +212,6 @@ impl Player {
             if frame.pts > target + 1e-6 {
                 if let Some(current) = &self.current {
                     let current = current.clone();
-                    self.delivered = Some(current.pts);
                     self.ahead.push_front(frame);
                     return Ok(current);
                 }
@@ -245,8 +239,11 @@ impl Player {
     /// The next frame in display order from where the player is (the first frame of the file
     /// on the first call), standing upright.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
-        let frame = self.next_stored()?;
-        Ok(frame.map(|frame| self.upright(frame)))
+        let Some(frame) = self.next_stored()? else { return Ok(None) };
+        // Both reading modes must agree on the current picture, including
+        // when frame_at asks again for one just handed out sequentially.
+        self.current = Some(frame.clone());
+        Ok(Some(self.upright(frame)))
     }
 
     /// [`Player::next_frame`] as the decoder made it.
@@ -267,7 +264,6 @@ impl Player {
                     continue;
                 }
                 self.skip_until = None;
-                self.delivered = Some(frame.pts);
                 return Ok(Some(frame));
             }
             if self.ended {
@@ -307,16 +303,12 @@ impl Player {
             self.in_sync = false;
             return Err(failed.context(format!("{error:#}")));
         }
-        let resume = self.current.as_ref().map(|frame| frame.pts).or(self.delivered);
-        let skip = match (self.delivered, resume) {
-            (Some(delivered), Some(resume)) => Some(delivered.max(resume)),
-            (delivered, resume) => delivered.or(resume),
-        };
+        let resume = self.current.as_ref().map(|frame| frame.pts);
         let at = resume.unwrap_or(self.started_at);
         let current = self.current.take();
         self.seek(at)?;
         self.current = current;
-        self.skip_until = skip;
+        self.skip_until = resume;
         Ok(())
     }
 

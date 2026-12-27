@@ -176,12 +176,13 @@ pub(super) fn numbers(lines: &[Line]) -> BTreeMap<u64, usize> {
 /// Track order: declared roles first, then characters that only appear on lines.
 pub(super) fn characters(scene: &Scene) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
     for name in scene
         .roles
         .iter()
         .chain(scene.lines.iter().map(|line| &line.character))
     {
-        if !name.is_empty() && !names.contains(name) {
+        if !name.is_empty() && seen.insert(name) {
             names.push(name.clone());
         }
     }
@@ -212,16 +213,14 @@ impl Studio {
         let key = (self.scene_generation, scene.lines.as_ptr() as usize, scene.lines.len(), scene.roles.len());
         if self.derived.borrow().key != Some(key) {
             let characters = characters(scene);
+            let mut grouped: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (index, line) in scene.lines.iter().enumerate() {
+                grouped.entry(&line.character).or_default().push(index);
+            }
             let tracks = characters
                 .iter()
                 .map(|role| {
-                    let lines: Vec<usize> = scene
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, line)| &line.character == role)
-                        .map(|(index, _)| index)
-                        .collect();
+                    let lines = grouped.remove(role.as_str()).unwrap_or_default();
                     let refs: Vec<&Line> = lines.iter().map(|index| &scene.lines[*index]).collect();
                     let recorded = refs.iter().filter(|line| line.take.asset.is_some()).count();
                     let lanes = std::rc::Rc::new(lanes(&refs));
@@ -793,30 +792,21 @@ impl Studio {
         unavailable.extend(self.pending.items().iter()
             .filter(|item| item.held.is_none() && self.pending_here(item))
             .map(|item| item.line));
-        let mut ordered: Vec<&Line> = self.scene.lines.iter().collect();
-        ordered.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id)));
-        let current = self.draft.as_ref().map(|line| line.id);
-        let me = &self.prefs.name;
-        let eligible: Vec<&Line> = ordered
-            .iter()
-            .copied()
-            .filter(|line| Some(line.id) != current && line.take.asset.is_none())
-            .filter(|line| self.line_owner(line).as_deref() == Some(me.as_str()))
+        // The toolbar asks every frame. Rank in one pass, wrapping within
+        // the current role before offering the earliest line of another role.
+        let current = self.draft.as_ref().and_then(|draft| self.scene.lines.iter().find(|line| line.id == draft.id));
+        let order = |a: &Line, b: &Line| a.start.total_cmp(&b.start).then(a.id.cmp(&b.id));
+        let priority = |line: &Line| match current {
+            Some(now) if now.character == line.character => u8::from(order(line, now).is_lt()),
+            _ => 2,
+        };
+        let local = self.local();
+        self.scene.lines.iter()
+            .filter(|line| current.is_none_or(|now| now.id != line.id) && line.take.asset.is_none())
+            .filter(|line| local || self.scene.owner(line) == Some(self.prefs.name.as_str()))
             .filter(|line| !unavailable.contains(&line.id))
-            .collect();
-        let index = current.and_then(|id| ordered.iter().position(|line| line.id == id));
-        if let Some(index) = index {
-            let role = &ordered[index].character;
-            let same: Vec<&Line> = eligible.iter().copied().filter(|line| &line.character == role).collect();
-            if let Some(line) = same
-                .iter()
-                .find(|line| ordered.iter().position(|other| other.id == line.id) > Some(index))
-                .or(same.first())
-            {
-                return Some(line.id);
-            }
-        }
-        eligible.first().map(|line| line.id)
+            .min_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| order(a, b)))
+            .map(|line| line.id)
     }
 
     /// Selects a line, temporarily showing it through filters, and scrolls it into view.
@@ -952,14 +942,21 @@ impl Studio {
         let x_of = |seconds: f64| rect.left() + (seconds / total) as f32 * rect.width();
         let mut mesh = egui::epaint::Mesh::default();
         // A Free scene shows its clips, one row per track.
-        let tracks: Vec<&str> = crate::free::live_tracks(&self.scene).map(|track| track.id.as_str()).collect();
-        let band = (rect.height() - 8.0) / tracks.len().max(1) as f32;
-        for clip in self.scene.clips.iter() {
-            let Some(row) = tracks.iter().position(|id| *id == clip.track) else { continue };
-            let left = x_of(clip.start);
-            let right = x_of(clip.end()).max(left + 1.0);
-            let top = rect.top() + 4.0 + row as f32 * band;
-            mesh.add_colored_rect(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + band.max(1.0))), palette.success.gamma_multiply(0.65));
+        if self.scene.free() {
+            let index = self.free_index();
+            let band = (rect.height() - 8.0) / index.rows.len().max(1) as f32;
+            let color = palette.success.gamma_multiply(0.65);
+            mesh.reserve_vertices(index.by_id.len() * 4);
+            mesh.reserve_triangles(index.by_id.len() * 2);
+            for (row, clips) in index.rows.iter().enumerate() {
+                let top = rect.top() + 4.0 + row as f32 * band;
+                for &i in clips {
+                    let clip = &self.scene.clips[i];
+                    let left = x_of(clip.start);
+                    let right = x_of(clip.end()).max(left + 1.0);
+                    mesh.add_colored_rect(Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + band.max(1.0))), color);
+                }
+            }
         }
         for line in self.scene.lines.iter().filter(|line| !self.scene.free() && self.line_visible(line)) {
             let color = if line.needs_retake {
@@ -2965,6 +2962,9 @@ impl Studio {
                 let left = origin + start as f32 * zoom;
                 let width = (length as f32 * zoom).max(2.0);
                 let block = Rect::from_min_size(Pos2::new(left, lane.top() + 35.0), Vec2::new(width, 18.0));
+                if !block.intersects(painter.clip_rect()) {
+                    continue;
+                }
                 painter.rect_filled(block, 4, palette.success.gamma_multiply(0.25));
                 painter.rect_filled(Rect::from_min_size(block.min, Vec2::new(width.min(3.0), 18.0)), 0, palette.success);
                 if width > 35.0 {
@@ -3220,12 +3220,20 @@ fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 /// `repeating-linear-gradient(135deg, #8881 0 6px, #0002 6px 12px)` beyond the video end.
 fn hatch(painter: &egui::Painter, rect: Rect) {
+    // Long clips can span millions of pixels. Preserve the phase of the stripes
+    // when panning, but build only the ones intersecting the viewport.
+    let visible = painter.clip_rect().intersect(rect);
+    if !visible.is_positive() {
+        return;
+    }
+    let delta = visible.min - rect.min;
+    let mut offset = -(delta.x + delta.y).rem_euclid(12.0);
+    let rect = visible;
     painter.rect_filled(rect, 0, Color32::from_black_alpha(20));
     let stripe = Stroke::new(4.0, Color32::from_rgba_unmultiplied(136, 136, 136, 14));
     let span = rect.width() + rect.height();
-    let mut offset = 0.0;
-    let clipped = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-    while offset < span {
+    let clipped = painter.with_clip_rect(rect);
+    while offset < span + 3.0 {
         clipped.line_segment(
             [Pos2::new(rect.left() + offset, rect.top()), Pos2::new(rect.left() + offset - rect.height(), rect.bottom())],
             stripe,
@@ -3370,6 +3378,19 @@ pub(super) fn track_shift(lines: &[Line], tracks: &[String], delta: isize) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hatching_a_long_clip_only_submits_visible_stripes() {
+        let ctx = Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 80.0));
+            let clip = Rect::from_min_max(Pos2::new(-60_000.0, 0.0), Pos2::new(60_000.0, 80.0));
+            hatch(&ui.painter_at(viewport), clip);
+        });
+        frame.textures_delta.clear();
+        let count = frame.shapes.iter().filter(|item| matches!(item.shape, Shape::LineSegment { .. })).count();
+        assert!((35..=40).contains(&count), "{count} stripes");
+    }
 
     #[test]
     fn each_line_moves_relative_to_its_own_track() {

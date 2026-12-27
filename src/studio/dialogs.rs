@@ -275,7 +275,6 @@ impl Studio {
         let palette = self.prefs.theme.palette();
         let screen = ctx.content_rect();
         let width = max_width.min(screen.width() - 84.0).max(220.0);
-        let height = (screen.height() * 0.86 - 112.0).max(150.0);
         let result = egui::Modal::new(egui::Id::unique(("studio-dialog", format!("{view:?}"))))
             .backdrop_color(Color32::from_black_alpha(177))
             .frame(
@@ -295,6 +294,7 @@ impl Studio {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 ui.spacing_mut().interact_size.y = 29.0;
+                let top = ui.cursor().top();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title).size(18.0).strong().color(palette.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -320,8 +320,32 @@ impl Studio {
                     }
                     _ => {}
                 }
+                // Wrapped tabs, errors and a running task all take space outside the
+                // scrolling page. Leave Close and Cancel on screen at high UI zoom.
+                let shows_errors = matches!(
+                    view,
+                    Window::Files | Window::Settings | Window::Room | Window::Connection
+                );
+                let header = ui.cursor().top() - top;
+                let footer = 54.0 + if self.task.is_some() { 40.0 } else { 0.0 }
+                    + if shows_errors && self.error { 68.0 } else { 0.0 };
+                let height = (screen.height() - 64.0 - header - footer)
+                    .min(screen.height() * 0.86 - 112.0)
+                    .max(36.0);
+                // Each tab remembers its own offset. Otherwise a long scrolled page
+                // can hide the first controls on the next tab.
+                let page = match view {
+                    Window::Files => format!("files-{:?}", self.dialogs.files),
+                    Window::Settings => match self.dialogs.scope {
+                        SettingsScope::Personal => format!("personal-{:?}", self.dialogs.settings),
+                        SettingsScope::Room => format!("room-{:?}", self.dialogs.room_settings),
+                    },
+                    Window::Help => format!("help-{:?}", self.dialogs.help),
+                    _ => format!("{view:?}"),
+                };
                 egui::ScrollArea::vertical()
-                    .id_salt(("dialog-scroll", format!("{view:?}")))
+                    .id_salt(("dialog-scroll", page))
+                    .min_scrolled_height(36.0)
                     .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -340,20 +364,17 @@ impl Studio {
                         Window::None => {}
                         });
                     });
-                if self.error
-                    && matches!(
-                        view,
-                        Window::Files | Window::Settings | Window::Room | Window::Connection
-                    )
-                {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        if self.status.is_empty() {
-                            lang.tr(GENERIC_ERROR)
-                        } else {
-                            &self.status
-                        },
-                    );
+                if shows_errors && self.error {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dialog-error")
+                        .min_scrolled_height(32.0)
+                        .max_height(60.0)
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                if self.status.is_empty() { lang.tr(GENERIC_ERROR) } else { &self.status },
+                            );
+                        });
                 }
                 if let Some(task) = &self.task {
                     ui.horizontal(|ui| {

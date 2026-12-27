@@ -463,7 +463,7 @@ pub fn options(compress: bool, unpacked_size: u64) -> SimpleFileOptions {
 
 /// How many records the central directory at `start` holds. The ZIP reader keeps one entry
 /// per name, so a name listed twice (a second `project.json`) shows only in this count.
-fn central_records(file: &File, start: u64) -> Result<usize> {
+pub(crate) fn central_records(file: &File, start: u64) -> Result<usize> {
     let mut reader = io::BufReader::new(file);
     io::Seek::seek(&mut reader, io::SeekFrom::Start(start))?;
     let mut header = [0u8; 46];
@@ -579,6 +579,7 @@ fn read_project(path: &Path, store: &Store, probe: Option<Probe>, cancel: &Atomi
     let scene = &mut manifest.project;
     if let (Some(probe), Some(video)) = (probe, &scene.media.video) {
         let info = |asset: &str| {
+            ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
             let key = &replacements[asset];
             let (_, temp) = staged.iter().find(|(name, _)| name == key).context("Missing staged video")?;
             probe(temp.path())
@@ -597,16 +598,7 @@ fn read_project(path: &Path, store: &Store, probe: Option<Probe>, cancel: &Atomi
         }
         scene.media.video_has_audio.get_or_insert(working.has_audio);
     }
-    let mut committed = Vec::new();
-    for (name, temp) in staged {
-        if let Err(error) = store.commit(&name, temp) {
-            for asset in committed {
-                let _ = fs::remove_file(asset);
-            }
-            return Err(error);
-        }
-        committed.push(store.path(&name)?);
-    }
+    publish_assets(store, staged, cancel, || Ok(()))?;
     let remap = |asset: &mut Option<String>| {
         if let Some(path) = asset {
             *path = replacements[path].clone();
@@ -635,6 +627,35 @@ fn read_project(path: &Path, store: &Store, probe: Option<Probe>, cancel: &Atomi
         clip.asset = replacements[&clip.asset].clone();
     }
     Ok(manifest.project)
+}
+
+/// A video probe or a slow disk can give the person time to cancel after
+/// extraction. Roll back only this import's unchanged files and receipts.
+pub(crate) fn publish_assets<T>(
+    store: &Store,
+    staged: Vec<(String, NamedTempFile)>,
+    cancel: &AtomicBool,
+    finish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut committed = Vec::new();
+    let result = (|| -> Result<T> {
+        for (name, temp) in staged {
+            ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+            let path = store.path(&name)?;
+            store.commit(&name, temp)?;
+            committed.push(path);
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "Import canceled");
+        finish()
+    })();
+    if result.is_err() {
+        for asset in committed {
+            if owns_path(&asset) && fs::remove_file(&asset).is_ok() {
+                forget_path(&asset);
+            }
+        }
+    }
+    result
 }
 
 fn migrate(scene: &mut Scene, version: u8) {
@@ -867,7 +888,33 @@ mod tests {
         save(&file, &scene, &source)?;
         assert!(read_project(&file, &target, None, &AtomicBool::new(true)).is_err());
         assert_eq!(fs::read_dir(target.root().join("media"))?.count(), 0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        fn cancel_during_probe(_: &Path) -> Result<crate::media::VideoInfo> {
+            STOP.store(true, Ordering::Relaxed);
+            Ok(crate::media::VideoInfo { duration: 2.0, ..Default::default() })
+        }
+        assert!(read_project(&file, &target, Some(cancel_during_probe), &STOP).is_err());
+        assert!(STOP.load(Ordering::Relaxed));
+        assert_eq!(fs::read_dir(target.root().join("media"))?.count(), 0);
+        assert!(ownership_files(target.root()).is_empty());
         read_project(&file, &target, None, &AtomicBool::new(false))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_import_removes_its_own_media_and_ownership_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path().join("target"))?;
+        let (first, mut wav) = store.allocate("wav", true)?;
+        wav.write_all(b"first")?;
+        let (last, mut video) = store.allocate("mp4", false)?;
+        video.write_all(b"last")?;
+        let collision = store.path(&last)?;
+        fs::write(&collision, b"keep this")?;
+        assert!(publish_assets(&store, vec![(first.clone(), wav), (last, video)], &AtomicBool::new(false), || Ok(())).is_err());
+        assert!(!store.path(&first)?.exists());
+        assert!(ownership_files(store.root()).is_empty());
+        assert_eq!(fs::read(collision)?, b"keep this");
         Ok(())
     }
 
