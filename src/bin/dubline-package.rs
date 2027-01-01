@@ -155,6 +155,9 @@ fn main() -> Result<()> {
     add("cloudflared.exe", &tunnel)?;
     add("LICENSE", &fs::read(root.join("LICENSE"))?)?;
     add("README.md", &fs::read(root.join("README.md"))?)?;
+    for guide in ["docs/mcp.md", "docs/mcp-media.md"] {
+        add(guide, &fs::read(root.join(guide))?)?;
+    }
     for (component, files) in &licenses {
         for (file, bytes) in files {
             add(&format!("Third-party licenses/{component}/{file}"), bytes)?;

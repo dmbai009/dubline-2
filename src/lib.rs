@@ -7,6 +7,7 @@ pub mod free;
 pub mod fx;
 pub mod install;
 pub mod loudness;
+pub mod mcp;
 pub mod media;
 pub mod mkv;
 pub mod model;

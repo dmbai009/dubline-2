@@ -39,6 +39,7 @@ enum SettingsTab {
     Interface,
     Storage,
     Notifications,
+    Assistant,
     Room,
 }
 

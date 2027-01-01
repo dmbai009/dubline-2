@@ -308,6 +308,35 @@ fn an_edit_made_just_before_joining_is_there_after_leaving() -> Result<()> {
 }
 
 #[test]
+fn a_file_arriving_while_recording_keeps_the_playhead_and_only_releases_its_waveform() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_host, mut app) = joined_room(dir.path())?;
+    let key = "recordings/waiting.wav";
+    let other = "recordings/another.wav";
+    assert!(app.wave(key).is_none() && app.wave(other).is_none());
+    assert!(matches!(app.wave_state(key), Some(waves::WaveState::Waiting)));
+    let serial = app.transport.serial;
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.transport.arming = Some((RecordTarget::Line(1), cancel.clone()));
+    app.transport.position = 1.2;
+    app.transport.range = Some((1., 2.));
+    let progress = live::Progress {
+        transfer: crate::room::SyncProgress { files_total: 2, files_done: 1, ..Default::default() },
+        installed: Some(key.to_owned()),
+        started: Instant::now(),
+    };
+    app.events.send(Event::Download(app.guest_generation, Some(progress)))?;
+    app.process_events();
+    assert!(app.wave_state(key).is_none());
+    assert!(matches!(app.wave_state(other), Some(waves::WaveState::Waiting)));
+    assert_eq!(app.transport.position, 1.2);
+    assert_eq!(app.transport.range, Some((1., 2.)));
+    assert_eq!(app.transport.serial, serial);
+    assert!(app.transport.arming.is_some() && !cancel.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[test]
 fn a_scene_that_cannot_be_saved_keeps_the_guest_out() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut app, _) = local(&dir.path().join("guest"))?;

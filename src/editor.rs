@@ -171,6 +171,9 @@ pub enum SceneOp {
     /// Renames a track, merging it into an existing one of that name.
     RenameTrack { from: String, to: String },
     SetCharacter { ids: Vec<u64>, character: String },
+    /// One host-reviewed casting pass. Include the original rows to reject
+    /// concurrent edits, even when the role itself did not change.
+    AssignRoles(Vec<(Line, String)>),
     ProjectMix(Mix),
     RoleEffects { role: String, chain: Chain },
     /// Saves a role's shared chain into its role preset and links the role to it.
@@ -468,6 +471,23 @@ pub fn apply_op(scene: &mut Scene, trash: &mut Vec<Line>, op: SceneOp) -> Result
                 for line in bin.iter_mut().filter(|line| line.character == from) {
                     line.character = to.clone();
                 }
+            }
+        }
+        SceneOp::AssignRoles(assignments) => {
+            ensure!(!assignments.is_empty() && assignments.len() <= staged.lines.len(), "Invalid role batch");
+            let index: BTreeMap<_, _> = staged.lines.iter().enumerate().map(|(i, line)| (line.id, i)).collect();
+            let mut roles: BTreeSet<_> = staged.roles.iter().cloned().collect();
+            let mut seen = BTreeSet::new();
+            for (expected, role) in assignments {
+                ensure!(seen.insert(expected.id), "Duplicate line");
+                let line = &mut staged.lines[*index.get(&expected.id).context("Line no longer exists")?];
+                ensure!(*line == expected && line.character != role, "Line changed, refresh assignments");
+                if roles.insert(role.clone()) {
+                    valid_name(&role)?;
+                    staged.roles.push(role.clone());
+                }
+                line.character = role;
+                line.claimed_by = None;
             }
         }
         SceneOp::SetCharacter { ids, character } => {

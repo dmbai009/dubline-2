@@ -2055,7 +2055,7 @@ impl Studio {
             self.status("status.takeHidden");
             return;
         }
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.awaiting_file(&clip.asset) {
             return;
         }
         self.free_view.audition = Some(clip.id.clone());

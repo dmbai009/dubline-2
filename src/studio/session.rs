@@ -55,6 +55,8 @@ pub(super) struct GuestSession {
     pub last_poll: Instant,
     /// The live room session; polling takes over when the host has none.
     pub link: Option<live::Live>,
+    /// Shared by the initial download, live updates and legacy polling.
+    pub downloads: live::Downloads,
     /// The host refused live sessions (an older release): poll it instead.
     pub live_refused: bool,
     /// This guest's presence as the background poll sends it.
@@ -86,6 +88,7 @@ impl GuestSession {
             revision: 0,
             last_poll: Instant::now() - Duration::from_secs(60),
             link: None,
+            downloads: live::Downloads::default(),
             live_refused: false,
             poll_presence: Arc::default(),
             peer_server: None,

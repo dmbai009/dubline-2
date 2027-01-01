@@ -92,6 +92,16 @@ While others are recording you can hide Dubline to the **notification area**: it
 | **F** | Video full screen |
 | **F1** | All shortcuts |
 
+## Assistant and room downloads in dev.18
+
+In a dubbing scene, open **Settings → Personal → AI assistant · MCP**. To try local voice grouping, label several clean examples of at least two speakers and click **Analyze original**. Unlabelled subtitles can also be grouped under temporary voice names. Listen to the original and review the proposed matches before applying. Music, off-screen dialogue and overlapping speech can produce wrong matches.
+
+For an external agent, enable MCP for this scene and use **Copy Codex config**. Other MCP clients can launch this same `dubline.exe` with the single argument `--mcp` over stdio. Start with `dubline_project`, then `dubline_lines`. Local clients under your account can read captions and request frames or short audio clips. The client may forward these to a model provider. Only connect trusted clients with participants' consent. Access is off by default, limited to the active solo or hosted dubbing scene, and ends on scene switch or exit. Enable proposals separately to review role assignment, effects, retakes and level changes. Only the user can apply a batch. Ctrl+Z undoes it.
+
+Guests enter the studio after the first scene snapshot. The timeline and chat are available during downloads. Up to three transfers prioritize source media and takes near the playhead. Video opens when the entire file passes verification. Restart playback to include newly received takes. Two dev.18 endpoints support lossless WAV compression, byte progress, speed and ETA. Reconnecting with the same storage can resume saved partial transfers.
+
+[Руководство по подключению и разметке](docs/mcp.md)
+
 ## Requirements
 
 - Windows 10 or 11, 64-bit. Windows *N* editions need Microsoft's Media Feature Pack.

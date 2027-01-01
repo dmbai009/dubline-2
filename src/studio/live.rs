@@ -1,23 +1,26 @@
-//! A guest's live room session as the window sees it: room updates reach the window once
-//! the media they use is on disk; everything else goes straight through.
+//! Guests can use the timeline and chat while a scene downloads. The live link and
+//! polling share one downloader, owned by the guest session even during fallback.
 use super::Event;
 use crate::archive::Store;
-use crate::room::{Guest, Link, LinkEvent, MissingMedia, Presence, Snapshot, Timing};
+use crate::model::Scene;
+use crate::room::{Guest, Link, LinkEvent, MissingMedia, Presence, Snapshot, SyncProgress, Timing};
 use crossbeam_channel::Sender;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex, PoisonError,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 /// Time between tries to download what failed.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// Holds room updates back while their media downloads.
+/// A scene can keep receiving updates throughout its initial download. Subsequent
+/// small updates (e.g. one new take) wait for their file so they can play at once.
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     closed: AtomicBool,
+    position_ms: AtomicU64,
     state: Mutex<GateState>,
 }
 
@@ -25,6 +28,10 @@ struct Gate {
 struct GateState {
     /// A download job runs.
     running: bool,
+    /// Metadata for this scene has already reached the window.
+    streaming: bool,
+    identity: Option<(Option<String>, Option<String>)>,
+    cancel: Arc<AtomicBool>,
     /// An update waits for its media, and newer ones wait behind it.
     holding: bool,
     /// The newest update waiting for the job.
@@ -36,14 +43,12 @@ struct GateState {
 
 pub(super) struct Live {
     link: Link,
-    gate: Arc<Gate>,
 }
 
 impl Live {
     /// Starts the session of `guest`; its events reach the window as [`Event::Live`].
-    pub(super) fn start(guest: &Guest, store: Store, generation: u64, events: Sender<Event>, ctx: eframe::egui::Context) -> Self {
-        let gate = Arc::new(Gate::default());
-        let (shared, owner) = (gate.clone(), guest.clone());
+    pub(super) fn start(guest: &Guest, store: Store, generation: u64, events: Sender<Event>, ctx: eframe::egui::Context, shared: Arc<Gate>) -> Self {
+        let owner = guest.clone();
         let link = Link::start(guest, Timing::default(), move |event| match event {
             LinkEvent::Snapshot(snapshot) => admit(&shared, &owner, &store, generation, &events, &ctx, snapshot),
             event => {
@@ -51,7 +56,7 @@ impl Live {
                 ctx.request_repaint();
             }
         });
-        Self { link, gate }
+        Self { link }
     }
 
     pub(super) fn set_presence(&self, presence: Presence) {
@@ -63,9 +68,105 @@ impl Live {
     }
 }
 
-impl Drop for Live {
+#[derive(Default)]
+pub(super) struct Downloads(pub(super) Arc<Gate>);
+
+impl Downloads {
+    pub(super) fn reconnecting() -> Self {
+        let downloads = Self::default();
+        downloads.0.state.lock().unwrap_or_else(PoisonError::into_inner).streaming = true;
+        downloads
+    }
+
+    pub(super) fn seek(&self, position: f64) {
+        self.0.position_ms.store((position * 1000.) as u64, Ordering::Relaxed);
+    }
+
+    /// The window accepts the join snapshot immediately. Do not depend on a
+    /// second snapshot arriving: a polling host may stay on that revision.
+    pub(super) fn begin(&self, guest: Guest, store: Store, generation: u64, events: Sender<Event>, ctx: eframe::egui::Context, snapshot: Snapshot) {
+        let gate = self.0.clone();
+        let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.identity = Some(identity(&snapshot));
+        state.running = true;
+        state.streaming = true;
+        state.latest = Some(snapshot);
+        drop(state);
+        std::thread::spawn(move || download(&gate, &guest, &store, generation, &events, &ctx));
+    }
+}
+
+impl Drop for Downloads {
     fn drop(&mut self) {
-        self.gate.closed.store(true, Ordering::Release);
+        self.0.closed.store(true, Ordering::Release);
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner).cancel.store(true, Ordering::Release);
+    }
+}
+
+fn identity(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
+    (snapshot.active_session.clone(), snapshot.scene.media.video.clone())
+}
+
+/// Lower numbers are dispatched first. Keep all uses of a split recording:
+/// the playhead can move between queued files.
+struct Priority<'a> {
+    sources: [Option<&'a str>; 3],
+    uses: BTreeMap<&'a str, Vec<(u64, u64)>>,
+}
+
+impl<'a> Priority<'a> {
+    fn new(scene: &'a Scene) -> Self {
+        let sources = [scene.media.video.as_deref(), scene.original_audio(), scene.backing_audio()];
+        let mut uses = BTreeMap::<_, Vec<_>>::new();
+        let mut insert = |asset: &'a str, start: f64, end: f64| {
+            uses.entry(asset).or_default().push(((start * 1000.) as u64, (end * 1000.) as u64));
+        };
+        for line in &scene.lines {
+            for name in line.take.asset.iter().chain(&line.reference) {
+                insert(name, line.start, line.end);
+            }
+        }
+        for clip in &scene.clips {
+            insert(&clip.asset, clip.start, clip.start + clip.source_out - clip.source_in);
+        }
+        Self { sources, uses }
+    }
+
+    fn rank(&self, name: &str, position: u64) -> u64 {
+        if let Some(index) = self.sources.iter().position(|&asset| asset == Some(name)) {
+            return index as u64;
+        }
+        self.uses.get(name).into_iter().flatten()
+            .map(|&(start, end)| {
+                // Prefer upcoming speech to an equally close past line.
+                let distance = start.saturating_sub(position).max(position.saturating_sub(end).saturating_mul(2));
+                distance.saturating_add(3)
+            })
+            .min().unwrap_or(u64::MAX)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Progress {
+    pub transfer: SyncProgress,
+    /// Only invalidate this waveform while the batch is still downloading.
+    pub installed: Option<String>,
+    pub started: Instant,
+}
+
+impl Progress {
+    pub(super) fn percent(&self) -> u8 {
+        (self.transfer.fraction() * 100.) as u8
+    }
+
+    /// Compressed bytes measure network use. ETA depends on how quickly
+    /// original bytes are being reconstructed, excluding resumed prefixes.
+    pub(super) fn speed_and_eta(&self) -> (f64, Option<u64>) {
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let remaining = self.transfer.total.saturating_sub(self.transfer.done);
+        let eta = (remaining != 0 && self.transfer.transferred != 0)
+            .then(|| (remaining as f64 * elapsed / self.transfer.transferred as f64).ceil() as u64);
+        (self.transfer.wire_bytes as f64 / elapsed, eta)
     }
 }
 
@@ -75,21 +176,42 @@ fn missing(snapshot: &Snapshot, store: &Store, guest: &Guest) -> BTreeSet<String
     names.filter(|name| guest.needs_media(store, name)).map(str::to_owned).collect()
 }
 
-fn admit(gate: &Arc<Gate>, guest: &Guest, store: &Store, generation: u64, events: &Sender<Event>, ctx: &eframe::egui::Context, snapshot: Snapshot) {
+pub(super) fn admit(gate: &Arc<Gate>, guest: &Guest, store: &Store, generation: u64, events: &Sender<Event>, ctx: &eframe::egui::Context, snapshot: Snapshot) {
     let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
-    // Updates keep their order: while one waits for its media, newer ones wait behind it.
-    if state.holding {
-        state.latest = Some(snapshot);
+    if gate.closed.load(Ordering::Acquire) {
         return;
     }
-    let missing = missing(&snapshot, store, guest);
-    if missing.is_subset(&state.absent) {
-        // Files the scene no longer uses are not asked for any more.
-        state.absent = missing;
-        let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
-        drop(state);
+    let next = identity(&snapshot);
+    if let Some(previous) = &state.identity && *previous != next {
+        // A host can also rotate the session id while replacing a single take.
+        // In that case preserve the ordinary "ready before shown" guarantee.
+        let new_video = previous.1 != next.1 && next.1.is_some();
+        state.cancel.store(true, Ordering::Release);
+        state.cancel = Arc::default();
+        if !state.absent.is_empty() {
+            let assets = snapshot.scene.asset_refs();
+            state.absent.retain(|name| assets.contains(name.as_str()));
+        }
+        state.streaming |= new_video;
+    }
+    state.identity = Some(next);
+    // Updates keep their order: while one waits for its media, newer ones wait behind it.
+    if state.streaming {
+        let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot.clone())));
         ctx.request_repaint();
+    } else if state.holding {
+        state.latest = Some(snapshot);
         return;
+    } else {
+        let missing = missing(&snapshot, store, guest);
+        if missing.is_subset(&state.absent) {
+            // Files the scene no longer uses are not asked for any more.
+            state.absent = missing;
+            let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
+            drop(state);
+            ctx.request_repaint();
+            return;
+        }
     }
     state.holding = true;
     state.latest = Some(snapshot);
@@ -119,12 +241,23 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let fetch = |names: &[&str]| {
-        let report = |fraction: f32| {
-            let _ = events.send(Event::Download(generation, Some(fraction)));
+    let fetch = |names: &[&str], cancel: &AtomicBool, priority: Option<&(dyn Fn(&str) -> u64 + Sync)>| {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let sent = std::cell::Cell::new(None::<Instant>);
+        let report = |transfer: SyncProgress| {
+            let installed = transfer.installed.and_then(|index| names.get(index).map(|name| name.to_string()));
+            if installed.is_none() && sent.get().is_some_and(|at| at.elapsed() < Duration::from_millis(120)) {
+                return;
+            }
+            sent.set(Some(Instant::now()));
+            let _ = events.send(Event::Download(generation, Some(Progress { transfer, installed, started })));
             ctx.request_repaint();
         };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guest.sync_files(store, names, None, &gate.closed, &report)))
+        report(SyncProgress { files_total: names.len(), ..SyncProgress::default() });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guest.sync_files_progress(store, names, None, cancel, priority, &report)))
             .unwrap_or_else(|payload| Err(anyhow::anyhow!("Internal error: {}", crate::recovery::panic_message(payload.as_ref()))))
     };
     // A file can be missing or the local disk full while the link is healthy. Each problem is
@@ -142,7 +275,7 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
         ctx.request_repaint();
     };
     loop {
-        let update = {
+        let (update, cancel) = {
             let mut state = lock();
             if gate.closed.load(Ordering::Acquire) {
                 state.running = false;
@@ -158,7 +291,7 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
                 }
                 return;
             }
-            update
+            (update, state.cancel.clone())
         };
         let Some(snapshot) = update else {
             pause();
@@ -168,11 +301,11 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
                 if interrupted() {
                     break;
                 }
-                match fetch(&[name.as_str()]) {
+                match fetch(&[name.as_str()], &cancel, None) {
                     Ok(()) => {
                         lock().absent.remove(name);
                     }
-                    Err(error) if gate.closed.load(Ordering::Acquire) => drop(error),
+                    Err(error) if cancel.load(Ordering::Acquire) => drop(error),
                     Err(error) => {
                         tell(&error, &mut last_error);
                         if !error.is::<MissingMedia>() {
@@ -187,10 +320,12 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
         };
         let (wanted, absent) = (missing(&snapshot, store, guest), lock().absent.clone());
         let new: Vec<&str> = wanted.difference(&absent).map(String::as_str).collect();
-        let result = fetch(&new);
+        let index = Priority::new(&snapshot.scene);
+        let rank = |name: &str| index.rank(name, gate.position_ms.load(Ordering::Relaxed));
+        let result = fetch(&new, &cancel, Some(&rank));
         let _ = events.send(Event::Download(generation, None));
         ctx.request_repaint();
-        if gate.closed.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             continue;
         }
         let failure = result.err();
@@ -200,11 +335,22 @@ fn download(gate: &Gate, guest: &Guest, store: &Store, generation: u64, events: 
             pause();
             continue;
         }
+        let pending = missing(&snapshot, store, guest);
         {
             let mut state = lock();
-            state.absent = missing(&snapshot, store, guest);
+            if cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            state.absent = pending;
             state.holding = state.latest.is_some();
-            let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
+            if state.streaming {
+                state.streaming = state.holding;
+                if !new.is_empty() {
+                    let _ = events.send(Event::MediaArrived(generation));
+                }
+            } else {
+                let _ = events.send(Event::Live(generation, LinkEvent::Snapshot(snapshot)));
+            }
         }
         if let Some(error) = failure {
             tell(&error, &mut last_error);
@@ -337,6 +483,86 @@ mod tests {
     }
 
     #[test]
+    fn network_speed_excludes_compression_and_eta_excludes_already_resumed_bytes() {
+        let progress = Progress {
+            transfer: SyncProgress {
+                done: 900_000, total: 1_000_000, transferred: 200_000, wire_bytes: 100_000,
+                files_done: 1, files_total: 3, installed: None,
+            },
+            started: Instant::now() - Duration::from_secs(10),
+            installed: None,
+        };
+        let (speed, eta) = progress.speed_and_eta();
+        assert!((9_000.0..=10_000.0).contains(&speed));
+        assert!(matches!(eta, Some(5 | 6)));
+        assert_eq!(progress.percent(), 90);
+    }
+
+    #[test]
+    fn seeking_reorders_the_unstarted_takes_but_not_the_sources() {
+        let mut scene = Scene::new("Test".into());
+        scene.media.video = Some("video".into());
+        scene.media.original = Some("audio".into());
+        for (name, start) in [("first", 0.), ("later", 40.), ("last", 60.)] {
+            let mut line = Line { start, end: start + 10., ..Line::default() };
+            line.take.asset = Some(name.into());
+            scene.lines.push(line);
+        }
+        let index = Priority::new(&scene);
+        let order = |position| {
+            let mut queue = ["history", "last", "later", "first", "audio", "video"];
+            queue.sort_by_key(|name| index.rank(name, position));
+            queue
+        };
+        assert_eq!(order(0), ["video", "audio", "first", "later", "last", "history"]);
+        assert_eq!(order(45_000), ["video", "audio", "later", "last", "first", "history"]);
+        assert_eq!(order(65_000), ["video", "audio", "last", "later", "first", "history"]);
+    }
+
+    #[test]
+    fn the_first_snapshot_downloads_even_if_there_is_no_live_link_or_new_revision() -> Result<()> {
+        let room = Room::open()?;
+        let name = file(&room.theirs, b"initial")?;
+        let initial = room.update("first", Some(&name))?;
+        let media = Downloads::default();
+        media.begin(room.guest.clone(), room.ours.clone(), GENERATION, room.sender.clone(), eframe::egui::Context::default(), initial);
+        assert!(matches!(room.next(10), Some(Event::MediaArrived(GENERATION))));
+        assert_eq!(std::fs::read(room.ours.path(&name)?)?, b"initial");
+        assert!(!room.guest.needs_media(&room.ours, &name));
+        eventually("initial download ends", || !media.0.state.lock().unwrap().running)?;
+        assert!(room.events.is_empty(), "The join snapshot must not replay after the media arrives");
+        Ok(())
+    }
+
+    #[test]
+    fn changes_pass_immediately_during_initial_sync_and_a_scene_switch_cancels_the_old_queue() -> Result<()> {
+        let room = Room::open()?;
+        let name = file(&room.theirs, b"first")?;
+        let next = file(&room.theirs, b"second")?;
+        let media = Downloads::default();
+        // Hold the worker until both updates have been admitted.
+        let cancel = {
+            let mut state = media.0.state.lock().unwrap();
+            state.streaming = true;
+            state.running = true;
+            state.cancel.clone()
+        };
+        room.admit(&media.0, room.update("chat", Some(&name))?);
+        assert_eq!(caption(room.events.try_recv().ok())?, "chat");
+        assert!(!cancel.load(Ordering::Acquire));
+        let mut switched = room.update("another scene", Some(&next))?;
+        switched.active_session = Some("second".to_owned());
+        room.admit(&media.0, switched);
+        assert_eq!(caption(room.events.try_recv().ok())?, "another scene");
+        assert!(cancel.load(Ordering::Acquire));
+        download(&media.0, &room.guest, &room.ours, GENERATION, &room.sender, &eframe::egui::Context::default());
+        assert!(matches!(room.next(10), Some(Event::MediaArrived(GENERATION))));
+        assert!(!room.ours.path(&name)?.exists());
+        assert_eq!(std::fs::read(room.ours.path(&next)?)?, b"second");
+        Ok(())
+    }
+
+    #[test]
     fn a_replaced_recording_is_repaired_before_showing_the_update() -> Result<()> {
         let room = Room::open()?;
         let key = file(&room.theirs, b"good")?;
@@ -380,8 +606,11 @@ mod tests {
         };
         assert_eq!(caption(Some(shown))?, "with media");
         assert_eq!(std::fs::read(room.ours.path(&there)?)?, b"a take of the host", "The file came before the update");
-        assert_eq!(progress.pop(), Some(None), "The progress bar goes away");
-        assert!(progress.iter().all(|fraction| fraction.is_some_and(|fraction| (0.0..=1.0).contains(&fraction))), "{progress:?}");
+        assert!(matches!(progress.pop(), Some(None)), "The progress bar goes away");
+        assert!(progress.iter().all(|p| p.as_ref().is_some_and(|p| (0.0..=1.0).contains(&p.transfer.fraction()))), "{progress:?}");
+        let last = progress.last().unwrap().as_ref().unwrap();
+        assert_eq!(last.transfer.files_done, 1);
+        assert_eq!(last.installed.as_deref(), Some(there.as_str()));
         eventually("the download job ends", || !gate.state.lock().unwrap().running)
     }
 
@@ -475,7 +704,7 @@ mod tests {
         let room = Room::open()?;
         let (snapshot, _) = room.update_with_lost_file("late")?;
         let waiting = |snapshot| Mutex::new(GateState { running: true, latest: Some(snapshot), ..GateState::default() });
-        let gate = Gate { closed: AtomicBool::new(false), state: waiting(snapshot.clone()) };
+        let gate = Gate { state: waiting(snapshot.clone()), ..Default::default() };
         std::thread::scope(|scope| -> Result<()> {
             let job = scope.spawn(|| download(&gate, &room.guest, &room.ours, GENERATION, &room.sender, &eframe::egui::Context::default()));
             let told = room.failure();
@@ -486,7 +715,7 @@ mod tests {
         assert!(!room.events.try_iter().any(|event| matches!(event, Event::MediaFailed(..))), "No second message");
         assert!(!gate.state.lock().unwrap().running);
         // Closed before it starts, a job does nothing at all.
-        let gate = Gate { closed: AtomicBool::new(true), state: waiting(snapshot) };
+        let gate = Gate { closed: AtomicBool::new(true), state: waiting(snapshot), ..Default::default() };
         download(&gate, &room.guest, &room.ours, GENERATION, &room.sender, &eframe::egui::Context::default());
         assert!(room.events.is_empty() && !gate.state.lock().unwrap().running);
         Ok(())
@@ -500,7 +729,8 @@ mod tests {
         scene.lines[0].reference = Some(there.clone());
         room.host.replace(scene, Vec::new())?;
         std::fs::remove_file(room.theirs.path(&there)?)?;
-        let _live = Live::start(&room.guest, room.ours.clone(), GENERATION, room.sender.clone(), eframe::egui::Context::default());
+        let media = Downloads::default();
+        let _live = Live::start(&room.guest, room.ours.clone(), GENERATION, room.sender.clone(), eframe::egui::Context::default(), media.0.clone());
         let expected = room.host.snapshot().scene.lines[0].clone();
         room.host.apply(Edit::UpdateLine { line: Line { caption: "Edited".into(), ..expected.clone() }, expected })?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -559,7 +789,8 @@ mod tests {
         let port = far_away(room.host.port, Duration::from_millis(40))?;
         let invite = room.host.invite("127.0.0.1").replace(&format!(":{}#", room.host.port), &format!(":{port}#"));
         let guest = Guest::join(&invite, &room.host.code, "Cid")?;
-        let _live = Live::start(&guest, room.ours.clone(), GENERATION, room.sender.clone(), eframe::egui::Context::default());
+        let media = Downloads::default();
+        let _live = Live::start(&guest, room.ours.clone(), GENERATION, room.sender.clone(), eframe::egui::Context::default(), media.0.clone());
         let wait = |wanted: &dyn Fn(&Event) -> bool| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(60);
             while !wanted(&room.events.recv_deadline(deadline)?) {}

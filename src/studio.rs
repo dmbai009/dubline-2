@@ -28,6 +28,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod assistant;
 mod dialogs;
 mod diagnostics;
 mod effects;
@@ -250,6 +251,9 @@ struct Transport {
     serial: u64,
     /// An output is being prepared.
     pending: bool,
+    /// An asset arrived while preparing output. It may play once, but must
+    /// not become the reusable mix for the next start.
+    stale: bool,
     /// A recording waits for its listening mix. No microphone is open yet.
     arming: Option<(RecordTarget, Arc<AtomicBool>)>,
     rate: f64,
@@ -257,7 +261,7 @@ struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
-        Self { position: 0.0, range: None, playback: None, prepared: None, serial: 0, pending: false, arming: None, rate: 1.0 }
+        Self { position: 0.0, range: None, playback: None, prepared: None, serial: 0, pending: false, stale: false, arming: None, rate: 1.0 }
     }
 }
 
@@ -365,7 +369,7 @@ enum Event {
     GuestSnapshot(u64, Result<(crate::room::PollAnswer, u32)>),
     /// What the live room session of guest generation `0` reports.
     Live(u64, crate::room::LinkEvent),
-    Download(u64, Option<f32>),
+    Download(u64, Option<live::Progress>),
     MediaFailed(u64, String),
     /// Files the host was missing arrived after the scene that uses them.
     MediaArrived(u64),
@@ -393,6 +397,7 @@ enum Event {
 }
 
 pub struct Studio {
+    assistant: assistant::Assistant,
     ctx: Context,
     gpu: String,
     diagnostic_log: diagnostics::History,
@@ -540,7 +545,7 @@ pub struct Studio {
     last_upload: Instant,
     upload_failures: u32,
     ping: Option<u32>,
-    download: Option<f32>,
+    download: Option<live::Progress>,
     clock_offset: i64,
     peers: BTreeMap<String, crate::room::PeerStatus>,
     data_dir: PathBuf,
@@ -737,6 +742,7 @@ impl Studio {
             ctx,
             gpu,
             diagnostic_log: diagnostics::History::default(),
+            assistant: assistant::Assistant::default(),
             settings_path,
             store,
             library,
@@ -1345,6 +1351,7 @@ impl Studio {
         self.note_saved(SceneEntry::of(&id, &scene, model::timestamp_ms()));
         self.prefs.active_scene = Some(id);
         self.unread_scene = None;
+        self.assistant = assistant::Assistant::default();
         self.scene = scene;
         self.trash = trash;
         self.waves.retain_scene(&self.scene);
@@ -1371,6 +1378,12 @@ impl Studio {
             display.clear();
         }
         self.info = None;
+        self.load_video();
+    }
+
+    /// A newly downloaded video must not reset a guest's playhead, selection,
+    /// recording or audio playback.
+    fn load_video(&mut self) {
         let path = self
             .scene
             .media
@@ -1388,6 +1401,27 @@ impl Studio {
         self.preview.load(self.local_video.clone().or(path));
     }
 
+    fn refresh_media(&mut self, installed: Option<&str>) {
+        if let Some(name) = installed {
+            self.waves.states.remove(name);
+        } else {
+            self.waves.media_arrived();
+        }
+        // Leave an in-flight playback or microphone start alone. Future starts
+        // will include recordings that were absent from the previous mix.
+        self.transport.prepared = None;
+        self.transport.stale = true;
+        if self.info.is_none() && self.local_video.is_none()
+            && (installed.is_none() || self.scene.media.video.as_deref() == installed)
+            && self.scene.media.video.as_deref().and_then(|name| self.store.path(name).ok()).is_some_and(|path| path.is_file())
+            && !self.preview_failed
+        {
+            self.load_video();
+            self.preview_failed = self.info.is_none();
+            self.preview.request(self.transport.position);
+        }
+    }
+
     /// Shows a new state of the scene and its trash, whoever changed it.
     fn adopt(&mut self, scene: Scene, trash: Vec<Line>) {
         let current_line = self.draft.as_ref().map(|draft| draft.id);
@@ -1398,6 +1432,7 @@ impl Studio {
         let video_changed = scene.media.video != self.scene.media.video;
         let changed = scene != self.scene || trash != self.trash;
         if scene != self.scene {
+            self.assistant.changed();
             self.reconcile_timeline_drag(&scene);
             self.invalidate_mix();
             self.waves.retain_scene(&scene);
@@ -2154,6 +2189,7 @@ impl Studio {
     ) {
         self.stop();
         self.transport.pending = true;
+        self.transport.stale = false;
         let serial = self.transport.serial;
         self.job_or(
             move || Event::Output { serial, mixer: setup(), from, until, update_position },
@@ -2214,6 +2250,9 @@ impl Studio {
             ));
             return;
         }
+        if self.awaiting_file(&reference.asset) {
+            return;
+        }
         let (store, cache) = (self.store.clone(), self.mix_cache.clone());
         let (from, to, offset) = (reference.from, reference.to, reference.offset);
         self.queue_play(from, to, false, move || Mixer::reference_cached(&store.path(&reference.asset)?, offset, &cache));
@@ -2260,9 +2299,20 @@ impl Studio {
         scene
     }
 
+    fn awaiting_file(&mut self, name: &str) -> bool {
+        if self.session.guest().is_some_and(|guest| guest.needs_media(&self.store, name)) {
+            self.status("media.transfer.pendingFile");
+            return true;
+        }
+        false
+    }
+
     fn audition(&mut self, line: Line, take: Take) {
         if !self.can_hear(&line, &take) {
             self.status("status.takeHidden");
+            return;
+        }
+        if take.asset.as_deref().is_some_and(|name| self.awaiting_file(name)) {
             return;
         }
         let (scene, store, cache) = (self.scene.clone(), self.store.clone(), self.mix_cache.clone());
@@ -3060,6 +3110,7 @@ impl Studio {
         }
         let Some(session) = self.session.joined_mut() else { return };
         *session.poll_presence.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = own.clone();
+        session.downloads.seek(self.transport.position);
         // Media this guest holds, offered to the others (refreshed while the room runs).
         let offer = (session.peer_announced.elapsed() > Duration::from_secs(20)).then(|| {
             self.scene
@@ -3072,15 +3123,18 @@ impl Studio {
         // Guests keep a live session that pushes room updates; they poll only hosts without.
         if session.link.is_none() && !session.live_refused && !session.polling {
             let (store, events, ctx) = (self.store.clone(), self.events.clone(), self.ctx.clone());
-            session.link = Some(live::Live::start(&session.guest, store, self.guest_generation, events, ctx));
+            session.link = Some(live::Live::start(&session.guest, store, self.guest_generation, events, ctx, session.downloads.0.clone()));
         }
         if let Some(live) = &session.link {
             live.set_presence(own);
-            live.set_activity(self.download.map(|fraction| (fraction * 100.0) as u8));
+            live.set_activity(self.download.as_ref().map(live::Progress::percent));
             if let (Some(server), Some(assets)) = (&session.peer_server, offer) {
                 session.peer_announced = Instant::now();
                 let (offer, guest, store) = (server.offer(), session.guest.clone(), self.store.clone());
-                std::thread::spawn(move || guest.announce(offer.share(&store, assets)));
+                std::thread::spawn(move || {
+                    let held = assets.into_iter().filter(|name| !guest.needs_media(&store, name)).collect();
+                    guest.announce(offer.share(&store, held));
+                });
             }
             return;
         }
@@ -3093,7 +3147,8 @@ impl Studio {
             let fast = self.scene.editor_mode == EditorMode::Edit || self.scene.free();
             let delay = guest_interval(fast, &self.remote_presence).saturating_sub(session.last_poll.elapsed());
             let (generation, revision, store) = (self.guest_generation, session.revision, self.store.clone());
-            let (ping, activity) = (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8));
+            let (ping, activity) = (self.ping, self.download.as_ref().map(live::Progress::percent));
+            let gate = session.downloads.0.clone();
             let (events, ctx) = (self.events.clone(), self.ctx.clone());
             let (known_presence, known_peers) = (self.remote_presence.clone(), self.peers.clone());
             let inputs = session.poll_presence.clone();
@@ -3106,13 +3161,16 @@ impl Studio {
                     generation,
                     (|| {
                         std::thread::sleep(delay);
-                        let mut peer = offer.map(|(offer, assets)| offer.share(&store, assets));
+                        let mut peer = offer.map(|(offer, assets)| {
+                            let held = assets.into_iter().filter(|name| !guest.needs_media(&store, name)).collect();
+                            offer.share(&store, held)
+                        });
                         let mut ping = ping;
                         let patience = Instant::now() + Duration::from_secs(3);
                         loop {
                             let started = Instant::now();
                             let own = inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                            let answer = guest.poll_full(revision, ping, activity, Some(own), peer.take())?;
+                            let mut answer = guest.poll_full(revision, ping, activity, Some(own), peer.take())?;
                             let rtt = started.elapsed().as_millis().min(60_000) as u32;
                             let shown = |peers: &BTreeMap<String, crate::room::PeerStatus>| -> Vec<(String, Option<u8>)> {
                                 peers.iter().map(|(name, status)| (name.clone(), status.activity)).collect()
@@ -3126,20 +3184,8 @@ impl Studio {
                                 std::thread::sleep(guest_interval(fast, &answer.presence).saturating_sub(started.elapsed()));
                                 continue;
                             }
-                            if let Some(snapshot) = &answer.snapshot {
-                                let report = |fraction: f32| {
-                                    let _ = events.send(Event::Download(generation, Some(fraction)));
-                                    ctx.request_repaint();
-                                };
-                                let result = guest.sync_on_join(&store, snapshot, &AtomicBool::new(false), &report);
-                                let _ = events.send(Event::Download(generation, None));
-                                match result {
-                                    // The next update of the room tries these files again.
-                                    Err(error) if error.is::<crate::room::MissingMedia>() => {
-                                        let _ = events.send(Event::MediaFailed(generation, format!("{error:#}")));
-                                    }
-                                    result => result?,
-                                }
+                            if let Some(snapshot) = answer.snapshot.take() {
+                                live::admit(&gate, &guest, &store, generation, &events, &ctx, snapshot);
                             }
                             return Ok((answer, rtt));
                         }
@@ -3232,7 +3278,7 @@ impl Studio {
                 Event::Output { serial, mixer, from, until, update_position } if serial == self.transport.serial => {
                     self.transport.pending = false;
                     let output = mixer.and_then(|mixer| {
-                        if update_position {
+                        if update_position && !self.transport.stale {
                             self.transport.prepared = Some(mixer.clone());
                         }
                         let rate = if update_position { self.transport.rate } else { 1.0 };
@@ -3282,6 +3328,10 @@ impl Studio {
                         self.session = Session::Joined(Box::new(GuestSession::new(guest)));
                         self.joined_sharing();
                         self.guest_generation += 1;
+                        if let Some(session) = self.session.joined() {
+                            session.downloads.begin(session.guest.clone(), self.store.clone(), self.guest_generation,
+                                self.events.clone(), self.ctx.clone(), snapshot.clone());
+                        }
                         let hidden = snapshot.scene.blind_players.contains(&self.prefs.name);
                         if !snapshot.version.is_empty() && snapshot.version != env!("CARGO_PKG_VERSION") {
                             let lang = self.prefs.locale;
@@ -3460,6 +3510,8 @@ impl Studio {
                             session.polling = false;
                             session.revision = 0;
                             session.link = None;
+                            session.downloads = live::Downloads::reconnecting();
+                            self.download = None;
                             session.awaiting_snapshot = true;
                             session.confirmed.clear();
                             session.edit_in_flight = false;
@@ -3493,7 +3545,18 @@ impl Studio {
                         }
                     }
                 }
-                Event::Download(generation, fraction) if generation == self.guest_generation => self.download = fraction,
+                Event::Download(generation, progress) if generation == self.guest_generation => {
+                    if let Some(name) = progress.as_ref().and_then(|p| p.installed.as_deref()) {
+                        self.refresh_media(Some(name));
+                    }
+                    if let (Some(previous), Some(current)) = (&self.download, &progress)
+                        && previous.started == current.started && previous.transfer.files_total > current.transfer.files_total
+                    {
+                        // Files already cached were verified before any new transfer started.
+                        self.refresh_media(None);
+                    }
+                    self.download = progress;
+                }
                 Event::MediaFailed(generation, message) if generation == self.guest_generation => {
                     // Told once, however often a reconnection or a new update finds it again.
                     if self.session.joined_mut().is_some_and(|session| !session.media_told.insert(message.clone())) {
@@ -3507,11 +3570,7 @@ impl Studio {
                     if let Some(session) = self.session.joined_mut() {
                         session.media_told.clear();
                     }
-                    self.waves.media_arrived();
-                    self.invalidate_mix();
-                    if self.info.is_none() && self.scene.media.video.is_some() {
-                        self.reload_video();
-                    }
+                    self.refresh_media(None);
                 }
                 Event::FxPreview(serial, result) => self.fx_preview_ready(serial, result),
                 Event::Tools(tools) => self.launch.tools = Some(tools),
@@ -3886,6 +3945,7 @@ impl eframe::App for Studio {
         self.native_logic(ctx, frame);
         self.background_logic(ctx, frame);
         self.process_events();
+        self.poll_assistant();
         self.notice_task();
         // While hidden no pass reads input, so what the last one saw is still there.
         let dropped: Vec<PathBuf> = if self.background.hidden {
@@ -4990,6 +5050,7 @@ impl Studio {
         }
         self.store = store;
         self.library = library;
+        self.assistant = assistant::Assistant::default();
         self.reset_cache_scan();
         self.storage_problem = None;
         self.waves = waves::Waves::default();
@@ -5557,11 +5618,10 @@ impl Studio {
             return;
         }
         self.prefs.name = self.prefs.name.trim().to_owned();
-        let (invite, code, name, store) = (
+        let (invite, code, name) = (
             self.invite_input.trim().to_owned(),
             self.invite_code.trim().to_owned(),
             self.prefs.name.clone(),
-            self.store.clone(),
         );
         let device = self.prefs.device.clone();
         self.diagnostic_log.joining(&invite);
@@ -5570,22 +5630,8 @@ impl Studio {
         self.job(move || {
             let result = (|| {
                 let guest = Guest::join_as(&invite, &code, &name, &device)?;
-                let last = std::cell::Cell::new(0);
-                let report = |fraction: f32| {
-                    let percent = (fraction * 100.0) as u8;
-                    if last.replace(percent) != percent {
-                        let _ = events.send(Event::JoinProgress(cancel.clone(), fraction));
-                    }
-                };
-                let snapshot = guest.poll(0).and_then(|snapshot| {
-                    let snapshot = snapshot.context("Room snapshot is missing")?;
-                    match guest.sync_on_join(&store, &snapshot, &cancel, &report) {
-                        // The room is usable without them: its live session names the files the
-                        // host is missing and keeps asking for them.
-                        Err(error) if !error.is::<crate::room::MissingMedia>() => Err(error),
-                        _ => Ok(snapshot),
-                    }
-                });
+                let _ = events.send(Event::JoinProgress(cancel.clone(), 0.5));
+                let snapshot = guest.poll(0).and_then(|snapshot| snapshot.context("Room snapshot is missing"));
                 match snapshot {
                     Ok(snapshot) => Ok((guest, snapshot)),
                     Err(error) => {

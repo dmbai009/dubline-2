@@ -1004,7 +1004,7 @@ impl Studio {
         let cache = self.mix_cache.clone();
         let store = self.store.clone();
         type Render = Box<dyn FnOnce() -> Result<Mixer> + Send>;
-        let (key, safe, render): (String, bool, Render) = if let FxScope::Track(id) = &draft.scope {
+        let (key, safe, asset, render): (String, bool, Option<String>, Render) = if let FxScope::Track(id) = &draft.scope {
             // A track's voice plays on one of its clips, with the draft as the track's voice.
             let Some(clip) = draft.sample.and_then(|index| draft.clips.get(index as usize)).and_then(|clip| crate::free::clip(&self.scene, clip)).cloned() else {
                 return;
@@ -1022,7 +1022,7 @@ impl Studio {
             let resolved = crate::free::track_voice(&scene, &track);
             let key = format!("{}|{}|{:?}|{:?}", clip.id, clip.asset, resolved, draft.wet);
             let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
-            (key, safe, Box::new(move || Mixer::clip_cached(&scene, &store, &clip, &cache)))
+            (key, safe, Some(clip.asset.clone()), Box::new(move || Mixer::clip_cached(&scene, &store, &clip, &cache)))
         } else {
             let Some(sample) = draft.sample.and_then(|id| self.scene.lines.iter().find(|line| line.id == id)).cloned() else {
                 return;
@@ -1031,7 +1031,7 @@ impl Studio {
             let resolved = voice::resolve(&scene, &test, &test.take);
             let key = format!("{}|{:?}|{:?}|{:?}", test.id, test.take.asset, resolved, draft.wet);
             let safe = !draft.wet || voice::safe(resolved.0, &resolved.1);
-            (key, safe, Box::new(move || Mixer::take_cached(&scene, &store, &test, &test.take, &cache)))
+            (key, safe, test.take.asset.clone(), Box::new(move || Mixer::take_cached(&scene, &store, &test, &test.take, &cache)))
         };
         let (output, volume) = (self.prefs.output.clone(), if self.muted { 0.0 } else { self.prefs.monitor_volume });
         let Some(draft) = self.effect_draft.as_mut() else { return };
@@ -1053,6 +1053,15 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
         if key == preview.key {
+            return;
+        }
+        if let (Some(guest), Some(asset)) = (self.session.guest(), asset)
+            && guest.needs_media(&self.store, &asset)
+        {
+            if draft.status != "media.transfer.pendingFile" {
+                *preview = FxPreview { serial: preview.serial + 1, ..FxPreview::default() };
+                draft.status = "media.transfer.pendingFile";
+            }
             return;
         }
         if !safe {

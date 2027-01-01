@@ -29,6 +29,7 @@ impl Studio {
                     (SettingsTab::Interface, INTERFACE),
                     (SettingsTab::Storage, STORAGE),
                     (SettingsTab::Notifications, "settings.category.notifications"),
+                    (SettingsTab::Assistant, "mcp.title"),
                 ],
             ),
             SettingsScope::Room => (
@@ -79,6 +80,7 @@ impl Studio {
             (SettingsScope::Personal, SettingsTab::Interface, _) => self.interface_settings(ui),
             (SettingsScope::Personal, SettingsTab::Storage, _) => self.storage_settings(ui),
             (SettingsScope::Personal, SettingsTab::Notifications, _) => self.notification_settings(ui),
+            (SettingsScope::Personal, SettingsTab::Assistant, _) => self.assistant_settings(ui),
             (SettingsScope::Room, _, SettingsTab::Audio) => self.project_audio_settings(ui),
             (SettingsScope::Room, _, SettingsTab::Room) => self.project_room_settings(ui),
             _ => {}

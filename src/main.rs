@@ -4,6 +4,12 @@ use dubline::studio;
 use eframe::egui::{Vec2, ViewportBuilder};
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        if dubline::mcp::stdio().is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // Only an existing `.dubline` project opens; flags and other arguments are ignored.
     let cwd = std::env::current_dir().unwrap_or_default();
     let args: Vec<_> = std::env::args_os().skip(1).collect();

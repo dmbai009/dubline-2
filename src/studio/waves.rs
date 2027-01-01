@@ -13,6 +13,7 @@ pub(super) struct Wave {
 }
 
 pub(super) enum WaveState {
+    Waiting,
     Loading { request: u64, retry_on_error: bool },
     Ready(Arc<Wave>),
     Failed,
@@ -61,7 +62,7 @@ impl Waves {
 
     pub(super) fn media_arrived(&mut self) {
         self.states.retain(|_, state| match state {
-            WaveState::Failed => false,
+            WaveState::Waiting | WaveState::Failed => false,
             WaveState::Ready(_) => true,
             WaveState::Loading { retry_on_error, .. } => {
                 // The worker may already have tried opening the missing file.
@@ -237,6 +238,12 @@ impl Studio {
         }
         if self.waves.states.len() > KEPT {
             self.waves.trim(self.ctx.cumulative_pass_nr());
+        }
+        // While joining, keep unverified takes out of the decoder. A per-file
+        // event clears this sentinel once that specific recording is installed.
+        if self.session.guest().is_some_and(|guest| guest.needs_media(&self.store, asset)) {
+            self.waves.states.insert(asset.to_owned(), WaveState::Waiting);
+            return None;
         }
         let path = match self.store.path(asset) {
             Ok(path) => path,

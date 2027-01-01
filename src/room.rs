@@ -24,15 +24,18 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 pub mod delta;
+mod downloads;
 mod error;
 mod history;
 mod recordings;
 mod session;
 mod state;
+mod wav_frames;
 
 pub use session::{Link, LinkEvent, Timing};
 pub use error::Error;
 pub use state::State;
+pub(crate) use downloads::SyncProgress;
 pub(crate) use recordings::UnverifiedRecording;
 use state::{FAILURE_LIMIT, FAILURE_WINDOW, Peer, same_name};
 
@@ -299,6 +302,8 @@ enum Request {
     },
     /// Hashes of already cached recordings. Only sent to hosts advertising this feature.
     RecordingInfo { token: String, names: Vec<String> },
+    /// Cheap lengths for progress reporting. No file contents are read here.
+    Sizes { token: String, names: Vec<String> },
     Leave {
         token: String,
     },
@@ -316,6 +321,9 @@ enum Request {
         asset: String,
         #[serde(default)]
         offset: u64,
+        /// An older host ignores this and sends the original framing.
+        #[serde(default)]
+        wav_deflate: bool,
     },
     Record {
         token: String,
@@ -359,8 +367,9 @@ enum Response {
         error: Error,
     },
     Joined(String),
-    JoinedScene { token: String, scene: Option<String>, #[serde(default)] recording_info: bool },
+    JoinedScene { token: String, scene: Option<String>, #[serde(default)] recording_info: bool, #[serde(default)] sizes: bool },
     Recordings(Vec<Option<Asset>>),
+    Sizes(Vec<u64>),
     Snapshot(Option<Box<Snapshot>>),
     /// A poll answer with the host clock, used to synchronize watch-together.
     Polled {
@@ -375,6 +384,8 @@ enum Response {
     },
     Asset(Asset),
     Resumed { asset: Asset, offset: u64 },
+    /// Independent frames. Offsets and hashes always refer to original WAV bytes.
+    WavDeflate { asset: Asset, offset: u64 },
     Located {
         asset: Asset,
         peers: Vec<PeerHint>,
@@ -711,30 +722,26 @@ impl WireWriter {
         self.send_bytes(&serde_json::to_vec(data)?)
     }
 
-    fn send_file(&mut self, mut file: impl Read, size: u64) -> Result<()> {
+    fn send_file(&mut self, file: impl Read, size: u64) -> Result<()> {
+        self.send_framed(file, size, false)
+    }
+
+    fn send_framed(&mut self, mut file: impl Read, size: u64, compressed: bool) -> Result<()> {
         let mut block = vec![0; CHUNK];
         let mut remaining = size;
-        let mut limit = 0;
-        let mut started = Instant::now();
-        let mut sent = 0u64;
+        let mut encoder = compressed.then(wav_frames::Encoder::new);
         while remaining > 0 {
-            // `cache.uploadLimit`: keep the average rate under the chosen limit, counted from
-            // the moment it was chosen.
-            let chosen = UPLOAD_LIMIT.load(Ordering::Relaxed);
-            if chosen != limit {
-                (limit, started, sent) = (chosen, Instant::now(), 0);
-            }
+            let started = Instant::now();
             let count = remaining.min(CHUNK as u64) as usize;
             file.read_exact(&mut block[..count])?;
-            self.write(&block[..count])?;
+            let raw = &block[..count];
+            let payload = match &mut encoder {
+                Some(codec) => codec.encode(raw),
+                None => raw,
+            };
+            self.write(payload)?;
             remaining -= count as u64;
-            sent += count as u64;
-            if limit > 0 {
-                let due = Duration::from_secs_f64(sent as f64 / limit as f64);
-                if let Some(wait) = due.checked_sub(started.elapsed()) {
-                    std::thread::sleep(wait);
-                }
-            }
+            throttle_upload(started, payload.len());
         }
         Ok(())
     }
@@ -744,6 +751,7 @@ impl WireWriter {
 struct PartialFile {
     done: u64,
     hash: Sha256,
+    source: Option<Asset>,
 }
 
 impl WireReader {
@@ -790,12 +798,22 @@ impl WireReader {
     }
 
     fn receive_remaining(&mut self, target: &mut impl Write, asset: &Asset, partial: &mut PartialFile, progress: &dyn Fn(u64) -> Result<()>) -> Result<()> {
+        self.receive_framed(target, asset, partial, false, &|done, _| progress(done))
+    }
+
+    fn receive_framed(&mut self, target: &mut impl Write, asset: &Asset, partial: &mut PartialFile,
+        compressed: bool, progress: &dyn Fn(u64, u64) -> Result<()>) -> Result<()> {
         ensure!(
             archive::valid_asset(asset) && partial.done <= asset.size,
             "Invalid room asset description"
         );
+        let mut decoder = compressed.then(wav_frames::Decoder::new);
         while partial.done < asset.size {
-            let chunk = self.read()?;
+            let payload = self.read()?;
+            let chunk = match &mut decoder {
+                Some(codec) => codec.decode(payload, (asset.size - partial.done).min(CHUNK as u64) as usize)?,
+                None => payload,
+            };
             ensure!(
                 !chunk.is_empty() && chunk.len() as u64 <= asset.size - partial.done,
                 "Invalid room asset length"
@@ -803,7 +821,7 @@ impl WireReader {
             target.write_all(chunk).map_err(std::io::Error::other)?;
             partial.hash.update(chunk);
             partial.done += chunk.len() as u64;
-            progress(partial.done)?;
+            progress(partial.done, payload.len() as u64)?;
         }
         ensure!(
             hex::encode(partial.hash.clone().finalize()) == asset.sha256,
@@ -872,10 +890,31 @@ impl Presence {
 
 /// Upload speed limit for media and takes sent from this app, in bytes per second (0: none).
 static UPLOAD_LIMIT: AtomicU64 = AtomicU64::new(0);
+static NEXT_UPLOAD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Reserve each frame against the app-wide rate. Parallel connections share the
+/// budget. Never sleep under the lock or charge bytes sent before a limit change.
+fn throttle_upload(started: Instant, count: usize) {
+    let limit = UPLOAD_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 { return; }
+    let due = {
+        let mut next = lock(&NEXT_UPLOAD);
+        if UPLOAD_LIMIT.load(Ordering::Relaxed) != limit { return; }
+        let due = next.unwrap_or(started).max(started) + Duration::from_secs_f64(count as f64 / limit as f64);
+        *next = Some(due);
+        due
+    };
+    while UPLOAD_LIMIT.load(Ordering::Relaxed) == limit {
+        let Some(wait) = due.checked_duration_since(Instant::now()) else { break };
+        std::thread::sleep(wait.min(Duration::from_millis(50)));
+    }
+}
 
 /// Sets the upload speed limit in megabytes per second (0 removes it).
 pub fn set_upload_limit(megabytes: u32) {
-    UPLOAD_LIMIT.store(u64::from(megabytes) * 1024 * 1024, Ordering::Relaxed);
+    let mut next = lock(&NEXT_UPLOAD);
+    let limit = u64::from(megabytes) * 1024 * 1024;
+    if UPLOAD_LIMIT.swap(limit, Ordering::Relaxed) != limit { *next = None; }
 }
 
 /// What a guest offers to other guests: its peer server and the room media it holds.
@@ -928,6 +967,7 @@ impl Request {
             Request::Poll { token, .. }
             | Request::Locate { token, .. }
             | Request::RecordingInfo { token, .. }
+            | Request::Sizes { token, .. }
             | Request::Leave { token }
             | Request::Edit { token, .. }
             | Request::Download { token, .. }
@@ -1517,7 +1557,7 @@ fn answer(
                 );
                 state.revision += 1;
                 if include_scene {
-                    Response::JoinedScene { token, scene: state.active_session.clone(), recording_info: true }
+                    Response::JoinedScene { token, scene: state.active_session.clone(), recording_info: true, sizes: true }
                 } else {
                     Response::Joined(token)
                 }
@@ -1559,6 +1599,19 @@ fn answer(
         }
         // Sessions are served before requests reach here.
         Request::Open { .. } => bail!("Unexpected live session request"),
+        Request::Sizes { token, names } => {
+            ensure!(names.len() <= downloads::SIZE_BATCH, "Too many files");
+            {
+                let mut room = lock(state);
+                room.authorize(&token)?;
+                let shared = room.scene.asset_refs();
+                ensure!(names.iter().all(|name| room.scene.media.original_video.as_deref() != Some(name.as_str())
+                    && shared.contains(name.as_str())), "Asset is unavailable to guests");
+            }
+            let sizes = names.iter().map(|name| store.path(name).ok()
+                .and_then(|path| std::fs::metadata(path).ok()).map_or(0, |meta| meta.len())).collect();
+            wire.send(&Response::Sizes(sizes))?;
+        }
         Request::RecordingInfo { token, names } => {
             ensure!(names.len() <= recordings::BATCH, "Too many recordings");
             {
@@ -1586,7 +1639,7 @@ fn answer(
             };
             wire.send(&Response::Located { asset: describe_once(store, &asset)?, peers })?;
         }
-        Request::Download { token, asset, offset } => {
+        Request::Download { token, asset, offset, wav_deflate } => {
             {
                 let mut state = lock(state);
                 state.authorize(&token)?;
@@ -1599,15 +1652,18 @@ fn answer(
             let info = describe_once(store, &asset)?;
             ensure!(offset == 0 || offset < info.size, "Invalid media offset");
             let mut file = File::open(store.path(&info.path)?)?;
-            if offset == 0 {
-                wire.send(&Response::Asset(info.clone()))?;
-            } else {
-                file.seek(std::io::SeekFrom::Start(offset))?;
+            let compressed = wav_deflate && wav_frames::eligible(&asset) && info.size - offset >= 4096;
+            if offset > 0 { file.seek(std::io::SeekFrom::Start(offset))?; }
+            if compressed {
+                wire.send(&Response::WavDeflate { asset: info.clone(), offset })?;
+            } else if offset > 0 {
                 wire.send(&Response::Resumed { asset: info.clone(), offset })?;
+            } else {
+                wire.send(&Response::Asset(info.clone()))?;
             }
             // The room can close or remove this guest long before a video has gone out.
             let file = Stoppable { inner: file, stop: || shutdown.load(Ordering::Acquire) || lock(state).removed.contains(&token) };
-            if let Err(error) = wire.send_file(file, info.size - offset) {
+            if let Err(error) = wire.writer.send_framed(file, info.size - offset, compressed) {
                 // The guest would take the text of a refusal for a part of the file.
                 wire.control.abort();
                 return Err(error);
@@ -1825,10 +1881,9 @@ fn transient_download(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Resume at the last complete frame. Older hosts ignore the offset and
-/// answer with a full Asset, in which case both file and digest start over.
+#[cfg(test)]
 fn download_media(
-    mut connect: impl FnMut() -> Result<Wire>,
+    connect: impl FnMut() -> Result<Wire>,
     token: &str,
     name: &str,
     file: &mut File,
@@ -1839,34 +1894,49 @@ fn download_media(
         ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
         Ok(())
     };
-    let mut partial = PartialFile::default();
-    let mut previous: Option<Asset> = None;
+    receive_host(connect, token, name, file, &mut PartialFile::default(), &check,
+        &|done, size, _, _| progress(done as f64 / size.max(1) as f64))
+}
+
+/// Resume at the last complete frame. Older hosts ignore the offset and
+/// answer with a full Asset, in which case both file and digest start over.
+fn receive_host(
+    mut connect: impl FnMut() -> Result<Wire>,
+    token: &str,
+    name: &str,
+    file: &mut File,
+    partial: &mut PartialFile,
+    check: &dyn Fn() -> Result<()>,
+    progress: &dyn Fn(u64, u64, u64, u64),
+) -> Result<Asset> {
     let mut retry = 0;
-    let mut furthest = 0;
+    let mut furthest = partial.done;
     loop {
         check()?;
         let result = (|| -> Result<Asset> {
             let mut wire = connect()?;
-            wire.send(&Request::Download { token: token.into(), asset: name.into(), offset: partial.done })?;
-            let info = match wire.response()? {
-                Response::Asset(info) => {
-                    file.set_len(0).map_err(std::io::Error::other)?;
-                    file.rewind().map_err(std::io::Error::other)?;
-                    partial = PartialFile::default();
-                    info
-                }
-                Response::Resumed { asset, offset } => {
-                    ensure!(offset == partial.done && offset > 0 && previous.as_ref().is_some_and(|old|
-                        old.size == asset.size && old.sha256 == asset.sha256), "Unexpected media continuation");
-                    asset
-                }
+            let wav_deflate = wav_frames::eligible(name);
+            wire.send(&Request::Download { token: token.into(), asset: name.into(), offset: partial.done, wav_deflate })?;
+            let (info, offset, compressed) = match wire.response()? {
+                Response::Asset(info) => (info, 0, false),
+                Response::Resumed { asset, offset } if offset > 0 => (asset, offset, false),
+                Response::WavDeflate { asset, offset } if wav_deflate && offset == partial.done => (asset, offset, true),
                 _ => bail!("Unexpected media response"),
             };
+            if offset == 0 {
+                file.set_len(0).map_err(std::io::Error::other)?;
+                file.rewind().map_err(std::io::Error::other)?;
+                *partial = PartialFile::default();
+            } else {
+                ensure!(offset == partial.done && partial.source.as_ref().is_some_and(|old|
+                    old.size == info.size && old.sha256 == info.sha256), "Unexpected media continuation");
+            }
             ensure!(info.path == name, "Unexpected asset");
-            previous = Some(info.clone());
+            partial.source = Some(info.clone());
             check()?;
-            wire.reader.receive_remaining(file, &info, &mut partial, &|done| {
-                progress(done as f64 / info.size.max(1) as f64);
+            let last = std::cell::Cell::new(partial.done);
+            wire.reader.receive_framed(file, &info, partial, compressed, &|done, received| {
+                progress(done, info.size, done - last.replace(done), received);
                 check()
             })?;
             Ok(info)
@@ -1910,6 +1980,7 @@ pub struct Guest {
     /// Files received from other participants instead of the host.
     peer_downloads: Arc<AtomicUsize>,
     recording_info: bool,
+    sizes: bool,
     verified: Arc<recordings::Verified>,
     /// Whether this guest shares media with other participants and fetches from them
     /// (`p2p`): off until the participant agrees.
@@ -1966,6 +2037,7 @@ impl Guest {
             tunnel,
             peer_downloads: Arc::new(AtomicUsize::new(0)),
             recording_info: false,
+            sizes: false,
             verified: Arc::default(),
             peer_sharing: Arc::new(AtomicBool::new(false)),
             withdraw: Arc::new(AtomicBool::new(false)),
@@ -2005,8 +2077,9 @@ impl Guest {
             .response()
             .context("Reading the room admission response")?
         {
-            Response::JoinedScene { token, scene, recording_info } => {
+            Response::JoinedScene { token, scene, recording_info, sizes } => {
                 self.recording_info = recording_info;
+                self.sizes = sizes;
                 lock(&self.target).id = scene;
                 Ok(token)
             }
@@ -2240,6 +2313,7 @@ impl Guest {
         stop
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_on_join(&self, store: &Store, snapshot: &Snapshot, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
         self.sync_media(store, &snapshot.scene, Some(snapshot.revision), cancel, progress)
     }
@@ -2261,69 +2335,7 @@ impl Guest {
 
     /// [`sync_media`](Self::sync_media) for the files with these names.
     pub(crate) fn sync_files(&self, store: &Store, missing: &[&str], revision: Option<u64>, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
-        // Legacy polling also passes snapshots without any new media.
-        let _keep_alive = revision.filter(|_| !missing.is_empty()).map(|rev| self.keep_alive(rev, Duration::from_secs(15)));
-        let stale = self.check_cached(store, missing, cancel)?;
-        let count = missing.len().max(1) as f32;
-        // A participant that fails once is not asked again in this batch: an unreachable
-        // one would otherwise cost a timeout for every file.
-        let mut failed: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut lost = MissingMedia { files: Vec::new(), refusals: Vec::new() };
-        for (index, &name) in missing.iter().enumerate() {
-            ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
-            if !stale.contains_key(name) && !self.needs_media(store, name) {
-                continue;
-            }
-            let target = store.path(name)?;
-            let mut file = archive::temp_in(archive::parent(&target))?;
-            // Direct downloads already return the file metadata. Only open a
-            // separate connection to ask for peers when the guest opted in.
-            if self.peer_sharing()
-                && let Ok((info, peers)) = &self.locate(name)
-                && peers.iter().any(|peer| {
-                    let id = (peer.address.clone(), peer.key.clone());
-                    if !self.peer_sharing() || failed.contains(&id) || cancel.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let pace = std::cell::Cell::new((Instant::now(), 0));
-                    let fetched = fetch_from_peer(peer, info, file.as_file_mut(), &|done| {
-                        ensure!(!cancel.load(Ordering::Relaxed), "Join cancelled");
-                        let (since, before) = pace.get();
-                        if since.elapsed() >= PEER_PACE.0 {
-                            ensure!(done - before >= PEER_PACE.1, "The participant sends too slowly");
-                            pace.set((Instant::now(), done));
-                        }
-                        progress(((index as f64 + done as f64 / info.size.max(1) as f64) / f64::from(count)) as f32);
-                        Ok(())
-                    })
-                    .is_ok();
-                    if !fetched {
-                        failed.insert(id);
-                        let _ = file.as_file_mut().set_len(0);
-                        let _ = std::io::Seek::seek(file.as_file_mut(), std::io::SeekFrom::Start(0));
-                    }
-                    fetched
-                })
-            {
-                progress((index as f32 + 1.0) / count);
-                self.peer_downloads.fetch_add(1, Ordering::Relaxed);
-                self.install_media(store, info, file, stale.get(name))?;
-                continue;
-            }
-            let info = download_media(|| self.connect_once(), &self.token, name, file.as_file_mut(), cancel, &|fraction| {
-                progress(((index as f64 + fraction) / f64::from(count)) as f32);
-            }).with_context(|| format!("Downloading {name} from the host"));
-            let info = match info {
-                Err(error) if matches!(Error::find(&error), Some(Error::Other(_))) => {
-                    lost.files.push(name.into());
-                    lost.refusals.push(format!("{error:#}"));
-                    continue;
-                }
-                info => info?,
-            };
-            self.install_media(store, &info, file, stale.get(name))?;
-        }
-        if lost.files.is_empty() { Ok(()) } else { Err(lost.into()) }
+        self.sync_files_progress(store, missing, revision, cancel, None, &|p| progress(p.fraction()))
     }
 
     pub fn upload(
@@ -3549,7 +3561,7 @@ mod tests {
         assert!(refused(&host, &forged)?.contains("expired"));
         // Room files outside the scene, outside the storage folder, or the host's own video.
         for asset in ["media/../../secret.wav", "..\\..\\Windows\\win.ini", "media/unlisted.wav", "C:/Windows/win.ini"] {
-            let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into(), offset: 0 })?;
+            let text = refused(&host, &Request::Download { token: guest.token.clone(), asset: asset.into(), offset: 0, wav_deflate: false })?;
             assert!(text.contains("unavailable"), "{asset}: {text}");
             assert!(refused(&host, &Request::Locate { token: guest.token.clone(), asset: asset.into(), peers: true })?.contains("unavailable"));
             assert!(refused(&host, &Request::RecordingInfo { token: guest.token.clone(), names: vec![asset.into()] })?.contains("unavailable"));

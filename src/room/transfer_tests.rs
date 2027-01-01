@@ -20,7 +20,7 @@ fn media_room(workspace: &std::path::Path, size: u64) -> Result<(Host, Guest, St
 }
 
 fn download(guest: &Guest, asset: &str, offset: u64) -> Request {
-    Request::Download { token: guest.token.clone(), asset: asset.into(), offset }
+    Request::Download { token: guest.token.clone(), asset: asset.into(), offset, wav_deflate: false }
 }
 
 /// Two ends of one encrypted connection: the side that opened it and the side that answers.
@@ -130,6 +130,155 @@ fn direct_sync_needs_only_one_request_per_missing_asset() -> Result<()> {
     assert_eq!(std::fs::read(destination.path(&name)?)?, b"scene");
     assert_eq!(requests.load(Ordering::Relaxed), 1);
     Ok(())
+}
+
+#[test]
+fn rejoining_resumes_a_verified_prefix_without_counting_it_as_network_traffic() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let size = CHUNK as u64 * 32;
+    let (host, guest, source, name) = media_room(directory.path(), size)?;
+    let local = Store::new(directory.path().join("guest"))?;
+    let cancel = AtomicBool::new(false);
+    let result = guest.sync_files_progress(&local, &[&name], None, &cancel, None, &|p| {
+        if p.transferred > 0 { cancel.store(true, Ordering::Release); }
+    });
+    assert!(result.is_err());
+    assert!(!local.path(&name)?.exists());
+
+    let again = Guest::join(&host.invite("127.0.0.1"), &host.code, "Cid")?;
+    let progress = std::cell::RefCell::new(Vec::new());
+    again.sync_files_progress(&local, &[&name], None, &AtomicBool::new(false), None, &|p| progress.borrow_mut().push(p))?;
+    let shown = progress.into_inner();
+    assert!(shown[0].done > 0 && shown[0].transferred == 0);
+    let p = shown.last().unwrap();
+    assert_eq!((p.done, p.total, p.files_done, p.files_total), (size, size, 1, 1));
+    assert_eq!(p.transferred + shown[0].done, size);
+    assert_eq!(local.describe(&name)?.sha256, source.describe(&name)?.sha256);
+    Ok(())
+}
+
+#[test]
+fn wav_downloads_are_byte_exact_with_compression_resume_and_old_guests() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (host, guest, local) = claimed_room(directory.path())?;
+    let source = lock(&host.store).clone();
+    let (name, mut file) = source.allocate("wav", true)?;
+    let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mut writer = hound::WavWriter::new(file.as_file_mut(), spec)?;
+    for i in 0..48_000 {
+        let sample = (i as f32 * 0.027).sin() * 0.63;
+        writer.write_sample(sample)?;
+        writer.write_sample(-sample)?;
+    }
+    writer.finalize()?;
+    source.commit(&name, file)?;
+    let original = std::fs::read(source.path(&name)?)?;
+    let mut scene = host.snapshot().scene;
+    scene.lines[0].take = Take {
+        id: Some("one".into()), recorded_by: Some("Alice".into()), asset: Some(name.clone()), ..Take::default()
+    };
+    host.replace(scene, vec![])?;
+
+    let mut wire = raw(&host)?;
+    wire.send(&serde_json::json!({"Download": {"token": guest.token, "asset": name, "offset": 0}}))?;
+    let Response::Asset(info) = wire.response()? else { bail!("legacy guest expected original framing") };
+    let mut received = Vec::new();
+    wire.receive_file(&mut received, &info)?;
+    assert_eq!(received, original);
+
+    let progress = std::cell::Cell::new(SyncProgress::default());
+    guest.sync_files_progress(&local, &[&name], None, &AtomicBool::new(false), None, &|p| progress.set(p))?;
+    let p = progress.get();
+    assert_eq!((p.installed, p.done, p.transferred), (Some(0), info.size, info.size));
+    assert!(p.wire_bytes < p.transferred);
+    assert_eq!(std::fs::read(local.path(&name)?)?, original);
+
+    let offset = 19;
+    let mut wire = raw(&host)?;
+    wire.send(&Request::Download { token: guest.token.clone(), asset: name, offset, wav_deflate: true })?;
+    let Response::WavDeflate { asset, offset: from } = wire.response()? else { bail!("compressed continuation expected") };
+    assert_eq!(from, offset);
+    let mut partial = PartialFile { done: offset, ..Default::default() };
+    partial.hash.update(&original[..offset as usize]);
+    let mut remaining = Vec::new();
+    wire.reader.receive_framed(&mut remaining, &asset, &mut partial, true, &|_, _| Ok(()))?;
+    assert_eq!(remaining, original[offset as usize..]);
+    Ok(())
+}
+
+#[test]
+fn progress_counts_bytes_and_only_reports_committed_files_once() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = Store::new(directory.path().join("host"))?;
+    let local = Store::new(directory.path().join("guest"))?;
+    let (video, file) = source.allocate("mp4", false)?;
+    file.as_file().set_len(4 * CHUNK as u64)?;
+    source.commit(&video, file)?;
+    let (audio, mut file) = source.allocate("wav", false)?;
+    file.write_all(b"small")?;
+    source.commit(&audio, file)?;
+    let mut scene = Scene::new("Studio".into());
+    scene.media.video = Some(video.clone());
+    scene.media.backing = Some(audio.clone());
+    let host = Host::start(0, "Alice".into(), scene, source)?;
+    let guest = Guest::join(&host.invite("127.0.0.1"), &host.code, "Bob")?;
+    let expected = CHUNK as u64 * 4 + 5;
+    let shown = std::cell::RefCell::new(Vec::new());
+    guest.sync_files_progress(&local, &[&audio, &video, &audio], None, &AtomicBool::new(false), None, &|p| {
+        assert_eq!((p.files_total, p.total), (2, expected));
+        assert_eq!(p.done, p.transferred);
+        let installed = [&video, &audio].iter().filter(|name| local.path(name).unwrap().is_file()).count();
+        assert_eq!(p.files_done, installed);
+        shown.borrow_mut().push(p.fraction());
+    })?;
+    let shown = shown.into_inner();
+    assert!(shown.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(shown.iter().any(|fraction| (0.74..0.76).contains(fraction)));
+    assert_eq!(shown.last(), Some(&1.0));
+    Ok(())
+}
+
+#[test]
+fn two_downloads_can_start_before_either_finishes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let local = Store::new(directory.path().join("guest"))?;
+    let keys = Builder::new(NOISE.parse()?).generate_keypair()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let invite = format!("{}#{}", listener.local_addr()?, hex::encode(&keys.public));
+    let host = std::thread::spawn(move || -> Result<()> {
+        let connect = || Wire::connect(listener.accept()?.0, &keys.private, true);
+        let mut join = connect()?;
+        assert!(matches!(join.receive(MANIFEST_LIMIT)?, Request::Join { .. }));
+        join.send(&Response::Joined("token".into()))?;
+        let mut first = connect()?;
+        let Request::Download { asset: a, .. } = first.receive(MANIFEST_LIMIT)? else { bail!("first download") };
+        // A sequential guest would stall, keep the test bounded.
+        listener.set_nonblocking(true)?;
+        let until = Instant::now() + Duration::from_secs(4);
+        let mut second = loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    break Wire::connect(stream, &keys.private, true)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                    std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let Request::Download { asset: b, .. } = second.receive(MANIFEST_LIMIT)? else { bail!("second download") };
+        assert_ne!(a, b);
+        for (mut wire, path) in [(first, a), (second, b)] {
+            let info = Asset { path, size: 1, sha256: hex::encode(Sha256::digest(b"x")) };
+            wire.send(&Response::Asset(info))?;
+            wire.send_file(&b"x"[..], 1)?;
+        }
+        Ok(())
+    });
+    let guest = Guest::join(&invite, "1234", "Bob")?;
+    let result = guest.sync_files(&local, &["media/a.mp4", "media/b.mp4"], None, &AtomicBool::new(false), &|_| {});
+    host.join().unwrap()?;
+    result
 }
 
 #[test]
@@ -345,6 +494,9 @@ fn guests_cannot_fetch_the_original_of_a_working_copy() -> Result<()> {
         assert!(wire.response().unwrap_err().to_string().contains("unavailable to guests"));
     }
     assert!(guest.locate(&original).unwrap_err().to_string().contains("unavailable to guests"));
+    let mut wire = raw(&host)?;
+    wire.send(&Request::Sizes { token: guest.token.clone(), names: vec![original.clone()] })?;
+    assert!(wire.response().unwrap_err().to_string().contains("unavailable to guests"));
     // The room's copy is served, and the scene does not even name the original.
     let snapshot = guest.poll(0)?.context("snapshot")?;
     assert_eq!((snapshot.scene.media.original_video.as_ref(), snapshot.scene.media.original_video_name.as_ref()), (None, None));

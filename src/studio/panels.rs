@@ -70,6 +70,37 @@ enum Split {
 }
 
 impl Studio {
+    fn download_strip(&self, ui: &mut Ui, rect: Rect, download: &live::Progress) {
+        let palette = self.prefs.theme.palette();
+        let lang = self.prefs.locale;
+        let t = download.transfer;
+        let label = lang.tr("media.transfer.state.loading");
+        let percent = download.percent();
+        let mut text = format!("{label}   {percent}%   ·   {} / {}", t.files_done, t.files_total);
+        let unit = lang.tr("media.transfer.megabytes");
+        if t.total > 0 {
+            text.push_str(&format!("   ·   {:.1} / {:.1} {unit}", t.done as f64 / 1e6, t.total as f64 / 1e6));
+        } else if t.done > 0 {
+            text.push_str(&format!("   ·   {:.1} {unit}", t.done as f64 / 1e6));
+        }
+        let (speed, eta) = download.speed_and_eta();
+        if speed > 0.0 {
+            text.push_str(&format!("   ·   {:.2} {}", speed / 1e6, lang.tr("media.transfer.speedUnit")));
+            if let Some(seconds) = eta {
+                text.push_str(&format!("   ·   ≈ {}:{:02}", seconds / 60, seconds % 60));
+            }
+        }
+        ui.painter().rect_filled(rect, 0, palette.header);
+        let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+        let mut row = child(ui, "media_download", inner);
+        row.set_clip_rect(inner);
+        row.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            progress(ui, (inner.width() * 0.20).min(300.), t.fraction(), None);
+            ui.add_space(6.);
+            ui.add(egui::Label::new(RichText::new(text).size(12.0)).truncate());
+        });
+    }
+
     pub(super) fn workspace(&mut self, ui: &mut Ui) {
         let palette = self.prefs.theme.palette();
         let rect = ui.max_rect();
@@ -86,8 +117,15 @@ impl Studio {
         let expanded = self.expanded;
         // The video lives in its own window: the inspector takes its place.
         let popped = self.native.popped;
+        // Avoid resizing the timeline for every tiny update on a fast LAN.
+        let mut body_top = head.bottom();
+        if let Some(download) = self.download.as_ref().filter(|d| d.started.elapsed() >= Duration::from_millis(500)) {
+            let strip = Rect::from_min_size(head.left_bottom(), Vec2::new(head.width(), 26.));
+            self.download_strip(ui, strip, download);
+            body_top = strip.bottom();
+        }
         let body = Rect::from_min_max(
-            Pos2::new(rect.left(), head.bottom()),
+            Pos2::new(rect.left(), body_top),
             rect.max,
         )
         .shrink(if expanded { 0.0 } else { GAP });
@@ -388,7 +426,7 @@ impl Studio {
         let me = online && name == self.prefs.name;
         let moderator = online && self.moderators.contains(name);
         let (ping, activity) = if me && self.guest() {
-            (self.ping, self.download.map(|fraction| (fraction * 100.0) as u8))
+            (self.ping, self.download.as_ref().map(live::Progress::percent))
         } else {
             self.peers.get(name).map_or((None, None), |peer| (peer.ping, peer.activity))
         };

@@ -1775,7 +1775,7 @@ mod tests {
                 std::thread::spawn(move || -> Result<()> {
                     let mut wire = Wire::connect(socket, &key, true)?;
                     match wire.receive::<Request>(MANIFEST_LIMIT)? {
-                        Request::Join { .. } => wire.send(&Response::JoinedScene { token: "token".into(), scene: None, recording_info: false })?,
+                        Request::Join { .. } => wire.send(&Response::JoinedScene { token: "token".into(), scene: None, recording_info: false, sizes: false })?,
                         Request::Open { .. } => {
                             wire.send(&Response::Opened { epoch: 1 })?;
                             loop {

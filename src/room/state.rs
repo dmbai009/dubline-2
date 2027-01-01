@@ -715,6 +715,7 @@ impl State {
                     | SceneOp::MoveTrack { .. }
                     | SceneOp::DeleteTrack { .. }
                     | SceneOp::RenameTrack { .. } => editing,
+                    SceneOp::AssignRoles(_) => host,
                     SceneOp::AddTrack(_) => permissions::may_add_track(editing, host),
                     SceneOp::RestoreLines(_) => editing && moderator,
                     // `host_trash_purge`: moderators in Edit mode; the host at any time.
@@ -764,6 +765,16 @@ impl State {
                 let lines_of = |role: &str| self.scene.lines.iter().filter(|line| line.character == role).map(|line| line.id).collect::<Vec<_>>();
                 match &op {
                     SceneOp::DeleteLines(ids) | SceneOp::SetCharacter { ids, .. } => self.leased(author, ids)?,
+                    SceneOp::AssignRoles(rows) => {
+                        ensure!(host, "Only the host can review a role batch");
+                        let ids: Vec<_> = rows.iter().map(|(line, _)| line.id).collect();
+                        self.leased(author, &ids)?;
+                        for (name, (id, at)) in &self.recording {
+                            if at.elapsed() < RECORDING_TTL && ids.contains(id) {
+                                bail!(Error::Locked { by: name.clone() });
+                            }
+                        }
+                    }
                     SceneOp::DeleteTrack { role, .. } => self.leased(author, &lines_of(role))?,
                     SceneOp::RenameTrack { from, to } if from != to.trim() && editor::track_order(&self.scene).iter().any(|role| role == to.trim()) => {
                         self.leased(author, &lines_of(from))?;
